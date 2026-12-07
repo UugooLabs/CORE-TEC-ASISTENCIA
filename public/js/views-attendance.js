@@ -37,6 +37,7 @@ import {
   recordBelongsToUser,
   recordDurationMinutes,
   resolveProfileDisplayName,
+  scheduledStartMinutesForDate,
   selectableWorkTypesFor,
 } from './models.js';
 import {
@@ -154,6 +155,19 @@ function resolveClockTargetProject(state, activeProjects, codeCatalog = null) {
   });
 }
 
+function workTypeChipClass(wtKey) {
+  switch (wtKey) {
+    case 'OFICINA': return 'chip-wt-oficina';
+    case 'BODEGA': return 'chip-wt-bodega';
+    case 'VIAJE': return 'chip-wt-viaje';
+    case 'CURSO': return 'chip-wt-curso';
+    case 'CONGRESO': return 'chip-wt-congreso';
+    case 'CASA': return 'chip-wt-casa';
+    case 'CUSTOM': return 'chip-wt-custom';
+    default: return '';
+  }
+}
+
 export function renderAttendanceTab(state) {
   const activeProjects = state.projects.filter((p) => !p.deleted);
   const selectedProject =
@@ -188,7 +202,6 @@ export function renderAttendanceTab(state) {
 
   const isAdminPlatinumOrGold = !!state.capabilities?.canApproveAllAttendanceRequests;
 
-  // Unread confirmations banner for current user
   const myRecentConfirmed = allApprovals
     .filter(
       (r) =>
@@ -208,29 +221,38 @@ export function renderAttendanceTab(state) {
       : 0) +
     myPendingApprovals.filter((r) => r.dateKey === todayKey && r._hasPendingWrites).length;
 
-  const extraForClockProj = clockProject ? (state.attExtraMembersByProject?.[clockProject.id] || []) : [];
-  const rosterMembers = !isSoloRestricted && clockProject
-    ? predefinedProjectCrewMembers(clockProject, extraForClockProj, state.workerProfiles, state.userEmail, state.userDisplayName)
-    : [{ email: state.userEmail, displayName: resolveProfileDisplayName(state.userEmail, state.userDisplayName, state.workerProfiles, activeProjects) }];
-  const allowedRosterEmails = new Set(rosterMembers.map((m) => m.email));
-  const selectedMemberEmails = isSoloRestricted
-    ? [state.userEmail]
-    : (state.attSelectedMembers || []).filter((em) => allowedRosterEmails.has(em)).length
-    ? (state.attSelectedMembers || []).filter((em) => allowedRosterEmails.has(em))
-    : rosterMembers.map((m) => m.email);
   const todayRecordsForScope = clockProject
-    ? allRecords.filter((r) => r.projectId === clockProject.id && r.dateKey === todayKey)
+    ? allRecords.filter(
+        (r) =>
+          r.projectId === clockProject.id &&
+          r.dateKey === todayKey &&
+          (r.workType || 'PROYECTO') === workType &&
+          (workType !== 'CUSTOM' || r.customActivityId === selectedCustomId)
+      )
     : [];
-  const missingEntryForExit =
-    workType !== 'CASA' &&
-    selectedMemberEmails.some(
-      (em) =>
-        !todayRecordsForScope.some(
-          (r) =>
-            recordBelongsToUser(r, em === state.userEmail ? state.userUid : '', em) &&
-            !!String(r.entryTime || '').trim()
-        )
-    );
+  const markedEntries = todayRecordsForScope.filter((r) => !!String(r.entryTime || '').trim());
+  const markedLunches = todayRecordsForScope.filter((r) => !!String(r.lunchTime || '').trim());
+  const markedExits = todayRecordsForScope.filter((r) => !!String(r.exitTime || '').trim());
+  const canMarkExit = workType === 'CASA' || markedEntries.length > 0;
+
+  const entryTimeSub =
+    markedEntries.length === 0
+      ? 'Marcar ahora'
+      : `${markedEntries.length} reg. · ${markedEntries[markedEntries.length - 1].entryTime}`;
+  const exitTimeSub =
+    markedExits.length > 0
+      ? `${markedExits.length} reg. · ${markedExits[markedExits.length - 1].exitTime}`
+      : !canMarkExit
+      ? 'Marca ingreso primero'
+      : 'Marcar ahora';
+
+  const activityLabelLower = labelForWorkType(codeCatalog, workType, selectedCustomId).toLowerCase();
+  const entryTileLabel = workType === 'PROYECTO' ? 'Ingreso parque' : `Inicio ${activityLabelLower}`;
+  const exitTileLabel = workType === 'PROYECTO' ? 'Salida parque' : `Fin ${activityLabelLower}`;
+  const activeDestinationTitle =
+    !isSoloRestricted && workType === 'PROYECTO' && selectedProject
+      ? `${selectedProject.code ? `${selectedProject.code} · ` : ''}${selectedProject.name}`
+      : pillLabelForWorkType(codeCatalog, workType, selectedCustomId);
 
   const isApprover = isSoloRestricted
     ? false
@@ -242,22 +264,9 @@ export function renderAttendanceTab(state) {
     : clockProject
     ? effectiveIsSupervisor(clockProject, state.capabilities, state.userEmail)
     : false;
-  const activeSchedulePolicy =
-    workType === 'OFICINA'
-      ? (policyByProject[STANDALONE_OFICINA_PROJECT_ID] || defaultOvertimePolicy())
-      : workType === 'BODEGA'
-      ? (policyByProject[STANDALONE_BODEGA_PROJECT_ID] || defaultOvertimePolicy())
-      : selectedProject
-      ? (policyByProject[selectedProject.id] || defaultOvertimePolicy())
-      : defaultOvertimePolicy();
-  const hasManualTimeInput = !!String(state.attManualTime || '').trim();
-  const effectiveCheckTime = String(state.attManualTime || '').trim() || currentTimeHhMm();
-  const showLateComment =
-    workType !== 'CASA' && isAttendanceLateOver10Min(effectiveCheckTime, activeSchedulePolicy, todayKey);
 
   const overtimeMap = computeRecordOvertimeMap(allRecords, defaultOvertimePolicy(), policyByProject);
 
-  // Personal days & minutes in selected month for button subtitle
   const myOwnWorkedRecs = allRecords.filter(
     (r) =>
       r.monthKey === monthKey &&
@@ -268,7 +277,6 @@ export function renderAttendanceTab(state) {
   const myOwnWorkedDays = new Set(myOwnWorkedRecs.map((r) => r.dateKey)).size;
   const myOwnWorkedMins = myOwnWorkedRecs.reduce((s, r) => s + recordDurationMinutes(r), 0);
 
-  // Mis registros del mes = propios + los que registré para otros integrantes
   const myAndMarkedRecs = filterMyAndMarkedAttendanceRecords(
     allRecords,
     monthKey,
@@ -303,6 +311,16 @@ export function renderAttendanceTab(state) {
   const recordsCollapsed = !!state.attRecordsCollapsed;
   const detailsCollapsed = !!state.attDetailsCollapsed;
 
+  const lunchBtnLabel =
+    markedLunches.length > 0
+      ? `Almuerzo: ${markedLunches[markedLunches.length - 1].lunchTime} (1h)`
+      : 'Hora de almuerzo (1h)';
+
+  const todaySummaryNames = todayRecordsForScope
+    .slice(0, 4)
+    .map((r) => resolveProfileDisplayName(r.userEmail, r.userName, state.workerProfiles, activeProjects));
+  const todayExtraCount = Math.max(0, todayRecordsForScope.length - 4);
+
   return `
     <div class="list-stack">
       ${
@@ -318,128 +336,109 @@ export function renderAttendanceTab(state) {
               <div class="muted">Cuando un Administrativo te agregue a un proyecto o crees uno, podrás marcar asistencia diaria aquí.</div>
             </div>`
           : `<div class="card">
-              <div style="margin-bottom:8px;">
-                <div class="section-title">
-                  Marcar asistencia de hoy · ${esc(displayDate)}
-                  ${pendingTodayCount > 0 ? `<span class="badge badge-standby" style="margin-left:6px;">${pendingTodayCount} pendiente(s) de carga</span>` : ''}
-                </div>
-                <div class="section-subtitle">
+              <div style="margin-bottom:10px;">
+                <div class="section-title">Marcar asistencia de hoy</div>
+                <div class="att-clock-sub">${esc(displayDate)} · ${esc(activeDestinationTitle)}</div>
+                <div class="att-role-hint">
                   ${
                     isCorporateSolo
-                      ? 'Oficina / Corporativo · Registro individual (requiere aprobación de Admin)'
+                      ? 'Oficina / Corporativo · Registro individual'
                       : isBodegueroSolo
-                      ? 'Bodega · Registro individual (requiere aprobación de Admin)'
+                      ? 'Bodega · Registro individual'
                       : isApprover
                       ? 'Registro directo (Administrativo)'
                       : isSupervisor
-                      ? 'Supervisor: ingreso directo; ediciones requieren Admin'
+                      ? 'Supervisor · Ingreso directo'
                       : 'Requiere autorización de Supervisor o Administrativo'
                   }
                 </div>
+                ${
+                  pendingTodayCount > 0
+                    ? `<div style="margin-top:4px;"><span class="badge badge-standby">${pendingTodayCount} pendiente(s) de carga · Auto-sync</span></div>`
+                    : ''
+                }
               </div>
 
               ${
                 !isSoloRestricted
-                  ? `<div class="field">
-                      <label>Proyecto y actividad</label>
-                      <div class="chips-scroll">
-                        ${activeProjects
-                          .map(
-                            (p) => `<button class="chip ${selectedProject?.id === p.id && workType === 'PROYECTO' ? 'selected' : ''}" data-action="select-att-project" data-id="${esc(p.id)}">
-                              ${p.code ? `${esc(p.code)} · ` : ''}${esc(p.name)}
-                            </button>`
-                          )
-                          .join('')}
-                      </div>
+                  ? `<div class="chips-scroll" style="margin-bottom:8px;">
+                      ${activeProjects
+                        .map(
+                          (p) => `<button class="chip ${selectedProject?.id === p.id && workType === 'PROYECTO' ? 'selected' : ''}" data-action="select-att-project" data-id="${esc(p.id)}">
+                            ${p.code ? `${esc(p.code)} · ` : ''}${esc(p.name)}
+                          </button>`
+                        )
+                        .join('')}
                     </div>`
-                  : `<div class="field"><label>Actividad (${isCorporateSolo ? 'Corporativo' : 'Bodeguero'})</label></div>`
+                  : ''
               }
 
               <div class="chips-scroll" style="margin-bottom:10px;">
-                ${(isSoloRestricted ? allowedWorkTypes : TODAY_FIXED_WORK_TYPES).map((wtKey) => {
-                  return `<button class="chip ${workType === wtKey ? 'selected' : ''}" data-action="select-att-worktype" data-wt="${wtKey}">${esc(pillLabelForWorkType(codeCatalog, wtKey))}</button>`;
-                }).join('')}
-                ${customActivities.map((act) => {
-                  const isSel = workType === 'CUSTOM' && selectedCustomId === act.id;
-                  return `<button class="chip ${isSel ? 'selected' : ''}" data-action="select-att-custom" data-custom-id="${esc(act.id)}">${esc(act.code ? `${act.code} · ${act.label}` : act.label)}</button>`;
-                }).join('')}
+                ${(isSoloRestricted ? allowedWorkTypes : TODAY_FIXED_WORK_TYPES)
+                  .map(
+                    (wtKey) =>
+                      `<button class="chip ${workTypeChipClass(wtKey)} ${workType === wtKey ? 'selected' : ''}" data-action="select-att-worktype" data-wt="${wtKey}">${esc(pillLabelForWorkType(codeCatalog, wtKey))}</button>`
+                  )
+                  .join('')}
+                ${customActivities
+                  .map((act) => {
+                    const isSel = workType === 'CUSTOM' && selectedCustomId === act.id;
+                    return `<button class="chip chip-wt-custom ${isSel ? 'selected' : ''}" data-action="select-att-custom" data-custom-id="${esc(act.id)}">${esc(act.code ? `${act.code} · ${act.label}` : act.label)}</button>`;
+                  })
+                  .join('')}
               </div>
 
               ${
                 !isSoloRestricted && workType === 'PROYECTO'
-                  ? `<div class="row-between" style="margin-bottom:10px;">
-                      <span style="font-size:12.5px;font-weight:700;color:var(--text-muted);">Modalidad (solo en proyecto):</span>
-                      <div class="chips-row">
+                  ? `<div class="att-modality-bar" style="margin-bottom:10px;">
+                      <span class="att-modality-label">Modalidad:</span>
+                      <div class="att-modality-pills">
                         <button class="chip ${modality === 'NORMAL' ? 'selected' : ''}" data-action="select-att-modality" data-mod="NORMAL">Normal</button>
-                        <button class="chip ${modality === 'STANDBY' ? 'selected' : ''}" data-action="select-att-modality" data-mod="STANDBY">Standby</button>
+                        <button class="chip chip-standby ${modality === 'STANDBY' ? 'selected' : ''}" data-action="select-att-modality" data-mod="STANDBY">🏨 Standby</button>
                       </div>
                     </div>`
-                  : `<div class="muted" style="margin-bottom:10px;">Modalidad: <strong>Normal</strong>${isSoloRestricted ? ' · Marcaje individual' : ' (Standby solo aplica en "En proyecto").'}</div>`
+                  : `<div class="muted" style="margin-bottom:10px;font-size:11.5px;">Modalidad: <strong>Normal</strong>${isSoloRestricted ? ' · Marcaje individual' : ''}</div>`
               }
 
-              ${
-                !isSoloRestricted
-                  ? `<div class="card-subtle" style="margin-bottom:10px;">
-                      <div class="row-between" style="margin-bottom:6px;">
-                        <strong style="font-size:13px;">Integrantes predefinidos (${selectedMemberEmails.length})</strong>
-                        <button class="btn btn-secondary btn-sm" data-action="add-crew-member">+ Añadir</button>
-                      </div>
-                      <div class="chips-row">
-                        ${rosterMembers
-                          .map((m) => {
-                            const isSel = selectedMemberEmails.includes(m.email);
-                            return `<button class="chip ${isSel ? 'selected' : ''}" data-action="toggle-att-member" data-email="${esc(m.email)}">
-                              ${isSel ? '✓ ' : ''}${esc(m.displayName)}
-                            </button>`;
-                          })
-                          .join('')}
-                      </div>
-                    </div>`
-                  : ''
-              }
+              <div class="att-clock-grid" style="margin-bottom:8px;">
+                <button class="clock-tile ${markedEntries.length > 0 ? 'is-marked-entry' : ''}" data-action="mark-entry">
+                  <span class="clock-tile-icon">🟢</span>
+                  <div class="clock-tile-text">
+                    <div class="clock-tile-label">${esc(entryTileLabel)}</div>
+                    <div class="clock-tile-time">${esc(entryTimeSub)}</div>
+                  </div>
+                </button>
+                <button class="clock-tile ${markedExits.length > 0 ? 'is-marked-exit' : !canMarkExit ? 'is-blocked' : ''}" data-action="mark-exit">
+                  <span class="clock-tile-icon">🟠</span>
+                  <div class="clock-tile-text">
+                    <div class="clock-tile-label">${esc(exitTileLabel)}</div>
+                    <div class="clock-tile-time">${esc(exitTimeSub)}</div>
+                  </div>
+                </button>
+              </div>
 
-              <div class="grid-2" style="margin-bottom:8px;">
-                <div class="field" style="margin:0;">
-                  <label>Hora manual (opcional)</label>
-                  <input class="input" type="time" id="att-manual-time" value="${esc(state.attManualTime || '')}" />
-                </div>
-                <div class="field" style="margin:0;">
-                  <label>Día especial</label>
-                  <button type="button" class="chip ${state.attHoliday ? 'selected' : ''}" style="height:44px;justify-content:center;border-radius:12px;" data-action="toggle-att-holiday">
-                    ${state.attHoliday ? '✓ Feriado (100%)' : 'Marcar como Feriado'}
-                  </button>
-                </div>
+              <div class="att-lunch-holiday-row" style="margin-bottom:8px;">
+                <button class="att-lunch-btn ${markedLunches.length > 0 ? 'is-active' : ''}" data-action="mark-lunch">
+                  <span>☕</span>
+                  <span>${esc(lunchBtnLabel)}</span>
+                </button>
+                <button type="button" class="att-holiday-chip ${state.attHoliday ? 'selected' : ''}" data-action="toggle-att-holiday">
+                  <span>${state.attHoliday ? '✓' : '📅'}</span>
+                  <span>${state.attHoliday ? 'Feriado 100%' : 'Feriado'}</span>
+                </button>
               </div>
 
               ${
-                hasManualTimeInput
-                  ? `<div class="card-subtle" style="margin-bottom:8px;padding:8px 10px;border-left:3px solid var(--amber,#d97706);font-size:12px;">
-                      <strong>Autorización requerida:</strong> El registro con hora manual debe ser autorizado por un Administrador o Supervisor antes de enviarse a Telegram.
+                todayRecordsForScope.length > 0
+                  ? `<div style="font-size:11.5px;color:var(--primary);font-weight:600;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                      Hoy (${todayRecordsForScope.length}): ${esc(todaySummaryNames.join(', '))}${todayExtraCount > 0 ? ` +${todayExtraCount} más` : ''}
                     </div>`
-                  : ''
-              }
-
-              ${
-                showLateComment
-                  ? `<div class="field" style="margin-bottom:8px;">
-                      <label>Comentario por atraso (&gt;10 min de la hora de ingreso, opcional)</label>
-                      <input class="input" id="att-late-comment" placeholder="Motivo del atraso..." maxlength="150" value="${esc(state.attLateComment || '')}" />
+                  : `<div class="muted" style="font-size:11.5px;margin-bottom:8px;line-height:1.35;">
+                      Toca Ingreso o Salida para elegir integrantes y confirmar · Almuerzo descuenta 1h
                     </div>`
-                  : ''
               }
 
-              <div class="grid-3" style="margin-bottom:8px;">
-                <button class="btn btn-primary" data-action="mark-entry">Ingreso</button>
-                <button class="btn btn-tonal" data-action="mark-lunch">Almuerzo (1h)</button>
-                <button class="btn btn-secondary" data-action="mark-exit" ${missingEntryForExit ? 'disabled title="Marca ingreso primero"' : ''}>Salida</button>
-              </div>
-              ${
-                missingEntryForExit
-                  ? `<div class="muted" style="font-size:11.5px;margin-bottom:8px;">Marca ingreso primero para habilitar Salida.</div>`
-                  : ''
-              }
-
-              <button class="btn btn-secondary btn-sm btn-block" data-action="open-past-date">Registrar fecha anterior</button>
+              <button class="btn btn-secondary btn-block" data-action="open-past-date">📅 Registrar fecha anterior</button>
             </div>`
       }
 
@@ -454,11 +453,11 @@ export function renderAttendanceTab(state) {
                   .slice(0, 5)
                   .map(
                     (req) => `<div class="card-subtle row-between">
-                      <div>
+                      <div style="min-width:0;flex:1;">
                         <div style="font-size:13px;font-weight:700;">${esc(req.displayDate || req.dateKey)} · ${esc(req.targetUserName || req.targetUserEmail)}</div>
                         <div class="muted">${esc(req.projectName)}${req.entryTime ? ` · Ing ${esc(req.entryTime)}` : ''}${req.exitTime ? ` · Sal ${esc(req.exitTime)}` : ''}</div>
                       </div>
-                      <span class="badge badge-standby">${req._hasPendingWrites ? 'Pendiente de carga · Auto-sync' : 'Esperando aprobación'}</span>
+                      <span class="badge badge-standby">${req._hasPendingWrites ? 'Auto-sync' : 'Pendiente'}</span>
                     </div>`
                   )
                   .join('')}
@@ -475,12 +474,12 @@ export function renderAttendanceTab(state) {
                   <div class="section-title">Reporte general en Excel (.xlsx)</div>
                   <div class="muted">${exportMonthsCount > 0 ? `${exportMonthsCount} ${exportMonthsCount === 1 ? 'hoja mensual' : 'hojas mensuales'} · Fichas, GPS y días en casa` : 'Genera libro por mes con horas, fichas y calendario'}</div>
                 </div>
-                <button class="btn btn-primary btn-sm" data-action="export-excel">Excel (.xlsx)</button>
+                <button class="btn btn-primary btn-sm" data-action="export-excel">Excel</button>
               </div>
               <button class="btn btn-secondary btn-block" data-action="config-schedule" style="justify-content:flex-start;text-align:left;padding:10px 12px;height:auto;">
-                <div>
+                <div style="min-width:0;width:100%;">
                   <div style="font-weight:700;font-size:13.5px;">⚙️ Configuración de jornada laboral</div>
-                  <div class="muted" style="font-weight:500;">${selectedProject ? `${esc(selectedProject.name)} · ` : 'Oficina / Bodega · '}${esc(summarizeScheduleLabel(selectedProject ? selectedPolicy : policyByProject[STANDALONE_OFICINA_PROJECT_ID]))}</div>
+                  <div class="muted" style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${selectedProject ? `${esc(selectedProject.name)} · ` : 'Oficina / Bodega · '}${esc(summarizeScheduleLabel(selectedProject ? selectedPolicy : policyByProject[STANDALONE_OFICINA_PROJECT_ID]))}</div>
                 </div>
               </button>
             </div>`
@@ -488,83 +487,80 @@ export function renderAttendanceTab(state) {
       }
 
       <div class="card">
-        <div class="row-between" style="margin-bottom:10px;gap:8px;">
-          <button class="btn btn-secondary btn-sm" data-action="prev-att-month" aria-label="Mes anterior">◀</button>
-          <div style="flex:1;text-align:center;">
-            <input type="month" class="input" style="min-height:36px;padding:4px 10px;width:auto;text-align:center;font-weight:700;" id="att-month-picker" value="${esc(monthKey)}" />
-            <div class="muted" style="margin-top:4px;">${esc(monthTitle)} · Tus días: ${myOwnWorkedDays} d · ${esc(formatDurationMinutes(myOwnWorkedMins))}</div>
+        <div class="att-month-bar" style="margin-bottom:10px;">
+          <button class="att-month-nav-btn" data-action="prev-att-month" aria-label="Mes anterior">◀</button>
+          <div class="att-month-trigger">
+            <div class="att-month-title">${esc(monthTitle)}</div>
+            <div class="att-month-metrics">${myOwnWorkedDays} d trabajados · ${esc(formatDurationMinutes(myOwnWorkedMins))}</div>
+            <input type="month" class="att-month-native" id="att-month-picker" value="${esc(monthKey)}" aria-label="Seleccionar mes" />
           </div>
-          <button class="btn btn-secondary btn-sm" data-action="next-att-month" aria-label="Mes siguiente">▶</button>
+          <button class="att-month-nav-btn" data-action="next-att-month" aria-label="Mes siguiente">▶</button>
         </div>
         <button class="btn btn-primary btn-block" data-action="open-my-ficha">📅 Ver mi ficha y calendario</button>
       </div>
 
-      <div class="card">
-        <div class="row-between" style="cursor:pointer;margin-bottom:${recordsCollapsed ? '0' : '10px'};" data-action="toggle-records-section">
-          <div class="section-title">Mis registros de ${esc(monthTitle)} (${myAndMarkedRecs.length})</div>
-          <span class="muted">${recordsCollapsed ? '▼' : '▲'}</span>
-        </div>
-        ${
-          recordsCollapsed
-            ? ''
-            : myAndMarkedRecs.length === 0
-              ? `<div class="muted" style="text-align:center;padding:14px;">Sin registros tuyos ni marcados para integrantes en ${esc(monthTitle)}.</div>`
-              : `<div class="list-stack">
-                  ${myAndMarkedRecs
-                    .map((r) => renderAttendanceRow(r, overtimeMap[`${r.projectId}_${r.id}`], state))
-                    .join('')}
-                </div>`
-        }
+      <div class="att-section-toggle" data-action="toggle-records-section">
+        <div class="section-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🕒 Mis registros de ${esc(monthTitle)} (${myAndMarkedRecs.length})</div>
+        <span class="muted">${recordsCollapsed ? '▼' : '▲'}</span>
       </div>
+      ${
+        recordsCollapsed
+          ? ''
+          : myAndMarkedRecs.length === 0
+            ? `<div class="card muted" style="text-align:center;padding:16px;">Sin registros tuyos ni marcados para integrantes en ${esc(monthTitle)}. Toca Ingreso o Salida arriba, o usa "Registrar fecha anterior".</div>`
+            : `<div class="list-stack">
+                ${myAndMarkedRecs
+                  .map((r) => renderAttendanceRow(r, overtimeMap[`${r.projectId}_${r.id}`], state))
+                  .join('')}
+              </div>`
+      }
 
       ${
         isAdminPlatinumOrGold
-          ? `<div class="card">
-              <div class="row-between" style="cursor:pointer;margin-bottom:${detailsCollapsed ? '0' : '10px'};" data-action="toggle-details-section">
-                <div>
-                  <div class="section-title">Detalle por integrante · ${esc(monthTitle)}</div>
-                  <div class="muted">${detailResult.groups.length} ${detailResult.groups.length === 1 ? 'grupo' : 'grupos'} · Proyectos, Corporativo y Bodeguero</div>
-                </div>
-                <span class="muted">${detailsCollapsed ? '▼' : '▲'}</span>
+          ? `<div class="att-section-toggle" data-action="toggle-details-section">
+              <div style="min-width:0;flex:1;">
+                <div class="section-title">👥 Detalle por integrante · ${esc(monthTitle)}</div>
+                <div class="muted">${detailResult.groups.length} ${detailResult.groups.length === 1 ? 'grupo' : 'grupos'} · Proyectos, Corporativo y Bodeguero</div>
               </div>
-              ${
-                detailsCollapsed
-                  ? ''
-                  : detailResult.groups.length === 0
-                    ? `<div class="muted" style="text-align:center;padding:14px;">Sin proyectos ni grupos registrados para ${esc(monthTitle)}.</div>`
-                    : `<div class="list-stack">
-                        ${detailResult.groups
-                          .map((group) => {
-                            const isGrpCollapsed = !!collapsedGroups[group.id];
-                            const grpIcon =
-                              group.kind === 'CORPORATE' ? '🏢' :
-                              group.kind === 'BODEGUERO' ? '📦' :
-                              group.kind === 'UNASSIGNED' ? '👤' : '👥';
-                            return `<div class="card-subtle" style="padding:10px;">
-                              <div class="row-between" style="cursor:pointer;" data-action="toggle-detail-group" data-group-id="${esc(group.id)}">
-                                <div style="min-width:0;flex:1;">
-                                  <div style="font-weight:800;font-size:14px;">${grpIcon} ${esc(group.title)}</div>
-                                  <div class="muted">${group.members.length} ${group.members.length === 1 ? 'integrante' : 'integrantes'} · ${esc(formatDurationMinutes(group.totalMinutes))}</div>
-                                </div>
-                                <span class="muted">${isGrpCollapsed ? '▼' : '▲'}</span>
+              <span class="muted">${detailsCollapsed ? '▼' : '▲'}</span>
+            </div>
+            ${
+              detailsCollapsed
+                ? ''
+                : detailResult.groups.length === 0
+                  ? `<div class="card muted" style="text-align:center;padding:16px;">Sin proyectos ni grupos registrados para ${esc(monthTitle)}.</div>`
+                  : `<div class="list-stack">
+                      ${detailResult.groups
+                        .map((group) => {
+                          const isGrpCollapsed = !!collapsedGroups[group.id];
+                          const grpIcon =
+                            group.kind === 'CORPORATE' ? '🏢' :
+                            group.kind === 'BODEGUERO' ? '📦' :
+                            group.kind === 'UNASSIGNED' ? '👤' : '👥';
+                          return `<div class="card-subtle" style="padding:10px;">
+                            <div class="row-between" style="cursor:pointer;" data-action="toggle-detail-group" data-group-id="${esc(group.id)}">
+                              <div style="min-width:0;flex:1;">
+                                <div style="font-weight:800;font-size:14px;">${grpIcon} ${esc(group.title)}</div>
+                                <div class="muted">${group.members.length} ${group.members.length === 1 ? 'integrante' : 'integrantes'} · ${esc(formatDurationMinutes(group.totalMinutes))}</div>
                               </div>
-                              ${
-                                isGrpCollapsed
-                                  ? ''
-                                  : group.members.length === 0
-                                    ? `<div class="muted" style="margin-top:8px;">Sin integrantes asignados en este grupo.</div>`
-                                    : `<div class="list-stack" style="margin-top:10px;">
-                                        ${group.members
-                                          .map((person) => renderGroupPersonCard(group, person, state, expandedPersons))
-                                          .join('')}
-                                      </div>`
-                              }
-                            </div>`;
-                          })
-                          .join('')}
-                      </div>`
-              }
-            </div>`
+                              <span class="muted">${isGrpCollapsed ? '▼' : '▲'}</span>
+                            </div>
+                            ${
+                              isGrpCollapsed
+                                ? ''
+                                : group.members.length === 0
+                                  ? `<div class="muted" style="margin-top:8px;">Sin integrantes asignados en este grupo.</div>`
+                                  : `<div class="list-stack" style="margin-top:10px;">
+                                      ${group.members
+                                        .map((person) => renderGroupPersonCard(group, person, state, expandedPersons))
+                                        .join('')}
+                                    </div>`
+                            }
+                          </div>`;
+                        })
+                        .join('')}
+                    </div>`
+            }`
           : ''
       }
     </div>
@@ -577,53 +573,75 @@ function renderGroupPersonCard(group, person, state, expandedPersons) {
   const isSelf = normalizeEmail(person.email) === state.userEmail;
   return `
     <div class="card" style="padding:12px;">
-      <div class="row-between" style="gap:8px;">
+      <div class="row-between" style="gap:8px;cursor:pointer;" data-action="toggle-person-shifts" data-person-key="${esc(expandKey)}">
         <div style="min-width:0;flex:1;">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <strong>${esc(person.displayName)}</strong>
             ${isSelf ? `<span class="badge badge-green">Tú</span>` : ''}
           </div>
-          ${person.email.includes('@') ? `<div class="muted">${esc(person.email)}</div>` : ''}
+          ${person.email.includes('@') ? `<div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(person.email)}</div>` : ''}
           <div class="muted" style="margin-top:2px;">
             ${person.projectDaysCount}d proy · ${person.bodegaDaysCount}d bod · ${person.casaDaysCount}d casa
           </div>
         </div>
-        <div style="text-align:right;">
-          <div style="font-weight:800;font-size:14px;">${esc(formatDurationMinutes(person.totalMinutes))}</div>
-          <div class="muted">${esc(formatHoursDecimal(person.totalMinutes))}</div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <div style="background:rgba(57,122,80,0.14);border-radius:10px;padding:4px 8px;text-align:right;">
+            <div style="font-weight:800;font-size:13px;color:var(--primary);">${esc(formatDurationMinutes(person.totalMinutes))}</div>
+            <div class="muted" style="font-size:10px;">${esc(formatHoursDecimal(person.totalMinutes))}</div>
+          </div>
+          <span class="muted">${isExpanded ? '▲' : '▼'}</span>
         </div>
       </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
-        <span class="badge badge-green">Norm ${esc(formatDurationMinutes(person.normalMinutes))}</span>
-        ${person.overtime50Minutes > 0 ? `<span class="badge badge-amber">50% ${esc(formatDurationMinutes(person.overtime50Minutes))}</span>` : ''}
-        ${person.overtime100Minutes > 0 ? `<span class="badge badge-viaje">100% ${esc(formatDurationMinutes(person.overtime100Minutes))}</span>` : ''}
-        ${person.standbyMinutes > 0 ? `<span class="badge badge-standby">Standby ${esc(formatDurationMinutes(person.standbyMinutes))}</span>` : ''}
+
+      <div class="ot-strip">
+        <div class="ot-mini">
+          <div class="ot-mini-label">Normales</div>
+          <div class="ot-mini-val">${esc(formatDurationMinutes(person.normalMinutes))}<br>${esc(formatHoursDecimal(person.normalMinutes))}</div>
+        </div>
+        <div class="ot-mini ${person.overtime50Minutes > 0 ? 'is-amber' : ''}">
+          <div class="ot-mini-label">50%</div>
+          <div class="ot-mini-val">${esc(formatDurationMinutes(person.overtime50Minutes))}<br>${esc(formatHoursDecimal(person.overtime50Minutes))}</div>
+        </div>
+        <div class="ot-mini ${person.overtime100Minutes > 0 ? 'is-purple' : ''}">
+          <div class="ot-mini-label">100%</div>
+          <div class="ot-mini-val">${esc(formatDurationMinutes(person.overtime100Minutes))}<br>${esc(formatHoursDecimal(person.overtime100Minutes))}</div>
+        </div>
+        <div class="ot-mini ${person.standbyMinutes > 0 ? 'is-standby' : ''}">
+          <div class="ot-mini-label">Standby</div>
+          <div class="ot-mini-val">${esc(formatDurationMinutes(person.standbyMinutes))}<br>${esc(formatHoursDecimal(person.standbyMinutes))}</div>
+        </div>
       </div>
-      <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
-        <button class="btn btn-tonal btn-sm" data-action="open-person-ficha" data-email="${esc(person.email)}">Ver ficha y calendario</button>
-        ${
-          person.records.length > 0
-            ? `<button class="btn btn-secondary btn-sm" data-action="toggle-person-shifts" data-person-key="${esc(expandKey)}">${isExpanded ? 'Ocultar jornadas' : `Ver jornadas (${person.records.length})`}</button>`
-            : ''
-        }
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:8px;flex-wrap:wrap;">
+        <div style="display:flex;gap:4px;flex-wrap:wrap;flex:1;min-width:0;">
+          ${(person.projectNames || [])
+            .map((pn) => `<span class="badge" style="background:var(--surface-variant);color:var(--text);">${esc(pn)}</span>`)
+            .join('')}
+        </div>
+        <button class="btn btn-tonal btn-sm" data-action="open-person-ficha" data-email="${esc(person.email)}">📅 Ver ficha y calendario</button>
       </div>
+
       ${
         isExpanded && person.records.length > 0
-          ? `<div class="list-stack" style="margin-top:8px;">
+          ? `<div class="list-stack" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--outline-variant);">
               ${person.records
                 .map((rec) => {
                   const wt = rec.workType || 'PROYECTO';
                   const cat = normalizeCodeCatalog(state.workspaceCodeCatalog);
                   const placeText = wt === 'PROYECTO' ? rec.projectName : (wt === 'CUSTOM' && rec.projectName ? rec.projectName : labelForWorkType(cat, wt, rec.customActivityId));
-                  return `<div class="card-subtle" style="padding:8px;">
-                    <div class="row-between">
-                      <strong style="font-size:12.5px;">${esc(rec.displayDate || rec.dateKey)} · ${esc(placeText)}</strong>
-                      <span style="font-weight:700;font-size:12px;">${wt === 'CASA' ? 'Casa' : esc(formatDurationMinutes(recordDurationMinutes(rec)))}</span>
+                  const bd = overtimeMapRecordSafe(state, rec);
+                  return `<div class="card-subtle" style="padding:8px 10px;">
+                    <div class="row-between" style="gap:6px;">
+                      <strong style="font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(rec.displayDate || rec.dateKey)} · ${esc(placeText)}</strong>
+                      <span style="font-weight:700;font-size:12px;color:var(--primary);white-space:nowrap;">${wt === 'CASA' ? '0.00 h' : rec.entryTime && !rec.exitTime ? 'Sin salida' : `${esc(formatDurationMinutes(recordDurationMinutes(rec)))} (${esc(formatHoursDecimal(recordDurationMinutes(rec)))})`}</span>
                     </div>
                     ${
                       wt !== 'CASA'
-                        ? `<div class="muted">Ing ${esc(rec.entryTime || '--:--')}${rec.lunchTime ? ` · Alm ${esc(formatLunchWindow(rec.lunchTime))}` : ''} · Sal ${esc(rec.exitTime || '--:--')}</div>`
-                        : ''
+                        ? `<div class="row-between" style="margin-top:2px;">
+                            <div class="muted" style="font-size:11px;">Ing: ${esc(rec.entryTime || '—')}${rec.lunchTime ? ` · Alm: ${esc(rec.lunchTime)} (1h)` : ''} · Sal: ${esc(rec.exitTime || '—')}</div>
+                            ${rec.holiday ? `<span class="badge badge-amber">Feriado</span>` : bd?.overtime50Minutes ? `<span class="badge badge-amber">50%: ${esc(formatDurationMinutes(bd.overtime50Minutes))}</span>` : ''}
+                          </div>`
+                        : `<div class="muted" style="font-size:11px;">Código 001 · En casa</div>`
                     }
                   </div>`;
                 })
@@ -633,6 +651,13 @@ function renderGroupPersonCard(group, person, state, expandedPersons) {
       }
     </div>
   `;
+}
+
+function overtimeMapRecordSafe(state, rec) {
+  const activeProjects = (state.projects || []).filter((p) => !p.deleted);
+  const policyByProject = buildPolicyByProjectMap(activeProjects, state.workspaceSchedules);
+  const map = computeRecordOvertimeMap([rec], defaultOvertimePolicy(), policyByProject);
+  return map[`${rec.projectId}_${rec.id}`] || null;
 }
 
 function renderResolutionBanner(req, count) {
@@ -677,26 +702,27 @@ function renderAttendanceRow(rec, bd, state) {
     normalizeEmail(rec.markedByEmail) === state.userEmail;
 
   return `
-    <div class="card-subtle">
-      <div class="row-between" style="margin-bottom:4px;">
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+    <div class="att-record-card ${mod === 'STANDBY' && wt !== 'CASA' ? 'is-standby' : ''}">
+      <div class="row-between" style="gap:6px;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;flex:1;">
           <span class="badge ${badgeCls}">${esc(label)}</span>
-          ${rec._hasPendingWrites ? `<span class="badge badge-standby">Pendiente de carga</span>` : ''}
-          <strong>${esc(personName)}</strong>
+          ${rec._hasPendingWrites ? `<span class="badge badge-standby">Auto-sync</span>` : ''}
+          <strong style="font-size:13.5px;">${esc(personName)}</strong>
           ${isOwn ? `<span class="badge badge-green">Tú</span>` : ''}
-          ${isMarkedByOtherByMe ? `<span class="badge badge-viaje">Registrado por ti</span>` : ''}
+          ${isMarkedByOtherByMe ? `<span class="badge badge-viaje">Marcado por ti</span>` : ''}
         </div>
-        <span style="font-weight:800;font-size:13px;">${wt === 'CASA' ? 'Casa' : esc(formatDurationMinutes(mins))}</span>
+        <span style="font-weight:800;font-size:13px;color:var(--primary);white-space:nowrap;">${wt === 'CASA' ? 'Casa' : esc(formatDurationMinutes(mins))}</span>
       </div>
-      <div class="muted">
+      <div class="muted" style="font-size:12px;">
         ${esc(rec.displayDate || rec.dateKey)}
         ${wt !== 'CASA' ? ` · Ing ${esc(rec.entryTime || '--:--')}${rec.lunchTime ? ` · Alm ${esc(formatLunchWindow(rec.lunchTime))}` : ''} · Sal ${esc(rec.exitTime || '--:--')}` : ''}
         ${bd?.overtime50Minutes ? ` · 50%: ${formatHoursDecimal(bd.overtime50Minutes)}` : ''}
         ${bd?.overtime100Minutes ? ` · 100%: ${formatHoursDecimal(bd.overtime100Minutes)}` : ''}
+        ${rec.holiday ? ` · Feriado` : ''}
       </div>
-      ${state.capabilities?.canApproveAllAttendanceRequests && loc ? `<div class="muted" style="font-size:11.5px;margin-top:2px;">📍 ${esc(loc)}</div>` : ''}
-      <div style="display:flex;gap:6px;margin-top:8px;">
-        <button class="btn btn-secondary btn-sm" data-action="edit-attendance-row" data-project="${esc(rec.projectId)}" data-rec="${esc(rec.id)}">Editar / Solicitar</button>
+      ${state.capabilities?.canApproveAllAttendanceRequests && loc ? `<div class="muted" style="font-size:11.5px;">📍 ${esc(loc)}</div>` : ''}
+      <div style="display:flex;gap:6px;margin-top:4px;">
+        <button class="btn btn-secondary btn-sm" data-action="edit-attendance-row" data-project="${esc(rec.projectId)}" data-rec="${esc(rec.id)}">Editar</button>
         <button class="btn btn-danger btn-sm" data-action="delete-attendance-row" data-project="${esc(rec.projectId)}" data-rec="${esc(rec.id)}">Eliminar</button>
       </div>
     </div>
@@ -707,14 +733,6 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
   root.addEventListener('change', (e) => {
     if (e.target?.id === 'att-month-picker') {
       setState({ attSelectedMonth: e.target.value });
-    } else if (e.target?.id === 'att-manual-time') {
-      setState({ attManualTime: e.target.value });
-    }
-  });
-  root.addEventListener('input', (e) => {
-    if (e.target?.id === 'att-late-comment') {
-      const s = getState();
-      s.attLateComment = e.target.value;
     }
   });
 
@@ -888,6 +906,14 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
       ? (isCorporateSolo ? 'ADMIN' : 'BODEGUERO')
       : effectiveRoleForProject(project, state.capabilities, state.userEmail, state.userUid);
 
+    const policyByProject = buildPolicyByProjectMap(activeProjects, state.workspaceSchedules);
+    const activeSchedulePolicy =
+      workType === 'OFICINA'
+        ? (policyByProject[STANDALONE_OFICINA_PROJECT_ID] || defaultOvertimePolicy())
+        : workType === 'BODEGA'
+        ? (policyByProject[STANDALONE_BODEGA_PROJECT_ID] || defaultOvertimePolicy())
+        : (policyByProject[project.id] || defaultOvertimePolicy());
+
     if (action === 'select-att-project') {
       if (isSoloRestricted) return;
       setState({ selectedAttendanceProjectId: btn.dataset.id, attWorkType: 'PROYECTO', attCustomActivityId: '' });
@@ -903,252 +929,570 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
       setState({ attModality: clampModalityForWorkType(workType, btn.dataset.mod) });
     } else if (action === 'toggle-att-holiday') {
       setState({ attHoliday: !state.attHoliday });
-    } else if (action === 'toggle-att-member') {
-      const em = btn.dataset.email;
-      const exists = selectedEmails.includes(em);
-      const next = exists ? selectedEmails.filter((x) => x !== em) : [...selectedEmails, em];
-      setState({ attSelectedMembers: next.length ? next : [em] });
-    } else if (action === 'add-crew-member') {
-      const existingEmails = new Set(roster.map((m) => m.email));
-      const availableFichas = (state.workerProfiles || [])
-        .filter((w) => normalizeEmail(w.email) && !existingEmails.has(normalizeEmail(w.email)))
-        .sort((a, b) => (a.displayName || a.email).localeCompare(b.displayName || b.email));
-      openModal(
-        'Añadir usuario con ficha',
-        availableFichas.length === 0
-          ? `<div class="muted" style="padding:12px 0;">Todos los usuarios con ficha creada ya están en este proyecto, o aún no existen fichas creadas.</div>`
-          : `<div>
-              <div class="field"><input class="input" id="ficha-pick-search" placeholder="Buscar por nombre, código o correo..." /></div>
-              <div class="list-stack" id="ficha-pick-list" style="max-height:320px;overflow:auto;"></div>
-            </div>`,
-        (body, close) => {
-          if (availableFichas.length === 0) return;
-          const searchEl = body.querySelector('#ficha-pick-search');
-          const listEl = body.querySelector('#ficha-pick-list');
-          const renderFichas = (q = '') => {
-            const cleanQ = q.trim().toLowerCase();
-            const filtered = availableFichas.filter((w) => {
-              if (!cleanQ) return true;
-              return (
-                (w.displayName || '').toLowerCase().includes(cleanQ) ||
-                (w.email || '').toLowerCase().includes(cleanQ) ||
-                (w.userCode || '').toLowerCase().includes(cleanQ)
-              );
-            });
-            listEl.innerHTML =
-              filtered.length === 0
-                ? `<div class="muted" style="padding:10px 0;">Sin coincidencias.</div>`
-                : filtered
-                    .map(
-                      (w) => `<button type="button" class="card-subtle" style="text-align:left;width:100%;cursor:pointer;" data-pick-ficha="${esc(normalizeEmail(w.email))}">
-                        <div style="font-weight:700;">${w.userCode ? `${esc(w.userCode)} · ` : ''}${esc(w.displayName || w.email)}</div>
-                        <div class="muted">${esc(normalizeEmail(w.email))}</div>
-                      </button>`
-                    )
-                    .join('');
-            listEl.querySelectorAll('[data-pick-ficha]').forEach((itemBtn) => {
-              itemBtn.onclick = () => {
-                const pickedEmail = itemBtn.dataset.pickFicha;
-                const ficha = availableFichas.find((w) => normalizeEmail(w.email) === pickedEmail);
-                if (!ficha) return;
-                const memberObj = { email: pickedEmail, displayName: ficha.displayName || pickedEmail.split('@')[0] };
-                const prevExtras = state.attExtraMembersByProject || {};
-                const curList = prevExtras[project.id] || [];
-                const nextExtras = {
-                  ...prevExtras,
-                  [project.id]: [...curList.filter((m) => m.email !== pickedEmail), memberObj],
-                };
-                setState({
-                  attExtraMembersByProject: nextExtras,
-                  attSelectedMembers: [...new Set([...selectedEmails, pickedEmail])],
-                });
-                close();
-                showToast(`${memberObj.displayName} añadido`);
-              };
-            });
-          };
-          renderFichas('');
-          searchEl?.addEventListener('input', () => renderFichas(searchEl.value));
-        }
-      );
     } else if (action === 'mark-entry' || action === 'mark-exit') {
-      const isEntry = action === 'mark-entry';
-      const now = new Date();
-      const dateKey = currentTodayDateKey(now);
-      const displayDate = formatDisplayDate(dateKey);
-      const monthKey = dateKey.slice(0, 7);
-      if (!isEntry && workType !== 'CASA') {
-        const existingForToday = allRecords.filter((r) => r.projectId === project.id && r.dateKey === dateKey);
-        const missingEntry = selectedCrewMembers.filter(
+      openCrewConfirmModal({
+        isEntry: action === 'mark-entry',
+        project,
+        roster,
+        selectedCrewMembers,
+        workType,
+        customActivityId,
+        modality,
+        activeSchedulePolicy,
+        isApprover,
+        isSupervisor,
+        isSoloRestricted,
+        myRole,
+        codeCatalog,
+        allRecords,
+        state,
+        setState,
+      });
+    } else if (action === 'mark-lunch') {
+      openTodayLunchModal({
+        project,
+        selectedCrewMembers,
+        workType,
+        customActivityId,
+        modality,
+        codeCatalog,
+        allRecords,
+        isSoloRestricted,
+        state,
+      });
+    } else if (action === 'open-past-date') {
+      openPastDateModal(project, selectedCrewMembers, roster, state, isApprover, myRole);
+    }
+  });
+}
+
+function openCrewConfirmModal({
+  isEntry,
+  project,
+  roster,
+  selectedCrewMembers,
+  workType,
+  customActivityId,
+  modality,
+  activeSchedulePolicy,
+  isApprover,
+  isSupervisor,
+  isSoloRestricted,
+  myRole,
+  codeCatalog,
+  allRecords,
+  state,
+  setState,
+}) {
+  const now = new Date();
+  const todayKey = currentTodayDateKey(now);
+  const displayDate = formatDisplayDate(todayKey);
+  const monthKey = todayKey.slice(0, 7);
+  const existingForDate = allRecords.filter((r) => r.projectId === project.id && r.dateKey === todayKey);
+
+  const memberMap = new Map();
+  roster.forEach((m) => {
+    if (m?.email) memberMap.set(m.email, m);
+  });
+  selectedCrewMembers.forEach((m) => {
+    if (m?.email && !memberMap.has(m.email)) memberMap.set(m.email, m);
+  });
+  const chosen = new Set(isSoloRestricted ? [state.userEmail] : selectedCrewMembers.map((m) => m.email));
+
+  let timeHhMm = currentTimeHhMm(now);
+  let isManualTime = false;
+  let lateComment = '';
+  let isSubmitting = false;
+
+  const scheduledStartMins = scheduledStartMinutesForDate(activeSchedulePolicy, todayKey);
+  const scheduledStartLabel = `${String(Math.floor(scheduledStartMins / 60)).padStart(2, '0')}:${String(scheduledStartMins % 60).padStart(2, '0')}`;
+
+  const modalTitle =
+    workType === 'CASA' ? 'Registrar día en casa' : isEntry ? 'Confirmar ingreso' : 'Confirmar salida';
+  const placeSubtitle =
+    workType === 'PROYECTO'
+      ? `${project.code ? `${project.code} · ` : ''}${project.name} · ${modality === 'STANDBY' ? 'Standby' : 'Normal'}`
+      : pillLabelForWorkType(codeCatalog, workType, customActivityId);
+  const holidaySuffix = state.attHoliday && workType !== 'CASA' ? ' · Feriado 100%' : '';
+
+  openModal(
+    modalTitle,
+    `<div class="list-stack" id="cc-modal-wrap">
+      <div style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-6px;">${esc(placeSubtitle)}${esc(holidaySuffix)}</div>
+      <div id="cc-missing-warning"></div>
+      ${
+        isSoloRestricted
+          ? `<div class="card-subtle" style="font-size:13px;">
+              <strong>Registro individual:</strong> ${esc(roster[0]?.displayName || state.userDisplayName || state.userEmail)}
+            </div>`
+          : `<div>
+              <div style="font-size:13px;font-weight:700;margin-bottom:6px;" id="cc-members-heading">Integrantes predefinidos (${chosen.size})</div>
+              <div class="chips-row" id="cc-members-chips"></div>
+              <div id="cc-ficha-picker-inline" style="display:none;"></div>
+            </div>`
+      }
+      ${
+        workType !== 'CASA'
+          ? `<div>
+              <button type="button" class="btn btn-secondary btn-block" id="cc-manual-toggle-btn">
+                🕒 Colocar hora manualmente (${esc(timeHhMm)})
+              </button>
+              <div id="cc-manual-time-wrap" style="display:none;margin-top:8px;">
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <input class="input" type="time" id="cc-time-input" value="${esc(timeHhMm)}" style="flex:1;" />
+                  <button type="button" class="btn btn-secondary btn-sm" id="cc-reset-now-btn">Ahora</button>
+                </div>
+              </div>
+            </div>`
+          : ''
+      }
+      <div id="cc-manual-notice"></div>
+      <div id="cc-late-wrap"></div>
+      <div class="modal-actions-2">
+        <button type="button" class="btn btn-secondary" id="cc-cancel-btn">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="cc-confirm-btn">Confirmar</button>
+      </div>
+    </div>`,
+    (body, close) => {
+      const warningEl = body.querySelector('#cc-missing-warning');
+      const headingEl = body.querySelector('#cc-members-heading');
+      const chipsEl = body.querySelector('#cc-members-chips');
+      const pickerWrap = body.querySelector('#cc-ficha-picker-inline');
+      const manualToggleBtn = body.querySelector('#cc-manual-toggle-btn');
+      const manualTimeWrap = body.querySelector('#cc-manual-time-wrap');
+      const timeInput = body.querySelector('#cc-time-input');
+      const resetNowBtn = body.querySelector('#cc-reset-now-btn');
+      const manualNoticeEl = body.querySelector('#cc-manual-notice');
+      const lateWrap = body.querySelector('#cc-late-wrap');
+      const cancelBtn = body.querySelector('#cc-cancel-btn');
+      const confirmBtn = body.querySelector('#cc-confirm-btn');
+
+      const getChosenMembers = () =>
+        [...chosen].map((em) => memberMap.get(em) || { email: em, displayName: em.split('@')[0] });
+
+      const getMembersWithoutEntry = () => {
+        if (isEntry || workType === 'CASA') return [];
+        return getChosenMembers().filter(
           (m) =>
-            !existingForToday.some(
+            !existingForDate.some(
               (r) =>
                 recordBelongsToUser(r, m.email === state.userEmail ? state.userUid : '', m.email) &&
                 !!String(r.entryTime || '').trim()
             )
         );
-        if (missingEntry.length > 0) {
-          showToast('Debes marcar ingreso antes de marcar la salida.');
-          return;
-        }
-      }
-      const manual = (state.attManualTime || '').trim();
-      const timeHhMm = manual || currentTimeHhMm(now);
-      const lateNote = isEntry ? String(state.attLateComment || '').trim().slice(0, 150) : '';
-      const coords = await captureGpsCoordinates();
+      };
 
-      const offlineNote = typeof navigator !== 'undefined' && navigator.onLine === false
-        ? ' · Sin conexión: guardado en Pendiente de carga'
-        : '';
-      try {
-        if (!isApprover) {
-          const existingForDate = allRecords.filter((r) => r.projectId === project.id && r.dateKey === dateKey);
-          const needAdminEdit = selectedCrewMembers.filter((m) => {
-            const ex = existingForDate.find((r) => normalizeEmail(r.userEmail) === m.email);
-            if (!ex) return false;
-            return isEntry ? !!ex.entryTime : !!ex.exitTime;
+      const syncDynamicSections = () => {
+        if (headingEl) {
+          headingEl.textContent = `Integrantes predefinidos (${chosen.size})`;
+        }
+        const missing = getMembersWithoutEntry();
+        if (warningEl) {
+          warningEl.innerHTML =
+            missing.length > 0
+              ? `<div class="notice-box notice-box-error">
+                  <strong>Sin ingreso previo:</strong> ${esc(missing.map((m) => m.displayName).join(', '))}. Deben marcar ingreso antes de poder marcar la salida (o desmárcalos arriba).
+                </div>`
+              : '';
+        }
+        if (manualToggleBtn) {
+          manualToggleBtn.textContent = isManualTime
+            ? `🕒 Hora manual: ${timeHhMm} · ${displayDate}`
+            : `🕒 Colocar hora manualmente (${timeHhMm})`;
+        }
+        if (manualTimeWrap) {
+          manualTimeWrap.style.display = isManualTime ? 'block' : 'none';
+        }
+        if (manualNoticeEl) {
+          manualNoticeEl.innerHTML = isManualTime
+            ? `<div class="notice-box notice-box-warn">
+                ${
+                  !isApprover && !isSupervisor
+                    ? `<strong>Aviso:</strong> Un Administrador o Supervisor debe autorizar este registro con hora manual (${esc(timeHhMm)}). Al autorizarse, se notificará automáticamente por Telegram.`
+                    : `<strong>Aviso:</strong> Registro con hora manual (${esc(timeHhMm)}). Requiere autorización de Administrador o Supervisor; al confirmar con tu cargo quedará autorizado y se enviará a Telegram.`
+                }
+              </div>`
+            : '';
+        }
+        const showLate =
+          isEntry &&
+          workType !== 'CASA' &&
+          isAttendanceLateOver10Min(timeHhMm, activeSchedulePolicy, todayKey);
+        if (lateWrap) {
+          if (showLate) {
+            if (!lateWrap.querySelector('#cc-late-input')) {
+              lateWrap.innerHTML = `
+                <div class="field" style="margin:0;">
+                  <label style="color:var(--tertiary);">Ingreso mayor a 10 min del horario (${esc(scheduledStartLabel)}). Puedes dejar un comentario:</label>
+                  <input class="input" id="cc-late-input" placeholder="Comentario (opcional)" maxlength="150" value="${esc(lateComment)}" />
+                </div>`;
+              lateWrap.querySelector('#cc-late-input')?.addEventListener('input', (ev) => {
+                lateComment = ev.target.value;
+              });
+            }
+          } else {
+            lateWrap.innerHTML = '';
+          }
+        }
+        if (confirmBtn) {
+          confirmBtn.disabled = isSubmitting || chosen.size === 0 || missing.length > 0;
+        }
+      };
+
+      const renderCrewChips = () => {
+        if (!chipsEl) return;
+        const chipsHtml = [...memberMap.values()]
+          .map((m) => {
+            const isSel = chosen.has(m.email);
+            return `<button type="button" class="chip ${isSel ? 'selected' : ''}" data-cc-m="${esc(m.email)}">${isSel ? '✓ ' : ''}${esc(m.displayName)}</button>`;
+          })
+          .join('');
+        chipsEl.innerHTML = `${chipsHtml}<button type="button" class="chip" id="cc-add-ficha-btn">+ Añadir</button>`;
+        chipsEl.querySelectorAll('[data-cc-m]').forEach((el) => {
+          el.onclick = () => {
+            const em = el.dataset.ccM;
+            if (chosen.has(em)) {
+              if (chosen.size > 1) chosen.delete(em);
+            } else {
+              chosen.add(em);
+            }
+            if (!isSoloRestricted) {
+              state.attSelectedMembers = [...chosen];
+            }
+            renderCrewChips();
+            syncDynamicSections();
+          };
+        });
+        const addBtn = chipsEl.querySelector('#cc-add-ficha-btn');
+        if (addBtn && pickerWrap) {
+          addBtn.onclick = () => {
+            const available = (state.workerProfiles || [])
+              .filter((w) => normalizeEmail(w.email) && !memberMap.has(normalizeEmail(w.email)))
+              .sort((a, b) => (a.displayName || a.email).localeCompare(b.displayName || b.email));
+            if (available.length === 0) {
+              showToast('Todos los usuarios con ficha ya están en la lista.');
+              return;
+            }
+            pickerWrap.style.display = pickerWrap.style.display === 'none' ? 'block' : 'none';
+            if (pickerWrap.style.display === 'none') return;
+            pickerWrap.innerHTML = `
+              <div class="card-subtle" style="margin-top:8px;">
+                <div class="field" style="margin-bottom:6px;"><input class="input" id="cc-ficha-search" placeholder="Buscar ficha por nombre o código..." /></div>
+                <div class="list-stack" id="cc-ficha-results" style="max-height:170px;overflow:auto;"></div>
+              </div>`;
+            const searchEl = pickerWrap.querySelector('#cc-ficha-search');
+            const listEl = pickerWrap.querySelector('#cc-ficha-results');
+            const drawList = (q = '') => {
+              const clean = q.trim().toLowerCase();
+              const filtered = available.filter(
+                (w) =>
+                  !clean ||
+                  (w.displayName || '').toLowerCase().includes(clean) ||
+                  (w.email || '').toLowerCase().includes(clean) ||
+                  (w.userCode || '').toLowerCase().includes(clean)
+              );
+              listEl.innerHTML =
+                filtered.length === 0
+                  ? '<div class="muted">Sin coincidencias.</div>'
+                  : filtered
+                      .map(
+                        (w) => `<button type="button" class="card-subtle" style="text-align:left;width:100%;cursor:pointer;" data-pick-cc-ficha="${esc(normalizeEmail(w.email))}">
+                          <div style="font-weight:700;">${w.userCode ? `${esc(w.userCode)} · ` : ''}${esc(w.displayName || w.email)}</div>
+                          <div class="muted">${esc(normalizeEmail(w.email))}</div>
+                        </button>`
+                      )
+                      .join('');
+              listEl.querySelectorAll('[data-pick-cc-ficha]').forEach((pickBtn) => {
+                pickBtn.onclick = () => {
+                  const em = pickBtn.dataset.pickCcFicha;
+                  const ficha = available.find((w) => normalizeEmail(w.email) === em);
+                  if (!ficha) return;
+                  const memberObj = { email: em, displayName: ficha.displayName || em.split('@')[0] };
+                  memberMap.set(em, memberObj);
+                  chosen.add(em);
+                  const prevExtras = state.attExtraMembersByProject || {};
+                  const curList = prevExtras[project.id] || [];
+                  state.attExtraMembersByProject = {
+                    ...prevExtras,
+                    [project.id]: [...curList.filter((m) => m.email !== em), memberObj],
+                  };
+                  state.attSelectedMembers = [...chosen];
+                  pickerWrap.style.display = 'none';
+                  renderCrewChips();
+                  syncDynamicSections();
+                  showToast(`${memberObj.displayName} añadido`);
+                };
+              });
+            };
+            drawList('');
+            searchEl?.addEventListener('input', () => drawList(searchEl.value));
+          };
+        }
+      };
+
+      if (manualToggleBtn) {
+        manualToggleBtn.onclick = () => {
+          isManualTime = !isManualTime;
+          if (!isManualTime) {
+            timeHhMm = currentTimeHhMm(new Date());
+            if (timeInput) timeInput.value = timeHhMm;
+          }
+          syncDynamicSections();
+        };
+      }
+      if (timeInput) {
+        timeInput.addEventListener('change', () => {
+          const val = String(timeInput.value || '').trim();
+          if (val) {
+            timeHhMm = val;
+            isManualTime = true;
+            syncDynamicSections();
+          }
+        });
+      }
+      if (resetNowBtn) {
+        resetNowBtn.onclick = () => {
+          timeHhMm = currentTimeHhMm(new Date());
+          if (timeInput) timeInput.value = timeHhMm;
+          isManualTime = false;
+          syncDynamicSections();
+        };
+      }
+      cancelBtn.onclick = close;
+      confirmBtn.onclick = async () => {
+        const chosenList = getChosenMembers();
+        const missing = getMembersWithoutEntry();
+        if (chosenList.length === 0 || missing.length > 0 || isSubmitting) return;
+        isSubmitting = true;
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Guardando…';
+        const finalTime = (timeInput?.value || timeHhMm).trim() || currentTimeHhMm(new Date());
+        const noteToSave =
+          isEntry && workType !== 'CASA' && isAttendanceLateOver10Min(finalTime, activeSchedulePolicy, todayKey)
+            ? lateComment.trim().slice(0, 150)
+            : '';
+        const coords = await captureGpsCoordinates();
+        const offlineNote =
+          typeof navigator !== 'undefined' && navigator.onLine === false
+            ? ' · Sin conexión: guardado en Pendiente de carga'
+            : '';
+        try {
+          if (!isApprover) {
+            const needAdminEdit = chosenList.filter((m) => {
+              const ex = existingForDate.find((r) => normalizeEmail(r.userEmail) === m.email);
+              if (!ex) return false;
+              return isEntry ? !!ex.entryTime : !!ex.exitTime;
+            });
+            if (needAdminEdit.length > 0) {
+              await submitAttendanceApprovalRequests({
+                project,
+                requestType: 'EDIT_ATTENDANCE',
+                members: needAdminEdit,
+                workType,
+                customActivityId,
+                codeCatalog,
+                modality,
+                dateKey,
+                displayDate,
+                monthKey,
+                entryTime: isEntry ? finalTime : (existingForDate[0]?.entryTime || ''),
+                exitTime: isEntry ? '' : finalTime,
+                holiday: !!state.attHoliday,
+                manualTime: isManualTime,
+                latitude: coords?.latitude ?? null,
+                longitude: coords?.longitude ?? null,
+                note: noteToSave,
+                requesterRole: myRole,
+                knownWorkerProfiles: state.workerProfiles,
+              });
+              showToast(`Solicitud de edición enviada a Administrativo${offlineNote}`);
+            }
+            const rest = chosenList.filter((m) => !needAdminEdit.some((x) => x.email === m.email));
+            if (rest.length === 0) {
+              close();
+              setState({});
+              return;
+            }
+            if (isManualTime && !isSupervisor) {
+              await submitAttendanceApprovalRequests({
+                project,
+                requestType: 'MANUAL_ENTRY',
+                members: rest,
+                workType,
+                customActivityId,
+                codeCatalog,
+                modality,
+                dateKey,
+                displayDate,
+                monthKey,
+                entryTime: isEntry ? finalTime : '',
+                exitTime: isEntry ? '' : finalTime,
+                holiday: !!state.attHoliday,
+                manualTime: true,
+                latitude: coords?.latitude ?? null,
+                longitude: coords?.longitude ?? null,
+                note: noteToSave,
+                requesterRole: myRole,
+                knownWorkerProfiles: state.workerProfiles,
+              });
+              close();
+              showToast(`Solicitud de hora manual enviada a Supervisor o Administrativo${offlineNote}`);
+              return;
+            }
+            if (!isSupervisor && (isEntry || rest.some((m) => !existingForDate.find((r) => normalizeEmail(r.userEmail) === m.email && r.entryTime)))) {
+              await submitAttendanceApprovalRequests({
+                project,
+                requestType: 'ENTRY',
+                members: rest,
+                workType,
+                customActivityId,
+                codeCatalog,
+                modality,
+                dateKey,
+                displayDate,
+                monthKey,
+                entryTime: isEntry ? finalTime : '',
+                exitTime: isEntry ? '' : finalTime,
+                holiday: !!state.attHoliday,
+                manualTime: isManualTime,
+                latitude: coords?.latitude ?? null,
+                longitude: coords?.longitude ?? null,
+                note: noteToSave,
+                requesterRole: myRole,
+                knownWorkerProfiles: state.workerProfiles,
+              });
+              close();
+              showToast(`Solicitud enviada para autorización de Supervisor o Administrativo${offlineNote}`);
+              return;
+            }
+          }
+
+          await upsertAttendanceBatch({
+            project,
+            members: chosenList,
+            dateKey,
+            displayDate,
+            monthKey,
+            entryTime: isEntry ? finalTime : null,
+            exitTime: isEntry ? null : finalTime,
+            workType,
+            customActivityId,
+            codeCatalog,
+            modality,
+            latitude: coords?.latitude ?? null,
+            longitude: coords?.longitude ?? null,
+            holiday: !!state.attHoliday,
+            manualTime: isManualTime,
+            note: noteToSave || null,
+            existingRecordsForDate: existingForDate,
+            knownWorkerProfiles: state.workerProfiles,
           });
-          if (needAdminEdit.length > 0) {
-            await submitAttendanceApprovalRequests({
-              project,
-              requestType: 'EDIT_ATTENDANCE',
-              members: needAdminEdit,
-              workType,
-              customActivityId,
-              codeCatalog,
-              modality,
-              dateKey,
-              displayDate,
-              monthKey,
-              entryTime: isEntry ? timeHhMm : (existingForDate[0]?.entryTime || ''),
-              exitTime: isEntry ? '' : timeHhMm,
-              holiday: !!state.attHoliday,
-              manualTime: !!manual,
-              latitude: coords?.latitude ?? null,
-              longitude: coords?.longitude ?? null,
-              note: lateNote,
-              requesterRole: myRole,
-              knownWorkerProfiles: state.workerProfiles,
-            });
-            showToast(`Solicitud de edición enviada a Administrativo${offlineNote}`);
-          }
-          const rest = selectedCrewMembers.filter((m) => !needAdminEdit.some((x) => x.email === m.email));
-          if (rest.length === 0) return;
-
-          if (manual && !isSupervisor) {
-            await submitAttendanceApprovalRequests({
-              project,
-              requestType: 'MANUAL_ENTRY',
-              members: rest,
-              workType,
-              customActivityId,
-              codeCatalog,
-              modality,
-              dateKey,
-              displayDate,
-              monthKey,
-              entryTime: isEntry ? timeHhMm : '',
-              exitTime: isEntry ? '' : timeHhMm,
-              holiday: !!state.attHoliday,
-              manualTime: true,
-              latitude: coords?.latitude ?? null,
-              longitude: coords?.longitude ?? null,
-              note: lateNote,
-              requesterRole: myRole,
-              knownWorkerProfiles: state.workerProfiles,
-            });
-            setState({ attManualTime: '', attLateComment: '' });
-            showToast(`Solicitud de hora manual enviada a Supervisor o Administrativo${offlineNote}`);
-            return;
-          }
-
-          if (!isSupervisor && (isEntry || rest.some((m) => !existingForDate.find((r) => normalizeEmail(r.userEmail) === m.email && r.entryTime)))) {
-            await submitAttendanceApprovalRequests({
-              project,
-              requestType: 'ENTRY',
-              members: rest,
-              workType,
-              customActivityId,
-              codeCatalog,
-              modality,
-              dateKey,
-              displayDate,
-              monthKey,
-              entryTime: isEntry ? timeHhMm : '',
-              exitTime: isEntry ? '' : timeHhMm,
-              holiday: !!state.attHoliday,
-              manualTime: !!manual,
-              latitude: coords?.latitude ?? null,
-              longitude: coords?.longitude ?? null,
-              note: lateNote,
-              requesterRole: myRole,
-              knownWorkerProfiles: state.workerProfiles,
-            });
-            setState({ attManualTime: '', attLateComment: '' });
-            showToast(`Solicitud enviada para autorización de Supervisor o Administrativo${offlineNote}`);
-            return;
-          }
+          close();
+          showToast(`${isEntry ? `Ingreso marcado (${finalTime})` : `Salida marcada (${finalTime})`}${offlineNote}`);
+        } catch (err) {
+          isSubmitting = false;
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = 'Confirmar';
+          showToast(err.message);
         }
+      };
 
-        await upsertAttendanceBatch({
-          project,
-          members: selectedCrewMembers,
-          dateKey,
-          displayDate,
-          monthKey,
-          entryTime: isEntry ? timeHhMm : null,
-          exitTime: isEntry ? null : timeHhMm,
-          workType,
-          customActivityId,
-          codeCatalog,
-          modality,
-          latitude: coords?.latitude ?? null,
-          longitude: coords?.longitude ?? null,
-          holiday: !!state.attHoliday,
-          manualTime: !!manual,
-          note: lateNote || null,
-          existingRecordsForDate: allRecords.filter((r) => r.projectId === project.id && r.dateKey === dateKey),
-          knownWorkerProfiles: state.workerProfiles,
-        });
-        setState({ attManualTime: '', attLateComment: '' });
-        showToast(`${isEntry ? `Ingreso marcado (${timeHhMm})` : `Salida marcada (${timeHhMm})`}${offlineNote}`);
-      } catch (err) {
-        showToast(err.message);
-      }
-    } else if (action === 'mark-lunch') {
-      const now = new Date();
-      const dateKey = currentTodayDateKey(now);
-      const displayDate = formatDisplayDate(dateKey);
-      const monthKey = dateKey.slice(0, 7);
-      const lunchHhMm = (state.attManualTime || '').trim() || currentTimeHhMm(now);
-      const offlineNote = typeof navigator !== 'undefined' && navigator.onLine === false
-        ? ' · Sin conexión: guardado en Pendiente de carga'
-        : '';
-      try {
-        await upsertAttendanceBatch({
-          project,
-          members: selectedCrewMembers,
-          dateKey,
-          displayDate,
-          monthKey,
-          entryTime: null,
-          exitTime: null,
-          lunchTime: lunchHhMm,
-          workType,
-          customActivityId,
-          codeCatalog,
-          modality,
-          existingRecordsForDate: allRecords.filter((r) => r.projectId === project.id && r.dateKey === dateKey),
-          knownWorkerProfiles: state.workerProfiles,
-        });
-        showToast(`Almuerzo 1h marcado desde ${lunchHhMm}${offlineNote}`);
-      } catch (err) {
-        showToast(err.message);
-      }
-    } else if (action === 'open-past-date') {
-      openPastDateModal(project, selectedCrewMembers, roster, state, isApprover, myRole);
+      renderCrewChips();
+      syncDynamicSections();
     }
-  });
+  );
+}
+
+function openTodayLunchModal({
+  project,
+  selectedCrewMembers,
+  workType,
+  customActivityId,
+  modality,
+  codeCatalog,
+  allRecords,
+  isSoloRestricted,
+  state,
+}) {
+  const now = new Date();
+  const dateKey = currentTodayDateKey(now);
+  const displayDate = formatDisplayDate(dateKey);
+  const monthKey = dateKey.slice(0, 7);
+  const existingForDate = allRecords.filter((r) => r.projectId === project.id && r.dateKey === dateKey);
+  const existingLunch =
+    existingForDate.find((r) => (r.workType || 'PROYECTO') === workType && !!String(r.lunchTime || '').trim())?.lunchTime || '';
+  const defaultLunch = existingLunch || '13:00';
+  const offlineNote =
+    typeof navigator !== 'undefined' && navigator.onLine === false
+      ? ' · Sin conexión: guardado en Pendiente de carga'
+      : '';
+
+  const saveLunch = async (lunchVal, close) => {
+    try {
+      await upsertAttendanceBatch({
+        project,
+        members: selectedCrewMembers,
+        dateKey,
+        displayDate,
+        monthKey,
+        entryTime: null,
+        exitTime: null,
+        lunchTime: lunchVal,
+        workType,
+        customActivityId,
+        codeCatalog,
+        modality,
+        existingRecordsForDate: existingForDate,
+        knownWorkerProfiles: state.workerProfiles,
+      });
+      close();
+      showToast(lunchVal ? `Almuerzo 1h marcado (${formatLunchWindow(lunchVal)})${offlineNote}` : `Almuerzo quitado${offlineNote}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+
+  openModal(
+    'Hora de almuerzo (1 hora)',
+    `<div class="list-stack">
+      <div class="muted" style="font-size:13px;">
+        ${
+          isSoloRestricted
+            ? 'Descuenta 1 hora de almuerzo en tu marcación de hoy.'
+            : `Descuenta 1 hora de almuerzo a la cuadrilla (${selectedCrewMembers.length} ${selectedCrewMembers.length === 1 ? 'integrante' : 'integrantes'}).`
+        }
+      </div>
+      ${
+        existingLunch
+          ? `<div style="font-size:12.5px;font-weight:700;color:var(--primary);">Registrado hoy: ${esc(formatLunchWindow(existingLunch))}</div>`
+          : ''
+      }
+      <button type="button" class="btn btn-primary btn-block" id="tl-default-btn">
+        ☕ Marcar 1h (${esc(formatLunchWindow(defaultLunch))})
+      </button>
+      <div class="card-subtle">
+        <div class="field" style="margin-bottom:8px;">
+          <label>Elegir otra hora de inicio</label>
+          <input class="input" type="time" id="tl-custom-time" value="${esc(defaultLunch)}" />
+        </div>
+        <button type="button" class="btn btn-secondary btn-block" id="tl-custom-btn">Guardar hora seleccionada</button>
+      </div>
+      ${
+        existingLunch
+          ? `<button type="button" class="btn btn-danger btn-block" id="tl-clear-btn">Quitar almuerzo de hoy</button>`
+          : ''
+      }
+    </div>`,
+    (body, close) => {
+      body.querySelector('#tl-default-btn').onclick = () => saveLunch(defaultLunch, close);
+      body.querySelector('#tl-custom-btn').onclick = () => {
+        const val = String(body.querySelector('#tl-custom-time')?.value || '').trim();
+        if (!val) return showToast('Selecciona una hora');
+        saveLunch(val, close);
+      };
+      body.querySelector('#tl-clear-btn')?.addEventListener('click', () => saveLunch('', close));
+    }
+  );
 }
 
 function parseWtChoice(rawVal) {

@@ -117,8 +117,6 @@ const state = {
   attCustomActivityId: '',
   attModality: 'NORMAL',
   attHoliday: false,
-  attManualTime: '',
-  attLateComment: '',
   attSelectedMonth: currentTodayDateKey().slice(0, 7),
   attSelectedMembers: [],
   attExtraMembersByProject: {},
