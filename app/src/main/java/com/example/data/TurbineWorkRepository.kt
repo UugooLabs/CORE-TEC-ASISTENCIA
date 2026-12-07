@@ -35,6 +35,7 @@ import com.example.model.calculateHoistPercent
 import com.example.model.calculateStagesProgress
 import com.example.model.computeProjectSummary
 import com.example.model.isStandaloneAttendanceProjectId
+import com.example.model.normalizePersonNameForDedup
 import com.example.model.normalizeTaskStagesForSave
 import com.example.model.sanitizeIsoDateKey
 import com.example.model.STANDALONE_BODEGA_PROJECT_ID
@@ -336,27 +337,85 @@ class TurbineWorkRepository(
     includeAdminManaged: Boolean = true,
   ): Flow<List<WorkerProfile>> = flow {
     val uid = auth.currentUser?.uid
-    if (uid == null) {
+    val cleanEmail = userEmail.trim().lowercase(Locale.ROOT)
+    if (uid == null || cleanEmail.isBlank()) {
       emit(emptyList())
       return@flow
     }
     @Suppress("UNUSED_VARIABLE")
     val unusedFlag = includeAdminManaged
     val path = "workerProfiles"
+    val selfDocId = workerProfileDocId(cleanEmail)
+
+    val selfDocFlow: Flow<WorkerProfile?> = workerProfilesCollection()
+      .document(selfDocId)
+      .snapshots()
+      .map { snap -> snap.toObject(WorkerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+      .catch { error ->
+        logFlowError(error, OperationType.GET, "$path/$selfDocId", uid)
+        emit(null)
+      }
+
+    val byEmailFlow: Flow<List<WorkerProfile>> = workerProfilesCollection()
+      .whereEqualTo("email", cleanEmail)
+      .snapshots()
+      .map { snap -> snap.toObjects(WorkerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
+
+    val byViewerFlow: Flow<List<WorkerProfile>> = workerProfilesCollection()
+      .whereArrayContains("viewerEmails", cleanEmail)
+      .snapshots()
+      .map { snap -> snap.toObjects(WorkerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
+
+    val byAdminFlow: Flow<List<WorkerProfile>> = workerProfilesCollection()
+      .whereArrayContains("adminEmails", cleanEmail)
+      .snapshots()
+      .map { snap -> snap.toObjects(WorkerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
+
+    val allFlow: Flow<List<WorkerProfile>> = workerProfilesCollection()
+      .snapshots()
+      .map { snap -> snap.toObjects(WorkerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
 
     emitAll(
-      workerProfilesCollection()
-        .snapshots()
-        .map { snap ->
-          snap.toObjects(WorkerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            .filter { it.normalizedEmail.isNotBlank() }
-            .distinctBy { it.id.ifBlank { it.normalizedEmail } }
-            .sortedBy { it.bestDisplayName().lowercase(Locale.ROOT) }
+      combine(selfDocFlow, byEmailFlow, byViewerFlow, byAdminFlow, allFlow) { selfDoc, byEmail, byViewer, byAdmin, byAll ->
+        val mergedByEmail = linkedMapOf<String, WorkerProfile>()
+        val candidates = buildList {
+          if (selfDoc != null) add(selfDoc)
+          addAll(byEmail)
+          addAll(byViewer)
+          addAll(byAdmin)
+          addAll(byAll)
         }
-        .catch { error ->
-          logFlowError(error, OperationType.LIST, path, uid)
-          emit(emptyList())
+        candidates.forEach { wp ->
+          val email = wp.normalizedEmail
+          if (email.isBlank() || !email.contains("@")) return@forEach
+          val canonicalId = workerProfileDocId(email)
+          val existing = mergedByEmail[email]
+          if (existing == null ||
+            (existing.id.isBlank() && wp.id.isNotBlank()) ||
+            (existing.id != canonicalId && wp.id == canonicalId) ||
+            (existing.displayName.isBlank() && wp.displayName.isNotBlank())
+          ) {
+            mergedByEmail[email] = wp
+          }
         }
+        mergedByEmail.values.sortedBy { it.bestDisplayName().lowercase(Locale.ROOT) }
+      }
     )
   }
 
@@ -668,17 +727,21 @@ class TurbineWorkRepository(
       }
 
       projectsToUnassign.forEach { proj ->
+        val emailsToRemove = buildSet {
+          add(cleanEmail)
+          if (isEmailMigration && cleanPrevEmail.isNotBlank()) add(cleanPrevEmail)
+        }
         runCatching {
           commitTeamChange(
             projectId = proj.id,
-            memberEmails = proj.memberEmails.filterNot { it.equals(cleanEmail, ignoreCase = true) },
-            editorEmails = proj.editorEmails.filterNot { it.equals(cleanEmail, ignoreCase = true) },
-            bodegueroEmails = proj.bodegueroEmails.filterNot { it.equals(cleanEmail, ignoreCase = true) },
-            supervisorEmails = proj.supervisorEmails.filterNot { it.equals(cleanEmail, ignoreCase = true) },
-            adminEmails = proj.resolvedAdminEmails().filterNot { it.equals(cleanEmail, ignoreCase = true) },
-            adminTiers = proj.adminTiers.filterKeys { !it.equals(cleanEmail, ignoreCase = true) },
-            memberProfiles = proj.memberProfiles.filterNot { it.email.equals(cleanEmail, ignoreCase = true) },
-            crewRoster = proj.crewRoster.filterNot { it.normalizedEmail == cleanEmail },
+            memberEmails = proj.memberEmails.filterNot { it.trim().lowercase(Locale.ROOT) in emailsToRemove },
+            editorEmails = proj.editorEmails.filterNot { it.trim().lowercase(Locale.ROOT) in emailsToRemove },
+            bodegueroEmails = proj.bodegueroEmails.filterNot { it.trim().lowercase(Locale.ROOT) in emailsToRemove },
+            supervisorEmails = proj.supervisorEmails.filterNot { it.trim().lowercase(Locale.ROOT) in emailsToRemove },
+            adminEmails = proj.resolvedAdminEmails().filterNot { it.trim().lowercase(Locale.ROOT) in emailsToRemove },
+            adminTiers = proj.adminTiers.filterKeys { it.trim().lowercase(Locale.ROOT) !in emailsToRemove },
+            memberProfiles = proj.memberProfiles.filterNot { it.email.trim().lowercase(Locale.ROOT) in emailsToRemove },
+            crewRoster = proj.crewRoster.filterNot { it.normalizedEmail in emailsToRemove },
             skipWorkerProfileSync = true,
           )
         }
@@ -693,12 +756,15 @@ class TurbineWorkRepository(
     }
   }
 
+  private val cleanedProjectOrphanSignature = mutableMapOf<String, String>()
+
   suspend fun syncAdminFichasAccess(
     adminProjects: List<Project>,
     currentFichas: List<WorkerProfile>,
   ) {
     val uid = auth.currentUser?.uid ?: return
     val actorEmail = auth.currentUser?.email?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return
+    if (currentFichas.isEmpty()) return
     val eligibleAdminProjects = adminProjects.filter { !it.deleted && it.isAdmin(actorEmail, uid) }
     if (eligibleAdminProjects.isEmpty()) return
 
@@ -720,7 +786,7 @@ class TurbineWorkRepository(
     currentFichas.forEach { wp ->
       if (wp.id.isBlank()) return@forEach
       val currentAdmins = wp.adminEmails.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }
-      if (actorEmail !in currentAdmins) return@forEach
+      if (actorEmail !in currentAdmins && wp.sourceProjectId !in adminProjectIds) return@forEach
       val currentAdminSet = currentAdmins.toSet()
       val missingAdmin = expectedAdmins.any { it !in currentAdminSet }
       val expectedViewersForWp = (
@@ -744,7 +810,84 @@ class TurbineWorkRepository(
             "viewerEmails" to mergedViewers,
             "updatedAt" to FieldValue.serverTimestamp(),
           )
-        ).await()
+        ).awaitQueued()
+      }
+    }
+
+    // Auto-clean stale pre-migration orphan emails left on managed projects when their displayName
+    // uniquely matches a current active ficha under a different canonical email.
+    val fichasByEmail = currentFichas
+      .filter { it.normalizedEmail.contains("@") }
+      .associateBy { it.normalizedEmail }
+    val uniqueFichaByNormName = currentFichas
+      .filter { it.normalizedEmail.contains("@") && it.bestDisplayName().isNotBlank() }
+      .groupBy { normalizePersonNameForDedup(it.bestDisplayName()) }
+      .filterKeys { it.isNotBlank() }
+      .mapValues { (_, list) -> list.singleOrNull() }
+      .filterValues { it != null }
+      .mapValues { (_, wp) -> wp!! }
+
+    if (fichasByEmail.isEmpty() || uniqueFichaByNormName.isEmpty()) return
+
+    eligibleAdminProjects.forEach { proj ->
+      val ownerLower = proj.ownerEmail.trim().lowercase(Locale.ROOT)
+      val allEmailsInProj = (
+        proj.memberEmails +
+          proj.editorEmails +
+          proj.supervisorEmails +
+          proj.bodegueroEmails +
+          proj.resolvedAdminEmails() +
+          proj.adminTiers.keys +
+          proj.memberProfiles.map { it.email } +
+          proj.crewRoster.map { it.normalizedEmail }
+        )
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .filter { it.contains("@") }
+        .distinct()
+
+      val orphanMap = linkedMapOf<String, WorkerProfile>()
+      allEmailsInProj.forEach { em ->
+        if (em in fichasByEmail || em == ownerLower || em == actorEmail) return@forEach
+        val candidateName = proj.memberProfiles.firstOrNull { it.email.equals(em, ignoreCase = true) }?.displayName?.trim()
+          ?.ifBlank { null }
+          ?: proj.crewRoster.firstOrNull { it.normalizedEmail == em }?.displayName?.trim()?.ifBlank { null }
+          ?: ""
+        val normName = normalizePersonNameForDedup(candidateName)
+        if (normName.isBlank()) return@forEach
+        val canonicalFicha = uniqueFichaByNormName[normName] ?: return@forEach
+        if (canonicalFicha.normalizedEmail != em) {
+          orphanMap[em] = canonicalFicha
+        }
+      }
+      if (orphanMap.isEmpty()) return@forEach
+
+      val signature = orphanMap.entries.sortedBy { it.key }.joinToString("|") { "${it.key}->${it.value.normalizedEmail}" }
+      if (cleanedProjectOrphanSignature[proj.id] == signature) return@forEach
+      cleanedProjectOrphanSignature[proj.id] = signature
+
+      var reconciledProj = proj
+      orphanMap.forEach { (oldOrphan, canonicalWp) ->
+        reconciledProj = replaceEmailInProjectModel(
+          proj = reconciledProj,
+          uid = uid,
+          oldEmail = oldOrphan,
+          newEmail = canonicalWp.normalizedEmail,
+          newDisplayName = canonicalWp.bestDisplayName(),
+        )
+      }
+      runCatching {
+        commitTeamChange(
+          projectId = proj.id,
+          memberEmails = reconciledProj.memberEmails,
+          editorEmails = reconciledProj.editorEmails,
+          bodegueroEmails = reconciledProj.bodegueroEmails,
+          supervisorEmails = reconciledProj.supervisorEmails,
+          adminEmails = reconciledProj.resolvedAdminEmails(),
+          adminTiers = reconciledProj.adminTiers,
+          memberProfiles = reconciledProj.memberProfiles,
+          crewRoster = reconciledProj.crewRoster,
+          skipWorkerProfileSync = true,
+        )
       }
     }
   }
@@ -1475,7 +1618,7 @@ class TurbineWorkRepository(
             }
             batch.update(d.reference, updates)
           }
-          batch.commit().await()
+          batch.commit().awaitQueued()
         }
       }
 
@@ -1495,7 +1638,7 @@ class TurbineWorkRepository(
           put("crewRoster", replacedProj.crewRoster.map { it.toMap() })
           put("updatedAt", FieldValue.serverTimestamp())
         }
-        projectRef.update(projUpdates).await()
+        projectRef.update(projUpdates).awaitQueued()
       }
     }
   }
@@ -3145,12 +3288,32 @@ class TurbineWorkRepository(
           val wpRef = workerProfilesCollection().document(docId)
           val existingSnap = runCatching { wpRef.get().await() }.getOrNull()
           val mergedAdmins = (firstAdminList + emailLower).distinct().take(30)
+          val restoredViewers = computeViewerEmailsForProfile(
+            targetEmail = cleanEmail,
+            projects = emptyList(),
+            adminEmails = mergedAdmins,
+            existingViewerEmails = wp.viewerEmails,
+          )
+          val cleanContractEndDate = sanitizeIsoDateKey(wp.contractEndDate)
+          val cleanProjectAssignments = wp.projectAssignments
+            .mapNotNull { entry ->
+              val pid = entry.projectId.trim().take(128)
+              if (pid.isBlank()) null
+              else WorkerProjectAssignment(
+                projectId = pid,
+                startDate = sanitizeIsoDateKey(entry.startDate),
+                endDate = sanitizeIsoDateKey(entry.endDate),
+              ).toMap()
+            }
+            .distinctBy { it["projectId"] }
+            .take(40)
           if (existingSnap == null) continue
           if (!existingSnap.exists()) {
             val payload = mapOf(
               "ownerId" to uid,
               "sourceProjectId" to srcProjId,
               "adminEmails" to mergedAdmins,
+              "viewerEmails" to restoredViewers,
               "email" to cleanEmail.take(120),
               "displayName" to wp.bestDisplayName().take(100),
               "photoUrl" to wp.photoUrl.trim().take(80_000),
@@ -3162,6 +3325,8 @@ class TurbineWorkRepository(
               "gwoCert" to wp.gwoCert.trim().take(80),
               "gwoRenewalDate" to wp.gwoRenewalDate.trim().take(32),
               "driverLicense" to wp.driverLicense.trim().take(40),
+              "contractEndDate" to cleanContractEndDate,
+              "projectAssignments" to cleanProjectAssignments,
               "notes" to wp.notes.trim().take(200),
               "createdAt" to FieldValue.serverTimestamp(),
               "updatedAt" to FieldValue.serverTimestamp(),
@@ -3174,10 +3339,14 @@ class TurbineWorkRepository(
             @Suppress("UNCHECKED_CAST")
             val existingAdmins = (existingSnap.get("adminEmails") as? List<String>).orEmpty()
               .map { it.trim().lowercase(Locale.ROOT) }
+            @Suppress("UNCHECKED_CAST")
+            val existingViewers = (existingSnap.get("viewerEmails") as? List<String>).orEmpty()
+              .map { it.trim().lowercase(Locale.ROOT) }
             if (emailLower in existingAdmins) {
               val updatePayload = mapOf(
                 "sourceProjectId" to srcProjId,
                 "adminEmails" to (existingAdmins + mergedAdmins).distinct().take(30),
+                "viewerEmails" to (existingViewers + restoredViewers).distinct().take(100),
                 "email" to cleanEmail.take(120),
                 "displayName" to wp.bestDisplayName().take(100),
                 "photoUrl" to wp.photoUrl.trim().take(80_000),
@@ -3189,6 +3358,8 @@ class TurbineWorkRepository(
                 "gwoCert" to wp.gwoCert.trim().take(80),
                 "gwoRenewalDate" to wp.gwoRenewalDate.trim().take(32),
                 "driverLicense" to wp.driverLicense.trim().take(40),
+                "contractEndDate" to cleanContractEndDate,
+                "projectAssignments" to cleanProjectAssignments,
                 "notes" to wp.notes.trim().take(200),
                 "updatedAt" to FieldValue.serverTimestamp(),
               )

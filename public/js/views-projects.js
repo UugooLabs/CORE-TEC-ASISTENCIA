@@ -8,6 +8,7 @@ import {
   adminTierForEmail,
   computeProjectSummary,
   effectiveRoleForProject,
+  filterProjectTasksForUi,
   formatIsoDateShortDisplay,
   normalizeEmail,
 } from './models.js';
@@ -21,9 +22,6 @@ import {
   extractAutoObservationsForDate,
   formatAppPercent,
   formatDdMmYy,
-  formatNextWorkPhrase,
-  formatSpanishDayAndShortDate,
-  isHoistTaskCompleted,
   isoToDdMmYyyy,
   nextMondayFromDdMmYyyy,
   parseEmailList,
@@ -54,6 +52,105 @@ import {
 } from './repository.js';
 import { esc, openModal, renderAvatar, showToast } from './ui-helpers.js';
 
+function projectVisualMeta(projectType) {
+  if (projectType === 'REPARACION') {
+    return {
+      icon: '🔧',
+      accent: 'var(--tertiary)',
+      bg: 'var(--tertiary-container)',
+      shortLabel: 'Reparación',
+    };
+  }
+  if (projectType === 'LIMPIEZA') {
+    return {
+      icon: '✨',
+      accent: 'var(--secondary)',
+      bg: 'var(--secondary-container)',
+      shortLabel: 'Limpieza',
+    };
+  }
+  return {
+    icon: '⚙️',
+    accent: 'var(--primary)',
+    bg: 'var(--primary-container)',
+    shortLabel: 'Polipasto',
+  };
+}
+
+function renderCircularGauge(percent, accentColor, sizePx = 58, strokeWidth = 6, fontSizePx = 12.5) {
+  const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+  const r = (sizePx - strokeWidth) / 2;
+  const cx = sizePx / 2;
+  const circ = 2 * Math.PI * r;
+  const dashOffset = circ * (1 - clamped / 100);
+  const label = `${Math.round(clamped)}%`;
+  return `
+    <div class="proj-gauge" style="width:${sizePx}px;height:${sizePx}px;">
+      <svg width="${sizePx}" height="${sizePx}" viewBox="0 0 ${sizePx} ${sizePx}" aria-hidden="true">
+        <circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="var(--surface-variant)" stroke-width="${strokeWidth}" />
+        ${
+          clamped > 0
+            ? `<circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="${accentColor}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" />`
+            : ''
+        }
+      </svg>
+      <span class="proj-gauge-label" style="font-size:${fontSizePx}px;">${esc(label)}</span>
+    </div>
+  `;
+}
+
+function renderDisciplineStrip(activeProjects) {
+  const types = ['POLIPASTO', 'REPARACION', 'LIMPIEZA'];
+  return `
+    <div class="proj-strip-3">
+      ${types
+        .map((typeKey) => {
+          const group = activeProjects.filter((p) => (p.projectType || 'POLIPASTO') === typeKey);
+          const avg =
+            group.length === 0
+              ? 0
+              : group.reduce((sum, p) => sum + Number(p.progressPercent || 0), 0) / group.length;
+          const visual = projectVisualMeta(typeKey);
+          return `
+            <div class="proj-disc-card">
+              <div class="proj-disc-head">
+                <span>${visual.icon}</span>
+                <span>${esc(visual.shortLabel)}</span>
+              </div>
+              <div class="proj-disc-pct" style="color:${group.length === 0 ? 'var(--text-muted)' : 'var(--text)'};">
+                ${group.length === 0 ? '—' : esc(formatAppPercent(avg))}
+              </div>
+              <div class="progress-track" style="height:5px;">
+                <div class="progress-fill" style="width:${Math.round(avg)}%;background:${visual.accent};"></div>
+              </div>
+              <div class="proj-disc-count">${group.length} proy.</div>
+            </div>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+function renderStackedAvatars(project) {
+  const memberEmails = project.memberEmails || [];
+  if (memberEmails.length <= 1) return '';
+  const profiles = (project.memberProfiles || []).slice(0, 3);
+  const avatarsHtml =
+    profiles.length > 0
+      ? profiles.map((m) => renderAvatar(m.photoUrl, m.displayName || m.email)).join('')
+      : memberEmails
+          .slice(0, 3)
+          .map((em) => renderAvatar('', em))
+          .join('');
+  return `
+    <div class="proj-team-stack">
+      <div class="proj-team-avatars">${avatarsHtml}</div>
+      <span style="font-size:11px;font-weight:700;color:var(--primary);">${memberEmails.length} en equipo</span>
+    </div>
+  `;
+}
+
 export function renderProjectsTab(state, actions) {
   const activeProjects = state.projects.filter((p) => !p.deleted);
   const trashedProjects = state.projects.filter((p) => p.deleted);
@@ -64,217 +161,439 @@ export function renderProjectsTab(state, actions) {
   }
 
   const filter = state.projectTypeFilter || 'ALL';
-  const filtered = filter === 'ALL' ? activeProjects : activeProjects.filter((p) => p.projectType === filter);
-  const avgProgress =
-    filtered.length > 0
-      ? Math.round(filtered.reduce((s, p) => s + Number(p.progressPercent || 0), 0) / filtered.length)
-      : 0;
+  const filtered =
+    filter === 'ALL'
+      ? activeProjects
+      : activeProjects.filter((p) => (p.projectType || 'POLIPASTO') === filter);
   const isPlatinum = !!state.capabilities?.isPlatinumEffective;
+  const counts = {
+    ALL: activeProjects.length,
+    POLIPASTO: activeProjects.filter((p) => (p.projectType || 'POLIPASTO') === 'POLIPASTO').length,
+    REPARACION: activeProjects.filter((p) => p.projectType === 'REPARACION').length,
+    LIMPIEZA: activeProjects.filter((p) => p.projectType === 'LIMPIEZA').length,
+  };
 
   return `
-    <div class="list-stack">
-      <div class="card">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Resumen de Proyectos</div>
-            <div class="section-subtitle">${filtered.length} proyectos activos · ${avgProgress}% avance global</div>
-          </div>
-          <div style="display:flex;gap:6px;">
-            ${isPlatinum && trashedProjects.length > 0 ? `<button class="btn btn-secondary btn-sm" data-action="open-trash">Papelera (${trashedProjects.length})</button>` : ''}
-            ${isPlatinum ? `<button class="btn btn-primary btn-sm" data-action="new-project">+ Nuevo</button>` : ''}
-          </div>
+    <div class="list-stack" style="padding-bottom:64px;">
+      ${renderDisciplineStrip(activeProjects)}
+
+      <div class="row-between" style="padding:2px 2px 0;">
+        <div>
+          <div style="font-size:15px;font-weight:800;">Proyectos (${filtered.length})</div>
         </div>
-        <div class="chips-scroll">
-          ${[
-            ['ALL', 'Todos'],
-            ['POLIPASTO', 'Polipasto'],
-            ['REPARACION', 'Reparación'],
-            ['LIMPIEZA', 'Limpieza'],
-          ]
-            .map(
-              ([id, label]) =>
-                `<button class="chip ${filter === id ? 'selected' : ''}" data-action="filter-project-type" data-type="${id}">${label}</button>`
-            )
-            .join('')}
-        </div>
+        ${
+          isPlatinum && trashedProjects.length > 0
+            ? `<button class="btn btn-secondary btn-sm" data-action="open-trash">🗑️ Papelera (${trashedProjects.length})</button>`
+            : ''
+        }
+      </div>
+
+      <div class="proj-filter-grid-2">
+        ${[
+          ['ALL', `Todos (${counts.ALL})`],
+          ['POLIPASTO', `Polipasto (${counts.POLIPASTO})`],
+          ['REPARACION', `Reparación (${counts.REPARACION})`],
+          ['LIMPIEZA', `Limpieza (${counts.LIMPIEZA})`],
+        ]
+          .map(
+            ([id, label]) =>
+              `<button type="button" class="proj-filter-btn ${filter === id ? 'selected' : ''}" data-action="filter-project-type" data-type="${id}">${esc(label)}</button>`
+          )
+          .join('')}
       </div>
 
       ${
         filtered.length === 0
           ? `<div class="card" style="text-align:center;padding:28px 16px;">
-              <div style="font-weight:800;font-size:16px;margin-bottom:6px;">Sin proyectos visibles</div>
-              <div class="muted">Crea un proyecto con su código obligatorio para comenzar a registrar turbinas y asistencias.</div>
+              <div style="font-weight:800;font-size:16px;margin-bottom:6px;">${activeProjects.length > 0 ? 'Sin proyectos en esta categoría' : 'Sin proyectos visibles'}</div>
+              <div class="muted">${
+                !activeProjects.length && !isPlatinum
+                  ? 'Solo el Administrativo Platinum puede crear proyectos nuevos. Cuando te asignen a un proyecto aparecerá aquí.'
+                  : 'Crea un proyecto con su código obligatorio para comenzar a registrar turbinas y asistencias.'
+              }</div>
+              ${
+                isPlatinum
+                  ? `<button type="button" class="btn btn-primary btn-sm" style="margin-top:12px;" data-action="new-project">+ Crear proyecto</button>`
+                  : ''
+              }
             </div>`
           : filtered
               .map((p) => {
-                const typeMeta = PROJECT_TYPES[p.projectType] || PROJECT_TYPES.POLIPASTO;
+                const pType = p.projectType || 'POLIPASTO';
+                const typeMeta = PROJECT_TYPES[pType] || PROJECT_TYPES.POLIPASTO;
+                const visual = projectVisualMeta(pType);
                 const role = effectiveRoleForProject(p, state.capabilities, state.userEmail, state.userUid);
-                const pct = Math.round(Number(p.progressPercent || 0));
+                const pct = Number(p.progressPercent || 0);
+                const isComplete = Number(p.totalTasks || 0) > 0 && pct >= 99.9;
+                const gaugeColor = isComplete ? 'var(--primary)' : visual.accent;
+                const isAdmin = role === 'OWNER' || role === 'ADMIN';
+                const roleLabel =
+                  role === 'VIEWER'
+                    ? '🔒 Invitado'
+                    : role === 'SUPERVISOR'
+                    ? 'Supervisor'
+                    : !isAdmin
+                    ? COLLABORATOR_ROLES[role]?.shortLabel || 'Técnico'
+                    : '';
+                const breakdown = (() => {
+                  const tot = Number(p.totalTasks || 0);
+                  if (tot === 0) return `Sin ${typeMeta.unitPlural} registradas`;
+                  if (pType === 'POLIPASTO') {
+                    const base = `${p.completedTasks || 0}/${tot} certificadas`;
+                    return Number(p.partialTasks || 0) > 0 ? `${base} · ${p.partialTasks} al 50%` : base;
+                  }
+                  if (pType === 'REPARACION') {
+                    return `${p.completedSteps || 0}/${p.totalSteps || 0} etapas · ${tot} ${tot === 1 ? typeMeta.unitSingular : typeMeta.unitPlural}`;
+                  }
+                  return `${p.completedSteps || 0}/${p.totalSteps || 0} partes · ${tot} ${tot === 1 ? typeMeta.unitSingular : typeMeta.unitPlural}`;
+                })();
+                const dateRange =
+                  p.startDate || p.endDate
+                    ? `${formatIsoDateShortDisplay(p.startDate) || '—'} – ${formatIsoDateShortDisplay(p.endDate) || '—'}`
+                    : '';
+
                 return `
-                  <div class="card" style="cursor:pointer;" data-action="open-project" data-id="${esc(p.id)}">
-                    <div class="row-between" style="margin-bottom:6px;">
-                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                        ${p.code ? `<span class="badge badge-green">${esc(p.code)}</span>` : ''}
-                        <span class="badge badge-amber">${esc(typeMeta.shortLabel)}</span>
+                  <div class="proj-summary-card" data-action="open-project" data-id="${esc(p.id)}">
+                    <div class="proj-type-circle" style="background:${visual.bg};color:${visual.accent};">${visual.icon}</div>
+                    <div class="proj-summary-main">
+                      <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                        <span class="badge" style="background:${visual.bg};color:${visual.accent};">${esc(typeMeta.shortLabel.toUpperCase())}</span>
+                        ${p.code ? `<span class="badge badge-amber">Cód. ${esc(p.code)}</span>` : ''}
                         ${p.displaced ? `<span class="badge badge-viaje">Desplazado</span>` : ''}
+                        ${roleLabel ? `<span class="badge">${esc(roleLabel)}</span>` : ''}
+                        ${p._hasPendingWrites ? `<span class="badge badge-standby">⏳ Auto-sync</span>` : ''}
                       </div>
-                      <strong style="color:var(--primary);flex-shrink:0;">${pct}%</strong>
+                      <div style="font-weight:800;font-size:16px;line-height:1.25;">${esc(p.name)}</div>
+                      ${
+                        p.siteName || dateRange
+                          ? `<div class="muted">${esc([p.siteName, dateRange].filter(Boolean).join(' · '))}</div>`
+                          : ''
+                      }
+                      <div class="progress-track" style="height:6px;margin:2px 0;">
+                        <div class="progress-fill" style="width:${Math.round(pct)}%;background:${gaugeColor};"></div>
+                      </div>
+                      <div style="font-size:12px;font-weight:600;color:var(--text-muted);font-variant-numeric:tabular-nums;">${esc(breakdown)}</div>
+                      ${renderStackedAvatars(p)}
                     </div>
-                    <div style="margin-bottom:6px;">
-                      <span class="badge">${esc(COLLABORATOR_ROLES[role]?.shortLabel || 'Invitado')}</span>
+                    <div class="proj-summary-right">
+                      <button type="button" class="icon-btn" style="min-width:34px;height:34px;padding:0;background:transparent;" data-action="project-card-menu" data-id="${esc(p.id)}" aria-label="Opciones del proyecto">⋮</button>
+                      ${renderCircularGauge(pct, gaugeColor, 58, 6, 12.5)}
                     </div>
-                    <div style="font-weight:800;font-size:16px;">${esc(p.name)}</div>
-                    <div class="muted" style="margin:2px 0 10px;">${esc(p.siteName || 'Parque eólico')} · ${p.completedTasks || 0}/${p.totalTasks || 0} ${esc(typeMeta.unitPlural)}${(p.startDate || p.endDate) ? ` · ${esc(formatIsoDateShortDisplay(p.startDate) || '—')} a ${esc(formatIsoDateShortDisplay(p.endDate) || '—')}` : ''}</div>
-                    <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
                   </div>
                 `;
               })
               .join('')
       }
+
+      ${
+        isPlatinum
+          ? `<button type="button" class="proj-fab" data-action="new-project">＋ Nuevo proyecto</button>`
+          : ''
+      }
     </div>
   `;
 }
 
+function buildFilteredTasksMarkup(project, tasks, canEdit, isPlatinum, state) {
+  const pType = project.projectType || 'POLIPASTO';
+  const filtered = filterProjectTasksForUi({
+    tasks,
+    projectType: pType,
+    searchQuery: state.projectTaskSearch || '',
+    statusFilter: state.projectTaskFilter || 'ALL',
+    hideCertified: !!state.projectHideCertified,
+    sortBySecondDateDesc: !!state.projectSortSecondDateDesc,
+  });
+
+  if (filtered.length === 0) {
+    const typeMeta = PROJECT_TYPES[pType] || PROJECT_TYPES.POLIPASTO;
+    return `
+      <div class="card" style="text-align:center;padding:22px 16px;">
+        <div style="font-weight:800;font-size:15px;margin-bottom:5px;">
+          ${tasks.length > 0 ? 'Sin coincidencias visibles' : `Sin ${esc(typeMeta.unitPlural)} registradas`}
+        </div>
+        <div class="muted">
+          ${
+            tasks.length > 0
+              ? 'Prueba limpiando la búsqueda o cambiando el filtro de estado.'
+              : pType === 'REPARACION'
+              ? 'Agrega cada pala con sus etapas de reparación para controlar el avance global.'
+              : 'Agrega turbinas (por rango o manual) para comenzar a marcar avances.'
+          }
+        </div>
+        ${
+          tasks.length === 0 && isPlatinum
+            ? `<button type="button" class="btn btn-primary btn-sm" style="margin-top:12px;" data-action="add-tasks" data-id="${esc(project.id)}">＋ ${pType === 'REPARACION' ? 'Agregar primera pala' : 'Agregar turbinas'}</button>`
+            : ''
+        }
+      </div>
+    `;
+  }
+  return filtered.map((t) => renderTaskCard(project, t, canEdit, isPlatinum, state)).join('');
+}
+
 function renderProjectDetail(state, project, actions) {
-  const tasks = (state.tasksByProject[project.id] || []).filter((t) => !t.deleted);
-  const trashedTasks = (state.tasksByProject[project.id] || []).filter((t) => t.deleted);
-  const typeMeta = PROJECT_TYPES[project.projectType] || PROJECT_TYPES.POLIPASTO;
+  const allProjectTasks = state.tasksByProject[project.id] || [];
+  const tasks = allProjectTasks.filter((t) => !t.deleted);
+  const trashedTasks = allProjectTasks.filter((t) => t.deleted);
+  const pType = project.projectType || 'POLIPASTO';
+  const typeMeta = PROJECT_TYPES[pType] || PROJECT_TYPES.POLIPASTO;
+  const visual = projectVisualMeta(pType);
   const role = effectiveRoleForProject(project, state.capabilities, state.userEmail, state.userUid);
   const isAdmin = role === 'OWNER' || role === 'ADMIN';
   const isPlatinum = !!state.capabilities?.isPlatinumEffective;
+  const isSupervisor = role === 'SUPERVISOR';
   const canEdit = role !== 'VIEWER';
-  const pct = Math.round(Number(project.progressPercent || 0));
-  const summary = computeProjectSummary(tasks, project.projectType);
-  const displayPct = tasks.length > 0 ? formatAppPercent(summary.progressPercent) : `${pct}%`;
+  const summary = computeProjectSummary(tasks, pType);
+  const effectivePct = tasks.length > 0 ? summary.progressPercent : Number(project.progressPercent || 0);
+  const displayPct = formatAppPercent(effectivePct);
+  const isComplete = summary.totalTasks > 0 && effectivePct >= 99.9;
+  const accentColor = isComplete ? 'var(--primary)' : visual.accent;
+
+  const isHoist = pType === 'POLIPASTO';
+  const statusFilter = state.projectTaskFilter || 'ALL';
+  const countPending = tasks.filter((t) => Number(t.progressPercent || 0) === 0).length;
+  const countInProg = tasks.filter((t) => {
+    const pct = Number(t.progressPercent || 0);
+    const done = !!t.secondPartDate && t.hoistResult !== 'NO_CERTIFICADO';
+    return isHoist ? !done && pct > 0 && pct < 100 : pct > 0 && pct < 100;
+  }).length;
+  const countComp = tasks.filter((t) => {
+    const pct = Number(t.progressPercent || 0);
+    const done = !!t.secondPartDate && t.hoistResult !== 'NO_CERTIFICADO';
+    return isHoist ? done : pct >= 100;
+  }).length;
+
+  const headerBreakdown = (() => {
+    if (isHoist) {
+      const cert = tasks.filter((t) => !!t.secondPartDate && t.hoistResult !== 'NO_CERTIFICADO').length;
+      const fail = tasks.filter((t) => !!t.secondPartDate && t.hoistResult === 'NO_CERTIFICADO').length;
+      const half = tasks.filter((t) => t.hoistResult !== 'NO_CERTIFICADO' && Number(t.progressPercent || 0) > 0 && Number(t.progressPercent || 0) < 100).length;
+      const pend = tasks.filter((t) => Number(t.progressPercent || 0) === 0).length;
+      return `${cert} cert.${fail > 0 ? ` · ${fail} no cert.` : ''} · ${half} al 50% · ${pend} pend.`;
+    }
+    const unitWord = summary.totalTasks === 1 ? typeMeta.unitSingular : typeMeta.unitPlural;
+    return pType === 'REPARACION'
+      ? `${summary.completedSteps}/${summary.totalSteps} etapas globales · ${summary.totalTasks} ${unitWord}`
+      : `${summary.completedSteps}/${summary.totalSteps} partes globales · ${summary.totalTasks} ${unitWord}`;
+  })();
+
+  const roleLockNote = !canEdit
+    ? '🔒 Modo Invitado: solo puedes ver los avances y registrar tu asistencia.'
+    : isSupervisor
+    ? '🔒 Rango Supervisor: puedes avanzar tareas y autorizar ingresos; agregar o borrar estructura requiere Platinum.'
+    : !isAdmin
+    ? '🔒 Rango Técnico: puedes marcar avances en elementos existentes. Agregar o borrar estructura requiere Platinum.'
+    : !isPlatinum
+    ? '🔒 Rango Administrativo Gold: gestionas equipo, reportes y avances. Agregar o borrar estructura requiere Platinum.'
+    : '';
+
+  const fabLabel = pType === 'REPARACION' ? '＋ Agregar Pala' : '＋ Agregar Turbinas';
 
   return `
-    <div class="list-stack">
-      <div class="card">
-        <div class="row-between" style="margin-bottom:10px;">
-          <button class="btn btn-secondary btn-sm" data-action="back-projects">← Proyectos</button>
-          <div style="display:flex;gap:6px;">
-            <button class="btn btn-tonal btn-sm" data-action="manage-team" data-id="${esc(project.id)}">Equipo (${(project.memberEmails || []).length})</button>
-            ${isAdmin ? `<button class="btn btn-secondary btn-sm" data-action="edit-project" data-id="${esc(project.id)}">Editar</button>` : ''}
-          </div>
+    <div class="list-stack" style="padding-bottom:68px;">
+      <div class="proj-detail-topbar">
+        <button type="button" class="icon-btn" style="flex-shrink:0;" data-action="back-projects" aria-label="Volver a proyectos">←</button>
+        <div class="proj-detail-title-wrap">
+          <div class="proj-detail-title">${esc(project.name)}</div>
+          <div class="proj-detail-sub">${esc(typeMeta.title)}${project.code ? ` · Cód. ${esc(project.code)}` : ''}</div>
         </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
-          ${project.code ? `<span class="badge badge-green">Cód. ${esc(project.code)}</span>` : ''}
-          <span class="badge badge-amber">${esc(typeMeta.title)}</span>
-          ${project.displaced ? `<span class="badge badge-viaje">Desplazado (fuera de casa)</span>` : ''}
-          <span class="badge">${esc(COLLABORATOR_ROLES[role]?.shortLabel || 'Invitado')}</span>
-        </div>
-        <div style="font-size:19px;font-weight:800;">${esc(project.name)}</div>
-        <div class="muted" style="margin-bottom:10px;">${esc(project.siteName || 'Parque eólico')} · ${tasks.length} ${esc(typeMeta.unitPlural)}${(project.startDate || project.endDate) ? ` · ${esc(formatIsoDateShortDisplay(project.startDate) || '—')} a ${esc(formatIsoDateShortDisplay(project.endDate) || '—')}` : ''}</div>
-        <div class="row-between" style="font-size:13px;font-weight:700;margin-bottom:5px;gap:8px;">
-          <span>Avance general</span>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span style="font-size:18px;font-weight:800;color:var(--primary);">${esc(displayPct)}</span>
-            <button class="icon-btn" style="background:var(--primary-container);color:var(--on-primary-container);" data-action="compose-hoist-email" data-id="${esc(project.id)}" title="Redactar correo automático" aria-label="Redactar correo automático">✉️</button>
-          </div>
-        </div>
-        <div class="progress-track"><div class="progress-fill" style="width:${Math.round(summary.progressPercent || pct)}%"></div></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-          ${isPlatinum ? `<button class="btn btn-primary btn-sm" data-action="add-tasks" data-id="${esc(project.id)}">+ Agregar ${esc(typeMeta.unitPlural)}</button>` : ''}
-          <button class="btn btn-tonal btn-sm" data-action="go-attendance-project" data-id="${esc(project.id)}">Marcar asistencia</button>
-          ${isPlatinum && trashedTasks.length > 0 ? `<button class="btn btn-secondary btn-sm" data-action="restore-tasks" data-id="${esc(project.id)}">Papelera unidades (${trashedTasks.length})</button>` : ''}
-          ${isPlatinum ? `<button class="btn btn-danger btn-sm" data-action="trash-project" data-id="${esc(project.id)}">Mover a papelera</button>` : ''}
+        <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+          <button type="button" class="icon-btn" data-action="go-attendance-project" data-id="${esc(project.id)}" title="Asistencia de este proyecto" aria-label="Asistencia">🕒</button>
+          <button type="button" class="icon-btn" data-action="manage-team" data-id="${esc(project.id)}" title="Equipo y permisos" aria-label="Equipo">👥</button>
+          ${isAdmin ? `<button type="button" class="icon-btn" data-action="edit-project" data-id="${esc(project.id)}" title="Editar proyecto" aria-label="Editar">✏️</button>` : ''}
+          ${isPlatinum ? `<button type="button" class="icon-btn" style="color:var(--error);" data-action="trash-project" data-id="${esc(project.id)}" title="Mover a papelera" aria-label="Mover a papelera">🗑️</button>` : ''}
         </div>
       </div>
 
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+              <span class="badge" style="background:${visual.bg};color:${visual.accent};">${visual.icon} ${esc(typeMeta.shortLabel.toUpperCase())}</span>
+              ${project.displaced ? `<span class="badge badge-viaje">Desplazado</span>` : ''}
+              <span class="badge">${esc(COLLABORATOR_ROLES[role]?.shortLabel || 'Invitado')}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:32px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.05;">${esc(displayPct)}</span>
+              <button type="button" class="btn btn-tonal btn-sm" data-action="compose-hoist-email" data-id="${esc(project.id)}" title="Redactar correo de avance">✉️ Reporte</button>
+            </div>
+            <div class="muted" style="font-weight:600;">${esc(headerBreakdown)}</div>
+            ${
+              project.siteName || project.startDate || project.endDate
+                ? `<div class="muted">${esc([project.siteName, (project.startDate || project.endDate) ? `${formatIsoDateShortDisplay(project.startDate) || '—'} a ${formatIsoDateShortDisplay(project.endDate) || '—'}` : ''].filter(Boolean).join(' · '))}</div>`
+                : ''
+            }
+          </div>
+          ${renderCircularGauge(effectivePct, accentColor, 76, 8, 15)}
+        </div>
+        <div class="progress-track" style="height:9px;margin-top:12px;">
+          <div class="progress-fill" style="width:${Math.round(effectivePct)}%;background:${accentColor};"></div>
+        </div>
+        ${
+          isPlatinum && trashedTasks.length > 0
+            ? `<div style="margin-top:10px;display:flex;justify-content:flex-end;">
+                <button type="button" class="btn btn-secondary btn-sm" data-action="restore-tasks" data-id="${esc(project.id)}">🗑️ Papelera unidades (${trashedTasks.length})</button>
+              </div>`
+            : ''
+        }
+      </div>
+
+      ${roleLockNote ? `<div class="notice-box notice-box-warn">${esc(roleLockNote)}</div>` : ''}
+
       ${
-        tasks.length === 0
-          ? `<div class="card" style="text-align:center;padding:24px;">
-              <div class="muted">No hay ${esc(typeMeta.unitPlural)} registradas todavía.</div>
+        tasks.length > 0
+          ? `<div class="list-stack" style="gap:7px;">
+              <div class="proj-search-box">
+                <span class="proj-search-icon">🔍</span>
+                <input class="input" id="proj-task-search" type="search" value="${esc(state.projectTaskSearch || '')}" placeholder="${pType === 'REPARACION' ? 'Buscar turbina o pala…' : 'Buscar turbina (ej. WTG A02)…'}" />
+                <button type="button" class="proj-search-clear" id="proj-task-clear" style="display:${state.projectTaskSearch ? 'inline-flex' : 'none'};" aria-label="Limpiar búsqueda">✕</button>
+              </div>
+              <div class="chips-scroll">
+                <button type="button" class="chip ${statusFilter === 'ALL' ? 'selected' : ''}" data-action="filter-task-status" data-status="ALL">Todos (${tasks.length})</button>
+                <button type="button" class="chip ${statusFilter === 'PENDING' ? 'selected' : ''}" data-action="filter-task-status" data-status="PENDING">Pendientes (${countPending})</button>
+                <button type="button" class="chip ${statusFilter === 'IN_PROGRESS' ? 'selected' : ''}" data-action="filter-task-status" data-status="IN_PROGRESS">${isHoist ? '50%' : 'En progreso'} (${countInProg})</button>
+                <button type="button" class="chip ${statusFilter === 'COMPLETED' ? 'selected' : ''}" data-action="filter-task-status" data-status="COMPLETED">Completadas (${countComp})</button>
+                ${
+                  isHoist
+                    ? `<button type="button" class="chip ${state.projectHideCertified ? 'selected' : ''}" data-action="toggle-hide-certified">${state.projectHideCertified ? `👁️ Ocultas (${countComp})` : `🙈 Ocultar comp. (${countComp})`}</button>
+                       <button type="button" class="chip ${state.projectSortSecondDateDesc ? 'selected' : ''}" data-action="toggle-sort-second-date">${state.projectSortSecondDateDesc ? '⇅ 2ª fecha ↓' : '⇅ Ordenar 2ª fecha'}</button>`
+                    : ''
+                }
+              </div>
+              ${isHoist ? `<div class="muted" style="font-size:11.5px;padding-left:2px;">Tip: Toca 1ª o 2ª parte para marcar hoy, o 📅 para elegir fecha manual.</div>` : ''}
             </div>`
-          : tasks
-              .map((task) => renderTaskCard(project, task, canEdit, isPlatinum, state))
-              .join('')
+          : ''
+      }
+
+      <div id="proj-tasks-list" class="list-stack">
+        ${buildFilteredTasksMarkup(project, tasks, canEdit, isPlatinum, state)}
+      </div>
+
+      ${
+        isPlatinum
+          ? `<button type="button" class="proj-fab" data-action="add-tasks" data-id="${esc(project.id)}">${fabLabel}</button>`
+          : ''
       }
     </div>
   `;
 }
 
 function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
-  const isHoist = project.projectType === 'POLIPASTO';
+  const isHoist = (project.projectType || 'POLIPASTO') === 'POLIPASTO';
   const pct = Number(task.progressPercent || 0);
   if (isHoist) {
     const failed = !!task.secondPartDate && task.hoistResult === 'NO_CERTIFICADO';
-    const badgeCls = failed ? 'badge-red' : pct >= 100 ? 'badge-green' : pct >= 50 ? 'badge-amber' : '';
-    const statusText = failed ? 'No certificado' : pct >= 100 ? 'Certificado' : pct >= 50 ? '50% (1ª parte)' : 'Pendiente';
+    const certified = !!task.secondPartDate && task.hoistResult !== 'NO_CERTIFICADO';
+    const badgeCls = failed ? 'badge-red' : certified || pct >= 100 ? 'badge-green' : pct >= 50 || task.firstPartDate ? 'badge-amber' : '';
+    const statusText = failed ? 'No certificado' : certified || pct >= 100 ? 'Certificado' : pct >= 50 || task.firstPartDate ? '50% (1ª parte)' : 'Pendiente';
+    const p1Done = !!String(task.firstPartDate || '').trim();
+    const p2Done = !!String(task.secondPartDate || '').trim();
     return `
-      <div class="card">
-        <div class="row-between">
-          <div>
-            <div style="font-weight:800;font-size:15px;">${esc(task.title)}</div>
-            ${task.subtitle ? `<div class="muted">${esc(task.subtitle)}</div>` : ''}
+      <div class="card" style="padding:12px;">
+        <div class="row-between" style="gap:6px;">
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;flex:1;">
+            <span style="font-weight:800;font-size:15.5px;">${esc(task.title)}</span>
+            <button type="button" class="badge ${badgeCls}" ${canEdit && p2Done ? `data-action="tap-hoist-status" data-project="${esc(project.id)}" data-task="${esc(task.id)}"` : ''} style="border:none;">${statusText}</button>
+            ${task._hasPendingWrites ? `<span class="badge badge-standby">⏳</span>` : ''}
           </div>
-          <span class="badge ${badgeCls}">${statusText}</span>
+          <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+            ${canEdit ? `<button type="button" class="icon-btn" style="min-width:36px;height:36px;padding:0;" data-action="edit-hoist-task" data-project="${esc(project.id)}" data-task="${esc(task.id)}" title="Fecha manual / editar" aria-label="Fecha manual">📅</button>` : ''}
+            ${isPlatinum ? `<button type="button" class="icon-btn" style="min-width:36px;height:36px;padding:0;color:var(--error);" data-action="trash-task" data-project="${esc(project.id)}" data-task="${esc(task.id)}" title="Mover a papelera" aria-label="Eliminar">🗑️</button>` : ''}
+          </div>
         </div>
-        <div class="grid-2" style="margin-top:10px;font-size:12.5px;">
-          <div class="card-subtle"><strong>1ª Parte:</strong> ${esc(task.firstPartDate || '—')}</div>
-          <div class="card-subtle"><strong>2ª Parte:</strong> ${esc(task.secondPartDate || '—')}</div>
+        ${task.subtitle ? `<div class="muted" style="margin-top:2px;">${esc(task.subtitle)}</div>` : ''}
+        <div class="hoist-dates-row">
+          <button type="button" class="hoist-date-btn ${p1Done ? 'is-done-p1' : ''}" ${!canEdit ? 'disabled' : ''} data-action="toggle-hoist-p1" data-project="${esc(project.id)}" data-task="${esc(task.id)}">
+            <span style="font-size:16px;flex-shrink:0;">${p1Done ? '☑️' : '☐'}</span>
+            <div style="min-width:0;flex:1;">
+              <div class="clock-tile-label">Fecha 1ª parte</div>
+              <div class="clock-tile-time" style="${p1Done ? 'color:var(--tertiary);' : ''}">${esc(p1Done ? task.firstPartDate : 'Marcar (50%)')}</div>
+            </div>
+          </button>
+          <button type="button" class="hoist-date-btn ${p2Done ? (failed ? 'is-failed' : 'is-done-p2') : ''}" ${!canEdit ? 'disabled' : ''} data-action="tap-hoist-p2" data-project="${esc(project.id)}" data-task="${esc(task.id)}">
+            <span style="font-size:16px;flex-shrink:0;">${p2Done ? '☑️' : '☐'}</span>
+            <div style="min-width:0;flex:1;">
+              <div class="clock-tile-label">Fecha 2ª parte</div>
+              <div class="clock-tile-time" style="${p2Done ? (failed ? 'color:var(--error);' : 'color:var(--primary);') : ''}">${esc(p2Done ? task.secondPartDate : 'Marcar 2ª parte')}</div>
+            </div>
+          </button>
         </div>
-        ${task.observation ? `<div class="muted" style="margin-top:8px;">Obs: ${esc(task.observation)}</div>` : ''}
-        ${
-          canEdit || isPlatinum
-            ? `<div style="display:flex;gap:8px;margin-top:10px;">
-                ${canEdit ? `<button class="btn btn-tonal btn-sm" data-action="edit-hoist-task" data-project="${esc(project.id)}" data-task="${esc(task.id)}">Actualizar fechas / estado</button>` : ''}
-                ${isPlatinum ? `<button class="btn btn-danger btn-sm" data-action="trash-task" data-project="${esc(project.id)}" data-task="${esc(task.id)}">Eliminar</button>` : ''}
-              </div>`
-            : ''
-        }
+        <button type="button" class="obs-strip ${task.observation ? 'has-text' : ''}" ${!canEdit ? 'disabled' : ''} data-action="edit-hoist-obs" data-project="${esc(project.id)}" data-task="${esc(task.id)}">
+          <span>📝</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(task.observation || (canEdit ? 'Observación (opcional)…' : 'Sin observación'))}</span>
+        </button>
       </div>
     `;
   }
 
   const stages = task.stages || [];
-  const isCleaning = project.projectType === 'LIMPIEZA';
+  const pType = project.projectType || 'REPARACION';
+  const visual = projectVisualMeta(pType);
+  const isCleaning = pType === 'LIMPIEZA';
   const isExpanded = !isCleaning || (state?.expandedCleaningTaskIds || []).includes(task.id);
   const completedCount = stages.filter((s) => s.completed).length;
+  const cardAccent = pct >= 100 ? 'var(--primary)' : visual.accent;
+
   return `
-    <div class="card">
-      ${
-        isCleaning
-          ? `<button type="button" class="row-between" style="width:100%;background:none;border:none;padding:0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-cleaning-task" data-task="${esc(task.id)}">
-              <div>
-                <div style="font-weight:800;font-size:15px;">${esc(task.title)}</div>
-                <div class="muted">${completedCount}/${stages.length} zonas${task.subtitle ? ` · ${esc(task.subtitle)}` : ''}</div>
-              </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                <span class="badge ${pct >= 100 ? 'badge-green' : 'badge-amber'}">${pct}%</span>
-                <span style="font-size:13px;font-weight:800;">${isExpanded ? '▲' : '▼'}</span>
-              </div>
-            </button>`
-          : `<div class="row-between" style="margin-bottom:8px;">
-              <div>
-                <div style="font-weight:800;font-size:15px;">${esc(task.title)}</div>
-                ${task.subtitle ? `<div class="muted">${esc(task.subtitle)}</div>` : ''}
-              </div>
-              <span class="badge ${pct >= 100 ? 'badge-green' : 'badge-amber'}">${pct}%</span>
-            </div>`
-      }
+    <div class="card" style="padding:13px;">
+      <div class="row-between" style="gap:8px;">
+        <button type="button" style="flex:1;min-width:0;text-align:left;padding:0;display:flex;flex-direction:column;gap:2px;" data-action="toggle-cleaning-task" data-task="${esc(task.id)}">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span style="font-weight:800;font-size:15.5px;">${esc(task.title)}</span>
+            ${task._hasPendingWrites ? `<span class="badge badge-standby">⏳</span>` : ''}
+          </div>
+          ${task.subtitle ? `<div class="muted">${esc(task.subtitle)}</div>` : ''}
+          <div style="font-size:12px;font-weight:700;color:${cardAccent};font-variant-numeric:tabular-nums;">${completedCount}/${stages.length} completadas · ${pct}%</div>
+        </button>
+        <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+          ${renderCircularGauge(pct, cardAccent, 44, 5, 11)}
+          ${
+            isCleaning
+              ? `<button type="button" class="icon-btn" style="min-width:36px;height:36px;padding:0;background:transparent;" data-action="toggle-cleaning-task" data-task="${esc(task.id)}" aria-label="${isExpanded ? 'Contraer' : 'Expandir'}">${isExpanded ? '▲' : '▼'}</button>`
+              : ''
+          }
+          ${
+            isPlatinum
+              ? `<button type="button" class="icon-btn" style="min-width:36px;height:36px;padding:0;background:transparent;color:var(--error);" data-action="trash-task" data-project="${esc(project.id)}" data-task="${esc(task.id)}" aria-label="Mover a papelera">🗑️</button>`
+              : ''
+          }
+        </div>
+      </div>
+      <div class="progress-track" style="height:6px;margin-top:8px;">
+        <div class="progress-fill" style="width:${pct}%;background:${cardAccent};"></div>
+      </div>
       ${
         isExpanded
-          ? `<div style="${isCleaning ? 'margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;' : ''}">
-              <div class="chips-row">
+          ? `<div style="margin-top:8px;border-top:1px solid var(--outline-variant);padding-top:6px;">
+              <div class="chk-stage-list">
                 ${stages
                   .map(
                     (st, idx) => `
-                      <button class="chip ${st.completed ? 'selected' : ''}" ${!canEdit ? 'disabled' : ''} data-action="toggle-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}">
-                        ${st.completed ? '✓' : '○'} ${esc(st.name)}${st.completed && st.completedDate ? ` (${esc(st.completedDate.slice(0, 5))})` : ''}
-                      </button>`
+                      <div style="display:flex;align-items:center;gap:4px;">
+                        <button type="button" class="chk-stage-row" style="flex:1;min-width:0;" ${!canEdit ? 'disabled' : ''} data-action="toggle-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}">
+                          <span class="chk-box ${st.completed ? 'checked' : ''}">${st.completed ? '✓' : ''}</span>
+                          <span class="chk-stage-name ${st.completed ? 'checked' : ''}">${esc(st.name)}</span>
+                          ${st.completed && st.completedDate ? `<span style="font-size:11px;font-weight:700;color:${cardAccent};font-variant-numeric:tabular-nums;flex-shrink:0;">${esc(st.completedDate.slice(0, 5))}</span>` : ''}
+                        </button>
+                        ${
+                          isPlatinum && stages.length > 1
+                            ? `<button type="button" class="icon-btn" style="min-width:34px;height:34px;padding:0;background:transparent;color:var(--text-muted);" data-action="remove-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}" aria-label="Quitar ${esc(st.name)}">✕</button>`
+                            : ''
+                        }
+                      </div>`
                   )
                   .join('')}
               </div>
-              ${task.observation ? `<div class="muted" style="margin-top:8px;">Obs: ${esc(task.observation)}</div>` : ''}
               ${
-                canEdit || isPlatinum
-                  ? `<div style="margin-top:10px;display:flex;justify-content:space-between;gap:8px;">
-                      ${canEdit ? `<button class="btn btn-secondary btn-sm" data-action="edit-stage-obs" data-project="${esc(project.id)}" data-task="${esc(task.id)}">Observación</button>` : '<span></span>'}
-                      ${isPlatinum ? `<button class="btn btn-danger btn-sm" data-action="trash-task" data-project="${esc(project.id)}" data-task="${esc(task.id)}">Eliminar</button>` : ''}
-                    </div>`
+                isPlatinum && stages.length < 30
+                  ? `<button type="button" class="btn btn-secondary btn-sm btn-block" style="margin-top:8px;" data-action="add-custom-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}">＋ ${isCleaning ? 'Agregar parte' : 'Agregar etapa'}</button>`
                   : ''
               }
+              <button type="button" class="obs-strip ${task.observation ? 'has-text' : ''}" ${!canEdit ? 'disabled' : ''} data-action="edit-stage-obs" data-project="${esc(project.id)}" data-task="${esc(task.id)}">
+                <span>📝</span>
+                <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(task.observation || (canEdit ? 'Observación (opcional)…' : 'Sin observación'))}</span>
+              </button>
             </div>`
           : ''
       }
@@ -283,17 +602,67 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
 }
 
 export function bindProjectEvents(root, state, { setState }) {
+  const searchInput = root.querySelector('#proj-task-search');
+  const clearBtn = root.querySelector('#proj-task-clear');
+  const listWrap = root.querySelector('#proj-tasks-list');
+
+  if (searchInput && listWrap) {
+    searchInput.addEventListener('input', () => {
+      state.projectTaskSearch = searchInput.value;
+      if (clearBtn) clearBtn.style.display = searchInput.value ? 'inline-flex' : 'none';
+      const activeProjects = state.projects.filter((p) => !p.deleted);
+      const project = activeProjects.find((p) => p.id === state.selectedProjectId);
+      if (!project) return;
+      const tasks = (state.tasksByProject[project.id] || []).filter((t) => !t.deleted);
+      const role = effectiveRoleForProject(project, state.capabilities, state.userEmail, state.userUid);
+      const isPlatinum = !!state.capabilities?.isPlatinumEffective;
+      const canEdit = role !== 'VIEWER';
+      listWrap.innerHTML = buildFilteredTasksMarkup(project, tasks, canEdit, isPlatinum, state);
+    });
+  }
+  if (clearBtn && searchInput) {
+    clearBtn.onclick = () => {
+      searchInput.value = '';
+      setState({ projectTaskSearch: '' });
+    };
+  }
+
   root.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
     const action = btn.dataset.action;
 
+    if (action === 'project-card-menu') {
+      e.stopPropagation();
+      const p = state.projects.find((x) => x.id === btn.dataset.id);
+      if (p) openProjectCardMenuModal(p, state, setState);
+      return;
+    }
+
     if (action === 'filter-project-type') {
       setState({ projectTypeFilter: btn.dataset.type });
+    } else if (action === 'filter-task-status') {
+      setState({ projectTaskFilter: btn.dataset.status || 'ALL' });
+    } else if (action === 'toggle-hide-certified') {
+      setState({ projectHideCertified: !state.projectHideCertified });
+    } else if (action === 'toggle-sort-second-date') {
+      setState({ projectSortSecondDateDesc: !state.projectSortSecondDateDesc });
     } else if (action === 'open-project') {
-      setState({ selectedProjectId: btn.dataset.id, expandedCleaningTaskIds: [] });
+      setState({
+        selectedProjectId: btn.dataset.id,
+        expandedCleaningTaskIds: [],
+        projectTaskSearch: '',
+        projectTaskFilter: 'ALL',
+        projectHideCertified: false,
+        projectSortSecondDateDesc: false,
+      });
     } else if (action === 'back-projects') {
-      setState({ selectedProjectId: null, expandedCleaningTaskIds: [] });
+      setState({
+        selectedProjectId: null,
+        expandedCleaningTaskIds: [],
+        projectTaskSearch: '',
+        projectTaskFilter: 'ALL',
+      });
     } else if (action === 'toggle-cleaning-task') {
       const taskId = btn.dataset.task;
       const cur = state.expandedCleaningTaskIds || [];
@@ -313,18 +682,7 @@ export function bindProjectEvents(root, state, { setState }) {
     } else if (action === 'trash-project') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede enviar a papelera');
       const id = btn.dataset.id;
-      openModal('Mover a papelera', `<p class="muted">¿Deseas mover este proyecto a la papelera?</p><div style="display:flex;gap:8px;margin-top:12px;"><button class="btn btn-danger btn-block" id="confirm-trash-proj">Mover a papelera</button></div>`, (body, close) => {
-        body.querySelector('#confirm-trash-proj').onclick = async () => {
-          try {
-            await moveProjectToTrash(id);
-            setState({ selectedProjectId: null });
-            close();
-            showToast('Proyecto movido a papelera');
-          } catch (err) {
-            showToast(err.message);
-          }
-        };
-      });
+      openTrashProjectConfirmModal(id, setState);
     } else if (action === 'open-trash') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum tiene acceso a la papelera');
       const trashed = state.projects.filter((p) => p.deleted);
@@ -362,10 +720,57 @@ export function bindProjectEvents(root, state, { setState }) {
     } else if (action === 'compose-hoist-email') {
       const p = state.projects.find((x) => x.id === btn.dataset.id);
       if (p) openHoistEmailModal(p, (state.tasksByProject[p.id] || []).filter((t) => !t.deleted), state);
+    } else if (action === 'toggle-hoist-p1') {
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      if (p && t) {
+        const nextP1 = t.firstPartDate ? '' : todayDdMmYyyy();
+        const nextP2 = nextP1 ? (t.secondPartDate || '') : '';
+        const nextRes = nextP2 ? (t.hoistResult || '') : '';
+        try {
+          await updateHoistTask(p, t, {
+            firstPartDate: nextP1,
+            secondPartDate: nextP2,
+            hoistResult: nextRes,
+            observation: t.observation || '',
+          });
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    } else if (action === 'tap-hoist-p2') {
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      if (p && t) {
+        if (!t.secondPartDate) {
+          openHoistCertificationModal(p, t, todayDdMmYyyy());
+        } else {
+          try {
+            await updateHoistTask(p, t, {
+              firstPartDate: t.firstPartDate || '',
+              secondPartDate: '',
+              hoistResult: '',
+              observation: t.observation || '',
+            });
+          } catch (err) {
+            showToast(err.message);
+          }
+        }
+      }
+    } else if (action === 'tap-hoist-status') {
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      if (p && t && t.secondPartDate) {
+        openHoistCertificationModal(p, t, t.secondPartDate);
+      }
     } else if (action === 'edit-hoist-task') {
       const p = state.projects.find((x) => x.id === btn.dataset.project);
       const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
       if (p && t) openEditHoistModal(p, t);
+    } else if (action === 'edit-hoist-obs') {
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      if (p && t) openEditHoistObservationModal(p, t);
     } else if (action === 'edit-stage-obs') {
       const p = state.projects.find((x) => x.id === btn.dataset.project);
       const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
@@ -387,16 +792,65 @@ export function bindProjectEvents(root, state, { setState }) {
           showToast(err.message);
         }
       }
+    } else if (action === 'add-custom-stage') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede agregar etapas o partes');
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      if (p && t) openAddCustomStageModal(p, t);
+    } else if (action === 'remove-stage') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede eliminar etapas o partes');
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      const idx = Number(btn.dataset.stage);
+      if (p && t && t.stages?.[idx] && t.stages.length > 1) {
+        const stageName = t.stages[idx].name;
+        openModal(
+          p.projectType === 'LIMPIEZA' ? 'Eliminar área de limpieza' : 'Eliminar etapa de reparación',
+          `<p class="muted">¿Seguro que deseas eliminar "<strong>${esc(stageName)}</strong>" de ${esc(t.title)}?</p>
+           <div class="modal-actions-2">
+             <button type="button" class="btn btn-secondary" id="rs-cancel">Cancelar</button>
+             <button type="button" class="btn btn-danger" id="rs-confirm">Eliminar</button>
+           </div>`,
+          (body, close) => {
+            body.querySelector('#rs-cancel').onclick = close;
+            body.querySelector('#rs-confirm').onclick = async () => {
+              const nextStages = t.stages.filter((_, i) => i !== idx);
+              try {
+                await updateTaskStages(p, t, nextStages, t.observation);
+                close();
+                showToast('Elemento eliminado');
+              } catch (err) {
+                showToast(err.message);
+              }
+            };
+          }
+        );
+      }
     } else if (action === 'trash-task') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede eliminar unidades');
       const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
       if (p) {
-        try {
-          await moveTaskToTrash(p, btn.dataset.task);
-          showToast('Unidad movida a papelera');
-        } catch (err) {
-          showToast(err.message);
-        }
+        openModal(
+          `Mover ${t?.title || 'unidad'} a la papelera`,
+          `<p class="muted">Se recalculará el avance del proyecto. Si lo borraste por accidente, podrás restaurarlo desde la Papelera de unidades.</p>
+           <div class="modal-actions-2">
+             <button type="button" class="btn btn-secondary" id="tt-cancel">Cancelar</button>
+             <button type="button" class="btn btn-danger" id="tt-confirm">Mover a papelera</button>
+           </div>`,
+          (body, close) => {
+            body.querySelector('#tt-cancel').onclick = close;
+            body.querySelector('#tt-confirm').onclick = async () => {
+              try {
+                await moveTaskToTrash(p, btn.dataset.task);
+                close();
+                showToast('Unidad movida a papelera');
+              } catch (err) {
+                showToast(err.message);
+              }
+            };
+          }
+        );
       }
     } else if (action === 'restore-tasks') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum tiene acceso a la papelera');
@@ -427,6 +881,136 @@ export function bindProjectEvents(root, state, { setState }) {
       }
     }
   });
+}
+
+function openTrashProjectConfirmModal(projectId, setState) {
+  openModal(
+    'Mover a la papelera',
+    `<p class="muted">Este proyecto se moverá a la papelera. Podrás restaurarlo en cualquier momento desde Papelera.</p>
+     <div class="modal-actions-2">
+       <button type="button" class="btn btn-secondary" id="tp-cancel">Cancelar</button>
+       <button type="button" class="btn btn-danger" id="confirm-trash-proj">Mover a papelera</button>
+     </div>`,
+    (body, close) => {
+      body.querySelector('#tp-cancel').onclick = close;
+      body.querySelector('#confirm-trash-proj').onclick = async () => {
+        try {
+          await moveProjectToTrash(projectId);
+          setState({ selectedProjectId: null });
+          close();
+          showToast('Proyecto movido a papelera');
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+  );
+}
+
+function openProjectCardMenuModal(project, state, setState) {
+  const role = effectiveRoleForProject(project, state.capabilities, state.userEmail, state.userUid);
+  const isAdmin = role === 'OWNER' || role === 'ADMIN';
+  const isPlatinum = !!state.capabilities?.isPlatinumEffective;
+  openModal(
+    project.name,
+    `<div class="list-stack">
+      <button type="button" class="btn btn-tonal btn-block" id="pm-team">👥 Equipo y permisos (${(project.memberEmails || []).length})</button>
+      <button type="button" class="btn btn-secondary btn-block" id="pm-att">🕒 Marcar asistencia en proyecto</button>
+      ${isAdmin ? `<button type="button" class="btn btn-secondary btn-block" id="pm-edit">✏️ Editar nombre / código / vigencia</button>` : ''}
+      ${isPlatinum ? `<button type="button" class="btn btn-danger btn-block" id="pm-trash">🗑️ Mover a papelera</button>` : ''}
+    </div>`,
+    (body, close) => {
+      body.querySelector('#pm-team').onclick = () => {
+        close();
+        openTeamModal(project, state);
+      };
+      body.querySelector('#pm-att').onclick = () => {
+        close();
+        setState({ selectedAttendanceProjectId: project.id, activeTab: 'attendance' });
+      };
+      body.querySelector('#pm-edit')?.addEventListener('click', () => {
+        close();
+        openEditProjectModal(project);
+      });
+      body.querySelector('#pm-trash')?.addEventListener('click', () => {
+        close();
+        openTrashProjectConfirmModal(project.id, setState);
+      });
+    }
+  );
+}
+
+function openHoistCertificationModal(project, task, initialSecondDate) {
+  const isoDefault = ddMmYyyyToIso(initialSecondDate) || ddMmYyyyToIso(todayDdMmYyyy());
+  openModal(
+    `Resultado · ${task.title}`,
+    `<div class="list-stack">
+      <div class="field" style="margin-bottom:4px;">
+        <label>Fecha 2ª parte</label>
+        <input class="input" type="date" id="hc-date" value="${esc(isoDefault)}" />
+      </div>
+      ${
+        !task.firstPartDate
+          ? `<div class="notice-box notice-box-warn">Como la 1ª parte no estaba marcada, se registrará automáticamente con esta misma fecha.</div>`
+          : ''
+      }
+      <div style="font-size:13.5px;font-weight:700;">¿El polipasto aprobó la certificación?</div>
+      <button type="button" class="btn btn-primary btn-block" id="hc-cert">✅ Certificado</button>
+      <button type="button" class="btn btn-danger btn-block" id="hc-fail">❌ No certificado</button>
+    </div>`,
+    (body, close) => {
+      const saveResult = async (resultCode) => {
+        const picked = isoToDdMmYyyy(body.querySelector('#hc-date').value) || initialSecondDate || todayDdMmYyyy();
+        const nextP1 = task.firstPartDate || picked;
+        try {
+          await updateHoistTask(project, task, {
+            firstPartDate: nextP1,
+            secondPartDate: picked,
+            hoistResult: resultCode,
+            observation: task.observation || '',
+          });
+          close();
+          showToast(resultCode === 'CERTIFICADO' ? `${task.title} certificado` : `${task.title} marcado no certificado`);
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+      body.querySelector('#hc-cert').onclick = () => saveResult('CERTIFICADO');
+      body.querySelector('#hc-fail').onclick = () => saveResult('NO_CERTIFICADO');
+    }
+  );
+}
+
+function openAddCustomStageModal(project, task) {
+  const isCleaning = project.projectType === 'LIMPIEZA';
+  openModal(
+    isCleaning ? 'Agregar parte a limpiar' : 'Agregar etapa de reparación',
+    `<form id="acs-form">
+      <div class="field">
+        <label>${isCleaning ? 'Nombre de la parte' : 'Nombre de la etapa'}</label>
+        <input class="input" id="acs-name" maxlength="80" placeholder="${isCleaning ? 'Ej. Escalera, Techo de nacelle' : 'Ej. Sellado, Gelcoat'}" required />
+      </div>
+      <button class="btn btn-primary btn-block" type="submit">Agregar</button>
+    </form>`,
+    (body, close) => {
+      body.querySelector('#acs-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const name = body.querySelector('#acs-name').value.trim();
+        if (!name) return;
+        const nextStages = [
+          ...(task.stages || []),
+          { stageId: `st_${Date.now().toString(36)}`, name, completed: false, completedDate: '' },
+        ];
+        try {
+          await updateTaskStages(project, task, nextStages, task.observation || '');
+          close();
+          showToast(`${name} agregado`);
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+  );
 }
 
 function openNewProjectModal() {
@@ -522,8 +1106,10 @@ function openEditProjectModal(project) {
 }
 
 function openTeamModal(project, state) {
-  const isAdmin = (state.capabilities?.activePreview ? state.capabilities.activePreview.role === 'ADMIN' : true) &&
-    (normalizeEmail(project.ownerEmail) === state.userEmail || (project.adminEmails || []).some((e) => normalizeEmail(e) === state.userEmail));
+  const isAdmin =
+    (state.capabilities?.activePreview ? state.capabilities.activePreview.role === 'ADMIN' : true) &&
+    (normalizeEmail(project.ownerEmail) === state.userEmail ||
+      (project.adminEmails || []).some((e) => normalizeEmail(e) === state.userEmail));
 
   const members = (project.memberEmails || []).map((em) => {
     const clean = normalizeEmail(em);
@@ -697,8 +1283,8 @@ function openEditHoistModal(project, task) {
     `Polipasto · ${task.title}`,
     `<form id="hoist-form">
       <div class="grid-2">
-        <div class="field"><label>1ª Parte (dd/MM/yyyy)</label><input class="input" id="hf-p1" value="${esc(task.firstPartDate || '')}" placeholder="04/12/2026" /></div>
-        <div class="field"><label>2ª Parte (dd/MM/yyyy)</label><input class="input" id="hf-p2" value="${esc(task.secondPartDate || '')}" placeholder="05/12/2026" /></div>
+        <div class="field"><label>1ª Parte</label><input class="input" type="date" id="hf-p1" value="${esc(ddMmYyyyToIso(task.firstPartDate || ''))}" /></div>
+        <div class="field"><label>2ª Parte</label><input class="input" type="date" id="hf-p2" value="${esc(ddMmYyyyToIso(task.secondPartDate || ''))}" /></div>
       </div>
       <div class="field"><label>Resultado 2ª Parte</label>
         <select class="select" id="hf-res">
@@ -715,13 +1301,40 @@ function openEditHoistModal(project, task) {
         ev.preventDefault();
         try {
           await updateHoistTask(project, task, {
-            firstPartDate: body.querySelector('#hf-p1').value,
-            secondPartDate: body.querySelector('#hf-p2').value,
+            firstPartDate: isoToDdMmYyyy(body.querySelector('#hf-p1').value) || '',
+            secondPartDate: isoToDdMmYyyy(body.querySelector('#hf-p2').value) || '',
             hoistResult: body.querySelector('#hf-res').value,
             observation: body.querySelector('#hf-obs').value,
           });
           close();
           showToast('Turbina actualizada');
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+  );
+}
+
+function openEditHoistObservationModal(project, task) {
+  openModal(
+    `Observación · ${task.title}`,
+    `<form id="hoist-obs-form">
+      <div class="field"><label>Observación (aparece automáticamente en el correo diario)</label><textarea class="textarea" id="ho-obs" maxlength="150">${esc(task.observation || '')}</textarea></div>
+      <button class="btn btn-primary btn-block" type="submit">Guardar</button>
+    </form>`,
+    (body, close) => {
+      body.querySelector('#hoist-obs-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        try {
+          await updateHoistTask(project, task, {
+            firstPartDate: task.firstPartDate || '',
+            secondPartDate: task.secondPartDate || '',
+            hoistResult: task.hoistResult || '',
+            observation: body.querySelector('#ho-obs').value,
+          });
+          close();
+          showToast('Observación guardada');
         } catch (err) {
           showToast(err.message);
         }
@@ -820,7 +1433,7 @@ function openHoistEmailModal(project, tasks, state = null) {
   let showRawEdit = false;
 
   const pendingCandidates = resolvePendingNextCandidates(tasks);
-  const concludedCount = tasks.filter((t) => !t.deleted && isHoistTaskCompleted(t)).length;
+  const concludedCount = tasks.filter((t) => !t.deleted && (!!t.secondPartDate && t.hoistResult !== 'NO_CERTIFICADO')).length;
   const legacyCompleted = projectType === 'POLIPASTO' ? [] : resolveLegacyCompletedStages(tasks);
 
   const modalTitle =

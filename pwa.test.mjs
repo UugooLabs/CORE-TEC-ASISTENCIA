@@ -4,10 +4,13 @@ import {
   clampModalityForWorkType,
   computeEffectiveCapabilities,
   computeRecordOvertimeMap,
+  countPendingSyncWrites,
   buildAttendanceWhatsAppMessage,
   evaluateAttendanceRemindersForDay,
+  filterProjectTasksForUi,
   normalizePolicy,
   normalizeReminderConfig,
+  sortHoistTasksBySecondDateDesc,
 } from './public/js/models.js';
 import {
   buildFirestoreSnapshotPayload,
@@ -500,8 +503,8 @@ test('filterMyAndMarkedAttendanceRecords keeps own records plus crew records mar
   assert.deepEqual(out.map((r) => r.id), ['r_own', 'r_marked']);
 });
 
-test('buildAttendanceMemberDetailGroups separates projects (excluding Invitado), Corporativo, and Bodeguero', async () => {
-  const { buildAttendanceMemberDetailGroups } = await import('./public/js/models.js');
+test('buildAttendanceMemberDetailGroups separates projects (excluding Invitado and orphan emails), Corporativo, and Bodeguero', async () => {
+  const { buildAttendanceMemberDetailGroups, computeEffectiveCapabilities } = await import('./public/js/models.js');
   const projects = [
     {
       id: 'p1',
@@ -516,8 +519,9 @@ test('buildAttendanceMemberDetailGroups separates projects (excluding Invitado),
       },
       supervisorEmails: ['sup@acme.com'],
       bodegueroEmails: ['bod@acme.com'],
-      editorEmails: ['tec1@acme.com'],
-      memberEmails: ['platinum@acme.com', 'gold@acme.com', 'corp@acme.com', 'sup@acme.com', 'bod@acme.com', 'tec1@acme.com', 'guest@acme.com'],
+      editorEmails: ['tec1@acme.com', 'asdrbal1130@gmail.com'],
+      memberEmails: ['platinum@acme.com', 'gold@acme.com', 'corp@acme.com', 'sup@acme.com', 'bod@acme.com', 'tec1@acme.com', 'asdrbal1130@gmail.com', 'guest@acme.com'],
+      memberProfiles: [{ email: 'asdrbal1130@gmail.com', displayName: 'Christopher Solano' }],
       deleted: false,
     },
     {
@@ -532,6 +536,10 @@ test('buildAttendanceMemberDetailGroups separates projects (excluding Invitado),
     },
   ];
   const workerProfiles = [
+    { email: 'platinum@acme.com', displayName: 'Ana Platinum', role: 'ADMIN', adminTier: 'PLATINUM' },
+    { email: 'gold@acme.com', displayName: 'Carlos Gold', role: 'ADMIN', adminTier: 'NORMAL' },
+    { email: 'sup@acme.com', displayName: 'Marco Sup', role: 'SUPERVISOR' },
+    { email: 'tec1@acme.com', displayName: 'Pedro Tec', role: 'EDITOR' },
     { email: 'corp@acme.com', displayName: 'Sofia Corp', role: 'ADMIN', adminTier: 'CORPORATE' },
     { email: 'bod@acme.com', displayName: 'Luis Bodega', role: 'BODEGUERO' },
     { email: 'guest@acme.com', displayName: 'Invitado', role: 'VIEWER' },
@@ -541,6 +549,17 @@ test('buildAttendanceMemberDetailGroups separates projects (excluding Invitado),
       id: 'r1',
       userEmail: 'tec1@acme.com',
       userName: 'Pedro Tec',
+      projectId: 'p1',
+      projectName: 'Parque Norte',
+      dateKey: '2026-12-03',
+      monthKey: '2026-12',
+      entryTime: '08:00',
+      exitTime: '18:00',
+    },
+    {
+      id: 'r_orphan',
+      userEmail: 'orphan@acme.com',
+      userName: 'Sin Ficha',
       projectId: 'p1',
       projectName: 'Parque Norte',
       dateKey: '2026-12-03',
@@ -559,12 +578,27 @@ test('buildAttendanceMemberDetailGroups separates projects (excluding Invitado),
   assert.equal(groups.length, 4);
   assert.equal(groups[0].kind, 'PROJECT');
   assert.deepEqual(groups[0].members.map((m) => m.email).sort(), ['gold@acme.com', 'platinum@acme.com', 'sup@acme.com', 'tec1@acme.com']);
+  const allEmails = groups.flatMap((g) => g.members.map((m) => m.email));
+  assert.equal(allEmails.includes('asdrbal1130@gmail.com'), false);
+  assert.equal(allEmails.includes('orphan@acme.com'), false);
   assert.equal(groups[1].kind, 'PROJECT');
   assert.deepEqual(groups[1].members.map((m) => m.email).sort(), ['platinum@acme.com', 'tec1@acme.com']);
   assert.equal(groups[2].kind, 'CORPORATE');
   assert.deepEqual(groups[2].members.map((m) => m.email), ['corp@acme.com']);
   assert.equal(groups[3].kind, 'BODEGUERO');
   assert.deepEqual(groups[3].members.map((m) => m.email), ['bod@acme.com']);
+
+  // Ficha-only technician (migrated email with 0 projects yet) gets workspace access
+  const migratedCaps = computeEffectiveCapabilities(
+    [],
+    [{ email: 'crissolano2405@gmail.com', displayName: 'Christopher Solano', role: 'EDITOR' }],
+    'crissolano2405@gmail.com',
+    'u_cris',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true }
+  );
+  assert.equal(migratedCaps.hasWorkspaceAccess, true);
+  assert.equal(migratedCaps.selfFicha?.email, 'crissolano2405@gmail.com');
 });
 
 test('Requirement #10: 42h colación math, OFICINA 005, no CASA in manual pickers, solo flags, Código Usuario in Excel & backup', async () => {
@@ -1339,4 +1373,114 @@ test('All local ESM imports in public/js/*.js resolve to valid exports', async (
   }
   assert.deepEqual(missing, []);
 });
+
+test('countPendingSyncWrites aggregates pending local writes across all collections', () => {
+  const total = countPendingSyncWrites({
+    projects: [{ id: 'p1', _hasPendingWrites: true }, { id: 'p2', _hasPendingWrites: false }],
+    tasksByProject: {
+      p1: [{ id: 't1', _hasPendingWrites: true }, { id: 't2', _hasPendingWrites: false }],
+      p2: [{ id: 't3', _hasPendingWrites: true }],
+    },
+    attendanceByProject: {
+      p1: [{ id: 'a1', _hasPendingWrites: true }, { id: 'a2', _hasPendingWrites: true }],
+    },
+    approvalsByProject: {
+      p1: [{ id: 'ap1', _hasPendingWrites: false }, { id: 'ap2', _hasPendingWrites: true }],
+    },
+    workerProfiles: [{ id: 'w1', _hasPendingWrites: true }],
+  });
+  assert.equal(total, 7);
+  assert.equal(countPendingSyncWrites(null), 0);
+});
+
+test('filterProjectTasksForUi and sortHoistTasksBySecondDateDesc handle search, status chips, hideCertified, and date sorting', () => {
+  const hoistTasks = [
+    { id: 't1', title: 'WTG-01', subtitle: 'Sector Norte', observation: '', progressPercent: 0, sortOrder: 1 },
+    {
+      id: 't2',
+      title: 'WTG-02',
+      subtitle: 'Sector Sur',
+      observation: 'Pendiente torque',
+      progressPercent: 50,
+      firstPartDate: '01/12/2026',
+      secondPartDate: '',
+      sortOrder: 2,
+    },
+    {
+      id: 't3',
+      title: 'WTG-03',
+      subtitle: 'Sector Sur',
+      observation: 'OK final',
+      progressPercent: 100,
+      firstPartDate: '02/12/2026',
+      secondPartDate: '04/12/2026',
+      hoistResult: 'CERTIFICADO',
+      sortOrder: 3,
+    },
+    {
+      id: 't4',
+      title: 'WTG-04',
+      subtitle: 'Rechazo carga',
+      observation: '',
+      progressPercent: 50,
+      firstPartDate: '03/12/2026',
+      secondPartDate: '06/12/2026',
+      hoistResult: 'NO_CERTIFICADO',
+      sortOrder: 4,
+    },
+    { id: 't5', title: 'WTG-05', deleted: true, progressPercent: 100, sortOrder: 5 },
+  ];
+
+  assert.deepEqual(
+    filterProjectTasksForUi({ tasks: hoistTasks, projectType: 'POLIPASTO', statusFilter: 'PENDING' }).map((t) => t.id),
+    ['t1']
+  );
+  assert.deepEqual(
+    filterProjectTasksForUi({ tasks: hoistTasks, projectType: 'POLIPASTO', statusFilter: 'IN_PROGRESS' }).map((t) => t.id),
+    ['t2', 't4']
+  );
+  assert.deepEqual(
+    filterProjectTasksForUi({ tasks: hoistTasks, projectType: 'POLIPASTO', statusFilter: 'COMPLETED' }).map((t) => t.id),
+    ['t3']
+  );
+  assert.deepEqual(
+    filterProjectTasksForUi({ tasks: hoistTasks, projectType: 'POLIPASTO', hideCertified: true }).map((t) => t.id),
+    ['t1', 't2', 't4']
+  );
+  assert.deepEqual(
+    filterProjectTasksForUi({ tasks: hoistTasks, projectType: 'POLIPASTO', searchQuery: 'torque' }).map((t) => t.id),
+    ['t2']
+  );
+  assert.deepEqual(
+    sortHoistTasksBySecondDateDesc([hoistTasks[1], hoistTasks[2], hoistTasks[3]]).map((t) => t.id),
+    ['t4', 't3', 't2']
+  );
+
+  const cleaningTasks = [
+    { id: 'c1', title: 'T-01', progressPercent: 0, sortOrder: 1 },
+    { id: 'c2', title: 'T-02', progressPercent: 40, sortOrder: 2 },
+    { id: 'c3', title: 'T-03', progressPercent: 100, sortOrder: 3 },
+  ];
+  assert.deepEqual(
+    filterProjectTasksForUi({ tasks: cleaningTasks, projectType: 'LIMPIEZA', statusFilter: 'IN_PROGRESS' }).map((t) => t.id),
+    ['c2']
+  );
+  assert.deepEqual(
+    filterProjectTasksForUi({ tasks: cleaningTasks, projectType: 'LIMPIEZA', statusFilter: 'COMPLETED' }).map((t) => t.id),
+    ['c3']
+  );
+});
+
+test('Service Worker pre-caches Firebase 10.14.1 ESM modules and uses ignoreSearch offline fallback', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
+  assert.ok(sw.includes('avance-wtg-pwa-v21'));
+  assert.ok(sw.includes('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'));
+  assert.ok(sw.includes('https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'));
+  assert.ok(sw.includes('https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js'));
+  assert.ok(sw.includes("url.pathname.startsWith('/firebasejs/')"));
+  assert.ok(sw.includes('ignoreSearch: true'));
+});
+
 

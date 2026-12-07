@@ -158,8 +158,11 @@ class ProjectsViewModel(
       )
 
   val rawWorkerProfilesState: StateFlow<UiState<List<WorkerProfile>>> =
-    repository.observeWorkerProfiles(currentUserEmail, includeAdminManaged = true)
-      .map<List<WorkerProfile>, UiState<List<WorkerProfile>>> { UiState.Success(it) }
+    projectsReloadTrigger
+      .flatMapLatest {
+        repository.observeWorkerProfiles(currentUserEmail, includeAdminManaged = true)
+          .map<List<WorkerProfile>, UiState<List<WorkerProfile>>> { UiState.Success(it) }
+      }
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.WindPower
 import androidx.compose.material3.AlertDialog
@@ -287,6 +288,23 @@ fun PendingAssignmentScreen(
             color = MaterialTheme.colorScheme.primary,
             textAlign = TextAlign.Center,
           )
+
+          Button(
+            onClick = {
+              viewModel.retryProjectsSync()
+              Toast.makeText(context, "Verificando ficha y proyectos...", Toast.LENGTH_SHORT).show()
+            },
+            enabled = !isMutating,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("pending_retry_sync_button"),
+            shape = RoundedCornerShape(14.dp),
+          ) {
+            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Verificar asignación ahora")
+          }
 
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 

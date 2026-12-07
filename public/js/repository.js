@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocFromCache,
   getDocs,
+  getDocsFromCache,
   onSnapshot,
   query,
   serverTimestamp,
@@ -35,6 +36,7 @@ import {
   labelForWorkType,
   normalizeCodeCatalog,
   normalizeEmail,
+  normalizePersonNameForDedup,
   normalizeStagesForSave,
   resolveProfileDisplayName,
   resolvedAdminEmails,
@@ -89,6 +91,30 @@ async function getDocCacheFirst(ref, timeoutMs = 2500) {
     ]);
   } catch (err) {
     if (isOfflineFirestoreError(err)) return null;
+    throw err;
+  }
+}
+
+async function getDocsCacheFirst(q, timeoutMs = 2500) {
+  let cachedSnap = null;
+  try {
+    cachedSnap = await getDocsFromCache(q);
+  } catch {
+    cachedSnap = null;
+  }
+  if (!isDeviceOnline()) {
+    return cachedSnap || { docs: [], empty: true, size: 0 };
+  }
+  try {
+    const res = await Promise.race([
+      getDocs(q),
+      new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+    return res || cachedSnap || { docs: [], empty: true, size: 0 };
+  } catch (err) {
+    if (isOfflineFirestoreError(err)) {
+      return cachedSnap || { docs: [], empty: true, size: 0 };
+    }
     throw err;
   }
 }
@@ -244,19 +270,128 @@ export function observeWorkerProfiles(emailLower, isAnyAdmin, onData) {
     onData([]);
     return () => {};
   }
-  return onSnapshot(
+
+  const selfDocId = workerProfileDocId(clean);
+  const sources = {
+    doc: [],
+    email: [],
+    viewer: [],
+    admin: [],
+    all: [],
+  };
+  const settled = new Set();
+  let emittedOnce = false;
+  let flushTimer = null;
+
+  const emitMerged = () => {
+    emittedOnce = true;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    const mergedByEmail = new Map();
+    const allCandidates = [
+      ...sources.doc,
+      ...sources.email,
+      ...sources.viewer,
+      ...sources.admin,
+      ...sources.all,
+    ];
+    for (const wp of allCandidates) {
+      if (!wp) continue;
+      const em = normalizeEmail(wp.email);
+      if (!em || !em.includes('@')) continue;
+      const canonicalId = workerProfileDocId(em);
+      const existing = mergedByEmail.get(em);
+      if (
+        !existing ||
+        (!existing.id && wp.id) ||
+        (existing.id !== canonicalId && wp.id === canonicalId) ||
+        (!existing.displayName && wp.displayName)
+      ) {
+        mergedByEmail.set(em, wp);
+      }
+    }
+    const list = [...mergedByEmail.values()];
+    list.sort((a, b) =>
+      String(a.displayName || a.email || '').localeCompare(String(b.displayName || b.email || ''))
+    );
+    onData(list);
+  };
+
+  const handleSettle = (key, items) => {
+    sources[key] = items;
+    settled.add(key);
+    if (settled.size >= 5 || emittedOnce || !isDeviceOnline()) {
+      emitMerged();
+    } else if (!flushTimer) {
+      flushTimer = setTimeout(() => {
+        if (!emittedOnce && settled.size > 0) emitMerged();
+      }, 1500);
+    }
+  };
+
+  const unsubDoc = onSnapshot(
+    doc(db, 'workerProfiles', selfDocId),
+    (snap) => {
+      const items = snap.exists() ? [{ id: snap.id, ...snap.data() }] : [];
+      handleSettle('doc', items);
+    },
+    () => handleSettle('doc', [])
+  );
+
+  const unsubEmail = onSnapshot(
+    query(collection(db, 'workerProfiles'), where('email', '==', clean)),
+    (snap) => {
+      handleSettle(
+        'email',
+        snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+      );
+    },
+    () => handleSettle('email', [])
+  );
+
+  const unsubViewer = onSnapshot(
+    query(collection(db, 'workerProfiles'), where('viewerEmails', 'array-contains', clean)),
+    (snap) => {
+      handleSettle(
+        'viewer',
+        snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+      );
+    },
+    () => handleSettle('viewer', [])
+  );
+
+  const unsubAdmin = onSnapshot(
+    query(collection(db, 'workerProfiles'), where('adminEmails', 'array-contains', clean)),
+    (snap) => {
+      handleSettle(
+        'admin',
+        snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+      );
+    },
+    () => handleSettle('admin', [])
+  );
+
+  const unsubAll = onSnapshot(
     collection(db, 'workerProfiles'),
     (snap) => {
-      const list = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .filter((w) => normalizeEmail(w.email));
-      list.sort((a, b) => String(a.displayName || a.email || '').localeCompare(String(b.displayName || b.email || '')));
-      onData(list);
+      handleSettle(
+        'all',
+        snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+      );
     },
-    () => {
-      onData([]);
-    }
+    () => handleSettle('all', [])
   );
+
+  return () => {
+    if (flushTimer) clearTimeout(flushTimer);
+    unsubDoc();
+    unsubEmail();
+    unsubViewer();
+    unsubAdmin();
+    unsubAll();
+  };
 }
 
 export function observeWorkspaceSchedules(onData, onError) {
@@ -296,21 +431,25 @@ export async function updateWorkspaceSchedulePolicy(targetId, policy, adminProje
   const ref = doc(db, 'workspaceConfig', 'schedules');
   const snap = await getDocCacheFirst(ref);
   if (snap?.exists?.() !== true) {
-    await setDoc(ref, {
-      ownerId: uid,
-      sourceProjectId: sourceProj.id,
-      [fieldKey]: policy,
-      updatedByEmail: email,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await commitWriteQueued(
+      setDoc(ref, {
+        ownerId: uid,
+        sourceProjectId: sourceProj.id,
+        [fieldKey]: policy,
+        updatedByEmail: email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
   } else {
-    await updateDoc(ref, {
-      sourceProjectId: sourceProj.id,
-      [fieldKey]: policy,
-      updatedByEmail: email,
-      updatedAt: serverTimestamp(),
-    });
+    await commitWriteQueued(
+      updateDoc(ref, {
+        sourceProjectId: sourceProj.id,
+        [fieldKey]: policy,
+        updatedByEmail: email,
+        updatedAt: serverTimestamp(),
+      })
+    );
   }
 }
 
@@ -363,23 +502,27 @@ export async function updateWorkspaceCodeCatalog(catalog, adminProjects) {
   const ref = doc(db, 'workspaceConfig', 'codes');
   const snap = await getDocCacheFirst(ref);
   if (snap?.exists?.() !== true) {
-    await setDoc(ref, {
-      ownerId: uid,
-      sourceProjectId: sourceProj.id,
-      activityCodes: activityCodesPayload,
-      customActivities: customActivitiesPayload,
-      updatedByEmail: email,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await commitWriteQueued(
+      setDoc(ref, {
+        ownerId: uid,
+        sourceProjectId: sourceProj.id,
+        activityCodes: activityCodesPayload,
+        customActivities: customActivitiesPayload,
+        updatedByEmail: email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
   } else {
-    await updateDoc(ref, {
-      sourceProjectId: sourceProj.id,
-      activityCodes: activityCodesPayload,
-      customActivities: customActivitiesPayload,
-      updatedByEmail: email,
-      updatedAt: serverTimestamp(),
-    });
+    await commitWriteQueued(
+      updateDoc(ref, {
+        sourceProjectId: sourceProj.id,
+        activityCodes: activityCodesPayload,
+        customActivities: customActivitiesPayload,
+        updatedByEmail: email,
+        updatedAt: serverTimestamp(),
+      })
+    );
   }
 }
 
@@ -516,48 +659,50 @@ export async function createProject({
   if (!cleanCode) throw new Error('El código del proyecto es obligatorio.');
 
   const ref = doc(collection(db, 'projects'));
-  await setDoc(ref, {
-    ownerId: uid,
-    ownerEmail: email,
-    name: cleanName,
-    siteName: cleanSite,
-    code: cleanCode,
-    projectType: projectType || 'POLIPASTO',
-    displaced: !!displaced,
-    startDate: sanitizeIsoDateKey(startDate),
-    endDate: sanitizeIsoDateKey(endDate),
-    totalTasks: 0,
-    completedTasks: 0,
-    partialTasks: 0,
-    totalSteps: 0,
-    completedSteps: 0,
-    progressPercent: 0,
-    memberEmails: [email],
-    editorEmails: [email],
-    bodegueroEmails: [],
-    supervisorEmails: [],
-    adminEmails: [email],
-    adminTiers: { [email]: 'PLATINUM' },
-    memberProfiles: [
-      {
-        email,
-        displayName: String(displayName || email.split('@')[0]).slice(0, 100),
-        photoUrl: String(photoURL || '').slice(0, 500),
-        role: 'OWNER',
-      },
-    ],
-    crewRoster: [
-      {
-        email,
-        displayName: String(displayName || email.split('@')[0]).slice(0, 100),
-      },
-    ],
-    deleted: false,
-    deletedAtMillis: 0,
-    deletedByEmail: '',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  await commitWriteQueued(
+    setDoc(ref, {
+      ownerId: uid,
+      ownerEmail: email,
+      name: cleanName,
+      siteName: cleanSite,
+      code: cleanCode,
+      projectType: projectType || 'POLIPASTO',
+      displaced: !!displaced,
+      startDate: sanitizeIsoDateKey(startDate),
+      endDate: sanitizeIsoDateKey(endDate),
+      totalTasks: 0,
+      completedTasks: 0,
+      partialTasks: 0,
+      totalSteps: 0,
+      completedSteps: 0,
+      progressPercent: 0,
+      memberEmails: [email],
+      editorEmails: [email],
+      bodegueroEmails: [],
+      supervisorEmails: [],
+      adminEmails: [email],
+      adminTiers: { [email]: 'PLATINUM' },
+      memberProfiles: [
+        {
+          email,
+          displayName: String(displayName || email.split('@')[0]).slice(0, 100),
+          photoUrl: String(photoURL || '').slice(0, 500),
+          role: 'OWNER',
+        },
+      ],
+      crewRoster: [
+        {
+          email,
+          displayName: String(displayName || email.split('@')[0]).slice(0, 100),
+        },
+      ],
+      deleted: false,
+      deletedAtMillis: 0,
+      deletedByEmail: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
   return ref.id;
 }
 
@@ -585,27 +730,31 @@ export async function updateProjectDetails(
   if (endDate !== null && endDate !== undefined) {
     updates.endDate = sanitizeIsoDateKey(endDate);
   }
-  await updateDoc(doc(db, 'projects', projectId), updates);
+  await commitWriteQueued(updateDoc(doc(db, 'projects', projectId), updates));
 }
 
 export async function moveProjectToTrash(projectId) {
   const { email } = requireUser();
-  await updateDoc(doc(db, 'projects', projectId), {
-    deleted: true,
-    deletedAtMillis: Date.now(),
-    deletedByEmail: email,
-    updatedAt: serverTimestamp(),
-  });
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', projectId), {
+      deleted: true,
+      deletedAtMillis: Date.now(),
+      deletedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function restoreProjectFromTrash(projectId) {
   requireUser();
-  await updateDoc(doc(db, 'projects', projectId), {
-    deleted: false,
-    deletedAtMillis: 0,
-    deletedByEmail: '',
-    updatedAt: serverTimestamp(),
-  });
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', projectId), {
+      deleted: false,
+      deletedAtMillis: 0,
+      deletedByEmail: '',
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 async function commitTeamChange(project, {
@@ -650,12 +799,12 @@ async function commitTeamChange(project, {
 
   const { uid, email } = requireUser();
   for (const sub of ['tasks', 'attendance', 'crews', 'approvalRequests']) {
-    const snap = await getDocs(
+    const snap = await getDocsCacheFirst(
       query(collection(db, 'projects', project.id, sub), where('memberEmails', 'array-contains', email))
     );
     snap.docs.forEach((d) => batch.update(d.ref, teamSync));
   }
-  await batch.commit();
+  await commitWriteQueued(batch.commit());
 
   if (!skipWorkerProfileSync) {
     try {
@@ -827,15 +976,18 @@ export async function removeCollaborator(project, targetEmail) {
 export async function updateProjectReportDefaults(projectId, { managerName = '', recipientEmail = '', ccEmails = '' }) {
   requireUser();
   if (!projectId) return;
-  await updateDoc(doc(db, 'projects', projectId), {
-    reportManagerName: String(managerName || '').trim().slice(0, 80),
-    reportRecipientEmail: String(recipientEmail || '').trim().slice(0, 300),
-    reportCcEmails: String(ccEmails || '').trim().slice(0, 500),
-    updatedAt: serverTimestamp(),
-  });
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', projectId), {
+      reportManagerName: String(managerName || '').trim().slice(0, 80),
+      reportRecipientEmail: String(recipientEmail || '').trim().slice(0, 300),
+      reportCcEmails: String(ccEmails || '').trim().slice(0, 500),
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function syncCurrentUserProfileInProjects(projects) {
+  if (!isDeviceOnline()) return;
   const user = auth.currentUser;
   if (!user || !user.uid) return;
   const emailLower = normalizeEmail(user.email);
@@ -897,15 +1049,17 @@ export async function syncCurrentUserProfileInProjects(projects) {
 
 export async function syncProjectSummaryFromTasks(project) {
   const { email } = requireUser();
-  const snap = await getDocs(
+  const snap = await getDocsCacheFirst(
     query(collection(db, 'projects', project.id, 'tasks'), where('memberEmails', 'array-contains', email))
   );
   const tasks = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
   const summary = computeProjectSummary(tasks, project.projectType);
-  await updateDoc(doc(db, 'projects', project.id), {
-    ...summary,
-    updatedAt: serverTimestamp(),
-  });
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', project.id), {
+      ...summary,
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function addTasksBatch(project, specs) {
@@ -990,32 +1144,46 @@ export async function updateTaskStages(project, task, stages, observation) {
 
 export async function moveTaskToTrash(project, taskId) {
   const { email } = requireUser();
-  await updateDoc(doc(db, 'projects', project.id, 'tasks', taskId), {
-    deleted: true,
-    deletedAtMillis: Date.now(),
-    deletedByEmail: email,
-    updatedAt: serverTimestamp(),
-  });
-  await syncProjectSummaryFromTasks(project);
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', project.id, 'tasks', taskId), {
+      deleted: true,
+      deletedAtMillis: Date.now(),
+      deletedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  try {
+    await syncProjectSummaryFromTasks(project);
+  } catch (err) {
+    if (!isOfflineFirestoreError(err)) throw err;
+  }
 }
 
 export async function restoreTaskFromTrash(project, taskId) {
   requireUser();
-  await updateDoc(doc(db, 'projects', project.id, 'tasks', taskId), {
-    deleted: false,
-    deletedAtMillis: 0,
-    deletedByEmail: '',
-    updatedAt: serverTimestamp(),
-  });
-  await syncProjectSummaryFromTasks(project);
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', project.id, 'tasks', taskId), {
+      deleted: false,
+      deletedAtMillis: 0,
+      deletedByEmail: '',
+      updatedAt: serverTimestamp(),
+    })
+  );
+  try {
+    await syncProjectSummaryFromTasks(project);
+  } catch (err) {
+    if (!isOfflineFirestoreError(err)) throw err;
+  }
 }
 
 export async function updateProjectOvertimePolicy(projectId, policy) {
   requireUser();
-  await updateDoc(doc(db, 'projects', projectId), {
-    overtimePolicy: policy,
-    updatedAt: serverTimestamp(),
-  });
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', projectId), {
+      overtimePolicy: policy,
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function addCrewMembersToProjectRoster(project, newMembers) {
@@ -1034,10 +1202,12 @@ export async function addCrewMembersToProjectRoster(project, newMembers) {
       displayName: String(m.displayName || cleanEmail.split('@')[0]).trim().slice(0, 100),
     });
   }
-  await updateDoc(doc(db, 'projects', project.id), {
-    crewRoster: [...map.values()].slice(0, 60),
-    updatedAt: serverTimestamp(),
-  });
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', project.id), {
+      crewRoster: [...map.values()].slice(0, 60),
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function saveAttendanceCrew(project, crewName, members) {
@@ -1064,7 +1234,7 @@ export async function saveAttendanceCrew(project, crewName, members) {
   if ((project.bodegueroEmails || []).length > 0) payload.bodegueroEmails = project.bodegueroEmails;
   if ((project.supervisorEmails || []).length > 0) payload.supervisorEmails = project.supervisorEmails;
   if ((project.adminEmails || []).length > 0) payload.adminEmails = project.adminEmails;
-  await setDoc(ref, payload);
+  await commitWriteQueued(setDoc(ref, payload));
   return ref.id;
 }
 
@@ -1256,9 +1426,9 @@ export async function upsertAttendanceBatch({
 export async function deleteAttendanceRecord(projectId, recordId) {
   requireUser();
   if (isStandaloneAttendanceProjectId(projectId)) {
-    await deleteDoc(doc(db, 'standaloneAttendance', recordId));
+    await commitWriteQueued(deleteDoc(doc(db, 'standaloneAttendance', recordId)));
   } else {
-    await deleteDoc(doc(db, 'projects', projectId, 'attendance', recordId));
+    await commitWriteQueued(deleteDoc(doc(db, 'projects', projectId, 'attendance', recordId)));
   }
 }
 
@@ -2030,7 +2200,7 @@ async function performEmailMigrationProjectPassesJs({
           }
           batch.update(d.ref, updates);
         });
-        await batch.commit();
+        await commitWriteQueued(batch.commit());
       }
     } catch {}
 
@@ -2050,7 +2220,7 @@ async function performEmailMigrationProjectPassesJs({
       if (replaced.ownerEmail !== proj.ownerEmail) {
         projUpdates.ownerEmail = replaced.ownerEmail;
       }
-      await updateDoc(doc(db, 'projects', proj.id), projUpdates);
+      await commitWriteQueued(updateDoc(doc(db, 'projects', proj.id), projUpdates));
     } catch {}
   }
 }
@@ -2298,18 +2468,20 @@ export async function upsertWorkerProfile(
   }
 
   for (const proj of projectsToUnassign) {
+    const removeSet = new Set([cleanEmail]);
+    if (isEmailMigration && cleanPrevEmail) removeSet.add(cleanPrevEmail);
     try {
       await commitTeamChange(proj, {
-        memberEmails: (proj.memberEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail),
-        editorEmails: (proj.editorEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail),
-        bodegueroEmails: (proj.bodegueroEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail),
-        supervisorEmails: (proj.supervisorEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail),
-        adminEmails: resolvedAdminEmails(proj).filter((e) => normalizeEmail(e) !== cleanEmail),
+        memberEmails: (proj.memberEmails || []).filter((e) => !removeSet.has(normalizeEmail(e))),
+        editorEmails: (proj.editorEmails || []).filter((e) => !removeSet.has(normalizeEmail(e))),
+        bodegueroEmails: (proj.bodegueroEmails || []).filter((e) => !removeSet.has(normalizeEmail(e))),
+        supervisorEmails: (proj.supervisorEmails || []).filter((e) => !removeSet.has(normalizeEmail(e))),
+        adminEmails: resolvedAdminEmails(proj).filter((e) => !removeSet.has(normalizeEmail(e))),
         adminTiers: Object.fromEntries(
-          Object.entries(proj.adminTiers || {}).filter(([k]) => normalizeEmail(k) !== cleanEmail)
+          Object.entries(proj.adminTiers || {}).filter(([k]) => !removeSet.has(normalizeEmail(k)))
         ),
-        memberProfiles: (proj.memberProfiles || []).filter((m) => normalizeEmail(m.email) !== cleanEmail),
-        crewRoster: (proj.crewRoster || []).filter((m) => normalizeEmail(m.email) !== cleanEmail),
+        memberProfiles: (proj.memberProfiles || []).filter((m) => !removeSet.has(normalizeEmail(m.email))),
+        crewRoster: (proj.crewRoster || []).filter((m) => !removeSet.has(normalizeEmail(m.email))),
         skipWorkerProfileSync: true,
       });
     } catch {}
@@ -2335,11 +2507,14 @@ export async function migrateOwnAccountEmail(newEmail, selfProfile, activeProjec
   );
 }
 
+const cleanedProjectOrphanSignatureJs = new Map();
+
 export async function syncAdminFichasAccess(adminProjects, currentFichas) {
+  if (!isDeviceOnline()) return;
   const user = auth.currentUser;
   if (!user || !user.uid) return;
   const actorEmail = normalizeEmail(user.email);
-  if (!actorEmail) return;
+  if (!actorEmail || !currentFichas || currentFichas.length === 0) return;
   const eligible = (adminProjects || []).filter((p) => !p.deleted && isProjectAdmin(p, actorEmail, user.uid));
   if (eligible.length === 0) return;
 
@@ -2351,10 +2526,10 @@ export async function syncAdminFichasAccess(adminProjects, currentFichas) {
   const fallbackProjId = eligible[0].id;
   const adminProjIds = new Set(eligible.map((p) => p.id));
 
-  for (const wp of currentFichas || []) {
+  for (const wp of currentFichas) {
     if (!wp?.id) continue;
     const currentAdmins = (wp.adminEmails || []).map(normalizeEmail).filter(Boolean);
-    if (!currentAdmins.includes(actorEmail)) continue;
+    if (!currentAdmins.includes(actorEmail) && !adminProjIds.has(wp.sourceProjectId)) continue;
     const currentSet = new Set(currentAdmins);
     const missingAdmin = expectedAdmins.some((em) => !currentSet.has(em));
     const wpCleanEmail = normalizeEmail(wp.email);
@@ -2369,11 +2544,98 @@ export async function syncAdminFichasAccess(adminProjects, currentFichas) {
     const mergedAdmins = [...new Set([...currentAdmins, ...expectedAdmins])].slice(0, 30);
     const mergedViewers = [...new Set([...currentViewers, ...expectedViewersForWp])].slice(0, 100);
     try {
-      await updateDoc(doc(db, 'workerProfiles', wp.id), {
-        sourceProjectId: validSourceId,
-        adminEmails: mergedAdmins,
-        viewerEmails: mergedViewers,
-        updatedAt: serverTimestamp(),
+      await commitWriteQueued(
+        updateDoc(doc(db, 'workerProfiles', wp.id), {
+          sourceProjectId: validSourceId,
+          adminEmails: mergedAdmins,
+          viewerEmails: mergedViewers,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    } catch {}
+  }
+
+  // Auto-clean stale pre-migration orphan emails left on managed projects when their displayName
+  // uniquely matches a current active ficha under a different canonical email.
+  const fichasByEmail = new Map();
+  const byNormName = new Map();
+  for (const wp of currentFichas) {
+    const em = normalizeEmail(wp?.email);
+    if (!em || !em.includes('@')) continue;
+    fichasByEmail.set(em, wp);
+    const norm = normalizePersonNameForDedup(wp.displayName || '');
+    if (norm) {
+      const arr = byNormName.get(norm) || [];
+      arr.push(wp);
+      byNormName.set(norm, arr);
+    }
+  }
+  const uniqueFichaByNormName = new Map();
+  for (const [norm, arr] of byNormName.entries()) {
+    if (arr.length === 1) uniqueFichaByNormName.set(norm, arr[0]);
+  }
+  if (fichasByEmail.size === 0 || uniqueFichaByNormName.size === 0) return;
+
+  for (const proj of eligible) {
+    const ownerLower = normalizeEmail(proj.ownerEmail);
+    const allEmailsInProj = new Set(
+      [
+        ...(proj.memberEmails || []),
+        ...(proj.editorEmails || []),
+        ...(proj.supervisorEmails || []),
+        ...(proj.bodegueroEmails || []),
+        ...resolvedAdminEmails(proj),
+        ...Object.keys(proj.adminTiers || {}),
+        ...(proj.memberProfiles || []).map((m) => m?.email),
+        ...(proj.crewRoster || []).map((m) => m?.email),
+      ]
+        .map(normalizeEmail)
+        .filter((em) => em && em.includes('@'))
+    );
+
+    const orphanMap = new Map();
+    for (const em of allEmailsInProj) {
+      if (fichasByEmail.has(em) || em === ownerLower || em === actorEmail) continue;
+      const mp = (proj.memberProfiles || []).find((m) => normalizeEmail(m?.email) === em);
+      const cr = (proj.crewRoster || []).find((m) => normalizeEmail(m?.email) === em);
+      const candidateName = String(mp?.displayName || cr?.displayName || '').trim();
+      const normName = normalizePersonNameForDedup(candidateName);
+      if (!normName) continue;
+      const canonical = uniqueFichaByNormName.get(normName);
+      if (canonical && normalizeEmail(canonical.email) !== em) {
+        orphanMap.set(em, canonical);
+      }
+    }
+    if (orphanMap.size === 0) continue;
+
+    const sig = [...orphanMap.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, wp]) => `${k}->${normalizeEmail(wp.email)}`)
+      .join('|');
+    if (cleanedProjectOrphanSignatureJs.get(proj.id) === sig) continue;
+    cleanedProjectOrphanSignatureJs.set(proj.id, sig);
+
+    let reconciled = proj;
+    for (const [oldOrphan, canonicalWp] of orphanMap.entries()) {
+      reconciled = replaceEmailInProjectJs(
+        reconciled,
+        user.uid,
+        oldOrphan,
+        normalizeEmail(canonicalWp.email),
+        String(canonicalWp.displayName || '').trim()
+      );
+    }
+    try {
+      await commitTeamChange(proj, {
+        memberEmails: reconciled.memberEmails,
+        editorEmails: reconciled.editorEmails,
+        bodegueroEmails: reconciled.bodegueroEmails,
+        supervisorEmails: reconciled.supervisorEmails,
+        adminEmails: resolvedAdminEmails(reconciled),
+        adminTiers: reconciled.adminTiers,
+        memberProfiles: reconciled.memberProfiles,
+        crewRoster: reconciled.crewRoster,
+        skipWorkerProfileSync: true,
       });
     } catch {}
   }
@@ -2382,6 +2644,7 @@ export async function syncAdminFichasAccess(adminProjects, currentFichas) {
 let lastSyncedWorkerPhotoKey = '';
 
 export async function syncCurrentUserGooglePhotoInWorkerProfile(workerProfiles) {
+  if (!isDeviceOnline()) return;
   const user = auth.currentUser;
   if (!user || !user.email || !user.photoURL) return;
   const emailLower = normalizeEmail(user.email);
@@ -2412,10 +2675,12 @@ export async function updateOwnWorkerProfilePhoto(existingProfile, newPhotoUrl, 
   const { uid, email: actorEmail, displayName, photoURL } = requireUser();
   const cleanPhoto = String(newPhotoUrl || photoURL || '').trim().slice(0, 80000);
   if (existingProfile?.id) {
-    await updateDoc(doc(db, 'workerProfiles', existingProfile.id), {
-      photoUrl: cleanPhoto,
-      updatedAt: serverTimestamp(),
-    });
+    await commitWriteQueued(
+      updateDoc(doc(db, 'workerProfiles', existingProfile.id), {
+        photoUrl: cleanPhoto,
+        updatedAt: serverTimestamp(),
+      })
+    );
     return;
   }
   const active = (memberProjects || []).filter((p) => !p.deleted);
@@ -2423,37 +2688,39 @@ export async function updateOwnWorkerProfilePhoto(existingProfile, newPhotoUrl, 
   if (!source) throw new Error('Debes participar en un proyecto para guardar tu ficha.');
   const docId = workerProfileDocId(actorEmail);
   const ref = doc(db, 'workerProfiles', docId);
-  const snap = await getDoc(ref);
-  if (snap.exists()) {
-    await updateDoc(ref, { photoUrl: cleanPhoto, updatedAt: serverTimestamp() });
+  const snap = await getDocCacheFirst(ref);
+  if (snap?.exists?.() === true) {
+    await commitWriteQueued(updateDoc(ref, { photoUrl: cleanPhoto, updatedAt: serverTimestamp() }));
   } else {
     const adminEmails = [...new Set([
       ...collectWorkspacePlatinumAdmins(active),
       ...active.flatMap((p) => p.adminEmails || [p.ownerEmail]),
     ].map(normalizeEmail).filter(Boolean))].slice(0, 30);
     const viewerEmails = computeViewerEmailsForProfile(actorEmail, active, adminEmails, []);
-    await setDoc(ref, {
-      ownerId: uid,
-      sourceProjectId: source.id,
-      adminEmails,
-      viewerEmails,
-      email: actorEmail,
-      displayName: String(fallbackName || displayName || actorEmail.split('@')[0]).slice(0, 100),
-      photoUrl: cleanPhoto,
-      role: 'EDITOR',
-      adminTier: 'NORMAL',
-      userCode: '',
-      irataLevel: '',
-      irataRenewalDate: '',
-      gwoCert: '',
-      gwoRenewalDate: '',
-      driverLicense: '',
-      contractEndDate: '',
-      projectAssignments: [],
-      notes: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await commitWriteQueued(
+      setDoc(ref, {
+        ownerId: uid,
+        sourceProjectId: source.id,
+        adminEmails,
+        viewerEmails,
+        email: actorEmail,
+        displayName: String(fallbackName || displayName || actorEmail.split('@')[0]).slice(0, 100),
+        photoUrl: cleanPhoto,
+        role: 'EDITOR',
+        adminTier: 'NORMAL',
+        userCode: '',
+        irataLevel: '',
+        irataRenewalDate: '',
+        gwoCert: '',
+        gwoRenewalDate: '',
+        driverLicense: '',
+        contractEndDate: '',
+        projectAssignments: [],
+        notes: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
   }
 }
 
@@ -2473,14 +2740,14 @@ export async function updateOwnWorkerCertificationsAndLicense(
     updatedAt: serverTimestamp(),
   };
   if (existingProfile?.id) {
-    await updateDoc(doc(db, 'workerProfiles', existingProfile.id), patch);
+    await commitWriteQueued(updateDoc(doc(db, 'workerProfiles', existingProfile.id), patch));
     return;
   }
   const docId = workerProfileDocId(actorEmail);
   const ref = doc(db, 'workerProfiles', docId);
-  const snap = await getDoc(ref);
-  if (snap.exists()) {
-    await updateDoc(ref, patch);
+  const snap = await getDocCacheFirst(ref);
+  if (snap?.exists?.() === true) {
+    await commitWriteQueued(updateDoc(ref, patch));
     return;
   }
   const active = (memberProjects || []).filter((p) => !p.deleted);
@@ -2499,29 +2766,31 @@ export async function updateOwnWorkerCertificationsAndLicense(
   const viewerEmails = computeViewerEmailsForProfile(actorEmail, active, adminEmails, []);
   const rawRole = roleForProject(source, actorEmail, uid);
   const selfRole = rawRole === 'OWNER' || rawRole === 'ADMIN' ? 'EDITOR' : rawRole;
-  await setDoc(ref, {
-    ownerId: uid,
-    sourceProjectId: source.id,
-    adminEmails,
-    viewerEmails,
-    email: actorEmail,
-    displayName: String(fallbackName || displayName || actorEmail.split('@')[0]).slice(0, 100),
-    photoUrl: String(photoURL || '').trim().slice(0, 500),
-    role: selfRole,
-    adminTier: 'NORMAL',
-    userCode: '',
-    ...patch,
-    contractEndDate: '',
-    projectAssignments: [],
-    notes: '',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  await commitWriteQueued(
+    setDoc(ref, {
+      ownerId: uid,
+      sourceProjectId: source.id,
+      adminEmails,
+      viewerEmails,
+      email: actorEmail,
+      displayName: String(fallbackName || displayName || actorEmail.split('@')[0]).slice(0, 100),
+      photoUrl: String(photoURL || '').trim().slice(0, 500),
+      role: selfRole,
+      adminTier: 'NORMAL',
+      userCode: '',
+      ...patch,
+      contractEndDate: '',
+      projectAssignments: [],
+      notes: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function deleteWorkerProfile(profileId) {
   requireUser();
-  await deleteDoc(doc(db, 'workerProfiles', profileId));
+  await commitWriteQueued(deleteDoc(doc(db, 'workerProfiles', profileId)));
 }
 
 export function observeBackups(uid, onData, onError) {

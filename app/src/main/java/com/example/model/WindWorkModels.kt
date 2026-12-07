@@ -2044,19 +2044,8 @@ fun buildAttendanceMemberDetailGroups(
     )
   }
 
-  val allKnownEmails = linkedSetOf<String>().apply {
-    fichasByEmail.keys.forEach { add(it) }
-    liveProjects.forEach { p ->
-      if (p.ownerEmail.isNotBlank()) add(p.ownerEmail.trim().lowercase(Locale.ROOT))
-      p.adminEmails.forEach { add(it.trim().lowercase(Locale.ROOT)) }
-      p.supervisorEmails.forEach { add(it.trim().lowercase(Locale.ROOT)) }
-      p.bodegueroEmails.forEach { add(it.trim().lowercase(Locale.ROOT)) }
-      p.editorEmails.forEach { add(it.trim().lowercase(Locale.ROOT)) }
-      p.memberEmails.forEach { add(it.trim().lowercase(Locale.ROOT)) }
-      p.memberProfiles.forEach { if (it.email.isNotBlank()) add(it.email.trim().lowercase(Locale.ROOT)) }
-    }
-    personByKey.keys.forEach { if (it.contains("@")) add(it) }
-  }.filter { it.isNotBlank() }.toSet()
+  // Only emails with a created ficha (workerProfiles) may appear in attendance detail groups; never orphan emails.
+  val allKnownEmails = fichasByEmail.keys
 
   val corporateKeys = allKnownEmails.filter { email ->
     resolveEffectiveAdminTierForEmail(email, liveProjects, workerProfiles) == AdminTier.CORPORATE
@@ -2086,7 +2075,7 @@ fun buildAttendanceMemberDetailGroups(
       proj.editorEmails.forEach { add(it.trim().lowercase(Locale.ROOT)) }
       proj.memberEmails.forEach { add(it.trim().lowercase(Locale.ROOT)) }
       proj.memberProfiles.forEach { if (it.email.isNotBlank()) add(it.email.trim().lowercase(Locale.ROOT)) }
-    }.filter { it.isNotBlank() }
+    }.filter { it.isNotBlank() && it in fichasByEmail }
 
     candidateEmails.forEach { em ->
       if (em in corporateKeys || em in bodegueroKeys) return@forEach
@@ -2103,10 +2092,11 @@ fun buildAttendanceMemberDetailGroups(
       }
     }
 
-    // Also include crew members with attendance records on this project during monthKey (except guests/corp/bodeguero)
+    // Also include crew members with attendance records on this project during monthKey (emails must have a ficha)
     personByKey.values.forEach { person ->
       val em = person.email.trim().lowercase(Locale.ROOT)
       if (em in corporateKeys || em in bodegueroKeys) return@forEach
+      if (em.contains("@") && em !in fichasByEmail) return@forEach
       val hasRecordInProj = person.records.any { it.projectId == proj.id }
       if (!hasRecordInProj) return@forEach
       val isExplicitGuest = em.contains("@") &&
@@ -2187,7 +2177,7 @@ fun buildAttendanceMemberDetailGroups(
   }
 
   val unassigned = personByKey.entries
-    .filter { (key, _) -> key !in placedKeys }
+    .filter { (key, _) -> key !in placedKeys && (!key.contains("@") || key in fichasByEmail) }
     .map { (key, _) -> resolvePersonEntry(key, emptyList()) }
     .sortedWith(
       compareByDescending<PersonMonthlyAttendance> { it.totalMinutes }

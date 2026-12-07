@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avance-wtg-pwa-v20';
+const CACHE_NAME = 'avance-wtg-pwa-v21';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -18,21 +18,50 @@ const APP_SHELL = [
   '/js/views-projects.js',
   '/js/views-attendance.js',
   '/js/views-profiles.js',
-  '/js/app.js'
+  '/js/app.js',
 ];
+
+const CDN_SHELL = [
+  'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js',
+  'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js',
+  'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js',
+];
+
+function isImmutableFirebaseCdn(url) {
+  return (
+    (url.origin === 'https://www.gstatic.com' && url.pathname.startsWith('/firebasejs/')) ||
+    url.origin === 'https://fonts.gstatic.com'
+  );
+}
+
+function fetchWithTimeout(req, timeoutMs = 2500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(req, { signal: controller.signal }).finally(() => clearTimeout(timer));
+}
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL).catch(() => {}))
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await cache.addAll(APP_SHELL).catch(() => {});
+      await Promise.all(
+        CDN_SHELL.map((u) =>
+          fetch(u, { mode: 'cors' })
+            .then((res) => (res && res.ok ? cache.put(u, res) : null))
+            .catch(() => {})
+        )
+      );
+    })
   );
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
   );
 });
 
@@ -40,11 +69,53 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
+
+  // 1. Versioned Firebase SDK modules & Google Font files: cache-first for 100% offline cold start
+  if (isImmutableFirebaseCdn(url)) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(req);
+        if (cached) return cached;
+        const res = await fetch(req);
+        if (res && res.ok) {
+          cache.put(req, res.clone()).catch(() => {});
+        }
+        return res;
+      })
+    );
+    return;
+  }
+
+  // 2. Google Fonts stylesheet: network with fast fallback to cache / empty stylesheet offline
+  if (url.origin === 'https://fonts.googleapis.com') {
+    event.respondWith(
+      fetchWithTimeout(req, 1800)
+        .then((res) => {
+          if (res && res.ok) {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(async () => {
+          const cached = await caches.match(req);
+          return (
+            cached ||
+            new Response('', {
+              status: 200,
+              headers: { 'Content-Type': 'text/css; charset=utf-8' },
+            })
+          );
+        })
+    );
+    return;
+  }
+
   if (url.origin !== self.location.origin) return;
 
-  // Network-first so Safari / installed PWA always picks up latest code when online
+  // 3. Same-origin app shell: network-first with 2.5s timeout fallback to cache (prevents lie-fi hangs)
   event.respondWith(
-    fetch(req)
+    fetchWithTimeout(req, 2500)
       .then((res) => {
         if (res && res.status === 200) {
           const clone = res.clone();
@@ -52,6 +123,15 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req).then((cached) => cached || caches.match('/index.html')))
+      .catch(async () => {
+        const cached =
+          (await caches.match(req)) ||
+          (await caches.match(req, { ignoreSearch: true }));
+        if (cached) return cached;
+        if (req.mode === 'navigate') {
+          return (await caches.match('/index.html')) || (await caches.match('/'));
+        }
+        return Response.error();
+      })
   );
 });

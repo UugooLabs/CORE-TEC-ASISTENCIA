@@ -1734,8 +1734,11 @@ class WindWorkModelsTest {
       ),
       supervisorEmails = listOf("sup@acme.com"),
       bodegueroEmails = listOf("bod@acme.com"),
-      editorEmails = listOf("tec1@acme.com"),
-      memberEmails = listOf("platinum@acme.com", "gold@acme.com", "corp@acme.com", "sup@acme.com", "bod@acme.com", "tec1@acme.com", "guest@acme.com"),
+      editorEmails = listOf("tec1@acme.com", "asdrbal1130@gmail.com"),
+      memberEmails = listOf("platinum@acme.com", "gold@acme.com", "corp@acme.com", "sup@acme.com", "bod@acme.com", "tec1@acme.com", "asdrbal1130@gmail.com", "guest@acme.com"),
+      memberProfiles = listOf(
+        com.example.model.MemberProfile(email = "asdrbal1130@gmail.com", displayName = "Christopher Solano"),
+      ),
     )
     val proj2 = com.example.model.Project(
       id = "p2",
@@ -1747,6 +1750,10 @@ class WindWorkModelsTest {
       memberEmails = listOf("platinum@acme.com", "tec1@acme.com"),
     )
     val profiles = listOf(
+      com.example.model.WorkerProfile(email = "platinum@acme.com", displayName = "Ana Platinum", role = com.example.model.CollaboratorRole.ADMIN.name, adminTier = com.example.model.AdminTier.PLATINUM.name),
+      com.example.model.WorkerProfile(email = "gold@acme.com", displayName = "Carlos Gold", role = com.example.model.CollaboratorRole.ADMIN.name, adminTier = com.example.model.AdminTier.NORMAL.name),
+      com.example.model.WorkerProfile(email = "sup@acme.com", displayName = "Marco Sup", role = com.example.model.CollaboratorRole.SUPERVISOR.name),
+      com.example.model.WorkerProfile(email = "tec1@acme.com", displayName = "Pedro Tec", role = com.example.model.CollaboratorRole.EDITOR.name),
       com.example.model.WorkerProfile(email = "corp@acme.com", displayName = "Sofia Corp", role = com.example.model.CollaboratorRole.ADMIN.name, adminTier = com.example.model.AdminTier.CORPORATE.name),
       com.example.model.WorkerProfile(email = "bod@acme.com", displayName = "Luis Bodega", role = com.example.model.CollaboratorRole.BODEGUERO.name),
       com.example.model.WorkerProfile(email = "guest@acme.com", displayName = "Invitado Externo", role = com.example.model.CollaboratorRole.VIEWER.name),
@@ -1756,6 +1763,17 @@ class WindWorkModelsTest {
         id = "rec_tec1",
         userEmail = "tec1@acme.com",
         userName = "Pedro Tec",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-03",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "18:00",
+      ),
+      com.example.model.AttendanceRecord(
+        id = "rec_orphan",
+        userEmail = "orphan@acme.com",
+        userName = "Sin Ficha",
         projectId = "p1",
         projectName = "Parque Norte",
         dateKey = "2026-12-03",
@@ -1780,7 +1798,12 @@ class WindWorkModelsTest {
     assertEquals(4, groups.size)
     assertEquals(com.example.model.AttendanceDetailGroupKind.PROJECT, groups[0].kind)
     assertEquals(listOf("platinum@acme.com", "gold@acme.com", "sup@acme.com", "tec1@acme.com").sorted(), groups[0].members.map { it.email }.sorted())
-    assertEquals(false, groups[0].members.any { it.email == "guest@acme.com" || it.email == "corp@acme.com" || it.email == "bod@acme.com" })
+    assertEquals(
+      false,
+      groups.flatMap { it.members }.any {
+        it.email == "guest@acme.com" || it.email == "asdrbal1130@gmail.com" || it.email == "orphan@acme.com"
+      },
+    )
 
     assertEquals(com.example.model.AttendanceDetailGroupKind.PROJECT, groups[1].kind)
     assertEquals(listOf("platinum@acme.com", "tec1@acme.com").sorted(), groups[1].members.map { it.email }.sorted())

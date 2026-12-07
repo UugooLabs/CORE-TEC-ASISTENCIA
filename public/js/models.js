@@ -1707,20 +1707,8 @@ export function buildAttendanceMemberDetailGroups({
     });
   }
 
-  const allKnownEmails = new Set();
-  for (const em of fichasByEmail.keys()) allKnownEmails.add(em);
-  for (const p of liveProjects) {
-    if (normalizeEmail(p.ownerEmail)) allKnownEmails.add(normalizeEmail(p.ownerEmail));
-    for (const e of p.adminEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
-    for (const e of p.supervisorEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
-    for (const e of p.bodegueroEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
-    for (const e of p.editorEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
-    for (const e of p.memberEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
-    for (const mp of p.memberProfiles || []) if (normalizeEmail(mp.email)) allKnownEmails.add(normalizeEmail(mp.email));
-  }
-  for (const key of personByKey.keys()) {
-    if (key.includes('@')) allKnownEmails.add(key);
-  }
+  // Only emails with a created ficha (workerProfiles) may appear in attendance detail groups; never orphan emails.
+  const allKnownEmails = new Set(fichasByEmail.keys());
 
   const corporateKeys = new Set();
   for (const em of allKnownEmails) {
@@ -1789,7 +1777,7 @@ export function buildAttendanceMemberDetailGroups({
       ...(proj.memberProfiles || []).map((mp) => normalizeEmail(mp.email)),
     ]);
     for (const em of candidates) {
-      if (!em || corporateKeys.has(em) || bodegueroKeys.has(em)) continue;
+      if (!em || !fichasByEmail.has(em) || corporateKeys.has(em) || bodegueroKeys.has(em)) continue;
       const roleInProj = roleForProject(proj, em, '');
       const profRole = (proj.memberProfiles || []).find((mp) => normalizeEmail(mp.email) === em)?.role || 'VIEWER';
       const fichaRole = fichasByEmail.get(em)?.role || 'VIEWER';
@@ -1800,6 +1788,7 @@ export function buildAttendanceMemberDetailGroups({
     for (const person of personByKey.values()) {
       const em = person.email;
       if (corporateKeys.has(em) || bodegueroKeys.has(em)) continue;
+      if (em.includes('@') && !fichasByEmail.has(em)) continue;
       if (!person.records.some((r) => r.projectId === proj.id)) continue;
       const isExplicitGuest =
         em.includes('@') &&
@@ -1861,7 +1850,9 @@ export function buildAttendanceMemberDetailGroups({
   }
 
   const unassigned = sortMembers(
-    [...personByKey.keys()].filter((k) => !placedKeys.has(k)).map((k) => resolveEntry(k))
+    [...personByKey.keys()]
+      .filter((k) => !placedKeys.has(k) && (!k.includes('@') || fichasByEmail.has(k)))
+      .map((k) => resolveEntry(k))
   );
   if (unassigned.length > 0) {
     groups.push({
@@ -2039,3 +2030,91 @@ export function evaluateAttendanceRemindersForDay({
   const nextTriggerMinuteToday = futureCandidates.filter((t) => t > safeNow).sort((a, b) => a - b)[0] ?? null;
   return { dueNotifications, nextTriggerMinuteToday };
 }
+
+export function countPendingSyncWrites(state) {
+  if (!state || typeof state !== 'object') return 0;
+  let count = 0;
+  for (const p of state.projects || []) {
+    if (p?._hasPendingWrites) count++;
+  }
+  for (const list of Object.values(state.tasksByProject || {})) {
+    for (const item of list || []) {
+      if (item?._hasPendingWrites) count++;
+    }
+  }
+  for (const list of Object.values(state.attendanceByProject || {})) {
+    for (const item of list || []) {
+      if (item?._hasPendingWrites) count++;
+    }
+  }
+  for (const list of Object.values(state.approvalsByProject || {})) {
+    for (const item of list || []) {
+      if (item?._hasPendingWrites) count++;
+    }
+  }
+  for (const w of state.workerProfiles || []) {
+    if (w?._hasPendingWrites) count++;
+  }
+  return count;
+}
+
+function ddMmYyyySortKey(raw) {
+  const parts = String(raw || '').trim().split('/');
+  if (parts.length !== 3) return 0;
+  const d = Number(parts[0]);
+  const m = Number(parts[1]);
+  const y = Number(parts[2]);
+  if (!Number.isInteger(d) || !Number.isInteger(m) || !Number.isInteger(y)) return 0;
+  return y * 10000 + m * 100 + d;
+}
+
+export function sortHoistTasksBySecondDateDesc(tasks) {
+  return [...(tasks || [])].sort((a, b) => {
+    const ka = ddMmYyyySortKey(a?.secondPartDate);
+    const kb = ddMmYyyySortKey(b?.secondPartDate);
+    if (kb !== ka) return kb - ka;
+    const ka1 = ddMmYyyySortKey(a?.firstPartDate);
+    const kb1 = ddMmYyyySortKey(b?.firstPartDate);
+    if (kb1 !== ka1) return kb1 - ka1;
+    return (a?.sortOrder || 0) - (b?.sortOrder || 0);
+  });
+}
+
+export function filterProjectTasksForUi({
+  tasks = [],
+  projectType = 'POLIPASTO',
+  searchQuery = '',
+  statusFilter = 'ALL',
+  hideCertified = false,
+  sortBySecondDateDesc = false,
+}) {
+  const isHoist = projectType === 'POLIPASTO';
+  const q = String(searchQuery || '').trim().toLowerCase();
+  const filtered = (tasks || []).filter((task) => {
+    if (!task || task.deleted) return false;
+    const matchesQuery =
+      !q ||
+      String(task.title || '').toLowerCase().includes(q) ||
+      String(task.subtitle || '').toLowerCase().includes(q) ||
+      String(task.observation || '').toLowerCase().includes(q);
+    if (!matchesQuery) return false;
+    const pct = Number(task.progressPercent || 0);
+    const hoistDone = !!task.secondPartDate && task.hoistResult !== 'NO_CERTIFICADO';
+    let matchesFilter = true;
+    if (statusFilter === 'PENDING') {
+      matchesFilter = pct === 0;
+    } else if (statusFilter === 'IN_PROGRESS') {
+      matchesFilter = isHoist ? !hoistDone && pct > 0 && pct < 100 : pct > 0 && pct < 100;
+    } else if (statusFilter === 'COMPLETED') {
+      matchesFilter = isHoist ? hoistDone : pct >= 100;
+    }
+    if (!matchesFilter) return false;
+    if (isHoist && hideCertified && hoistDone) return false;
+    return true;
+  });
+  if (isHoist && sortBySecondDateDesc) {
+    return sortHoistTasksBySecondDateDesc(filtered);
+  }
+  return [...filtered].sort((a, b) => (a?.sortOrder || 0) - (b?.sortOrder || 0));
+}
+

@@ -761,7 +761,13 @@ service cloud.firestore {
                        isValidTimestamp(incoming().updatedAt) &&
                        (
                          (
-                           userEmail() in existing().adminEmails &&
+                           (
+                             userEmail() in existing().adminEmails ||
+                             (
+                               exists(/databases/$(database)/documents/projects/$(existing().sourceProjectId)) &&
+                               isProjectAdmin(get(/databases/$(database)/documents/projects/$(existing().sourceProjectId)).data)
+                             )
+                           ) &&
                            existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
                            isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['sourceProjectId', 'adminEmails', 'viewerEmails', 'email', 'displayName', 'photoUrl', 'role', 'adminTier', 'userCode', 'irataLevel', 'irataRenewalDate', 'gwoCert', 'gwoRenewalDate', 'driverLicense', 'contractEndDate', 'projectAssignments', 'notes', 'updatedAt'])
@@ -776,7 +782,11 @@ service cloud.firestore {
                        isValidId(profileId) &&
                        (
                          existing().ownerId == request.auth.uid ||
-                         userEmail() in existing().adminEmails
+                         userEmail() in existing().adminEmails ||
+                         (
+                           exists(/databases/$(database)/documents/projects/$(existing().sourceProjectId)) &&
+                           isProjectAdmin(get(/databases/$(database)/documents/projects/$(existing().sourceProjectId)).data)
+                         )
                        );
     }
 

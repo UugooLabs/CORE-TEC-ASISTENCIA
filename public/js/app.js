@@ -14,6 +14,7 @@ import {
   adminTierForEmail,
   approvalNotificationKey,
   computeEffectiveCapabilities,
+  countPendingSyncWrites,
   currentTodayDateKey,
   defaultOvertimePolicy,
   defaultReminderConfig,
@@ -112,6 +113,10 @@ const state = {
   activeTab: 'projects',
   selectedProjectId: null,
   projectTypeFilter: 'ALL',
+  projectTaskSearch: '',
+  projectTaskFilter: 'ALL',
+  projectHideCertified: false,
+  projectSortSecondDateDesc: false,
   selectedAttendanceProjectId: null,
   attWorkType: 'PROYECTO',
   attCustomActivityId: '',
@@ -121,6 +126,7 @@ const state = {
   attSelectedMembers: [],
   attExtraMembersByProject: {},
   activePreviewId: null,
+  isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
   projectsLoaded: false,
   workerProfilesLoaded: false,
   projects: [],
@@ -157,7 +163,6 @@ let unsubSchedules = () => {};
 let unsubCodes = () => {};
 let unsubStandaloneAtt = () => {};
 let unsubStandaloneApp = () => {};
-let lastWorkerAdminFlag = null;
 let lastStandaloneAdminFlag = null;
 
 function applyTheme() {
@@ -330,28 +335,7 @@ function syncProjectListeners(projects) {
     });
   }
 
-  const realIsAdmin = projects.some(
-    (p) =>
-      !p.deleted &&
-      (p.ownerId === state.userUid ||
-        normalizeEmail(p.ownerEmail) === state.userEmail ||
-        (p.adminEmails || []).some((e) => normalizeEmail(e) === state.userEmail))
-  );
-  if (lastWorkerAdminFlag !== realIsAdmin) {
-    lastWorkerAdminFlag = realIsAdmin;
-    state.workerProfilesLoaded = false;
-    unsubWorkers();
-    unsubWorkers = observeWorkerProfiles(state.userEmail, realIsAdmin, (profiles) => {
-      state.workerProfiles = profiles;
-      state.workerProfilesLoaded = true;
-      recomputeCapabilities();
-      syncCurrentUserGooglePhotoInWorkerProfile(profiles).catch(() => {});
-      syncAdminFichasAccess(state.projects.filter((p) => !p.deleted), profiles).catch(() => {});
-      render();
-    });
-  } else {
-    syncAdminFichasAccess(projects.filter((p) => !p.deleted), state.workerProfiles).catch(() => {});
-  }
+  syncAdminFichasAccess(projects.filter((p) => !p.deleted), state.workerProfiles).catch(() => {});
   const realApproverAdmin = projects.some(
     (p) =>
       !p.deleted &&
@@ -384,7 +368,6 @@ function clearSubscriptions() {
   unsubStandaloneApp();
   for (const unsub of projectSubUnsubs.values()) unsub();
   projectSubUnsubs.clear();
-  lastWorkerAdminFlag = null;
   lastStandaloneAdminFlag = null;
 }
 
@@ -460,6 +443,22 @@ function render() {
       </header>
 
       <main class="main-content" id="main-tab-root">
+        ${(() => {
+          const pendingSyncCount = countPendingSyncWrites(state);
+          if (!state.isOnline) {
+            return `<div class="offline-strip is-offline" role="status">
+              <span>📵 <strong>Sin conexión</strong> · Modo offline activo</span>
+              ${pendingSyncCount > 0 ? `<span class="badge badge-standby">${pendingSyncCount} por subir</span>` : '<span class="muted">Guardado local</span>'}
+            </div>`;
+          }
+          if (pendingSyncCount > 0) {
+            return `<div class="offline-strip is-syncing" role="status">
+              <span>🔄 Sincronizando cambios locales…</span>
+              <span class="badge badge-standby">${pendingSyncCount} pendiente${pendingSyncCount === 1 ? '' : 's'}</span>
+            </div>`;
+          }
+          return '';
+        })()}
         ${
           caps.isPreviewActive
             ? `<div class="banner banner-preview">
@@ -576,6 +575,9 @@ function renderPendingAssignmentScreen() {
           <div class="banner banner-pending" style="font-size:12.5px;margin-bottom:12px;">
             Apenas te asignen una categoría o proyecto, tu interfaz se actualizará automáticamente sin reiniciar sesión.
           </div>
+          <button type="button" class="btn btn-primary btn-block" id="pending-retry-sync" style="margin-bottom:10px;">
+            🔄 Verificar asignación ahora
+          </button>
           <label class="btn btn-secondary btn-block" style="cursor:pointer;">
             Recuperar respaldo (.json)
             <input type="file" accept="application/json,.json" id="pending-import-backup-file" style="display:none;" />
@@ -587,6 +589,21 @@ function renderPendingAssignmentScreen() {
 }
 
 function bindPendingAssignmentEvents(root) {
+  root.querySelector('#pending-retry-sync')?.addEventListener('click', async () => {
+    const btn = root.querySelector('#pending-retry-sync');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Verificando ficha y proyectos…';
+    }
+    try {
+      await state.user?.getIdToken?.(true);
+    } catch {}
+    if (state.user && state.userEmail) {
+      clearSubscriptions();
+      startUserSubscriptions(state.user, state.userEmail);
+      showToast('Verificando ficha y proyectos…');
+    }
+  });
   root.querySelector('#pending-copy-email')?.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(state.userEmail);
@@ -691,9 +708,31 @@ document.getElementById('app')?.addEventListener('click', async (e) => {
   }
 });
 
-// Boot service worker & Auth state listener & 60s reminder ticker
+// Boot service worker & Auth state listener & 60s reminder ticker & offline connectivity hooks
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('offline', () => {
+    setState({ isOnline: false });
+  });
+  window.addEventListener('online', () => {
+    const pendingCount = countPendingSyncWrites(state);
+    const cleanedErr =
+      state.errorMsg && /network|offline|unavailable/i.test(state.errorMsg) ? '' : state.errorMsg;
+    setState({ isOnline: true, errorMsg: cleanedErr });
+    if (pendingCount > 0) {
+      showToast(`Conexión recuperada · Sincronizando ${pendingCount} cambio(s)…`);
+    } else if (state.userEmail) {
+      showToast('Conexión recuperada');
+    }
+    if (state.userEmail && state.projectsLoaded) {
+      const active = state.projects.filter((p) => !p.deleted);
+      syncCurrentUserProfileInProjects(active).catch(() => {});
+      syncCurrentUserGooglePhotoInWorkerProfile(state.workerProfiles).catch(() => {});
+      syncAdminFichasAccess(active, state.workerProfiles).catch(() => {});
+    }
+  });
 }
 setInterval(() => {
   dispatchShiftReminderNotifications();
@@ -710,50 +749,21 @@ setTimeout(() => {
 }, 8000);
 
 getRedirectResult(auth).catch((err) => {
+  const code = String(err?.code || '');
+  if (code === 'auth/network-request-failed' || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+    return;
+  }
   if (err?.message) state.errorMsg = err.message;
 });
 
-onAuthStateChanged(auth, (user) => {
-  clearSubscriptions();
-  if (!user) {
-    setState({
-      authReady: true,
-      user: null,
-      userUid: '',
-      userEmail: '',
-      userDisplayName: '',
-      userPhotoUrl: '',
-      projectsLoaded: false,
-      workerProfilesLoaded: false,
-      projects: [],
-      tasksByProject: {},
-      attendanceByProject: {},
-      crewsByProject: {},
-      approvalsByProject: {},
-      workspaceSchedules: {},
-      workspaceCodeCatalog: null,
-      workerProfiles: [],
-      backups: [],
-      activePreviewId: null,
-      inboxExpanded: false,
-      expandedCleaningTaskIds: [],
-    });
-    return;
-  }
-
-  const email = normalizeEmail(user.email);
-  setState({
-    authReady: true,
-    user,
-    userUid: user.uid,
-    userEmail: email,
-    userDisplayName: user.displayName || email.split('@')[0],
-    userPhotoUrl: user.photoURL || '',
-    projectsLoaded: false,
-    workerProfilesLoaded: false,
-    workspaceSchedules: {},
-    workspaceCodeCatalog: null,
-    errorMsg: '',
+function startUserSubscriptions(user, email) {
+  unsubWorkers = observeWorkerProfiles(email, true, (profiles) => {
+    state.workerProfiles = profiles;
+    state.workerProfilesLoaded = true;
+    recomputeCapabilities();
+    syncCurrentUserGooglePhotoInWorkerProfile(profiles).catch(() => {});
+    syncAdminFichasAccess(state.projects.filter((p) => !p.deleted), profiles).catch(() => {});
+    render();
   });
 
   unsubBackups = observeBackups(
@@ -804,4 +814,60 @@ onAuthStateChanged(auth, (user) => {
       render();
     }
   );
+}
+
+onAuthStateChanged(auth, (user) => {
+  clearSubscriptions();
+  if (!user) {
+    setState({
+      authReady: true,
+      user: null,
+      userUid: '',
+      userEmail: '',
+      userDisplayName: '',
+      userPhotoUrl: '',
+      projectsLoaded: false,
+      workerProfilesLoaded: false,
+      projects: [],
+      tasksByProject: {},
+      attendanceByProject: {},
+      crewsByProject: {},
+      approvalsByProject: {},
+      workspaceSchedules: {},
+      workspaceCodeCatalog: null,
+      workerProfiles: [],
+      backups: [],
+      activePreviewId: null,
+      inboxExpanded: false,
+      expandedCleaningTaskIds: [],
+    });
+    return;
+  }
+
+  const email = normalizeEmail(user.email);
+  setState({
+    authReady: true,
+    user,
+    userUid: user.uid,
+    userEmail: email,
+    userDisplayName: user.displayName || email.split('@')[0],
+    userPhotoUrl: user.photoURL || '',
+    projectsLoaded: false,
+    workerProfilesLoaded: false,
+    workspaceSchedules: {},
+    workspaceCodeCatalog: null,
+    errorMsg: '',
+  });
+
+  startUserSubscriptions(user, email);
+
+  // Offline safeguard: if Firestore local cache hasn't resolved after 3.5s while offline, unlock workspace view
+  setTimeout(() => {
+    if (state.user && (!state.projectsLoaded || !state.workerProfilesLoaded) && !state.isOnline) {
+      state.projectsLoaded = true;
+      state.workerProfilesLoaded = true;
+      recomputeCapabilities();
+      render();
+    }
+  }, 3500);
 });
