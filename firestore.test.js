@@ -584,20 +584,35 @@ test("WorkerProfiles: only Administrativo can create/edit/delete fichas; Técnic
     })
   );
 
-  // Técnico Bob can read/list ONLY his own ficha and update ONLY his own photoUrl, CANNOT edit certifications or Carol's ficha
+  // Técnico Bob CAN read/list workspace fichas (for crew rosters & collaborator cards), and edit ONLY his own photo, certifications, and driver license; unauthenticated CANNOT read
+  const anonDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(anonDb.collection("workerProfiles").doc("wp_bob").get());
+  await assertFails(anonDb.collection("workerProfiles").get());
   await assertSucceeds(bobDb.collection("workerProfiles").doc("wp_bob").get());
   await assertSucceeds(bobDb.collection("workerProfiles").where("email", "==", BOB_EMAIL).get());
-  await assertFails(bobDb.collection("workerProfiles").doc("wp_carol").get());
-  await assertFails(bobDb.collection("workerProfiles").where("email", "==", CAROL_EMAIL).get());
+  await assertSucceeds(bobDb.collection("workerProfiles").doc("wp_carol").get());
+  await assertSucceeds(bobDb.collection("workerProfiles").get());
   await assertSucceeds(
     bobDb.collection("workerProfiles").doc("wp_bob").update({
       photoUrl: "https://example.com/bob_custom.jpg",
+      irataLevel: "IRATA L2",
+      irataRenewalDate: "15/06/2027",
+      gwoCert: "GWO BST + ART",
+      gwoRenewalDate: "20/08/2027",
+      driverLicense: "Clase B",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  // Bob CANNOT escalate his role, adminTier, or userCode
+  await assertFails(
+    bobDb.collection("workerProfiles").doc("wp_bob").update({
+      role: "ADMIN",
       updatedAt: new Date(Date.now() - 1000),
     })
   );
   await assertFails(
     bobDb.collection("workerProfiles").doc("wp_bob").update({
-      irataLevel: "IRATA L1",
+      userCode: "HACK-99",
       updatedAt: new Date(Date.now() - 1000),
     })
   );
@@ -609,9 +624,9 @@ test("WorkerProfiles: only Administrativo can create/edit/delete fichas; Técnic
   );
   await assertFails(bobDb.collection("workerProfiles").doc("wp_bob").delete());
 
-  // Invitado Carol can read ONLY her own ficha
+  // Invitado Carol CAN read workspace fichas for directory/attendance display, CANNOT modify Bob's ficha
   await assertSucceeds(carolDb.collection("workerProfiles").where("email", "==", CAROL_EMAIL).get());
-  await assertFails(carolDb.collection("workerProfiles").doc("wp_bob").get());
+  await assertSucceeds(carolDb.collection("workerProfiles").doc("wp_bob").get());
 
   // Non-admin member without pre-existing ficha can create their own non-admin photo ficha, NOT an ADMIN ficha
   const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
@@ -1861,10 +1876,11 @@ test("Project startDate/endDate, workerProfiles viewerEmails & contract/assignme
   };
   await assertSucceeds(aliceDb.collection("workerProfiles").doc("wp_shared_bob").set(validWp));
 
-  // Teammate Carol in viewerEmails CAN get & list Bob's profile; unrelated stranger CANNOT
+  // Verified workspace users CAN get & list created fichas (so profile directory and crew roster have full data); unauthenticated CANNOT
   await assertSucceeds(carolDb.collection("workerProfiles").doc("wp_shared_bob").get());
   await assertSucceeds(carolDb.collection("workerProfiles").where("viewerEmails", "array-contains", CAROL_EMAIL).get());
-  await assertFails(strangerDb.collection("workerProfiles").doc("wp_shared_bob").get());
+  await assertSucceeds(strangerDb.collection("workerProfiles").doc("wp_shared_bob").get());
+  await assertFails(testEnv.unauthenticatedContext().firestore().collection("workerProfiles").doc("wp_shared_bob").get());
 
   // Reject viewerEmails > 100
   const over100 = Array.from({ length: 101 }, (_, i) => `u${i}@example.com`);

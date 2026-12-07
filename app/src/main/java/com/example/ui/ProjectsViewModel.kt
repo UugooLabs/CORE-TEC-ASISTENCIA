@@ -158,11 +158,8 @@ class ProjectsViewModel(
       )
 
   val rawWorkerProfilesState: StateFlow<UiState<List<WorkerProfile>>> =
-    isAnyProjectAdmin
-      .flatMapLatest { isAdmin ->
-        repository.observeWorkerProfiles(currentUserEmail, includeAdminManaged = isAdmin)
-          .map<List<WorkerProfile>, UiState<List<WorkerProfile>>> { UiState.Success(it) }
-      }
+    repository.observeWorkerProfiles(currentUserEmail, includeAdminManaged = true)
+      .map<List<WorkerProfile>, UiState<List<WorkerProfile>>> { UiState.Success(it) }
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -778,6 +775,41 @@ class ProjectsViewModel(
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo actualizar la foto"
+        }
+    }
+  }
+
+  fun updateMyCertificationsAndLicense(
+    irataLevel: String,
+    irataRenewalDate: String,
+    gwoCert: String,
+    gwoRenewalDate: String,
+    driverLicense: String,
+    onSaved: () -> Unit = {},
+  ) {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    val existingSelf = workerProfilesState.value.firstOrNull { it.normalizedEmail == cleanEmail }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.updateOwnWorkerCertificationsAndLicense(
+        existingProfile = existingSelf,
+        irataLevel = irataLevel,
+        irataRenewalDate = irataRenewalDate,
+        gwoCert = gwoCert,
+        gwoRenewalDate = gwoRenewalDate,
+        driverLicense = driverLicense,
+        memberProjects = activeProjects,
+        fallbackDisplayName = currentUserDisplayName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Certificaciones y licencia actualizadas"
+          onSaved()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudieron actualizar las certificaciones"
         }
     }
   }

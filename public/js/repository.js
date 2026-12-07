@@ -244,64 +244,19 @@ export function observeWorkerProfiles(emailLower, isAnyAdmin, onData) {
     onData([]);
     return () => {};
   }
-  const ownMap = new Map();
-  const viewerMap = new Map();
-  const adminMap = new Map();
-  let ownSettled = false;
-  let viewerSettled = false;
-  let adminSettled = !isAnyAdmin;
-  const emit = () => {
-    if (!ownSettled || !viewerSettled || !adminSettled) return;
-    const merged = new Map([...adminMap, ...viewerMap, ...ownMap]);
-    onData([...merged.values()]);
-  };
-  const unsubOwn = onSnapshot(
-    query(collection(db, 'workerProfiles'), where('email', '==', clean)),
+  return onSnapshot(
+    collection(db, 'workerProfiles'),
     (snap) => {
-      ownMap.clear();
-      snap.docs.forEach((d) => ownMap.set(d.id, { id: d.id, ...d.data() }));
-      ownSettled = true;
-      emit();
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .filter((w) => normalizeEmail(w.email));
+      list.sort((a, b) => String(a.displayName || a.email || '').localeCompare(String(b.displayName || b.email || '')));
+      onData(list);
     },
     () => {
-      ownSettled = true;
-      emit();
+      onData([]);
     }
   );
-  const unsubViewer = onSnapshot(
-    query(collection(db, 'workerProfiles'), where('viewerEmails', 'array-contains', clean)),
-    (snap) => {
-      viewerMap.clear();
-      snap.docs.forEach((d) => viewerMap.set(d.id, { id: d.id, ...d.data() }));
-      viewerSettled = true;
-      emit();
-    },
-    () => {
-      viewerSettled = true;
-      emit();
-    }
-  );
-  let unsubAdmin = () => {};
-  if (isAnyAdmin) {
-    unsubAdmin = onSnapshot(
-      query(collection(db, 'workerProfiles'), where('adminEmails', 'array-contains', clean)),
-      (snap) => {
-        adminMap.clear();
-        snap.docs.forEach((d) => adminMap.set(d.id, { id: d.id, ...d.data() }));
-        adminSettled = true;
-        emit();
-      },
-      () => {
-        adminSettled = true;
-        emit();
-      }
-    );
-  }
-  return () => {
-    unsubOwn();
-    unsubViewer();
-    unsubAdmin();
-  };
 }
 
 export function observeWorkspaceSchedules(onData, onError) {
@@ -2500,6 +2455,68 @@ export async function updateOwnWorkerProfilePhoto(existingProfile, newPhotoUrl, 
       updatedAt: serverTimestamp(),
     });
   }
+}
+
+export async function updateOwnWorkerCertificationsAndLicense(
+  existingProfile,
+  { irataLevel = '', irataRenewalDate = '', gwoCert = '', gwoRenewalDate = '', driverLicense = '' },
+  memberProjects,
+  fallbackName
+) {
+  const { uid, email: actorEmail, displayName, photoURL } = requireUser();
+  const patch = {
+    irataLevel: String(irataLevel || '').trim().slice(0, 40),
+    irataRenewalDate: String(irataRenewalDate || '').trim().slice(0, 32),
+    gwoCert: String(gwoCert || '').trim().slice(0, 80),
+    gwoRenewalDate: String(gwoRenewalDate || '').trim().slice(0, 32),
+    driverLicense: String(driverLicense || '').trim().slice(0, 40),
+    updatedAt: serverTimestamp(),
+  };
+  if (existingProfile?.id) {
+    await updateDoc(doc(db, 'workerProfiles', existingProfile.id), patch);
+    return;
+  }
+  const docId = workerProfileDocId(actorEmail);
+  const ref = doc(db, 'workerProfiles', docId);
+  const snap = await getDoc(ref);
+  if (snap.exists()) {
+    await updateDoc(ref, patch);
+    return;
+  }
+  const active = (memberProjects || []).filter((p) => !p.deleted);
+  const source = active[0];
+  if (!source) throw new Error('Debes participar en un proyecto o tener ficha creada para guardar tus certificaciones.');
+  const adminEmails = [
+    ...new Set(
+      [
+        ...collectWorkspacePlatinumAdmins(active),
+        ...active.flatMap((p) => p.adminEmails || [p.ownerEmail]),
+      ]
+        .map(normalizeEmail)
+        .filter(Boolean)
+    ),
+  ].slice(0, 30);
+  const viewerEmails = computeViewerEmailsForProfile(actorEmail, active, adminEmails, []);
+  const rawRole = roleForProject(source, actorEmail, uid);
+  const selfRole = rawRole === 'OWNER' || rawRole === 'ADMIN' ? 'EDITOR' : rawRole;
+  await setDoc(ref, {
+    ownerId: uid,
+    sourceProjectId: source.id,
+    adminEmails,
+    viewerEmails,
+    email: actorEmail,
+    displayName: String(fallbackName || displayName || actorEmail.split('@')[0]).slice(0, 100),
+    photoUrl: String(photoURL || '').trim().slice(0, 500),
+    role: selfRole,
+    adminTier: 'NORMAL',
+    userCode: '',
+    ...patch,
+    contractEndDate: '',
+    projectAssignments: [],
+    notes: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
 }
 
 export async function deleteWorkerProfile(profileId) {

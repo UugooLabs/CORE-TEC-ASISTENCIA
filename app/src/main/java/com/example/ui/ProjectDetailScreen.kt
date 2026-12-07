@@ -139,6 +139,7 @@ fun ProjectDetailScreen(
   val hideCertified by viewModel.hideCertified.collectAsStateWithLifecycle()
   val sortBySecondDateDesc by viewModel.sortBySecondDateDesc.collectAsStateWithLifecycle()
   val collapsedTaskIds by viewModel.collapsedTaskIds.collectAsStateWithLifecycle()
+  val expandedCleaningTaskIds by viewModel.expandedCleaningTaskIds.collectAsStateWithLifecycle()
   val hoistReportDefaults by viewModel.hoistReportDefaults.collectAsStateWithLifecycle()
   val savedReportProcedures by viewModel.savedReportProcedures.collectAsStateWithLifecycle()
   val workerProfiles by viewModel.workerProfilesState.collectAsStateWithLifecycle()
@@ -646,7 +647,11 @@ fun ProjectDetailScreen(
                         accentColor = visual.accent,
                         canEdit = canEdit,
                         canManageStructure = isPlatinum,
-                        isExpanded = task.id !in collapsedTaskIds,
+                        isExpanded = if (type == ProjectType.LIMPIEZA) {
+                          task.id in expandedCleaningTaskIds
+                        } else {
+                          task.id !in collapsedTaskIds
+                        },
                         onToggleExpand = { viewModel.toggleTaskExpanded(task.id) },
                         onToggleStage = { stageId -> viewModel.toggleStage(task, stageId) },
                         onAddStageClick = { taskForNewStage = task },

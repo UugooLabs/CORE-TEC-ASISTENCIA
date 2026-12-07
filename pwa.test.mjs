@@ -1310,3 +1310,33 @@ test('Overtime honors full configured daily schedule without lunch and evaluates
   assert.equal(resExitRepeat.dueNotifications[0].occurrenceKey, '2026-12-07_exit_after_1');
   assert.equal(resExitRepeat.nextTriggerMinuteToday, 18 * 60 + 40);
 });
+
+test('All local ESM imports in public/js/*.js resolve to valid exports', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const dir = path.join(process.cwd(), 'public', 'js');
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.js'));
+  const missing = [];
+  for (const file of files) {
+    const src = fs.readFileSync(path.join(dir, file), 'utf8');
+    const re = /import\s*\{([^}]+)\}\s*from\s*['"](\.\/[^'"]+)['"]/g;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const names = m[1]
+        .split(',')
+        .map((s) => s.trim().split(/\s+as\s+/)[0])
+        .filter(Boolean);
+      const targetSrc = fs.readFileSync(path.join(dir, m[2]), 'utf8');
+      for (const name of names) {
+        const hasExport = new RegExp(
+          `export\\s+(?:async\\s+)?(?:function|const|let|var|class)\\s+${name}\\b|export\\s*\\{[^}]*\\b${name}\\b`
+        ).test(targetSrc);
+        if (!hasExport) {
+          missing.push(`${file} -> ${name} from ${m[2]}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(missing, []);
+});
+

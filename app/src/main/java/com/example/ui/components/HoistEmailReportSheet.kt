@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +43,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Visibility
@@ -61,6 +64,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -183,6 +187,7 @@ fun HoistEmailReportSheet(
     )
   }
   var selectedLegacyWorkedKeys by remember { mutableStateOf(emptySet<String>()) }
+  var cleaningSuggestionsExpanded by remember { mutableStateOf(false) }
 
   // Reusable saved procedures state
   var newProcedureText by remember { mutableStateOf("") }
@@ -839,104 +844,141 @@ fun HoistEmailReportSheet(
 
           ProjectType.LIMPIEZA -> {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+              Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clickable { cleaningSuggestionsExpanded = !cleaningSuggestionsExpanded }
+                  .testTag("toggle_cleaning_next_suggestions"),
               ) {
-                Text(
-                  text = "Sugerencias próximas de limpieza",
-                  style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                )
-                if (cleaningSuggestions.isNotEmpty()) {
-                  TextButton(
-                    onClick = {
-                      selectedNextStageKeys = HoistReportFormatter.defaultCleaningNextSelection(tasks)
-                    },
-                  ) {
-                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Sugerir")
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = "Sugerencias próximas de limpieza",
+                      style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    Text(
+                      text = if (cleaningSuggestions.isEmpty()) {
+                        "Todas las turbinas tienen todas sus partes limpiadas."
+                      } else {
+                        "${selectedNextStageKeys.size} zona(s) selec. · ${cleaningSuggestions.size} turbina(s) pendientes"
+                      },
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                   }
+                  Icon(
+                    imageVector = if (cleaningSuggestionsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (cleaningSuggestionsExpanded) "Plegar sugerencias de limpieza" else "Desplegar sugerencias de limpieza",
+                  )
                 }
               }
 
-              if (cleaningSuggestions.isEmpty()) {
-                Text(
-                  text = "Todas las turbinas tienen todas sus partes limpiadas.",
-                  style = MaterialTheme.typography.bodySmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-              } else {
-                cleaningSuggestions.forEach { group ->
-                  val allKeys = group.missingStages.map { HoistReportFormatter.stageSelectionKey(group.task.id, it.stageId) }.toSet()
-                  val allPicked = allKeys.isNotEmpty() && allKeys.all { it in selectedNextStageKeys }
-                  Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                  ) {
-                    Column(
-                      modifier = Modifier.padding(10.dp),
-                      verticalArrangement = Arrangement.spacedBy(6.dp),
+              AnimatedVisibility(visible = cleaningSuggestionsExpanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  if (cleaningSuggestions.isNotEmpty()) {
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.End,
                     ) {
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                      TextButton(
+                        onClick = {
+                          selectedNextStageKeys = HoistReportFormatter.defaultCleaningNextSelection(tasks)
+                        },
                       ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                          Text(
-                            text = group.task.title,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                          )
-                          Text(
-                            text = if (group.isPartialResume) {
-                              "En progreso · faltan ${group.missingStages.size} parte(s)"
-                            } else {
-                              "Nueva turbina pendiente (0%) · iniciar limpieza"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (group.isPartialResume) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-                          )
-                        }
-                        FilterChip(
-                          selected = allPicked,
-                          onClick = {
-                            selectedNextStageKeys = if (allPicked) {
-                              selectedNextStageKeys - allKeys
-                            } else {
-                              selectedNextStageKeys + allKeys
-                            }
-                          },
-                          label = {
-                            Text(if (group.isPartialResume) "Faltantes" else "Iniciar completa")
-                          },
-                        )
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Sugerir")
                       }
-                      FlowRow(
+                    }
+                  }
+                  if (cleaningSuggestions.isEmpty()) {
+                    Text(
+                      text = "Todas las turbinas tienen todas sus partes limpiadas.",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  } else {
+                    cleaningSuggestions.forEach { group ->
+                      val allKeys = group.missingStages.map { HoistReportFormatter.stageSelectionKey(group.task.id, it.stageId) }.toSet()
+                      val allPicked = allKeys.isNotEmpty() && allKeys.all { it in selectedNextStageKeys }
+                      Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
                       ) {
-                        group.missingStages.forEach { stage ->
-                          val key = HoistReportFormatter.stageSelectionKey(group.task.id, stage.stageId)
-                          val picked = key in selectedNextStageKeys
-                          FilterChip(
-                            selected = picked,
-                            onClick = {
-                              selectedNextStageKeys = if (picked) {
-                                selectedNextStageKeys - key
-                              } else {
-                                selectedNextStageKeys + key
-                              }
-                            },
-                            leadingIcon = if (picked) {
-                              { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                            } else null,
-                            label = { Text(stage.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                          )
+                        Column(
+                          modifier = Modifier.padding(10.dp),
+                          verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                          Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                          ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                              Text(
+                                text = group.task.title,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                              )
+                              Text(
+                                text = if (group.isPartialResume) {
+                                  "En progreso · faltan ${group.missingStages.size} parte(s)"
+                                } else {
+                                  "Nueva turbina pendiente (0%) · iniciar limpieza"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (group.isPartialResume) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                              )
+                            }
+                            FilterChip(
+                              selected = allPicked,
+                              onClick = {
+                                selectedNextStageKeys = if (allPicked) {
+                                  selectedNextStageKeys - allKeys
+                                } else {
+                                  selectedNextStageKeys + allKeys
+                                }
+                              },
+                              label = {
+                                Text(if (group.isPartialResume) "Faltantes" else "Iniciar completa")
+                              },
+                            )
+                          }
+                          FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                          ) {
+                            group.missingStages.forEach { stage ->
+                              val key = HoistReportFormatter.stageSelectionKey(group.task.id, stage.stageId)
+                              val picked = key in selectedNextStageKeys
+                              FilterChip(
+                                selected = picked,
+                                onClick = {
+                                  selectedNextStageKeys = if (picked) {
+                                    selectedNextStageKeys - key
+                                  } else {
+                                    selectedNextStageKeys + key
+                                  }
+                                },
+                                leadingIcon = if (picked) {
+                                  { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else null,
+                                label = { Text(stage.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                              )
+                            }
+                          }
                         }
                       }
                     }

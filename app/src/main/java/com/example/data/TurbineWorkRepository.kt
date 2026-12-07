@@ -333,66 +333,31 @@ class TurbineWorkRepository(
 
   fun observeWorkerProfiles(
     userEmail: String,
-    includeAdminManaged: Boolean,
+    includeAdminManaged: Boolean = true,
   ): Flow<List<WorkerProfile>> = flow {
     val uid = auth.currentUser?.uid
     if (uid == null) {
       emit(emptyList())
       return@flow
     }
-    val emailLower = userEmail.trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() } ?: requireUserEmail()
+    @Suppress("UNUSED_VARIABLE")
+    val unusedFlag = includeAdminManaged
     val path = "workerProfiles"
 
-    val selfFlow: Flow<List<WorkerProfile>> = workerProfilesCollection()
-      .whereEqualTo("email", emailLower)
-      .snapshots()
-      .map { snap ->
-        snap.toObjects(WorkerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-      }
-      .catch { error ->
-        logFlowError(error, OperationType.LIST, path, uid)
-        emit(emptyList())
-      }
-
-    val viewerFlow: Flow<List<WorkerProfile>> = workerProfilesCollection()
-      .whereArrayContains("viewerEmails", emailLower)
-      .snapshots()
-      .map { snap ->
-        snap.toObjects(WorkerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-      }
-      .catch { error ->
-        logFlowError(error, OperationType.LIST, path, uid)
-        emit(emptyList())
-      }
-
-    if (!includeAdminManaged) {
-      emitAll(
-        combine(selfFlow, viewerFlow) { mine, shared ->
-          (shared + mine)
-            .distinctBy { it.id.ifBlank { it.normalizedEmail } }
-            .sortedBy { it.bestDisplayName().lowercase(Locale.ROOT) }
-        }
-      )
-    } else {
-      val adminFlow: Flow<List<WorkerProfile>> = workerProfilesCollection()
-        .whereArrayContains("adminEmails", emailLower)
+    emitAll(
+      workerProfilesCollection()
         .snapshots()
         .map { snap ->
           snap.toObjects(WorkerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            .filter { it.normalizedEmail.isNotBlank() }
+            .distinctBy { it.id.ifBlank { it.normalizedEmail } }
+            .sortedBy { it.bestDisplayName().lowercase(Locale.ROOT) }
         }
         .catch { error ->
           logFlowError(error, OperationType.LIST, path, uid)
           emit(emptyList())
         }
-
-      emitAll(
-        combine(selfFlow, viewerFlow, adminFlow) { mine, shared, managed ->
-          (managed + shared + mine)
-            .distinctBy { it.id.ifBlank { it.normalizedEmail } }
-            .sortedBy { it.bestDisplayName().lowercase(Locale.ROOT) }
-        }
-      )
-    }
+    )
   }
 
   suspend fun upsertWorkerProfile(
@@ -886,6 +851,101 @@ class TurbineWorkRepository(
             "gwoCert" to "",
             "gwoRenewalDate" to "",
             "driverLicense" to "",
+            "notes" to "",
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+          docRef.set(payload).awaitQueued()
+        }
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun updateOwnWorkerCertificationsAndLicense(
+    existingProfile: WorkerProfile?,
+    irataLevel: String,
+    irataRenewalDate: String,
+    gwoCert: String,
+    gwoRenewalDate: String,
+    driverLicense: String,
+    memberProjects: List<Project>,
+    fallbackDisplayName: String,
+  ): Result<Unit> {
+    val actorEmail = auth.currentUser?.email?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+      ?: return Result.failure(IllegalStateException("Tu cuenta de Google no tiene un correo verificado."))
+    val path = existingProfile?.id?.takeIf { it.isNotBlank() }?.let { "workerProfiles/$it" } ?: "workerProfiles"
+    return try {
+      val uid = requireUserId()
+      val cleanIrata = irataLevel.trim().take(40)
+      val cleanIrataDate = irataRenewalDate.trim().take(32)
+      val cleanGwo = gwoCert.trim().take(80)
+      val cleanGwoDate = gwoRenewalDate.trim().take(32)
+      val cleanLicense = driverLicense.trim().take(40)
+
+      val patch = mapOf(
+        "irataLevel" to cleanIrata,
+        "irataRenewalDate" to cleanIrataDate,
+        "gwoCert" to cleanGwo,
+        "gwoRenewalDate" to cleanGwoDate,
+        "driverLicense" to cleanLicense,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+
+      if (existingProfile != null && existingProfile.id.isNotBlank()) {
+        workerProfilesCollection().document(existingProfile.id).update(patch).awaitQueued()
+      } else {
+        val docId = workerProfileDocId(actorEmail)
+        val docRef = workerProfilesCollection().document(docId)
+        val snap = getDocumentCacheFirstOrNull(docRef)
+        if (snap?.exists() == true) {
+          docRef.update(patch).awaitQueued()
+        } else {
+          val activeProjects = memberProjects.filter { !it.deleted }
+          val sourceProject = activeProjects.firstOrNull()
+            ?: return Result.failure(IllegalStateException("Debes participar en al menos un proyecto o tener ficha creada para guardar tus certificaciones."))
+          val cleanName = fallbackDisplayName.trim()
+            .ifBlank { auth.currentUser?.displayName?.trim().orEmpty() }
+            .ifBlank { actorEmail.substringBefore("@") }
+            .take(100)
+          val adminEmails = (
+            sourceProject.resolvedAdminEmails() +
+              activeProjects.flatMap { it.resolvedAdminEmails() }
+            )
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(30)
+          val viewerEmails = computeViewerEmailsForProfile(
+            targetEmail = actorEmail,
+            projects = activeProjects,
+            adminEmails = adminEmails,
+          )
+          val selfRole = sourceProject.roleFor(actorEmail, uid).let {
+            if (it == CollaboratorRole.OWNER || it.isAdminRole) CollaboratorRole.EDITOR else it
+          }
+          val googlePhoto = auth.currentUser?.photoUrl?.toString()?.trim().orEmpty().take(500)
+          val payload = mapOf(
+            "ownerId" to uid,
+            "sourceProjectId" to sourceProject.id,
+            "adminEmails" to adminEmails,
+            "viewerEmails" to viewerEmails,
+            "email" to actorEmail,
+            "displayName" to cleanName,
+            "photoUrl" to googlePhoto,
+            "role" to selfRole.name,
+            "adminTier" to AdminTier.NORMAL.name,
+            "userCode" to "",
+            "irataLevel" to cleanIrata,
+            "irataRenewalDate" to cleanIrataDate,
+            "gwoCert" to cleanGwo,
+            "gwoRenewalDate" to cleanGwoDate,
+            "driverLicense" to cleanLicense,
             "notes" to "",
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp(),

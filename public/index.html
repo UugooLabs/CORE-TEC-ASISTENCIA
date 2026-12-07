@@ -33,5 +33,27 @@
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
   <div id="modal-root"></div>
   <script type="module" src="/js/app.js"></script>
+  <script>
+    (function () {
+      function showBootFallback(detail) {
+        if (window.__avanceBooted) return;
+        var sub = document.querySelector('#app .boot-sub');
+        if (sub) {
+          sub.innerHTML = (detail || 'No se pudo iniciar la aplicación.') +
+            '<br/><button type="button" onclick="location.reload()" style="margin-top:12px;padding:8px 16px;border-radius:10px;border:1px solid #397A50;background:#397A50;color:#fff;font-weight:700;cursor:pointer;">Reintentar</button>';
+        }
+      }
+      window.addEventListener('error', function (ev) {
+        if (!window.__avanceBooted && ev && ev.message) {
+          showBootFallback('Error al iniciar: ' + ev.message);
+        }
+      });
+      setTimeout(function () {
+        if (!window.__avanceBooted) {
+          showBootFallback('La conexión con Firebase tardó demasiado. Verifica tu conexión e inténtalo de nuevo.');
+        }
+      }, 7000);
+    })();
+  </script>
 </body>
 </html>

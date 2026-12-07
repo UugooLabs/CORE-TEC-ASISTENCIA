@@ -18,10 +18,14 @@ import {
 export const FIRESTORE_DATABASE_ID =
   'ai-studio-android-avancewt-a1e8992b-a0a3-412d-a6c0-dc43c85344b5';
 
-const storedWebAppId =
-  typeof localStorage !== 'undefined'
-    ? (localStorage.getItem('avance_wtg_web_app_id') || '').trim()
-    : '';
+let storedWebAppId = '';
+try {
+  if (typeof localStorage !== 'undefined') {
+    storedWebAppId = (localStorage.getItem('avance_wtg_web_app_id') || '').trim();
+  }
+} catch {
+  storedWebAppId = '';
+}
 
 export const firebaseConfig = {
   apiKey: 'AIzaSyAJkrxLcbNHCIPUlVoK3DLZFC3ksrFrr0w',

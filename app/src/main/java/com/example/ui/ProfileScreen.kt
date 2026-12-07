@@ -142,6 +142,7 @@ import com.example.model.resolveConciseCargoLabel
 import com.example.notifications.AttendanceNotificationHelper
 import com.example.ui.components.CollaboratorFichaDetailCard
 import com.example.ui.components.CreateProjectSheet
+import com.example.ui.components.EditSelfCertificationsDialog
 import com.example.ui.components.EditWorkerProfileDialog
 import com.example.ui.components.ManualDateMillisPickerDialog
 import com.example.ui.components.UserAvatar
@@ -214,9 +215,11 @@ fun ProfileScreen(
   var ajustesExpanded by remember { mutableStateOf(false) }
   var remindersExpanded by remember { mutableStateOf(false) }
   var backupsExpanded by remember { mutableStateOf(false) }
+  var inboxExpanded by remember { mutableStateOf(false) }
   var inboxHistoryExpanded by remember { mutableStateOf(false) }
   var selectedFichaEmail by remember { mutableStateOf<String?>(null) }
   var showEditFichaDialog by remember { mutableStateOf(false) }
+  var showEditSelfCertsDialog by remember { mutableStateOf(false) }
   var fichaToEdit by remember { mutableStateOf<WorkerProfile?>(null) }
   var showChangeEmailDialog by remember { mutableStateOf(false) }
   var newEmailInput by remember { mutableStateOf("") }
@@ -273,12 +276,8 @@ fun ProfileScreen(
 
   val cleanUserEmail = remember(userEmail) { userEmail.trim().lowercase(Locale.ROOT) }
 
-  val visibleFichas = remember(workerProfiles, isAnyAdmin, cleanUserEmail, userDisplayName, userPhotoUrl, allProjects, capabilities.activePreview) {
-    val base = if (isAnyAdmin) {
-      workerProfiles
-    } else {
-      workerProfiles.filter { it.normalizedEmail == cleanUserEmail }
-    }
+  val visibleFichas = remember(workerProfiles, cleanUserEmail, userDisplayName, userPhotoUrl, allProjects, capabilities.activePreview) {
+    val base = workerProfiles
     val hasSelf = base.any { it.normalizedEmail == cleanUserEmail }
     val withSelfFallback = if (hasSelf || cleanUserEmail.isBlank()) {
       base
@@ -527,6 +526,8 @@ fun ProfileScreen(
                 val proj = viewModel.resolveProjectForRecordOrRequest(projId)
                 proj != null && viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
               },
+              expanded = inboxExpanded,
+              onToggleExpanded = { inboxExpanded = !inboxExpanded },
               historyExpanded = inboxHistoryExpanded,
               onToggleHistory = { inboxHistoryExpanded = !inboxHistoryExpanded },
               isMutating = isMutating,
@@ -589,6 +590,8 @@ fun ProfileScreen(
                 val proj = viewModel.resolveProjectForRecordOrRequest(projId)
                 proj != null && viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
               },
+              expanded = inboxExpanded,
+              onToggleExpanded = { inboxExpanded = !inboxExpanded },
               historyExpanded = inboxHistoryExpanded,
               onToggleHistory = { inboxHistoryExpanded = !inboxHistoryExpanded },
               isMutating = isMutating,
@@ -1170,11 +1173,33 @@ fun ProfileScreen(
         fichaToEdit = detailProfile
         showEditFichaDialog = true
       },
+      onEditSelfCertifications = if (isSelfProfile && !isAnyAdmin) {
+        { showEditSelfCertsDialog = true }
+      } else null,
       onDelete = {
         viewModel.deleteWorkerProfile(detailProfile)
         selectedFichaEmail = null
       },
       onDismiss = { selectedFichaEmail = null },
+    )
+  }
+
+  if (showEditSelfCertsDialog) {
+    EditSelfCertificationsDialog(
+      initialProfile = mySelfFicha ?: selectedFichaProfile?.takeIf { it.normalizedEmail == cleanUserEmail },
+      isSaving = isMutating,
+      onSave = { irataLevel, irataDate, gwoCert, gwoDate, driverLic ->
+        viewModel.updateMyCertificationsAndLicense(
+          irataLevel = irataLevel,
+          irataRenewalDate = irataDate,
+          gwoCert = gwoCert,
+          gwoRenewalDate = gwoDate,
+          driverLicense = driverLic,
+        ) {
+          showEditSelfCertsDialog = false
+        }
+      },
+      onDismiss = { showEditSelfCertsDialog = false },
     )
   }
 
@@ -2397,6 +2422,8 @@ private fun ApprovalInboxCard(
   canManageInbox: Boolean,
   isCorporateAdminOnly: Boolean,
   isAdminForProject: (String) -> Boolean,
+  expanded: Boolean,
+  onToggleExpanded: () -> Unit,
   historyExpanded: Boolean,
   onToggleHistory: () -> Unit,
   isMutating: Boolean,
@@ -2421,7 +2448,11 @@ private fun ApprovalInboxCard(
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+          .fillMaxWidth()
+          .minimumInteractiveComponentSize()
+          .clickable(onClick = onToggleExpanded)
+          .testTag("toggle_approval_inbox_card"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
@@ -2455,20 +2486,33 @@ private fun ApprovalInboxCard(
             )
           }
         }
-        if (pendingRequests.isNotEmpty()) {
-          Surface(
-            color = MaterialTheme.colorScheme.primaryContainer,
-            shape = RoundedCornerShape(10.dp),
-          ) {
-            Text(
-              text = "${pendingRequests.size} pend.",
-              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-              color = MaterialTheme.colorScheme.onPrimaryContainer,
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          if (pendingRequests.isNotEmpty()) {
+            Surface(
+              color = MaterialTheme.colorScheme.primaryContainer,
+              shape = RoundedCornerShape(10.dp),
+            ) {
+              Text(
+                text = "${pendingRequests.size} pend.",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              )
+            }
           }
+          Icon(
+            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+            contentDescription = if (expanded) "Plegar bandeja" else "Desplegar bandeja",
+          )
         }
       }
+
+      AnimatedVisibility(visible = expanded) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
       if (canManageInbox) {
         if (pendingRequests.isEmpty()) {
@@ -2559,6 +2603,8 @@ private fun ApprovalInboxCard(
         mySubmittedRequests
           .filter { it.resolvedType.requiresAdminOnly && !isAdminForProject(it.projectId) }
           .forEach { req -> ApprovalRequestStatusRow(request = req) }
+      }
+        }
       }
     }
   }

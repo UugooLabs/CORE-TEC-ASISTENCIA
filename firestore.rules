@@ -728,24 +728,9 @@ service cloud.firestore {
 
     // Admin-managed Worker Profile Fichas coupled to verified Google emails
     match /workerProfiles/{profileId} {
-      allow get: if hasVerifiedEmail() && isValidId(profileId) && (
-        (resource == null) ||
-        (
-          resource != null &&
-          (
-            (('ownerId' in existing()) && existing().ownerId == request.auth.uid) ||
-            (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
-            (('viewerEmails' in existing()) && existing().viewerEmails is list && userEmail() in existing().viewerEmails) ||
-            (('email' in existing()) && existing().email is string && existing().email == userEmail())
-          )
-        )
-      );
+      allow get: if hasVerifiedEmail() && isValidId(profileId);
 
-      allow list: if hasVerifiedEmail() && (
-        userEmail() in existing().adminEmails ||
-        userEmail() in existing().viewerEmails ||
-        existing().email == userEmail()
-      );
+      allow list: if hasVerifiedEmail();
 
       allow create: if hasVerifiedEmail() &&
                        isValidId(profileId) &&
@@ -783,7 +768,7 @@ service cloud.firestore {
                          ) ||
                          (
                            existing().email == userEmail() &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['photoUrl', 'updatedAt'])
+                           incoming().diff(existing()).affectedKeys().hasOnly(['photoUrl', 'irataLevel', 'irataRenewalDate', 'gwoCert', 'gwoRenewalDate', 'driverLicense', 'updatedAt'])
                          )
                        );
 

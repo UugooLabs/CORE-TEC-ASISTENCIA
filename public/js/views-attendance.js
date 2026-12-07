@@ -211,7 +211,7 @@ export function renderAttendanceTab(state) {
   const extraForClockProj = clockProject ? (state.attExtraMembersByProject?.[clockProject.id] || []) : [];
   const rosterMembers = !isSoloRestricted && clockProject
     ? predefinedProjectCrewMembers(clockProject, extraForClockProj, state.workerProfiles, state.userEmail, state.userDisplayName)
-    : [{ email: state.userEmail, displayName: state.userDisplayName || state.userEmail.split('@')[0] }];
+    : [{ email: state.userEmail, displayName: resolveProfileDisplayName(state.userEmail, state.userDisplayName, state.workerProfiles, activeProjects) }];
   const allowedRosterEmails = new Set(rosterMembers.map((m) => m.email));
   const selectedMemberEmails = isSoloRestricted
     ? [state.userEmail]
@@ -859,7 +859,7 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
 
     const extraForProject = state.attExtraMembersByProject?.[project.id] || [];
     const roster = isSoloRestricted
-      ? [{ email: state.userEmail, displayName: state.userDisplayName || state.userEmail.split('@')[0] }]
+      ? [{ email: state.userEmail, displayName: resolveProfileDisplayName(state.userEmail, state.userDisplayName, state.workerProfiles, activeProjects) }]
       : predefinedProjectCrewMembers(project, extraForProject, state.workerProfiles, state.userEmail, state.userDisplayName);
     const allowedRosterEmails = new Set(roster.map((m) => m.email));
     const filteredSelected = (state.attSelectedMembers || []).filter((em) => allowedRosterEmails.has(em));

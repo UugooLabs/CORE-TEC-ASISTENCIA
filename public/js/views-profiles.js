@@ -42,6 +42,7 @@ import {
   rejectAttendanceRequest,
   restoreBackupBundle,
   restoreCloudBackup,
+  updateOwnWorkerCertificationsAndLicense,
   updateOwnWorkerProfilePhoto,
   updateProjectDetails,
   updateWorkspaceCodeCatalog,
@@ -110,23 +111,32 @@ export function renderProfilesTab(state) {
     caps.canApproveSupervisorInbox &&
     inboxRequests.some((r) => canResolveApprovalRequest(r, activeProjects, caps, state));
 
+  const pendingCount = inboxRequests.filter((r) => canResolveApprovalRequest(r, activeProjects, caps, state)).length;
+
   const renderInboxSection = () => `
     <div class="card">
-      <div class="section-header">
+      <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-inbox">
         <div>
-          <div class="section-title">${esc(inboxTitle)}</div>
-          <div class="section-subtitle">${esc(inboxSubtitle)}</div>
+          <div class="section-title">${esc(inboxTitle)}${inboxRequests.length > 0 ? ` (${inboxRequests.length})` : ''}</div>
+          <div class="section-subtitle">${pendingCount > 0 ? `${pendingCount} pendiente(s) por aprobar · ` : ''}${esc(inboxSubtitle)}</div>
         </div>
-      </div>
+        <span style="font-size:14px;font-weight:800;flex-shrink:0;margin-left:8px;">${state.inboxExpanded ? '▲' : '▼'}</span>
+      </button>
       ${
-        inboxRequests.length === 0
-          ? `<div class="muted" style="text-align:center;padding:14px;">Sin solicitudes registradas.</div>`
-          : `<div class="list-stack">
-              ${inboxRequests
-                .slice(0, 30)
-                .map((r) => renderApprovalCard(r, activeProjects, caps, state))
-                .join('')}
+        state.inboxExpanded
+          ? `<div style="margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;">
+              ${
+                inboxRequests.length === 0
+                  ? `<div class="muted" style="text-align:center;padding:14px;">Sin solicitudes registradas.</div>`
+                  : `<div class="list-stack">
+                      ${inboxRequests
+                        .slice(0, 30)
+                        .map((r) => renderApprovalCard(r, activeProjects, caps, state))
+                        .join('')}
+                    </div>`
+              }
             </div>`
+          : ''
       }
     </div>
   `;
@@ -958,6 +968,8 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
       });
     } else if (action === 'toggle-backups') {
       setState?.({ backupsExpanded: !state.backupsExpanded });
+    } else if (action === 'toggle-inbox') {
+      setState?.({ inboxExpanded: !state.inboxExpanded });
     } else if (action === 'toggle-fichas') {
       setState?.({ fichasExpanded: !state.fichasExpanded });
     } else if (action === 'toggle-settings-codes') {
@@ -1423,7 +1435,10 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
       }
 
       <div class="card-subtle">
-        <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Certificaciones y Proyectos</div>
+        <div class="row-between" style="margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+          <div style="font-weight:700;font-size:13px;">Certificaciones y Proyectos</div>
+          ${isOwn && !canEditAll ? `<button type="button" class="btn btn-tonal btn-sm" id="ficha-edit-certs-btn">Editar cert. y licencia</button>` : ''}
+        </div>
         <div class="muted">
           <strong>Proyectos:</strong> ${esc(memberProjectNamesWithDates.join(', ') || 'Sin proyecto asignado (perfil activo solo con ficha)')}<br/>
           ${detailContractEndFmt ? `<strong>Fin contrato:</strong> ${esc(detailContractEndFmt)}<br/>` : ''}
@@ -1487,6 +1502,10 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
       body.querySelector('#ficha-edit-btn')?.addEventListener('click', () => {
         close();
         openEditFichaModal(ficha || { email: cleanEmail, displayName, photoUrl }, state, activeProjects);
+      });
+      body.querySelector('#ficha-edit-certs-btn')?.addEventListener('click', () => {
+        close();
+        openEditSelfCertificationsModal(ficha, state, activeProjects, displayName);
       });
       body.querySelector('#ficha-change-email-btn')?.addEventListener('click', () => {
         close();
@@ -1745,3 +1764,51 @@ function openEditFichaModal(ficha, state, activeProjects) {
     }
   );
 }
+
+function openEditSelfCertificationsModal(ficha, state, activeProjects, fallbackName = '') {
+  openModal(
+    'Mis Certificaciones y Licencia',
+    `<form id="self-certs-form" class="list-stack">
+      <div class="muted" style="font-size:12.5px;">Actualiza tus certificaciones IRATA, GWO y licencia de conducir.</div>
+      <div class="grid-2">
+        <div class="field"><label>IRATA (ej. L1, L2, L3)</label><input class="input" id="sc-irata" maxlength="30" value="${esc(ficha?.irataLevel || '')}" placeholder="Ej. IRATA L2" /></div>
+        <div class="field"><label>Renovación IRATA</label><input class="input" type="date" id="sc-irata-date" value="${esc(sanitizeIsoDateKey(ficha?.irataRenewalDate))}" /></div>
+      </div>
+      <div class="grid-2">
+        <div class="field"><label>GWO (ej. BST & ART)</label><input class="input" id="sc-gwo" maxlength="60" value="${esc(ficha?.gwoCert || '')}" placeholder="Ej. GWO BST + ART" /></div>
+        <div class="field"><label>Renovación GWO</label><input class="input" type="date" id="sc-gwo-date" value="${esc(sanitizeIsoDateKey(ficha?.gwoRenewalDate))}" /></div>
+      </div>
+      <div class="field"><label>Licencia de conducir</label><input class="input" id="sc-lic" maxlength="60" value="${esc(ficha?.driverLicense || '')}" placeholder="Ej. Clase B" /></div>
+      <button class="btn btn-primary btn-block" type="submit" id="sc-save-btn">Guardar cambios</button>
+    </form>`,
+    (body, close) => {
+      body.querySelector('#self-certs-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const saveBtn = body.querySelector('#sc-save-btn');
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Guardando...';
+        try {
+          await updateOwnWorkerCertificationsAndLicense(
+            ficha,
+            {
+              irataLevel: body.querySelector('#sc-irata').value,
+              irataRenewalDate: sanitizeIsoDateKey(body.querySelector('#sc-irata-date').value) || body.querySelector('#sc-irata-date').value,
+              gwoCert: body.querySelector('#sc-gwo').value,
+              gwoRenewalDate: sanitizeIsoDateKey(body.querySelector('#sc-gwo-date').value) || body.querySelector('#sc-gwo-date').value,
+              driverLicense: body.querySelector('#sc-lic').value,
+            },
+            activeProjects,
+            fallbackName
+          );
+          close();
+          showToast('Certificaciones y licencia actualizadas');
+        } catch (err) {
+          showToast(err.message || 'No se pudieron actualizar tus certificaciones');
+          saveBtn.disabled = false;
+          saveBtn.textContent = 'Guardar cambios';
+        }
+      };
+    }
+  );
+}
+

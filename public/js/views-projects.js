@@ -187,14 +187,14 @@ function renderProjectDetail(state, project, actions) {
               <div class="muted">No hay ${esc(typeMeta.unitPlural)} registradas todavía.</div>
             </div>`
           : tasks
-              .map((task) => renderTaskCard(project, task, canEdit, isPlatinum))
+              .map((task) => renderTaskCard(project, task, canEdit, isPlatinum, state))
               .join('')
       }
     </div>
   `;
 }
 
-function renderTaskCard(project, task, canEdit, isPlatinum) {
+function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
   const isHoist = project.projectType === 'POLIPASTO';
   const pct = Number(task.progressPercent || 0);
   if (isHoist) {
@@ -228,31 +228,53 @@ function renderTaskCard(project, task, canEdit, isPlatinum) {
   }
 
   const stages = task.stages || [];
+  const isCleaning = project.projectType === 'LIMPIEZA';
+  const isExpanded = !isCleaning || (state?.expandedCleaningTaskIds || []).includes(task.id);
+  const completedCount = stages.filter((s) => s.completed).length;
   return `
     <div class="card">
-      <div class="row-between" style="margin-bottom:8px;">
-        <div>
-          <div style="font-weight:800;font-size:15px;">${esc(task.title)}</div>
-          ${task.subtitle ? `<div class="muted">${esc(task.subtitle)}</div>` : ''}
-        </div>
-        <span class="badge ${pct >= 100 ? 'badge-green' : 'badge-amber'}">${pct}%</span>
-      </div>
-      <div class="chips-row">
-        ${stages
-          .map(
-            (st, idx) => `
-              <button class="chip ${st.completed ? 'selected' : ''}" ${!canEdit ? 'disabled' : ''} data-action="toggle-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}">
-                ${st.completed ? '✓' : '○'} ${esc(st.name)}${st.completed && st.completedDate ? ` (${esc(st.completedDate.slice(0, 5))})` : ''}
-              </button>`
-          )
-          .join('')}
-      </div>
-      ${task.observation ? `<div class="muted" style="margin-top:8px;">Obs: ${esc(task.observation)}</div>` : ''}
       ${
-        canEdit || isPlatinum
-          ? `<div style="margin-top:10px;display:flex;justify-content:space-between;gap:8px;">
-              ${canEdit ? `<button class="btn btn-secondary btn-sm" data-action="edit-stage-obs" data-project="${esc(project.id)}" data-task="${esc(task.id)}">Observación</button>` : '<span></span>'}
-              ${isPlatinum ? `<button class="btn btn-danger btn-sm" data-action="trash-task" data-project="${esc(project.id)}" data-task="${esc(task.id)}">Eliminar</button>` : ''}
+        isCleaning
+          ? `<button type="button" class="row-between" style="width:100%;background:none;border:none;padding:0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-cleaning-task" data-task="${esc(task.id)}">
+              <div>
+                <div style="font-weight:800;font-size:15px;">${esc(task.title)}</div>
+                <div class="muted">${completedCount}/${stages.length} zonas${task.subtitle ? ` · ${esc(task.subtitle)}` : ''}</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                <span class="badge ${pct >= 100 ? 'badge-green' : 'badge-amber'}">${pct}%</span>
+                <span style="font-size:13px;font-weight:800;">${isExpanded ? '▲' : '▼'}</span>
+              </div>
+            </button>`
+          : `<div class="row-between" style="margin-bottom:8px;">
+              <div>
+                <div style="font-weight:800;font-size:15px;">${esc(task.title)}</div>
+                ${task.subtitle ? `<div class="muted">${esc(task.subtitle)}</div>` : ''}
+              </div>
+              <span class="badge ${pct >= 100 ? 'badge-green' : 'badge-amber'}">${pct}%</span>
+            </div>`
+      }
+      ${
+        isExpanded
+          ? `<div style="${isCleaning ? 'margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;' : ''}">
+              <div class="chips-row">
+                ${stages
+                  .map(
+                    (st, idx) => `
+                      <button class="chip ${st.completed ? 'selected' : ''}" ${!canEdit ? 'disabled' : ''} data-action="toggle-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}">
+                        ${st.completed ? '✓' : '○'} ${esc(st.name)}${st.completed && st.completedDate ? ` (${esc(st.completedDate.slice(0, 5))})` : ''}
+                      </button>`
+                  )
+                  .join('')}
+              </div>
+              ${task.observation ? `<div class="muted" style="margin-top:8px;">Obs: ${esc(task.observation)}</div>` : ''}
+              ${
+                canEdit || isPlatinum
+                  ? `<div style="margin-top:10px;display:flex;justify-content:space-between;gap:8px;">
+                      ${canEdit ? `<button class="btn btn-secondary btn-sm" data-action="edit-stage-obs" data-project="${esc(project.id)}" data-task="${esc(task.id)}">Observación</button>` : '<span></span>'}
+                      ${isPlatinum ? `<button class="btn btn-danger btn-sm" data-action="trash-task" data-project="${esc(project.id)}" data-task="${esc(task.id)}">Eliminar</button>` : ''}
+                    </div>`
+                  : ''
+              }
             </div>`
           : ''
       }
@@ -269,9 +291,17 @@ export function bindProjectEvents(root, state, { setState }) {
     if (action === 'filter-project-type') {
       setState({ projectTypeFilter: btn.dataset.type });
     } else if (action === 'open-project') {
-      setState({ selectedProjectId: btn.dataset.id });
+      setState({ selectedProjectId: btn.dataset.id, expandedCleaningTaskIds: [] });
     } else if (action === 'back-projects') {
-      setState({ selectedProjectId: null });
+      setState({ selectedProjectId: null, expandedCleaningTaskIds: [] });
+    } else if (action === 'toggle-cleaning-task') {
+      const taskId = btn.dataset.task;
+      const cur = state.expandedCleaningTaskIds || [];
+      setState({
+        expandedCleaningTaskIds: cur.includes(taskId)
+          ? cur.filter((id) => id !== taskId)
+          : [...cur, taskId],
+      });
     } else if (action === 'go-attendance-project') {
       setState({ selectedAttendanceProjectId: btn.dataset.id, activeTab: 'attendance' });
     } else if (action === 'new-project') {
@@ -785,6 +815,7 @@ function openHoistEmailModal(project, tasks, state = null) {
   let manageProcs = false;
 
   const disabledAutoObs = new Set();
+  let cleaningSuggestionsExpanded = false;
   let isBodyManuallyEdited = false;
   let showRawEdit = false;
 
@@ -973,38 +1004,54 @@ function openHoistEmailModal(project, tasks, state = null) {
         } else if (projectType === 'LIMPIEZA') {
           const groups = resolveCleaningNextSuggestions(tasks);
           targetsSectionEl.innerHTML = `
-            <div class="row-between" style="font-size:12.5px;font-weight:700;margin-bottom:6px;">
-              <span>Sugerencias de limpieza siguiente</span>
-              ${groups.length > 0 ? '<button type="button" class="btn btn-secondary btn-sm" id="he-apply-suggest">✨ Sugerir</button>' : ''}
+            <div class="card-subtle" style="padding:10px 12px;">
+              <button type="button" class="row-between" id="he-toggle-clean-suggest" style="width:100%;background:none;border:none;padding:0;text-align:left;cursor:pointer;color:inherit;">
+                <div>
+                  <div style="font-size:12.5px;font-weight:700;">Sugerencias de limpieza siguiente</div>
+                  <div class="muted">${groups.length === 0 ? 'Todas las turbinas están 100% limpias.' : `${selectedNextStageKeys.size} zona(s) selec. · ${groups.length} turbina(s) pendientes`}</div>
+                </div>
+                <span style="font-size:13px;font-weight:800;flex-shrink:0;margin-left:8px;">${cleaningSuggestionsExpanded ? '▲' : '▼'}</span>
+              </button>
+              ${
+                cleaningSuggestionsExpanded
+                  ? `<div style="margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;">
+                      ${
+                        groups.length > 0
+                          ? `<div style="display:flex;justify-content:flex-end;margin-bottom:8px;"><button type="button" class="btn btn-secondary btn-sm" id="he-apply-suggest">✨ Sugerir</button></div>`
+                          : ''
+                      }
+                      ${
+                        groups.length === 0
+                          ? '<span class="muted">Todas las turbinas están 100% limpias.</span>'
+                          : `<div class="list-stack">${groups
+                              .map((g) => {
+                                const allKeys = g.missingStages.map((s) => stageSelectionKey(g.task.id, s.stageId));
+                                const allPicked = allKeys.length > 0 && allKeys.every((k) => selectedNextStageKeys.has(k));
+                                return `<div class="card-subtle">
+                                  <div class="row-between" style="margin-bottom:6px;">
+                                    <div>
+                                      <strong style="font-size:13.5px;">${esc(g.task.title)}</strong>
+                                      <div class="muted">${g.isPartialResume ? `En progreso · faltan ${g.missingStages.length}` : 'Pendiente 0% · iniciar limpieza'}</div>
+                                    </div>
+                                    <button type="button" class="chip ${allPicked ? 'selected' : ''}" data-clean-group="${esc(g.task.id)}">${g.isPartialResume ? 'Faltantes' : 'Iniciar completa'}</button>
+                                  </div>
+                                  <div class="chips-row">
+                                    ${g.missingStages
+                                      .map((st) => {
+                                        const k = stageSelectionKey(g.task.id, st.stageId);
+                                        const active = selectedNextStageKeys.has(k);
+                                        return `<button type="button" class="chip ${active ? 'selected' : ''}" data-stage-key="${esc(k)}">${active ? '✓ ' : ''}${esc(st.name)}</button>`;
+                                      })
+                                      .join('')}
+                                  </div>
+                                </div>`;
+                              })
+                              .join('')}</div>`
+                      }
+                    </div>`
+                  : ''
+              }
             </div>
-            ${
-              groups.length === 0
-                ? '<span class="muted">Todas las turbinas están 100% limpias.</span>'
-                : `<div class="list-stack">${groups
-                    .map((g) => {
-                      const allKeys = g.missingStages.map((s) => stageSelectionKey(g.task.id, s.stageId));
-                      const allPicked = allKeys.length > 0 && allKeys.every((k) => selectedNextStageKeys.has(k));
-                      return `<div class="card-subtle">
-                        <div class="row-between" style="margin-bottom:6px;">
-                          <div>
-                            <strong style="font-size:13.5px;">${esc(g.task.title)}</strong>
-                            <div class="muted">${g.isPartialResume ? `En progreso · faltan ${g.missingStages.length}` : 'Pendiente 0% · iniciar limpieza'}</div>
-                          </div>
-                          <button type="button" class="chip ${allPicked ? 'selected' : ''}" data-clean-group="${esc(g.task.id)}">${g.isPartialResume ? 'Faltantes' : 'Iniciar completa'}</button>
-                        </div>
-                        <div class="chips-row">
-                          ${g.missingStages
-                            .map((st) => {
-                              const k = stageSelectionKey(g.task.id, st.stageId);
-                              const active = selectedNextStageKeys.has(k);
-                              return `<button type="button" class="chip ${active ? 'selected' : ''}" data-stage-key="${esc(k)}">${active ? '✓ ' : ''}${esc(st.name)}</button>`;
-                            })
-                            .join('')}
-                        </div>
-                      </div>`;
-                    })
-                    .join('')}</div>`
-            }
           `;
         } else {
           const groups = resolveRepairNextSuggestions(tasks);
@@ -1143,6 +1190,11 @@ function openHoistEmailModal(project, tasks, state = null) {
       });
 
       targetsSectionEl.addEventListener('click', (ev) => {
+        if (ev.target.closest('#he-toggle-clean-suggest')) {
+          cleaningSuggestionsExpanded = !cleaningSuggestionsExpanded;
+          renderNextTargets();
+          return;
+        }
         if (ev.target.closest('#he-apply-suggest')) {
           selectedNextStageKeys = new Set(
             projectType === 'LIMPIEZA' ? defaultCleaningNextSelection(tasks) : defaultRepairNextSelection(tasks)

@@ -15,8 +15,8 @@ import {
   approvalNotificationKey,
   computeEffectiveCapabilities,
   currentTodayDateKey,
+  defaultOvertimePolicy,
   defaultReminderConfig,
-  defaultSchedulePolicy,
   evaluateAttendanceRemindersForDay,
   isProjectAdmin,
   isStandaloneAttendanceProjectId,
@@ -142,6 +142,8 @@ const state = {
   reminderSettingsExpanded: false,
   reminderConfig: readStoredReminderConfig(),
   selfLaborFichaExpanded: false,
+  inboxExpanded: false,
+  expandedCleaningTaskIds: [],
   capabilities: computeEffectiveCapabilities([], [], '', '', null, {
     projectsLoaded: false,
     workerProfilesLoaded: false,
@@ -244,7 +246,7 @@ function dispatchShiftReminderNotifications() {
   const policy =
     matchedProj?.overtimePolicy ||
     state.workspaceSchedules?.[effectivePolicyId] ||
-    defaultSchedulePolicy();
+    defaultOvertimePolicy();
   const window = scheduledWindowForPolicyDate(policy, todayKey);
   const firedKeys = readFiredReminderKeys(todayKey);
 
@@ -699,6 +701,16 @@ setInterval(() => {
   dispatchShiftReminderNotifications();
 }, 60_000);
 
+if (typeof window !== 'undefined') {
+  window.__avanceBooted = true;
+}
+render();
+setTimeout(() => {
+  if (!state.authReady) {
+    setState({ authReady: true });
+  }
+}, 8000);
+
 getRedirectResult(auth).catch((err) => {
   if (err?.message) state.errorMsg = err.message;
 });
@@ -725,6 +737,8 @@ onAuthStateChanged(auth, (user) => {
       workerProfiles: [],
       backups: [],
       activePreviewId: null,
+      inboxExpanded: false,
+      expandedCleaningTaskIds: [],
     });
     return;
   }

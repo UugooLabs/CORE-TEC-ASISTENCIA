@@ -11,6 +11,7 @@ import com.example.model.HoistReportDefaults
 import com.example.model.NewTaskSpec
 import com.example.model.Project
 import com.example.model.ProjectTask
+import com.example.model.ProjectType
 import com.example.model.TaskStage
 import com.example.model.TurbineRangeGenerator
 import com.example.model.WorkerProfile
@@ -83,12 +84,7 @@ class ProjectDetailViewModel(
       )
 
   val workerProfilesState: StateFlow<List<WorkerProfile>> =
-    detailState
-      .map { (it as? UiState.Success)?.data?.isAdmin == true }
-      .distinctUntilChanged()
-      .flatMapLatest { isAdmin ->
-        repository.observeWorkerProfiles(currentUserEmail, includeAdminManaged = isAdmin)
-      }
+    repository.observeWorkerProfiles(currentUserEmail, includeAdminManaged = true)
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -126,6 +122,9 @@ class ProjectDetailViewModel(
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = emptySet(),
       )
+
+  private val _expandedCleaningTaskIds = MutableStateFlow<Set<String>>(emptySet())
+  val expandedCleaningTaskIds: StateFlow<Set<String>> = _expandedCleaningTaskIds.asStateFlow()
 
   val hoistReportDefaults: StateFlow<HoistReportDefaults> =
     combine(
@@ -182,6 +181,12 @@ class ProjectDetailViewModel(
   }
 
   fun toggleTaskExpanded(taskId: String) {
+    val projectType = (detailState.value as? UiState.Success)?.data?.project?.resolvedType
+    if (projectType == ProjectType.LIMPIEZA) {
+      val current = _expandedCleaningTaskIds.value
+      _expandedCleaningTaskIds.value = if (taskId in current) current - taskId else current + taskId
+      return
+    }
     viewModelScope.launch {
       preferencesStore.toggleTaskCollapsed(taskId)
     }

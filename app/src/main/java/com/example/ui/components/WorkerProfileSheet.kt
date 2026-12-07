@@ -613,6 +613,7 @@ fun WorkerProfileDetailDialog(
   onUpdatePhoto: (String) -> Unit,
   onRequestChangeEmail: (() -> Unit)? = null,
   onEdit: () -> Unit,
+  onEditSelfCertifications: (() -> Unit)? = null,
   onDelete: () -> Unit,
   onDismiss: () -> Unit,
 ) {
@@ -1013,10 +1014,29 @@ fun WorkerProfileDetailDialog(
 
           // Certifications & Licenses
           Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-              text = "Certificaciones y Licencia",
-              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text(
+                text = "Certificaciones y Licencia",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+              )
+              if (isSelf && !isAnyAdmin && onEditSelfCertifications != null) {
+                FilledTonalButton(
+                  onClick = onEditSelfCertifications,
+                  enabled = !isMutating,
+                  modifier = Modifier
+                    .height(48.dp)
+                    .testTag("edit_self_certifications_button"),
+                ) {
+                  Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Editar cert. y licencia")
+                }
+              }
+            }
 
             CertificationStatusRow(
               icon = Icons.Rounded.VerifiedUser,
@@ -2009,6 +2029,284 @@ fun EditWorkerProfileDialog(
           datePickerTarget = null
         },
       )
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun EditSelfCertificationsDialog(
+  initialProfile: WorkerProfile?,
+  isSaving: Boolean,
+  onSave: (
+    irataLevel: String,
+    irataRenewalDate: String,
+    gwoCert: String,
+    gwoRenewalDate: String,
+    driverLicense: String,
+  ) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  var irataLevel by remember(initialProfile) { mutableStateOf(initialProfile?.irataLevel.orEmpty()) }
+  var irataRenewalDate by remember(initialProfile) { mutableStateOf(initialProfile?.irataRenewalDate.orEmpty()) }
+  var gwoCert by remember(initialProfile) { mutableStateOf(initialProfile?.gwoCert.orEmpty()) }
+  var gwoRenewalDate by remember(initialProfile) { mutableStateOf(initialProfile?.gwoRenewalDate.orEmpty()) }
+  var driverLicense by remember(initialProfile) { mutableStateOf(initialProfile?.driverLicense.orEmpty()) }
+  var datePickerTarget by remember { mutableStateOf<String?>(null) }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Surface(
+      shape = RoundedCornerShape(24.dp),
+      color = MaterialTheme.colorScheme.background,
+      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+      modifier = Modifier
+        .fillMaxWidth(0.95f)
+        .padding(vertical = 12.dp),
+    ) {
+      Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "Mis Certificaciones y Licencia",
+              style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+            )
+            Text(
+              text = "Actualiza tus datos de IRATA, GWO y licencia de conducir",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(48.dp),
+          ) {
+            Icon(Icons.Rounded.Close, contentDescription = "Cerrar")
+          }
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "Certificación IRATA y Renovación",
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            )
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              listOf("", "IRATA L1", "IRATA L2", "IRATA L3").forEach { preset ->
+                FilterChip(
+                  selected = irataLevel == preset,
+                  onClick = {
+                    irataLevel = preset
+                    if (preset.isBlank()) irataRenewalDate = ""
+                  },
+                  label = { Text(preset.ifBlank { "No aplica" }) },
+                )
+              }
+            }
+            OutlinedTextField(
+              value = irataLevel,
+              onValueChange = { irataLevel = it.take(40) },
+              label = { Text("Nivel IRATA") },
+              placeholder = { Text("Ej. IRATA L2") },
+              singleLine = true,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("self_cert_irata_input"),
+            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              OutlinedButton(
+                onClick = { datePickerTarget = "IRATA" },
+                modifier = Modifier
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("self_cert_irata_date_button"),
+              ) {
+                Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  if (irataRenewalDate.isBlank()) "Fecha renovación IRATA" else "Renovación: $irataRenewalDate"
+                )
+              }
+              if (irataRenewalDate.isNotBlank()) {
+                IconButton(
+                  onClick = { irataRenewalDate = "" },
+                  modifier = Modifier.size(48.dp),
+                ) {
+                  Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha IRATA")
+                }
+              }
+            }
+          }
+
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "Certificación GWO y Renovación",
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            )
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              listOf("", "GWO BST", "GWO BST & ART", "GWO BTT").forEach { preset ->
+                FilterChip(
+                  selected = gwoCert == preset,
+                  onClick = {
+                    gwoCert = preset
+                    if (preset.isBlank()) gwoRenewalDate = ""
+                  },
+                  label = { Text(preset.ifBlank { "No aplica" }) },
+                )
+              }
+            }
+            OutlinedTextField(
+              value = gwoCert,
+              onValueChange = { gwoCert = it.take(80) },
+              label = { Text("Certificaciones GWO") },
+              placeholder = { Text("Ej. GWO BST & ART") },
+              singleLine = true,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("self_cert_gwo_input"),
+            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              OutlinedButton(
+                onClick = { datePickerTarget = "GWO" },
+                modifier = Modifier
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("self_cert_gwo_date_button"),
+              ) {
+                Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  if (gwoRenewalDate.isBlank()) "Fecha renovación GWO" else "Renovación: $gwoRenewalDate"
+                )
+              }
+              if (gwoRenewalDate.isNotBlank()) {
+                IconButton(
+                  onClick = { gwoRenewalDate = "" },
+                  modifier = Modifier.size(48.dp),
+                ) {
+                  Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha GWO")
+                }
+              }
+            }
+          }
+
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "Licencia de Conducir",
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            )
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              listOf("", "Clase B", "Clase A2", "Clase A4", "Internacional").forEach { preset ->
+                FilterChip(
+                  selected = driverLicense == preset,
+                  onClick = { driverLicense = preset },
+                  label = { Text(preset.ifBlank { "No aplica" }) },
+                )
+              }
+            }
+            OutlinedTextField(
+              value = driverLicense,
+              onValueChange = { driverLicense = it.take(40) },
+              label = { Text("Tipo / Clase de Licencia") },
+              placeholder = { Text("Ej. Clase B profesional") },
+              singleLine = true,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("self_cert_license_input"),
+            )
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedButton(
+              onClick = onDismiss,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp),
+            ) {
+              Text("Cancelar")
+            }
+            Button(
+              onClick = {
+                onSave(irataLevel, irataRenewalDate, gwoCert, gwoRenewalDate, driverLicense)
+              },
+              enabled = !isSaving,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("save_self_certifications_button"),
+            ) {
+              Text(if (isSaving) "Guardando..." else "Guardar")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  datePickerTarget?.let { target ->
+    val pickerState = rememberDatePickerState()
+    DatePickerDialog(
+      onDismissRequest = { datePickerTarget = null },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            val millis = pickerState.selectedDateMillis
+            if (millis != null) {
+              val fmt = SimpleDateFormat("dd/MM/yyyy", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+              }
+              val formatted = fmt.format(Date(millis))
+              if (target == "IRATA") irataRenewalDate = formatted else gwoRenewalDate = formatted
+            }
+            datePickerTarget = null
+          },
+        ) {
+          Text("Aceptar")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { datePickerTarget = null }) {
+          Text("Cancelar")
+        }
+      },
+    ) {
+      DatePicker(state = pickerState)
     }
   }
 }
