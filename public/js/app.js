@@ -1,0 +1,795 @@
+import {
+  auth,
+  getRedirectResult,
+  isIosSafari,
+  isIosStandalone,
+  onAuthStateChanged,
+  signInWithGoogle,
+  signOut,
+} from './firebase-config.js';
+import {
+  ROLE_PREVIEW_OPTIONS,
+  STANDALONE_BODEGA_PROJECT_ID,
+  STANDALONE_OFICINA_PROJECT_ID,
+  adminTierForEmail,
+  approvalNotificationKey,
+  computeEffectiveCapabilities,
+  currentTodayDateKey,
+  defaultReminderConfig,
+  defaultSchedulePolicy,
+  evaluateAttendanceRemindersForDay,
+  isProjectAdmin,
+  isStandaloneAttendanceProjectId,
+  normalizeEmail,
+  normalizeReminderConfig,
+  recordBelongsToUser,
+  scheduledWindowForPolicyDate,
+} from './models.js';
+import {
+  observeBackups,
+  observeProjectSubcollection,
+  observeProjects,
+  observeStandaloneApprovalRequests,
+  observeStandaloneAttendance,
+  observeWorkerProfiles,
+  observeWorkspaceCodeCatalog,
+  observeWorkspaceSchedules,
+  restoreBackupBundle,
+  syncAdminFichasAccess,
+  syncCurrentUserGooglePhotoInWorkerProfile,
+  syncCurrentUserProfileInProjects,
+} from './repository.js';
+import {
+  parsePortableBackupJson,
+  summarizeBackupBundle,
+} from './backup.js';
+import { esc, openModal, showToast } from './ui-helpers.js';
+import { bindAttendanceEvents, renderAttendanceTab } from './views-attendance.js';
+import { bindProfilesEvents, renderProfilesTab } from './views-profiles.js';
+import { bindProjectEvents, renderProjectsTab } from './views-projects.js';
+
+const ACK_KEY = 'avance_wtg_ack_approvals';
+const NOTIFIED_KEY = 'avance_wtg_notified_approvals';
+const THEME_KEY = 'avance_wtg_theme';
+const REMINDER_CFG_KEY = 'avance_wtg_reminder_config';
+const REMINDER_FIRED_KEY = 'avance_wtg_reminder_fired';
+
+function readStoredList(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key) || '[]');
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredList(key, list) {
+  try {
+    localStorage.setItem(key, JSON.stringify(list.slice(-250)));
+  } catch {}
+}
+
+function readStoredReminderConfig() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(REMINDER_CFG_KEY) || 'null');
+    return normalizeReminderConfig(raw || defaultReminderConfig());
+  } catch {
+    return defaultReminderConfig();
+  }
+}
+
+function writeStoredReminderConfig(cfg) {
+  try {
+    localStorage.setItem(REMINDER_CFG_KEY, JSON.stringify(normalizeReminderConfig(cfg)));
+  } catch {}
+}
+
+function readFiredReminderKeys(dateKey) {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(REMINDER_FIRED_KEY) || 'null');
+    if (parsed && parsed.dateKey === dateKey && Array.isArray(parsed.keys)) {
+      return parsed.keys;
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function writeFiredReminderKeys(dateKey, keys) {
+  try {
+    localStorage.setItem(REMINDER_FIRED_KEY, JSON.stringify({ dateKey, keys: keys.slice(-80) }));
+  } catch {}
+}
+
+const state = {
+  authReady: false,
+  user: null,
+  userUid: '',
+  userEmail: '',
+  userDisplayName: '',
+  userPhotoUrl: '',
+  themeMode: localStorage.getItem(THEME_KEY) || 'light',
+  activeTab: 'projects',
+  selectedProjectId: null,
+  projectTypeFilter: 'ALL',
+  selectedAttendanceProjectId: null,
+  attWorkType: 'PROYECTO',
+  attCustomActivityId: '',
+  attModality: 'NORMAL',
+  attHoliday: false,
+  attManualTime: '',
+  attLateComment: '',
+  attSelectedMonth: currentTodayDateKey().slice(0, 7),
+  attSelectedMembers: [],
+  attExtraMembersByProject: {},
+  activePreviewId: null,
+  projectsLoaded: false,
+  workerProfilesLoaded: false,
+  projects: [],
+  tasksByProject: {},
+  attendanceByProject: {},
+  crewsByProject: {},
+  approvalsByProject: {},
+  workspaceSchedules: {},
+  workspaceCodeCatalog: null,
+  workerProfiles: [],
+  backups: [],
+  acknowledgedApprovalKeys: readStoredList(ACK_KEY),
+  notifiedApprovalKeys: readStoredList(NOTIFIED_KEY),
+  backupsExpanded: false,
+  fichasExpanded: false,
+  settingsCodesExpanded: false,
+  reminderSettingsExpanded: false,
+  reminderConfig: readStoredReminderConfig(),
+  selfLaborFichaExpanded: false,
+  capabilities: computeEffectiveCapabilities([], [], '', '', null, {
+    projectsLoaded: false,
+    workerProfilesLoaded: false,
+  }),
+  errorMsg: '',
+};
+
+let projectSubUnsubs = new Map();
+let unsubProjects = () => {};
+let unsubWorkers = () => {};
+let unsubBackups = () => {};
+let unsubSchedules = () => {};
+let unsubCodes = () => {};
+let unsubStandaloneAtt = () => {};
+let unsubStandaloneApp = () => {};
+let lastWorkerAdminFlag = null;
+let lastStandaloneAdminFlag = null;
+
+function applyTheme() {
+  document.documentElement.setAttribute('data-theme', state.themeMode === 'dark' ? 'dark' : 'light');
+}
+
+function recomputeCapabilities() {
+  state.capabilities = computeEffectiveCapabilities(
+    state.projects,
+    state.workerProfiles,
+    state.userEmail,
+    state.userUid,
+    state.activePreviewId,
+    {
+      projectsLoaded: state.projectsLoaded,
+      workerProfilesLoaded: state.workerProfilesLoaded,
+      backups: state.backups,
+      hasProjectLoadError: !!state.errorMsg,
+    }
+  );
+  if (!state.capabilities.canSeeProjectsTab && state.activeTab === 'projects') {
+    state.activeTab = 'attendance';
+  }
+}
+
+function setState(patch) {
+  Object.assign(state, patch);
+  recomputeCapabilities();
+  render();
+}
+
+function ackApprovalKey(key) {
+  if (!key || state.acknowledgedApprovalKeys.includes(key)) return;
+  const next = [...state.acknowledgedApprovalKeys, key].slice(-250);
+  writeStoredList(ACK_KEY, next);
+  setState({ acknowledgedApprovalKeys: next });
+}
+
+function ackAllConfirmations(keys) {
+  const merged = [...new Set([...state.acknowledgedApprovalKeys, ...keys])].slice(-250);
+  writeStoredList(ACK_KEY, merged);
+  setState({ acknowledgedApprovalKeys: merged });
+}
+
+function dispatchShiftReminderNotifications() {
+  if (!state.userEmail || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  const caps = state.capabilities;
+  if (!caps?.hasWorkspaceAccess || caps?.isWorkspaceLoading) return;
+
+  const activeProjects = (state.projects || []).filter((p) => !p.deleted);
+  const now = new Date();
+  const todayKey = currentTodayDateKey(now);
+  const nowMinute = now.getHours() * 60 + now.getMinutes();
+
+  const targetProjId = caps.isCorporateSolo
+    ? STANDALONE_OFICINA_PROJECT_ID
+    : caps.isBodegueroSolo
+    ? STANDALONE_BODEGA_PROJECT_ID
+    : (activeProjects.find((p) => p.id === state.selectedAttendanceProjectId)?.id || activeProjects[0]?.id || '');
+
+  const projectLabel =
+    targetProjId === STANDALONE_OFICINA_PROJECT_ID
+      ? 'Oficina'
+      : targetProjId === STANDALONE_BODEGA_PROJECT_ID
+      ? 'Bodega'
+      : activeProjects.find((p) => p.id === targetProjId)?.name || 'Parque';
+
+  const allAtt = Object.values(state.attendanceByProject || {}).flat();
+  const myToday = allAtt.filter(
+    (r) => r.dateKey === todayKey && recordBelongsToUser(r, state.userUid, state.userEmail)
+  );
+  const isHome = myToday.some((r) => (r.workType || '') === 'CASA');
+  const hasEntry = isHome || myToday.some((r) => !!String(r.entryTime || '').trim());
+  const hasExit = isHome || myToday.some((r) => !!String(r.exitTime || '').trim());
+
+  const effectivePolicyId =
+    caps.isCorporateSolo || myToday.some((r) => r.workType === 'OFICINA')
+      ? STANDALONE_OFICINA_PROJECT_ID
+      : caps.isBodegueroSolo || myToday.some((r) => r.workType === 'BODEGA')
+      ? STANDALONE_BODEGA_PROJECT_ID
+      : targetProjId;
+
+  const matchedProj = activeProjects.find((p) => p.id === effectivePolicyId);
+  const policy =
+    matchedProj?.overtimePolicy ||
+    state.workspaceSchedules?.[effectivePolicyId] ||
+    defaultSchedulePolicy();
+  const window = scheduledWindowForPolicyDate(policy, todayKey);
+  const firedKeys = readFiredReminderKeys(todayKey);
+
+  const evalRes = evaluateAttendanceRemindersForDay({
+    dateKey: todayKey,
+    nowMinuteOfDay: nowMinute,
+    scheduledWindow: window,
+    hasEntryMarked: hasEntry,
+    hasExitMarked: hasExit,
+    config: state.reminderConfig,
+    firedOccurrenceKeys: firedKeys,
+    projectLabel,
+  });
+
+  if (evalRes.dueNotifications.length === 0) return;
+  const nextFired = [...firedKeys];
+  for (const due of evalRes.dueNotifications) {
+    nextFired.push(due.occurrenceKey);
+    try {
+      new Notification(due.title, { body: due.body, icon: '/icons/icon-192.png' });
+    } catch {}
+  }
+  writeFiredReminderKeys(todayKey, nextFired);
+}
+
+function dispatchWebNotifications() {
+  if (!state.userEmail || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  dispatchShiftReminderNotifications();
+  const allApprovals = Object.values(state.approvalsByProject).flat();
+  const newlyResolved = allApprovals.filter((r) => {
+    if (normalizeEmail(r.requesterEmail) !== state.userEmail || r.status === 'PENDING') return false;
+    const key = approvalNotificationKey(r);
+    return !state.notifiedApprovalKeys.includes(key);
+  });
+  if (newlyResolved.length === 0) return;
+  const nextNotified = [...state.notifiedApprovalKeys];
+  for (const r of newlyResolved) {
+    const key = approvalNotificationKey(r);
+    nextNotified.push(key);
+    const title = r.status === 'APPROVED' ? `Solicitud aprobada · ${r.projectName}` : `Solicitud rechazada · ${r.projectName}`;
+    const body = `${r.displayDate || r.dateKey}${r.resolutionNote ? ` · Motivo: ${r.resolutionNote}` : ''}`;
+    try {
+      new Notification(title, { body, icon: '/icons/icon-192.png' });
+    } catch {}
+  }
+  state.notifiedApprovalKeys = nextNotified.slice(-250);
+  writeStoredList(NOTIFIED_KEY, state.notifiedApprovalKeys);
+}
+
+function syncProjectListeners(projects) {
+  const activeIds = new Set(projects.filter((p) => !p.deleted).map((p) => p.id));
+  for (const [pid, unsub] of projectSubUnsubs.entries()) {
+    if (!activeIds.has(pid)) {
+      unsub();
+      projectSubUnsubs.delete(pid);
+    }
+  }
+  for (const pid of activeIds) {
+    if (projectSubUnsubs.has(pid)) continue;
+    const onSubErr = (err) => {
+      console.warn('Firestore subcollection listener error', pid, err);
+    };
+    const u1 = observeProjectSubcollection(pid, 'tasks', (items) => {
+      state.tasksByProject[pid] = items;
+      render();
+    }, onSubErr, state.userEmail);
+    const u2 = observeProjectSubcollection(pid, 'attendance', (items) => {
+      state.attendanceByProject[pid] = items;
+      dispatchShiftReminderNotifications();
+      render();
+    }, onSubErr, state.userEmail);
+    const u3 = observeProjectSubcollection(pid, 'crews', (items) => {
+      state.crewsByProject[pid] = items;
+      render();
+    }, onSubErr, state.userEmail);
+    const u4 = observeProjectSubcollection(pid, 'approvalRequests', (items) => {
+      state.approvalsByProject[pid] = items;
+      dispatchWebNotifications();
+      render();
+    }, onSubErr, state.userEmail);
+    projectSubUnsubs.set(pid, () => {
+      u1(); u2(); u3(); u4();
+    });
+  }
+
+  const realIsAdmin = projects.some(
+    (p) =>
+      !p.deleted &&
+      (p.ownerId === state.userUid ||
+        normalizeEmail(p.ownerEmail) === state.userEmail ||
+        (p.adminEmails || []).some((e) => normalizeEmail(e) === state.userEmail))
+  );
+  if (lastWorkerAdminFlag !== realIsAdmin) {
+    lastWorkerAdminFlag = realIsAdmin;
+    state.workerProfilesLoaded = false;
+    unsubWorkers();
+    unsubWorkers = observeWorkerProfiles(state.userEmail, realIsAdmin, (profiles) => {
+      state.workerProfiles = profiles;
+      state.workerProfilesLoaded = true;
+      recomputeCapabilities();
+      syncCurrentUserGooglePhotoInWorkerProfile(profiles).catch(() => {});
+      syncAdminFichasAccess(state.projects.filter((p) => !p.deleted), profiles).catch(() => {});
+      render();
+    });
+  } else {
+    syncAdminFichasAccess(projects.filter((p) => !p.deleted), state.workerProfiles).catch(() => {});
+  }
+  const realApproverAdmin = projects.some(
+    (p) =>
+      !p.deleted &&
+      isProjectAdmin(p, state.userEmail, state.userUid) &&
+      adminTierForEmail(p, state.userEmail) !== 'CORPORATE'
+  );
+  if (lastStandaloneAdminFlag !== realApproverAdmin) {
+    lastStandaloneAdminFlag = realApproverAdmin;
+    unsubStandaloneAtt();
+    unsubStandaloneApp();
+    unsubStandaloneAtt = observeStandaloneAttendance(state.userEmail, realApproverAdmin, (items) => {
+      state.attendanceByProject['__standalone__'] = items;
+      render();
+    });
+    unsubStandaloneApp = observeStandaloneApprovalRequests(state.userEmail, realApproverAdmin, (items) => {
+      state.approvalsByProject['__standalone__'] = items;
+      dispatchWebNotifications();
+      render();
+    });
+  }
+}
+
+function clearSubscriptions() {
+  unsubProjects();
+  unsubWorkers();
+  unsubBackups();
+  unsubSchedules();
+  unsubCodes();
+  unsubStandaloneAtt();
+  unsubStandaloneApp();
+  for (const unsub of projectSubUnsubs.values()) unsub();
+  projectSubUnsubs.clear();
+  lastWorkerAdminFlag = null;
+  lastStandaloneAdminFlag = null;
+}
+
+function render() {
+  applyTheme();
+  const root = document.getElementById('app');
+  if (!root) return;
+
+  if (!state.authReady) {
+    root.innerHTML = `<div class="boot-splash"><img src="/icons/icon-192.png" alt="Avance WTG" class="boot-logo" /><div class="boot-title">Avance WTG</div><div class="boot-sub">Cargando sesión…</div></div>`;
+    return;
+  }
+
+  if (!state.user) {
+    root.innerHTML = renderAuthScreen();
+    return;
+  }
+
+  const caps = state.capabilities;
+  if (caps.isWorkspaceLoading) {
+    root.innerHTML = `<div class="boot-splash"><img src="/icons/icon-192.png" alt="Avance WTG" class="boot-logo" /><div class="boot-title">Avance WTG</div><div class="boot-sub">Cargando espacio de trabajo…</div></div>`;
+    return;
+  }
+
+  if (!caps.hasWorkspaceAccess) {
+    root.innerHTML = renderPendingAssignmentScreen();
+    bindPendingAssignmentEvents(root);
+    return;
+  }
+  const allApprovals = Object.values(state.approvalsByProject).flat();
+  const activeProjects = state.projects.filter((p) => !p.deleted);
+  const unreadConfirmCount = allApprovals.filter(
+    (r) =>
+      normalizeEmail(r.requesterEmail) === state.userEmail &&
+      r.status !== 'PENDING' &&
+      !state.acknowledgedApprovalKeys.includes(approvalNotificationKey(r))
+  ).length;
+  const actionablePendingCount =
+    caps.effectiveAdminTier === 'CORPORATE'
+      ? 0
+      : allApprovals.filter(
+          (r) =>
+            r.status === 'PENDING' &&
+            (activeProjects.some((p) => p.id === r.projectId) ||
+              (caps.canApproveAllAttendanceRequests && isStandaloneAttendanceProjectId(r.projectId)))
+        ).length;
+  const profileBadgeCount =
+    unreadConfirmCount + (caps.canApproveSupervisorInbox ? actionablePendingCount : 0);
+
+  const tabHtml =
+    state.activeTab === 'projects' && caps.canSeeProjectsTab
+      ? renderProjectsTab(state, { setState })
+      : state.activeTab === 'attendance'
+      ? renderAttendanceTab(state)
+      : renderProfilesTab(state);
+
+  root.innerHTML = `
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-brand">
+          <img src="/icons/icon-192.png" alt="Avance WTG" />
+          <div class="topbar-title-wrap">
+            <div class="topbar-title">Avance WTG</div>
+            <div class="topbar-sub">${esc(state.userDisplayName || state.userEmail)}${caps.statusLabel ? ` · ${esc(caps.statusLabel)}` : ''}</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          ${caps.canRotateRoles ? `<button class="icon-btn" data-shell-action="rotate-role" title="Probar vistas de rol">🎭 ${esc(caps.activePreview?.shortLabel || 'Platinum')}</button>` : ''}
+          ${isIosSafari() && !isIosStandalone() ? `<button class="icon-btn" data-shell-action="ios-install" title="Instalar en iPhone">📲 iPhone</button>` : ''}
+          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Tema">${state.themeMode === 'dark' ? '☀️' : '🌙'}</button>
+          <button class="icon-btn" data-shell-action="sign-out" aria-label="Cerrar sesión">Salir</button>
+        </div>
+      </header>
+
+      <main class="main-content" id="main-tab-root">
+        ${
+          caps.isPreviewActive
+            ? `<div class="banner banner-preview">
+                <div class="row-between">
+                  <strong>Vista previa activa: ${esc(caps.activePreview.label)}</strong>
+                  <button class="btn btn-sm btn-secondary" data-shell-action="reset-role">Volver a Platinum</button>
+                </div>
+              </div>`
+            : ''
+        }
+        ${state.errorMsg ? `<div class="banner banner-rejected"><strong>Error Firebase</strong><div>${esc(state.errorMsg)}</div></div>` : ''}
+        ${tabHtml}
+      </main>
+
+      <nav class="bottom-nav" aria-label="Navegación principal">
+        <div class="bottom-nav-inner">
+          ${
+            caps.canSeeProjectsTab
+              ? `<button class="nav-item ${state.activeTab === 'projects' ? 'active' : ''}" data-nav="projects">
+                  <span>🏗️</span><span>Proyectos</span>
+                </button>`
+              : ''
+          }
+          <button class="nav-item ${state.activeTab === 'attendance' ? 'active' : ''}" data-nav="attendance">
+            <span>🕒</span><span>Asistencia</span>
+          </button>
+          <button class="nav-item ${state.activeTab === 'profiles' ? 'active' : ''}" data-nav="profiles">
+            <span>👤</span><span>Perfiles</span>
+            ${profileBadgeCount > 0 ? `<span class="nav-badge">${profileBadgeCount}</span>` : ''}
+          </button>
+        </div>
+      </nav>
+    </div>
+  `;
+
+  const mainRoot = root.querySelector('#main-tab-root');
+  if (mainRoot) {
+    if (state.activeTab === 'projects' && caps.canSeeProjectsTab) {
+      bindProjectEvents(mainRoot, state, { setState });
+    } else if (state.activeTab === 'attendance') {
+      bindAttendanceEvents(mainRoot, () => state, { setState, ackApprovalKey });
+    } else {
+      bindProfilesEvents(mainRoot, () => state, {
+        ackAllConfirmations,
+        setState,
+        setThemeMode: (mode) => {
+          const next = mode === 'dark' ? 'dark' : 'light';
+          localStorage.setItem(THEME_KEY, next);
+          setState({ themeMode: next });
+        },
+        saveReminderConfig: (cfg) => {
+          const clean = normalizeReminderConfig(cfg);
+          writeStoredReminderConfig(clean);
+          setState({ reminderConfig: clean });
+          dispatchShiftReminderNotifications();
+        },
+      });
+    }
+  }
+}
+
+function renderAuthScreen() {
+  return `
+    <div class="auth-screen">
+      <div class="auth-card">
+        <img src="/icons/icon-192.png" alt="Avance WTG" class="boot-logo" style="margin:0 auto;" />
+        <div>
+          <h1 style="margin:0;font-size:24px;font-weight:800;color:var(--primary);">Avance WTG</h1>
+          <p class="muted" style="margin:6px 0 0;">Control diario en campo para iPhone y Web, sincronizado en tiempo real con Android.</p>
+        </div>
+        <button class="btn btn-primary btn-block" data-shell-action="sign-in-google">Continuar con Google</button>
+        ${
+          isIosSafari() && !isIosStandalone()
+            ? `<div class="card-subtle" style="text-align:left;font-size:12.5px;">
+                <strong>Instalar en iPhone:</strong> toca el botón <strong>Compartir</strong> (cuadro con flecha ↑) en Safari y elige <strong>"Agregar a pantalla de inicio"</strong>.
+              </div>`
+            : ''
+        }
+        ${state.errorMsg ? `<div class="banner banner-rejected" style="text-align:left;font-size:12.5px;">${esc(state.errorMsg)}</div>` : ''}
+      </div>
+    </div>
+  `;
+}
+
+function renderPendingAssignmentScreen() {
+  return `
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-brand">
+          <img src="/icons/icon-192.png" alt="Avance WTG" />
+          <div class="topbar-title-wrap">
+            <div class="topbar-title">Avance WTG</div>
+            <div class="topbar-sub">${esc(state.userDisplayName || state.userEmail)} · Pendiente de asignación</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Tema">${state.themeMode === 'dark' ? '☀️' : '🌙'}</button>
+          <button class="icon-btn" data-shell-action="sign-out" aria-label="Cerrar sesión">Salir</button>
+        </div>
+      </header>
+      <main class="main-content" style="display:flex;align-items:center;justify-content:center;padding:24px 16px;">
+        <div class="card" style="max-width:460px;width:100%;">
+          <div style="text-align:center;margin-bottom:14px;">
+            <div style="font-size:34px;margin-bottom:6px;">🔐</div>
+            <h2 style="margin:0;font-size:19px;font-weight:800;">Cuenta pendiente de asignación</h2>
+            <p class="muted" style="margin:6px 0 0;font-size:13.5px;">
+              Tu acceso aún no tiene un proyecto ni una categoría asignada. Pide a tu Administrador Platinum o Gold que cree tu ficha o te invite con tu correo Google:
+            </p>
+          </div>
+          <div class="card-subtle row-between" style="gap:8px;margin-bottom:12px;">
+            <strong style="font-size:13px;word-break:break-all;">${esc(state.userEmail)}</strong>
+            <button type="button" class="btn btn-tonal btn-sm" id="pending-copy-email">Copiar</button>
+          </div>
+          <div class="banner banner-pending" style="font-size:12.5px;margin-bottom:12px;">
+            Apenas te asignen una categoría o proyecto, tu interfaz se actualizará automáticamente sin reiniciar sesión.
+          </div>
+          <label class="btn btn-secondary btn-block" style="cursor:pointer;">
+            Recuperar respaldo (.json)
+            <input type="file" accept="application/json,.json" id="pending-import-backup-file" style="display:none;" />
+          </label>
+        </div>
+      </main>
+    </div>
+  `;
+}
+
+function bindPendingAssignmentEvents(root) {
+  root.querySelector('#pending-copy-email')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(state.userEmail);
+      showToast('Correo copiado');
+    } catch {
+      showToast(state.userEmail);
+    }
+  });
+  root.querySelector('#pending-import-backup-file')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const bundle = parsePortableBackupJson(text);
+      const s = summarizeBackupBundle(bundle);
+      openModal(
+        'Recuperar desde archivo',
+        `<form id="pending-recover-form" class="list-stack">
+          <div class="muted">${s.projectCount} proyectos · ${s.taskCount} turbinas/palas · ${s.workerProfileCount} fichas</div>
+          <button class="btn btn-primary btn-block" type="submit" id="pending-recover-submit">Recuperar ahora</button>
+        </form>`,
+        (body, close) => {
+          body.querySelector('#pending-recover-form').onsubmit = async (ev) => {
+            ev.preventDefault();
+            const btn = body.querySelector('#pending-recover-submit');
+            btn.disabled = true;
+            btn.textContent = 'Recuperando...';
+            try {
+              await restoreBackupBundle(bundle, 'RESTORE_IN_PLACE');
+              close();
+              showToast('Respaldo recuperado');
+            } catch (err) {
+              showToast(err.message || 'Error al recuperar respaldo');
+              btn.disabled = false;
+              btn.textContent = 'Recuperar ahora';
+            }
+          };
+        }
+      );
+    } catch (err) {
+      showToast(err.message || 'Archivo de respaldo inválido');
+    } finally {
+      e.target.value = '';
+    }
+  });
+}
+
+document.getElementById('app')?.addEventListener('click', async (e) => {
+  const navBtn = e.target.closest('[data-nav]');
+  if (navBtn) {
+    setState({ activeTab: navBtn.dataset.nav });
+    return;
+  }
+  const actBtn = e.target.closest('[data-shell-action]');
+  if (!actBtn) return;
+  const act = actBtn.dataset.shellAction;
+
+  if (act === 'sign-in-google') {
+    try {
+      state.errorMsg = '';
+      await signInWithGoogle();
+    } catch (err) {
+      setState({ errorMsg: err?.message || 'No se pudo iniciar sesión con Google.' });
+    }
+  } else if (act === 'sign-out') {
+    clearSubscriptions();
+    await signOut(auth);
+  } else if (act === 'toggle-theme') {
+    const next = state.themeMode === 'dark' ? 'light' : 'dark';
+    localStorage.setItem(THEME_KEY, next);
+    setState({ themeMode: next });
+  } else if (act === 'reset-role') {
+    setState({ activePreviewId: null });
+  } else if (act === 'rotate-role') {
+    openModal(
+      'Vista previa de rol (Platinum)',
+      `<div class="list-stack">
+        <button class="btn btn-secondary btn-block" data-pick-role="">Vista real (Administrativo Platinum)</button>
+        ${ROLE_PREVIEW_OPTIONS.map(
+          (opt) => `<button class="btn ${state.activePreviewId === opt.id ? 'btn-primary' : 'btn-tonal'} btn-block" data-pick-role="${opt.id}">${esc(opt.label)}</button>`
+        ).join('')}
+      </div>`,
+      (body, close) => {
+        body.querySelectorAll('[data-pick-role]').forEach((el) => {
+          el.onclick = () => {
+            setState({ activePreviewId: el.dataset.pickRole || null });
+            close();
+          };
+        });
+      }
+    );
+  } else if (act === 'ios-install') {
+    openModal(
+      'Instalar Avance WTG en iPhone',
+      `<div class="list-stack" style="font-size:14px;">
+        <p>Para usar Avance WTG como aplicación en pantalla completa en tu iPhone:</p>
+        <div class="card-subtle">1. Abre esta página en <strong>Safari</strong>.</div>
+        <div class="card-subtle">2. Toca el ícono <strong>Compartir</strong> (cuadro con flecha hacia arriba ↑).</div>
+        <div class="card-subtle">3. Desliza y toca <strong>"Agregar a pantalla de inicio"</strong>.</div>
+      </div>`
+    );
+  }
+});
+
+// Boot service worker & Auth state listener & 60s reminder ticker
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+setInterval(() => {
+  dispatchShiftReminderNotifications();
+}, 60_000);
+
+getRedirectResult(auth).catch((err) => {
+  if (err?.message) state.errorMsg = err.message;
+});
+
+onAuthStateChanged(auth, (user) => {
+  clearSubscriptions();
+  if (!user) {
+    setState({
+      authReady: true,
+      user: null,
+      userUid: '',
+      userEmail: '',
+      userDisplayName: '',
+      userPhotoUrl: '',
+      projectsLoaded: false,
+      workerProfilesLoaded: false,
+      projects: [],
+      tasksByProject: {},
+      attendanceByProject: {},
+      crewsByProject: {},
+      approvalsByProject: {},
+      workspaceSchedules: {},
+      workspaceCodeCatalog: null,
+      workerProfiles: [],
+      backups: [],
+      activePreviewId: null,
+    });
+    return;
+  }
+
+  const email = normalizeEmail(user.email);
+  setState({
+    authReady: true,
+    user,
+    userUid: user.uid,
+    userEmail: email,
+    userDisplayName: user.displayName || email.split('@')[0],
+    userPhotoUrl: user.photoURL || '',
+    projectsLoaded: false,
+    workerProfilesLoaded: false,
+    workspaceSchedules: {},
+    workspaceCodeCatalog: null,
+    errorMsg: '',
+  });
+
+  unsubBackups = observeBackups(
+    user.uid,
+    (backups) => {
+      state.backups = backups;
+      recomputeCapabilities();
+      render();
+    },
+    () => {}
+  );
+
+  unsubSchedules = observeWorkspaceSchedules(
+    (schedMap) => {
+      state.workspaceSchedules = schedMap || {};
+      render();
+    },
+    () => {}
+  );
+
+  unsubCodes = observeWorkspaceCodeCatalog(
+    (catalog) => {
+      state.workspaceCodeCatalog = catalog || null;
+      render();
+    },
+    () => {}
+  );
+
+  unsubProjects = observeProjects(
+    email,
+    (projects) => {
+      state.projects = projects;
+      state.projectsLoaded = true;
+      if (!state.selectedAttendanceProjectId) {
+        const firstActive = projects.find((p) => !p.deleted);
+        if (firstActive) state.selectedAttendanceProjectId = firstActive.id;
+      }
+      recomputeCapabilities();
+      syncProjectListeners(projects);
+      syncCurrentUserProfileInProjects(projects.filter((p) => !p.deleted)).catch(() => {});
+      render();
+    },
+    (err) => {
+      state.projectsLoaded = true;
+      state.workerProfilesLoaded = true;
+      state.errorMsg = err?.message || 'Error al leer proyectos.';
+      recomputeCapabilities();
+      render();
+    }
+  );
+});

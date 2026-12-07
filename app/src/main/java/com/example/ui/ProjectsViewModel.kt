@@ -1,0 +1,3323 @@
+package com.example.ui
+
+import android.content.Context
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.AppPreferencesStore
+import com.example.data.BackupBundle
+import com.example.data.BackupCodec
+import com.example.data.BackupRestoreMode
+import com.example.data.BackupRestoreSummary
+import com.example.data.TurbineWorkRepository
+import com.example.model.AdminTier
+import com.example.model.ApprovalRequestType
+import com.example.model.ApprovalStatus
+import com.example.model.AttendanceApprovalRequest
+import com.example.model.AttendanceCrew
+import com.example.model.AttendanceModality
+import com.example.model.AttendanceRecord
+import com.example.model.AttendanceReminderConfig
+import com.example.model.AttendanceWorkType
+import com.example.model.BackupRecord
+import com.example.model.CollaboratorDirectoryEntry
+import com.example.model.CollaboratorRole
+import com.example.model.CrewMember
+import com.example.model.CustomAttendanceActivity
+import com.example.model.DeletedTaskEntry
+import com.example.model.EffectiveUserCapabilities
+import com.example.model.OvertimePolicy
+import com.example.model.Project
+import com.example.model.ProjectType
+import com.example.model.RolePreviewOption
+import com.example.model.STANDALONE_BODEGA_PROJECT_ID
+import com.example.model.STANDALONE_OFICINA_PROJECT_ID
+import com.example.model.WorkerProfile
+import com.example.model.WorkspaceCodeCatalog
+import com.example.model.buildAttendanceTelegramHtmlMessage
+import com.example.model.createStandaloneAttendanceProject
+import com.example.model.deduplicateCrewMembersByEmailAndName
+import com.example.model.formatLunchWindow
+import com.example.model.isStandaloneAttendanceProjectId
+import com.example.model.predefinedProjectCrewMembers
+import com.example.model.scheduledWindowForPolicyDate
+import com.example.model.suggestCrewFromPreviousDay
+import com.example.notifications.AttendanceReminderManager
+import com.example.telegram.TelegramBotClient
+import com.example.telegram.TelegramDailyDispatcher
+import java.lang.ref.WeakReference
+import com.example.ui.theme.ThemeMode
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestoreException
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ProjectsViewModel(
+  private val repository: TurbineWorkRepository,
+  private val preferencesStore: AppPreferencesStore,
+  private val currentUserId: String,
+  private val currentUserEmail: String,
+  private val currentUserDisplayName: String = "",
+) : ViewModel() {
+
+  private val projectsReloadTrigger = MutableStateFlow(0)
+
+  private val rawProjectsState: StateFlow<UiState<List<Project>>> =
+    projectsReloadTrigger
+      .flatMapLatest {
+        repository.observeProjects(currentUserId, currentUserEmail)
+          .map<List<Project>, UiState<List<Project>>> { UiState.Success(it) }
+          .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+              .filterIsInstance<FirebaseFirestoreException>()
+              .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing projects", rootError)
+            emit(UiState.Error(rootError.localizedMessage ?: "No se pudieron cargar los proyectos."))
+          }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading,
+      )
+
+  fun retryProjectsSync() {
+    viewModelScope.launch {
+      runCatching { Firebase.auth.currentUser?.getIdToken(true)?.await() }
+      projectsReloadTrigger.value += 1
+    }
+  }
+
+  val projectsState: StateFlow<UiState<List<Project>>> =
+    rawProjectsState
+      .map { state ->
+        when (state) {
+          is UiState.Loading -> UiState.Loading
+          is UiState.Error -> state
+          is UiState.Success -> UiState.Success(state.data.filter { !it.deleted })
+        }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading,
+      )
+
+  val trashedProjectsState: StateFlow<List<Project>> =
+    rawProjectsState
+      .map { state ->
+        (state as? UiState.Success)?.data
+          ?.filter { it.deleted }
+          ?.sortedByDescending { it.deletedAtMillis }
+          ?: emptyList()
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val isAnyProjectAdmin: StateFlow<Boolean> =
+    projectsState
+      .map { state ->
+        val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+        activeProjects.any { it.isAdmin(currentUserEmail, currentUserId) }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = false,
+      )
+
+  val rawWorkerProfilesState: StateFlow<UiState<List<WorkerProfile>>> =
+    isAnyProjectAdmin
+      .flatMapLatest { isAdmin ->
+        repository.observeWorkerProfiles(currentUserEmail, includeAdminManaged = isAdmin)
+          .map<List<WorkerProfile>, UiState<List<WorkerProfile>>> { UiState.Success(it) }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading,
+      )
+
+  val workerProfilesState: StateFlow<List<WorkerProfile>> =
+    rawWorkerProfilesState
+      .map { (it as? UiState.Success)?.data ?: emptyList() }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  private val isAdminForStandaloneFlows: StateFlow<Boolean> =
+    combine(projectsState, workerProfilesState) { state, fichas ->
+      val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+      if (activeProjects.any { it.isAdmin(currentUserEmail, currentUserId) }) return@combine true
+      val cleanSelf = currentUserEmail.trim().lowercase(Locale.ROOT)
+      val selfFicha = fichas.firstOrNull { it.normalizedEmail == cleanSelf }
+      selfFicha != null &&
+        selfFicha.resolvedRole.isAdminRole &&
+        selfFicha.resolvedAdminTier != AdminTier.CORPORATE
+    }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = false,
+      )
+
+  val allAttendanceState: StateFlow<List<AttendanceRecord>> =
+    combine(
+      projectsState.flatMapLatest { state ->
+        val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+        if (activeProjects.isEmpty()) flowOf(emptyList())
+        else repository.observeAllProjectsAttendance(activeProjects, currentUserEmail)
+      },
+      isAdminForStandaloneFlows.flatMapLatest { isAdmin ->
+        repository.observeStandaloneAttendance(currentUserEmail, includeAdminManaged = isAdmin)
+      },
+    ) { projectRecords, standaloneRecords ->
+      (projectRecords + standaloneRecords)
+        .distinctBy { it.uniqueRecordKey }
+        .sortedByDescending { it.dateKey }
+    }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val allCrewsState: StateFlow<List<AttendanceCrew>> =
+    projectsState
+      .flatMapLatest { state ->
+        val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+        if (activeProjects.isEmpty()) flowOf(emptyList())
+        else repository.observeAllProjectsCrews(activeProjects, currentUserEmail)
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val allApprovalRequestsState: StateFlow<List<AttendanceApprovalRequest>> =
+    combine(
+      projectsState.flatMapLatest { state ->
+        val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+        if (activeProjects.isEmpty()) flowOf(emptyList())
+        else repository.observeAllProjectsApprovalRequests(activeProjects, currentUserEmail)
+      },
+      isAdminForStandaloneFlows.flatMapLatest { isAdmin ->
+        repository.observeStandaloneApprovalRequests(currentUserEmail, includeAdminManaged = isAdmin)
+      },
+    ) { projectReqs, standaloneReqs ->
+      (projectReqs + standaloneReqs)
+        .distinctBy { "${it.projectId}_${it.id}" }
+        .sortedByDescending { it.requestedAtMillis }
+    }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val backupsState: StateFlow<List<BackupRecord>> =
+    repository.observeBackups(currentUserId)
+      .catch { error ->
+        Log.w(TAG, "Error observing backups", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  private val _rolePreviewOption = MutableStateFlow<RolePreviewOption?>(null)
+  val rolePreviewOption: StateFlow<RolePreviewOption?> = _rolePreviewOption.asStateFlow()
+
+  val effectiveCapabilities: StateFlow<EffectiveUserCapabilities> =
+    combine(
+      rawProjectsState,
+      rawWorkerProfilesState,
+      backupsState,
+      _rolePreviewOption,
+    ) { rawProj, rawFichas, backups, preview ->
+      val allProjects = (rawProj as? UiState.Success)?.data ?: emptyList()
+      val activeProjects = allProjects.filter { !it.deleted }
+      val fichas = (rawFichas as? UiState.Success)?.data ?: emptyList()
+      val isLoading = rawProj is UiState.Loading || rawFichas is UiState.Loading
+      val cleanSelfEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+      val selfFicha = fichas.firstOrNull { it.normalizedEmail == cleanSelfEmail }
+      val hasSelfFicha = cleanSelfEmail.isNotBlank() && selfFicha != null
+      val hasAccess = allProjects.isNotEmpty() || backups.isNotEmpty() || hasSelfFicha
+
+      val realTier = computeRealAdminTier(activeProjects, fichas)
+      val realIsAdmin = activeProjects.any { it.isAdmin(currentUserEmail, currentUserId) } || realTier != null
+      val isRealPlatinum = realTier == AdminTier.PLATINUM
+      val activePreview = if (isRealPlatinum) preview else null
+      val realIsSupervisor = activeProjects.any { it.isSupervisor(currentUserEmail) } ||
+        selfFicha?.resolvedRole == CollaboratorRole.SUPERVISOR
+      val realIsBodeguero = activeProjects.any { it.isBodeguero(currentUserEmail) } ||
+        selfFicha?.resolvedRole == CollaboratorRole.BODEGUERO
+
+      val effectiveAdmin = when {
+        activePreview != null -> activePreview.simulatedRole.isAdminRole
+        else -> realIsAdmin
+      }
+      val effectiveSupervisor = when {
+        activePreview != null -> activePreview.simulatedRole == CollaboratorRole.SUPERVISOR
+        else -> realIsSupervisor
+      }
+      val effectiveBodeguero = when {
+        activePreview != null -> activePreview.simulatedRole == CollaboratorRole.BODEGUERO
+        else -> realIsBodeguero
+      }
+      val effectiveTier = when {
+        activePreview != null -> activePreview.simulatedAdminTier
+        else -> realTier
+      }
+      EffectiveUserCapabilities(
+        isRealPlatinum = isRealPlatinum,
+        realAdminTier = realTier,
+        activePreview = activePreview,
+        isAnyAdminReal = realIsAdmin,
+        isAnyAdminEffective = effectiveAdmin,
+        isAnySupervisorEffective = effectiveSupervisor,
+        effectiveAdminTier = effectiveTier,
+        isWorkspaceLoading = isLoading,
+        hasWorkspaceAccess = if (rawProj is UiState.Error) true else hasAccess,
+        isBodegueroEffective = effectiveBodeguero,
+      )
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = EffectiveUserCapabilities(isWorkspaceLoading = true, hasWorkspaceAccess = false),
+    )
+
+  val collaboratorDirectory: StateFlow<List<CollaboratorDirectoryEntry>> =
+    combine(projectsState, workerProfilesState) { state, fichas ->
+      val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+      buildCollaboratorDirectory(activeProjects, fichas)
+    }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val themeMode: StateFlow<ThemeMode> =
+    preferencesStore.themeMode
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = ThemeMode.SYSTEM,
+      )
+
+  val lastAutoBackupMillis: StateFlow<Long> =
+    preferencesStore.lastAutoBackupMillis
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = 0L,
+      )
+
+  val collapsedAttendanceSections: StateFlow<Set<String>> =
+    preferencesStore.collapsedAttendanceSections
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptySet(),
+      )
+
+  val selectedTypeFilter: StateFlow<ProjectType?> =
+    preferencesStore.lastOverviewTypeFilter
+      .map { raw -> raw?.let { name -> ProjectType.entries.firstOrNull { it.name == name } } }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = null,
+      )
+
+  val selectedAttendanceProjectId: StateFlow<String?> =
+    preferencesStore.lastAttendanceProjectId
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = null,
+      )
+
+  val selectedAttendanceViewModeName: StateFlow<String?> =
+    preferencesStore.lastAttendanceViewMode
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = null,
+      )
+
+  val overtimePolicy: StateFlow<OvertimePolicy> =
+    preferencesStore.overtimePolicy
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = OvertimePolicy.defaultSchedulePolicy(),
+      )
+
+  val acknowledgedApprovalKeys: StateFlow<Set<String>> =
+    preferencesStore.acknowledgedApprovalKeys
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptySet(),
+      )
+
+  val notifiedApprovalKeys: StateFlow<Set<String>> =
+    preferencesStore.notifiedApprovalKeys
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptySet(),
+      )
+
+  val overtimePolicyByProject: StateFlow<Map<String, OvertimePolicy>> =
+    combine(
+      projectsState,
+      repository.observeWorkspaceSchedules(),
+      preferencesStore.overtimePolicyByProject,
+      preferencesStore.overtimePolicy,
+    ) { state, workspaceSchedules, localMap, fallbackPolicy ->
+      val projects = (state as? UiState.Success)?.data ?: emptyList()
+      val merged = HashMap<String, OvertimePolicy>(projects.size + localMap.size + 4)
+      merged.putAll(localMap)
+      merged[STANDALONE_OFICINA_PROJECT_ID] =
+        workspaceSchedules[STANDALONE_OFICINA_PROJECT_ID]
+          ?: localMap[STANDALONE_OFICINA_PROJECT_ID]
+          ?: fallbackPolicy
+      merged[STANDALONE_BODEGA_PROJECT_ID] =
+        workspaceSchedules[STANDALONE_BODEGA_PROJECT_ID]
+          ?: localMap[STANDALONE_BODEGA_PROJECT_ID]
+          ?: fallbackPolicy
+      projects.forEach { proj ->
+        merged[proj.id] = proj.overtimePolicy ?: localMap[proj.id] ?: fallbackPolicy
+      }
+      merged
+    }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyMap(),
+      )
+
+  val workspaceCodeCatalog: StateFlow<WorkspaceCodeCatalog> =
+    combine(
+      repository.observeWorkspaceCodeCatalog(),
+      preferencesStore.workspaceCodeCatalog,
+    ) { remoteCatalog, localCatalog ->
+      val hasRemote = remoteCatalog.activityCodes.isNotEmpty() || remoteCatalog.customActivities.isNotEmpty()
+      if (hasRemote) remoteCatalog else localCatalog
+    }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = WorkspaceCodeCatalog(),
+      )
+
+  val attendanceReminderConfig: StateFlow<AttendanceReminderConfig> =
+    preferencesStore.attendanceReminderConfig
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = AttendanceReminderConfig(),
+      )
+
+  private val _selectedAttendanceMonth = MutableStateFlow(currentMonthKey())
+  val selectedAttendanceMonth: StateFlow<String> = _selectedAttendanceMonth.asStateFlow()
+
+  private val _feedbackMessage = MutableStateFlow<String?>(null)
+  val feedbackMessage: StateFlow<String?> = _feedbackMessage.asStateFlow()
+
+  private val _isMutating = MutableStateFlow(false)
+  val isMutating: StateFlow<Boolean> = _isMutating.asStateFlow()
+
+  private val _deletedTasks = MutableStateFlow<List<DeletedTaskEntry>>(emptyList())
+  val deletedTasks: StateFlow<List<DeletedTaskEntry>> = _deletedTasks.asStateFlow()
+
+  private val _isLoadingDeletedTasks = MutableStateFlow(false)
+  val isLoadingDeletedTasks: StateFlow<Boolean> = _isLoadingDeletedTasks.asStateFlow()
+
+  private val _manualCrewSelectionByProject = MutableStateFlow<Map<String, List<CrewMember>>>(emptyMap())
+  val manualCrewSelectionByProject: StateFlow<Map<String, List<CrewMember>>> =
+    _manualCrewSelectionByProject.asStateFlow()
+
+  private val _extraCrewMembersByProject = MutableStateFlow<Map<String, List<CrewMember>>>(emptyMap())
+  val extraCrewMembersByProject: StateFlow<Map<String, List<CrewMember>>> =
+    _extraCrewMembersByProject.asStateFlow()
+
+  private val _todayHolidayOverrideByProject = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+  val todayHolidayOverrideByProject: StateFlow<Map<String, Boolean>> =
+    _todayHolidayOverrideByProject.asStateFlow()
+
+  private var autoBackupAttempted = false
+  private var appContextRef: WeakReference<Context>? = null
+
+  init {
+    viewModelScope.launch {
+      repository.migrateLegacyProjectsIfNeeded()
+    }
+    viewModelScope.launch {
+      projectsState.collect { state ->
+        val activeProjects = (state as? UiState.Success)?.data ?: return@collect
+        if (activeProjects.isNotEmpty()) {
+          repository.syncCurrentUserProfileInProjects(activeProjects)
+          maybeRunDailyAutoBackup(activeProjects)
+          flushPendingTelegramQueue()
+          maybeRunDailyTelegramDispatch(activeProjects)
+        }
+      }
+    }
+    viewModelScope.launch {
+      while (isActive) {
+        delay(60_000L)
+        appContextRef?.get()?.let { ctx ->
+          syncAttendanceReminders(ctx)
+        }
+        if (repository.isDeviceOnlineNow()) {
+          flushPendingTelegramQueue()
+          val activeProjects = (projectsState.value as? UiState.Success)?.data
+          if (!activeProjects.isNullOrEmpty()) {
+            maybeRunDailyTelegramDispatch(activeProjects)
+          }
+        }
+      }
+    }
+    viewModelScope.launch {
+      combine(projectsState, workerProfilesState) { state, fichas ->
+        val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+        activeProjects to fichas
+      }.collect { (activeProjects, fichas) ->
+        if (fichas.isNotEmpty()) {
+          repository.syncCurrentUserGooglePhotoInWorkerProfile(fichas)
+        }
+        if (activeProjects.isNotEmpty() && fichas.isNotEmpty()) {
+          repository.syncAdminFichasAccess(activeProjects, fichas)
+        }
+      }
+    }
+  }
+
+  private suspend fun flushPendingTelegramQueue() {
+    if (!repository.isDeviceOnlineNow()) return
+    TelegramDailyDispatcher.flushPendingMessages(
+      preferencesStore = preferencesStore,
+      isOnline = true,
+      onSentWithMessageId = { msg, msgId ->
+        if (msgId > 0L && msg.projectId.isNotBlank() && msg.recordIds.isNotEmpty()) {
+          repository.updateAttendanceTelegramMessageIds(
+            projectId = msg.projectId,
+            recordIds = msg.recordIds,
+            isEntry = msg.isEntry,
+            messageId = msgId,
+          )
+        }
+      },
+    )
+  }
+
+  private suspend fun maybeRunDailyAutoBackup(activeProjects: List<Project>) {
+    if (autoBackupAttempted) return
+    val lastBackup = preferencesStore.lastAutoBackupMillis.first()
+    val now = System.currentTimeMillis()
+    if (now - lastBackup >= TWENTY_FOUR_HOURS_MILLIS) {
+      autoBackupAttempted = true
+      val result = repository.createBackup("AUTO_24H", activeProjects)
+      if (result.isSuccess) {
+        preferencesStore.setLastAutoBackupMillis(now)
+      } else {
+        autoBackupAttempted = false
+      }
+    } else {
+      autoBackupAttempted = true
+    }
+  }
+
+  private suspend fun maybeRunDailyTelegramDispatch(activeProjects: List<Project>) {
+    val realTier = computeRealAdminTier(activeProjects, workerProfilesState.value)
+    val isRealApproverAdmin = realTier != null && realTier != AdminTier.CORPORATE
+    if (!isRealApproverAdmin) return
+    TelegramDailyDispatcher.runDailyBackupAndExcelIfDue(
+      repository = repository,
+      preferencesStore = preferencesStore,
+      activeProjects = activeProjects,
+      records = allAttendanceState.value,
+      policyByProject = overtimePolicyByProject.value,
+      defaultPolicy = overtimePolicy.value,
+      workerProfiles = workerProfilesState.value,
+      approvalRequests = allApprovalRequestsState.value,
+      codeCatalog = workspaceCodeCatalog.value,
+      isApproverAdmin = true,
+    )
+  }
+
+  private fun buildCollaboratorDirectory(
+    activeProjects: List<Project>,
+    fichas: List<WorkerProfile> = emptyList(),
+  ): List<CollaboratorDirectoryEntry> {
+    val map = linkedMapOf<String, MutableList<Pair<Project, CollaboratorRole>>>()
+    val names = mutableMapOf<String, String>()
+    val photos = mutableMapOf<String, String>()
+
+    activeProjects.forEach { project ->
+      project.memberProfiles.forEach { profile ->
+        val email = profile.email.trim().lowercase(Locale.ROOT)
+        if (email.isNotBlank()) {
+          if (profile.displayName.isNotBlank()) names[email] = profile.displayName
+          if (profile.photoUrl.isNotBlank()) photos[email] = profile.photoUrl
+        }
+      }
+      project.memberEmails.forEach { rawEmail ->
+        val email = rawEmail.trim().lowercase(Locale.ROOT)
+        if (email.isNotBlank()) {
+          val role = project.roleForEmail(email)
+          map.getOrPut(email) { mutableListOf() }.add(project to role)
+        }
+      }
+    }
+
+    fichas.forEach { ficha ->
+      val email = ficha.normalizedEmail
+      if (email.isNotBlank()) {
+        if (ficha.displayName.isNotBlank()) names[email] = ficha.displayName
+        if (ficha.photoUrl.isNotBlank()) photos[email] = ficha.photoUrl
+      }
+    }
+
+    return map.entries.map { (email, assignments) ->
+      CollaboratorDirectoryEntry(
+        email = email,
+        displayName = names[email].orEmpty(),
+        photoUrl = photos[email].orEmpty(),
+        projectAssignments = assignments,
+      )
+    }.sortedWith(
+      compareByDescending<CollaboratorDirectoryEntry> {
+        it.email.equals(currentUserEmail, ignoreCase = true)
+      }.thenBy {
+        it.displayName.ifBlank { it.email }.lowercase(Locale.ROOT)
+      }
+    )
+  }
+
+  private fun computeRealAdminTier(
+    activeProjects: List<Project>,
+    fichas: List<WorkerProfile>,
+  ): AdminTier? {
+    val cleanSelfEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    val selfProfileTier = fichas
+      .firstOrNull { it.normalizedEmail == cleanSelfEmail }
+      ?.takeIf { it.resolvedRole.isAdminRole }
+      ?.resolvedAdminTier
+    val adminProjects = activeProjects.filter { it.isAdmin(currentUserEmail, currentUserId) }
+    if (adminProjects.isEmpty()) {
+      return selfProfileTier
+    }
+    val explicitProjectTiers = adminProjects.mapNotNull { proj ->
+      proj.adminTiers.entries
+        .firstOrNull { it.key.equals(currentUserEmail, ignoreCase = true) }
+        ?.value
+        ?.let { AdminTier.fromRaw(it) }
+    }
+    if (explicitProjectTiers.isNotEmpty()) {
+      return explicitProjectTiers.maxBy { it.priorityRank }
+    }
+    if (selfProfileTier != null) return selfProfileTier
+    val isOwnerAnywhere = adminProjects.any {
+      it.ownerId == currentUserId || it.ownerEmail.equals(currentUserEmail, ignoreCase = true)
+    }
+    return if (isOwnerAnywhere) AdminTier.PLATINUM else AdminTier.NORMAL
+  }
+
+  fun setRolePreview(option: RolePreviewOption?) {
+    val caps = effectiveCapabilities.value
+    if (!caps.canRotateRoles) {
+      _rolePreviewOption.value = null
+      _feedbackMessage.value = "Solo el Administrativo Platinum puede rotar roles"
+      return
+    }
+    _rolePreviewOption.value = option
+    _feedbackMessage.value = if (option == null) {
+      "Modo Administrativo Platinum restaurado"
+    } else {
+      "Vista previa activa: ${option.label}"
+    }
+  }
+
+  fun cycleRolePreview() {
+    val current = effectiveCapabilities.value.activePreview
+    val next = current?.next() ?: RolePreviewOption.ADMIN_CORPORATE
+    setRolePreview(if (next == RolePreviewOption.ADMIN_PLATINUM) null else next)
+  }
+
+  fun effectiveRoleFor(
+    project: Project,
+    preview: RolePreviewOption? = effectiveCapabilities.value.activePreview,
+  ): CollaboratorRole {
+    if (preview != null) return preview.simulatedRole
+    if (isStandaloneAttendanceProjectId(project.id)) {
+      val caps = effectiveCapabilities.value
+      return when {
+        caps.isAnyAdminEffective -> CollaboratorRole.ADMIN
+        caps.isAnySupervisorEffective -> CollaboratorRole.SUPERVISOR
+        caps.isBodegueroEffective -> CollaboratorRole.BODEGUERO
+        else -> CollaboratorRole.EDITOR
+      }
+    }
+    return project.roleFor(currentUserEmail, currentUserId)
+  }
+
+  fun effectiveIsAdmin(
+    project: Project,
+    preview: RolePreviewOption? = effectiveCapabilities.value.activePreview,
+  ): Boolean =
+    if (preview != null) preview.simulatedRole.isAdminRole
+    else if (isStandaloneAttendanceProjectId(project.id)) effectiveCapabilities.value.isAnyAdminEffective
+    else project.isAdmin(currentUserEmail, currentUserId)
+
+  fun effectiveIsApproverAdmin(
+    project: Project,
+    preview: RolePreviewOption? = effectiveCapabilities.value.activePreview,
+  ): Boolean =
+    if (preview != null) {
+      preview.simulatedRole.isAdminRole && preview.simulatedAdminTier != AdminTier.CORPORATE
+    } else if (isStandaloneAttendanceProjectId(project.id)) {
+      effectiveCapabilities.value.canApproveAllAttendanceRequests
+    } else {
+      project.isAdmin(currentUserEmail, currentUserId) &&
+        project.adminTierForEmail(currentUserEmail) != AdminTier.CORPORATE
+    }
+
+  fun effectiveIsSupervisor(
+    project: Project,
+    preview: RolePreviewOption? = effectiveCapabilities.value.activePreview,
+  ): Boolean =
+    if (preview != null) preview.simulatedRole == CollaboratorRole.SUPERVISOR
+    else if (isStandaloneAttendanceProjectId(project.id)) false
+    else project.isSupervisor(currentUserEmail)
+
+  fun effectiveCanEditProject(
+    project: Project,
+    preview: RolePreviewOption? = effectiveCapabilities.value.activePreview,
+  ): Boolean =
+    if (preview != null) preview.simulatedRole.canEditContent
+    else if (isStandaloneAttendanceProjectId(project.id)) true
+    else project.canEdit(currentUserEmail, currentUserId)
+
+  fun acknowledgeApprovalNotifications(keys: Collection<String>) {
+    val clean = keys.filter { it.isNotBlank() }.toSet()
+    if (clean.isEmpty()) return
+    viewModelScope.launch {
+      preferencesStore.acknowledgeApprovalKeys(clean)
+    }
+  }
+
+  fun markApprovalNotificationsDispatched(keys: Collection<String>) {
+    val clean = keys.filter { it.isNotBlank() }.toSet()
+    if (clean.isEmpty()) return
+    viewModelScope.launch {
+      preferencesStore.markApprovalKeysNotified(clean)
+    }
+  }
+
+  fun updateMyProfilePhoto(newPhotoUrl: String) {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    val existingSelf = workerProfilesState.value.firstOrNull { it.normalizedEmail == cleanEmail }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.updateOwnWorkerProfilePhoto(
+        existingProfile = existingSelf,
+        newPhotoUrl = newPhotoUrl,
+        memberProjects = activeProjects,
+        fallbackDisplayName = currentUserDisplayName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (newPhotoUrl.isBlank()) {
+            "Foto restaurada desde cuenta Google"
+          } else {
+            "Foto de ficha actualizada"
+          }
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo actualizar la foto"
+        }
+    }
+  }
+
+  fun saveWorkerProfile(
+    profile: WorkerProfile,
+    assignedProjectIds: Set<String>? = null,
+    previousEmail: String = "",
+    onSaved: () -> Unit = {},
+  ) {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    if (!effectiveCapabilities.value.canManageWorkerProfiles) {
+      _feedbackMessage.value = "Solo un Administrativo Platinum o Gold puede crear o modificar fichas de perfil"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.upsertWorkerProfile(
+        profile = profile,
+        adminProjects = activeProjects,
+        assignedProjectIds = assignedProjectIds,
+        previousEmail = previousEmail,
+        knownFichas = workerProfilesState.value,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val migrated = previousEmail.trim().lowercase(Locale.ROOT) != profile.normalizedEmail &&
+            previousEmail.trim().contains("@")
+          _feedbackMessage.value = if (migrated) {
+            "Correo actualizado y datos migrados a ${profile.normalizedEmail}"
+          } else {
+            "Ficha de ${profile.bestDisplayName()} guardada"
+          }
+          onSaved()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la ficha"
+        }
+    }
+  }
+
+  fun migrateOwnAccountEmail(
+    newEmail: String,
+    currentSelfProfile: WorkerProfile,
+    onMigrated: () -> Unit = {},
+  ) {
+    val cleanNew = newEmail.trim().lowercase(Locale.ROOT)
+    val cleanOld = currentUserEmail.trim().lowercase(Locale.ROOT)
+    if (!effectiveCapabilities.value.canManageWorkerProfiles) {
+      _feedbackMessage.value = "Solo un Administrativo Platinum o Gold puede transferir datos entre cuentas"
+      return
+    }
+    if (!cleanNew.contains("@") || cleanNew.length < 5) {
+      _feedbackMessage.value = "Ingresa un correo de Google válido"
+      return
+    }
+    if (cleanNew == cleanOld) {
+      _feedbackMessage.value = "El correo nuevo es igual al actual"
+      return
+    }
+    saveWorkerProfile(
+      profile = currentSelfProfile.copy(email = cleanNew),
+      assignedProjectIds = null,
+      previousEmail = cleanOld,
+      onSaved = onMigrated,
+    )
+  }
+
+  fun deleteWorkerProfile(profile: WorkerProfile) {
+    if (!effectiveCapabilities.value.canManageWorkerProfiles) {
+      _feedbackMessage.value = "Solo un Administrativo Platinum o Gold puede eliminar fichas de perfil"
+      return
+    }
+    if (profile.id.isBlank()) return
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.deleteWorkerProfile(profile.id)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Ficha de ${profile.bestDisplayName()} eliminada" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al eliminar ficha"
+        }
+    }
+  }
+
+  fun setTypeFilter(type: ProjectType?) {
+    viewModelScope.launch {
+      preferencesStore.setLastOverviewTypeFilter(type?.name)
+    }
+  }
+
+  fun clearFeedback() {
+    _feedbackMessage.value = null
+  }
+
+  fun setThemeMode(mode: ThemeMode) {
+    viewModelScope.launch {
+      preferencesStore.setThemeMode(mode)
+    }
+  }
+
+  fun toggleLightDark(currentlyDark: Boolean) {
+    val next = if (currentlyDark) ThemeMode.LIGHT else ThemeMode.DARK
+    setThemeMode(next)
+  }
+
+  fun createProject(
+    name: String,
+    siteName: String,
+    code: String,
+    projectType: ProjectType,
+    displaced: Boolean = false,
+    startDate: String = "",
+    endDate: String = "",
+    onCreated: (String) -> Unit = {},
+  ) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) {
+      _feedbackMessage.value = "Solo el Administrativo Platinum puede crear nuevos proyectos"
+      return
+    }
+    if (_isMutating.value) return
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.createProject(name, siteName, code, projectType, displaced, startDate, endDate)
+      _isMutating.value = false
+      result
+        .onSuccess { projectId ->
+          _feedbackMessage.value = "Proyecto creado"
+          onCreated(projectId)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al crear proyecto"
+        }
+    }
+  }
+
+  private fun findProject(projectId: String): Project? =
+    (rawProjectsState.value as? UiState.Success)?.data?.firstOrNull { it.id == projectId }
+
+  fun standaloneAdminEmails(): List<String> {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val projectAdmins = activeProjects.flatMap { it.resolvedAdminEmails() }
+    val fichaAdmins = workerProfilesState.value
+      .filter { it.resolvedRole.isAdminRole && it.resolvedAdminTier != AdminTier.CORPORATE }
+      .map { it.normalizedEmail }
+    val referencedAdmins = workerProfilesState.value.flatMap { it.adminEmails }
+    return (projectAdmins + fichaAdmins + referencedAdmins)
+      .map { it.trim().lowercase(Locale.ROOT) }
+      .filter { it.isNotBlank() }
+      .distinct()
+  }
+
+  fun standaloneProjectForCurrentUser(isCorporate: Boolean = effectiveCapabilities.value.isCorporateSolo): Project =
+    createStandaloneAttendanceProject(
+      isCorporate = isCorporate,
+      ownerId = currentUserId,
+      ownerEmail = currentUserEmail,
+      adminEmails = standaloneAdminEmails(),
+      codeCatalog = workspaceCodeCatalog.value,
+    )
+
+  fun standaloneScheduleTarget(targetId: String): Project =
+    createStandaloneAttendanceProject(
+      isCorporate = targetId == STANDALONE_OFICINA_PROJECT_ID,
+      ownerId = currentUserId,
+      ownerEmail = currentUserEmail,
+      adminEmails = standaloneAdminEmails(),
+      codeCatalog = workspaceCodeCatalog.value,
+    )
+
+  fun resolveProjectForRecordOrRequest(
+    projectId: String,
+    extraAdminEmails: List<String> = emptyList(),
+  ): Project? =
+    findProject(projectId) ?: if (isStandaloneAttendanceProjectId(projectId)) {
+      createStandaloneAttendanceProject(
+        isCorporate = projectId == STANDALONE_OFICINA_PROJECT_ID,
+        ownerId = currentUserId,
+        ownerEmail = currentUserEmail,
+        adminEmails = (standaloneAdminEmails() + extraAdminEmails).distinct(),
+        codeCatalog = workspaceCodeCatalog.value,
+      )
+    } else {
+      null
+    }
+
+  fun renameProject(
+    projectId: String,
+    name: String,
+    siteName: String,
+    code: String = "",
+    displaced: Boolean? = null,
+    startDate: String? = null,
+    endDate: String? = null,
+  ) {
+    val proj = findProject(projectId)
+    if (proj != null && !proj.isAdmin(currentUserEmail, currentUserId)) {
+      _feedbackMessage.value = "Solo un Administrativo puede editar el proyecto"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.renameProject(projectId, name, siteName, code, displaced, startDate, endDate)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Proyecto actualizado" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al actualizar"
+        }
+    }
+  }
+
+  fun moveProjectToTrash(projectId: String) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) {
+      _feedbackMessage.value = "Solo el Administrativo Platinum puede mover proyectos a la papelera"
+      return
+    }
+    val proj = findProject(projectId)
+    if (proj != null && !proj.isAdmin(currentUserEmail, currentUserId)) {
+      _feedbackMessage.value = "Solo un Administrativo Platinum puede borrar"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.moveProjectToTrash(projectId)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Proyecto movido a la papelera" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al mover a la papelera"
+        }
+    }
+  }
+
+  fun restoreProject(projectId: String) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) {
+      _feedbackMessage.value = "Solo el Administrativo Platinum puede restaurar proyectos"
+      return
+    }
+    val proj = findProject(projectId)
+    if (proj != null && !proj.isAdmin(currentUserEmail, currentUserId)) {
+      _feedbackMessage.value = "Solo un Administrativo Platinum puede restaurar proyectos"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.restoreProjectFromTrash(projectId)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Proyecto restaurado" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al restaurar proyecto"
+        }
+    }
+  }
+
+  fun permanentlyDeleteProject(projectId: String) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) {
+      _feedbackMessage.value = "Solo el Administrativo Platinum puede eliminar proyectos"
+      return
+    }
+    val proj = findProject(projectId)
+    if (proj != null && !proj.isAdmin(currentUserEmail, currentUserId)) {
+      _feedbackMessage.value = "Solo un Administrativo Platinum puede borrar"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.permanentlyDeleteProject(projectId)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Proyecto eliminado definitivamente" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al eliminar proyecto"
+        }
+    }
+  }
+
+  fun refreshDeletedTasks() {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: return
+    viewModelScope.launch {
+      _isLoadingDeletedTasks.value = true
+      val result = repository.loadDeletedTasksAcrossProjects(activeProjects)
+      _isLoadingDeletedTasks.value = false
+      result
+        .onSuccess { _deletedTasks.value = it }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudieron cargar elementos de papelera"
+        }
+    }
+  }
+
+  fun restoreTask(entry: DeletedTaskEntry) {
+    if (!effectiveCapabilities.value.isPlatinumEffective || !entry.project.isAdmin(currentUserEmail, currentUserId)) {
+      _feedbackMessage.value = "Solo un Administrativo Platinum puede restaurar elementos"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.restoreTaskFromTrash(entry.project, entry.task.id)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _deletedTasks.value = _deletedTasks.value.filterNot { it.task.id == entry.task.id }
+          _feedbackMessage.value = "${entry.task.title} restaurado"
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al restaurar"
+        }
+    }
+  }
+
+  fun permanentlyDeleteTask(entry: DeletedTaskEntry) {
+    if (!effectiveCapabilities.value.isPlatinumEffective || !entry.project.isAdmin(currentUserEmail, currentUserId)) {
+      _feedbackMessage.value = "Solo un Administrativo Platinum puede borrar"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.permanentlyDeleteTask(entry.project, entry.task.id)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _deletedTasks.value = _deletedTasks.value.filterNot { it.task.id == entry.task.id }
+          _feedbackMessage.value = "${entry.task.title} eliminado definitivamente"
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al eliminar"
+        }
+    }
+  }
+
+  fun inviteCollaborator(
+    project: Project,
+    email: String,
+    role: CollaboratorRole,
+    memberDisplayName: String = "",
+    memberPhotoUrl: String = "",
+    adminTier: AdminTier = AdminTier.NORMAL,
+  ) {
+    if (!effectiveIsAdmin(project)) {
+      _feedbackMessage.value = "Solo un Administrativo puede invitar colaboradores"
+      return
+    }
+    val cleanEmail = email.trim().lowercase(Locale.ROOT)
+    val matchingFicha = workerProfilesState.value.firstOrNull { it.normalizedEmail == cleanEmail }
+    val resolvedName = memberDisplayName.trim().ifBlank { matchingFicha?.displayName.orEmpty() }
+    val resolvedPhoto = memberPhotoUrl.trim().ifBlank { matchingFicha?.photoUrl.orEmpty() }
+    val resolvedTier = if (role.isAdminRole) adminTier else AdminTier.NORMAL
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.inviteCollaborator(
+        project = project,
+        inviteEmail = email,
+        role = role,
+        memberDisplayName = resolvedName,
+        memberPhotoUrl = resolvedPhoto,
+        adminTier = resolvedTier,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Colaborador agregado (${role.shortLabel})" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo invitar"
+        }
+    }
+  }
+
+  fun setCollaboratorRole(
+    project: Project,
+    targetEmail: String,
+    role: CollaboratorRole,
+    adminTier: AdminTier = AdminTier.NORMAL,
+  ) {
+    if (!effectiveIsAdmin(project)) {
+      _feedbackMessage.value = "Solo un Administrativo puede cambiar rangos"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.setCollaboratorRole(project, targetEmail, role, adminTier)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val suffix = if (role == CollaboratorRole.ADMIN) " · ${adminTier.shortLabel}" else ""
+          _feedbackMessage.value = "Rango actualizado: ${role.label}$suffix"
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudieron cambiar permisos"
+        }
+    }
+  }
+
+  fun removeCollaborator(project: Project, targetEmail: String) {
+    if (!effectiveIsAdmin(project)) {
+      _feedbackMessage.value = "Solo un Administrativo puede quitar colaboradores"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.removeCollaborator(project, targetEmail)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Colaborador quitado" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al quitar colaborador"
+        }
+    }
+  }
+
+  fun createManualBackup() {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    if (activeProjects.isEmpty()) {
+      _feedbackMessage.value = "No hay proyectos activos para respaldar"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.createBackup("MANUAL", activeProjects)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          preferencesStore.setLastAutoBackupMillis(System.currentTimeMillis())
+          _feedbackMessage.value = "Copia de respaldo creada"
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al crear copia de respaldo"
+        }
+    }
+  }
+
+  fun restoreBackup(
+    backupId: String,
+    mode: BackupRestoreMode = BackupRestoreMode.RESTORE_IN_PLACE,
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.restoreBackup(backupId, mode)
+      _isMutating.value = false
+      result
+        .onSuccess { summary ->
+          _feedbackMessage.value = formatRestoreSummaryMessage(summary)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al restaurar respaldo"
+        }
+    }
+  }
+
+  fun parseBackupJsonForPreview(rawJson: String): Result<BackupBundle> =
+    BackupCodec.decodeJsonToBundle(rawJson)
+
+  fun restoreBackupBundle(
+    bundle: BackupBundle,
+    mode: BackupRestoreMode,
+    onSuccess: () -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.restoreBackupBundle(bundle, mode)
+      _isMutating.value = false
+      result
+        .onSuccess { summary ->
+          _feedbackMessage.value = formatRestoreSummaryMessage(summary)
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al recuperar respaldo"
+        }
+    }
+  }
+
+  fun exportBackupJsonToCache(
+    context: Context,
+    backupId: String? = null,
+    onReady: (File, BackupRestoreSummary) -> Unit,
+  ) {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    if (backupId == null && activeProjects.isEmpty()) {
+      _feedbackMessage.value = "No hay proyectos activos para exportar"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val bundleResult = if (backupId != null) {
+        repository.loadCloudBackupBundle(backupId)
+      } else {
+        repository.buildBackupBundle(activeProjects, includeLargePhotos = true)
+      }
+      bundleResult
+        .onSuccess { bundle ->
+          val writeResult = runCatching {
+            withContext(Dispatchers.IO) {
+              val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+              val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+              val outFile = File(exportsDir, "avance_wtg_respaldo_$stamp.json")
+              outFile.writeText(BackupCodec.encodeBundleToJson(bundle), Charsets.UTF_8)
+              outFile
+            }
+          }
+          _isMutating.value = false
+          writeResult
+            .onSuccess { file -> onReady(file, bundle.summary()) }
+            .onFailure { err ->
+              _feedbackMessage.value = err.localizedMessage ?: "No se pudo guardar el archivo de respaldo"
+            }
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _feedbackMessage.value = error.localizedMessage ?: "Error al preparar el respaldo"
+        }
+    }
+  }
+
+  private fun formatRestoreSummaryMessage(summary: BackupRestoreSummary): String {
+    val parts = buildList {
+      add("${summary.projectCount} proy.")
+      if (summary.taskCount > 0) add("${summary.taskCount} elem.")
+      if (summary.attendanceCount > 0) add("${summary.attendanceCount} asist.")
+      if (summary.crewCount > 0) add("${summary.crewCount} cuadrillas")
+      if (summary.workerProfileCount > 0) add("${summary.workerProfileCount} fichas")
+    }
+    return "Respaldo recuperado (${parts.joinToString(" · ")})"
+  }
+
+  fun deleteBackup(backupId: String) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.deleteBackup(backupId)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Respaldo eliminado" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al eliminar respaldo"
+        }
+    }
+  }
+
+  fun selectAttendanceProject(projectId: String) {
+    viewModelScope.launch {
+      preferencesStore.setLastAttendanceProjectId(projectId)
+    }
+  }
+
+  fun setAttendanceViewMode(modeName: String) {
+    viewModelScope.launch {
+      preferencesStore.setLastAttendanceViewMode(modeName)
+    }
+  }
+
+  fun policyForProject(
+    projectId: String?,
+    policiesByProject: Map<String, OvertimePolicy> = overtimePolicyByProject.value,
+    fallback: OvertimePolicy = overtimePolicy.value,
+  ): OvertimePolicy =
+    if (projectId.isNullOrBlank()) fallback else policiesByProject[projectId] ?: fallback
+
+  fun saveOvertimePolicyForProject(project: Project, policy: OvertimePolicy) {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    viewModelScope.launch {
+      preferencesStore.saveOvertimePolicyForProject(project.id, policy)
+      if (isStandaloneAttendanceProjectId(project.id)) {
+        if (effectiveCapabilities.value.canApproveAllAttendanceRequests) {
+          val result = repository.updateWorkspaceSchedulePolicy(
+            targetId = project.id,
+            policy = policy,
+            adminProjects = activeProjects,
+          )
+          result
+            .onSuccess {
+              _feedbackMessage.value = "Jornada de ${project.name} guardada para todo el equipo"
+            }
+            .onFailure { error ->
+              _feedbackMessage.value = error.localizedMessage ?: "Horario guardado localmente"
+            }
+        } else {
+          _feedbackMessage.value = "Jornada de ${project.name} guardada en este dispositivo"
+        }
+        return@launch
+      }
+      if (project.canEdit(currentUserEmail, currentUserId)) {
+        val result = repository.updateProjectOvertimePolicy(project.id, policy)
+        result
+          .onSuccess {
+            _feedbackMessage.value = "Jornada de ${project.name} guardada para todo el equipo"
+          }
+          .onFailure { error ->
+            _feedbackMessage.value = error.localizedMessage ?: "Horario guardado localmente"
+          }
+      } else {
+        _feedbackMessage.value = "Jornada de ${project.name} guardada en este dispositivo"
+      }
+    }
+  }
+
+  fun saveWorkspaceCodeCatalog(catalog: WorkspaceCodeCatalog) {
+    if (!effectiveCapabilities.value.canApproveAllAttendanceRequests) {
+      _feedbackMessage.value = "Solo Administrativo Platinum o Gold puede modificar códigos"
+      return
+    }
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    viewModelScope.launch {
+      _isMutating.value = true
+      preferencesStore.saveWorkspaceCodeCatalog(catalog)
+      val result = repository.updateWorkspaceCodeCatalog(catalog, activeProjects)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Catálogo de códigos actualizado" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Códigos guardados localmente"
+        }
+    }
+  }
+
+  fun saveAttendanceReminderConfig(context: Context, config: AttendanceReminderConfig) {
+    val clean = config.normalized()
+    viewModelScope.launch {
+      preferencesStore.saveAttendanceReminderConfig(clean)
+      syncAttendanceReminders(context, explicitConfig = clean)
+      _feedbackMessage.value = if (clean.enabled) {
+        "Recordatorios de jornada actualizados"
+      } else {
+        "Recordatorios de jornada desactivados"
+      }
+    }
+  }
+
+  fun syncAttendanceReminders(
+    context: Context,
+    explicitConfig: AttendanceReminderConfig? = null,
+  ) {
+    val appCtx = context.applicationContext
+    appContextRef = WeakReference(appCtx)
+    val caps = effectiveCapabilities.value
+    if (!caps.hasWorkspaceAccess || caps.isWorkspaceLoading) return
+
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val policyMap = overtimePolicyByProject.value
+    val fallbackPolicy = overtimePolicy.value
+    val targetProjId = when {
+      caps.isCorporateSolo -> STANDALONE_OFICINA_PROJECT_ID
+      caps.isBodegueroSolo -> STANDALONE_BODEGA_PROJECT_ID
+      else -> {
+        val chosenId = selectedAttendanceProjectId.value
+        activeProjects.firstOrNull { it.id == chosenId }?.id
+          ?: activeProjects.firstOrNull()?.id
+          ?: ""
+      }
+    }
+    val projectLabel = when (targetProjId) {
+      STANDALONE_OFICINA_PROJECT_ID -> "Oficina"
+      STANDALONE_BODEGA_PROJECT_ID -> "Bodega"
+      else -> activeProjects.firstOrNull { it.id == targetProjId }?.name?.ifBlank { "Parque" } ?: "Parque"
+    }
+
+    val todayKey = todayDateKey()
+    val calTomorrow = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
+    val tomorrowKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(calTomorrow.time)
+    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    val myTodayRecords = allAttendanceState.value.filter { rec ->
+      rec.dateKey == todayKey &&
+        ((currentUserId.isNotBlank() && rec.userId == currentUserId) ||
+          (cleanEmail.isNotBlank() && rec.normalizedEmail == cleanEmail))
+    }
+
+    val isHomeToday = myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.CASA }
+    val hasEntry = isHomeToday || myTodayRecords.any { it.entryTime.isNotBlank() }
+    val hasExit = isHomeToday || myTodayRecords.any { it.exitTime.isNotBlank() }
+
+    val effectivePolicyId = when {
+      caps.isCorporateSolo || myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.OFICINA } ->
+        STANDALONE_OFICINA_PROJECT_ID
+      caps.isBodegueroSolo || myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.BODEGA } ->
+        STANDALONE_BODEGA_PROJECT_ID
+      else -> targetProjId
+    }
+    val activePolicy = policyForProject(effectivePolicyId, policyMap, fallbackPolicy)
+    val scheduledToday = scheduledWindowForPolicyDate(activePolicy, todayKey)
+    val scheduledTomorrow = scheduledWindowForPolicyDate(activePolicy, tomorrowKey)
+
+    AttendanceReminderManager.updateSnapshotAndEvaluate(
+      context = appCtx,
+      config = explicitConfig ?: attendanceReminderConfig.value,
+      dateKey = todayKey,
+      projectLabel = projectLabel,
+      scheduledWindow = scheduledToday,
+      tomorrowScheduledWindow = scheduledTomorrow,
+      hasEntryMarked = hasEntry,
+      hasExitMarked = hasExit,
+    )
+  }
+
+  fun shiftAttendanceMonth(deltaMonths: Int) {
+    val parts = _selectedAttendanceMonth.value.split("-")
+    val year = parts.getOrNull(0)?.toIntOrNull() ?: return
+    val month = parts.getOrNull(1)?.toIntOrNull() ?: return
+    val cal = Calendar.getInstance().apply {
+      set(Calendar.YEAR, year)
+      set(Calendar.MONTH, (month - 1).coerceIn(0, 11))
+      set(Calendar.DAY_OF_MONTH, 1)
+      add(Calendar.MONTH, deltaMonths)
+    }
+    _selectedAttendanceMonth.value = SimpleDateFormat("yyyy-MM", Locale.US).format(cal.time)
+  }
+
+  fun todayDateKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+  fun defaultSelfCrewMember(): CrewMember {
+    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    val fichaName = workerProfilesState.value
+      .firstOrNull { it.normalizedEmail == cleanEmail }
+      ?.displayName
+      ?.trim()
+      ?.takeIf { it.isNotBlank() }
+    return CrewMember(
+      email = cleanEmail,
+      displayName = fichaName ?: currentUserDisplayName.trim().ifBlank {
+        currentUserEmail.substringBefore("@").ifBlank { "Yo" }
+      },
+    )
+  }
+
+  fun predefinedMembersForProject(
+    project: Project,
+    extraMembers: List<CrewMember> = _extraCrewMembersByProject.value[project.id].orEmpty(),
+    workerProfiles: List<WorkerProfile> = workerProfilesState.value,
+  ): List<CrewMember> {
+    if (isStandaloneAttendanceProjectId(project.id) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+      return listOf(defaultSelfCrewMember())
+    }
+    return predefinedProjectCrewMembers(
+      project = project,
+      extraMembers = extraMembers,
+      workerProfiles = workerProfiles,
+      currentUserEmail = currentUserEmail,
+      currentUserDisplayName = currentUserDisplayName,
+    )
+  }
+
+  fun addFichaCrewMember(project: Project, profile: WorkerProfile): CrewMember? {
+    val cleanEmail = profile.normalizedEmail
+    if (cleanEmail.isBlank()) return null
+    val member = CrewMember(
+      email = cleanEmail,
+      displayName = profile.bestDisplayName(),
+    )
+    val existingExtras = _extraCrewMembersByProject.value[project.id].orEmpty()
+    if (existingExtras.none { it.normalizedEmail == cleanEmail }) {
+      _extraCrewMembersByProject.value =
+        _extraCrewMembersByProject.value + (project.id to (existingExtras + member))
+    }
+    val current = resolvedCrewForDate(project, todayDateKey()).first
+    if (current.none { it.normalizedEmail == cleanEmail }) {
+      _manualCrewSelectionByProject.value =
+        _manualCrewSelectionByProject.value + (project.id to (current + member))
+    }
+    _feedbackMessage.value = "${member.bestLabel()} añadido a la confirmación"
+    return member
+  }
+
+  fun availableProjectCrewMembers(
+    project: Project,
+    extraMembers: List<CrewMember> = _extraCrewMembersByProject.value[project.id].orEmpty(),
+    previousRecords: List<AttendanceRecord> = allAttendanceState.value,
+    projectCrews: List<AttendanceCrew> = allCrewsState.value,
+    workerProfiles: List<WorkerProfile> = workerProfilesState.value,
+  ): List<CrewMember> {
+    if (isStandaloneAttendanceProjectId(project.id) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+      return listOf(defaultSelfCrewMember())
+    }
+    val byEmail = linkedMapOf<String, CrewMember>()
+    fun putIfAbsentOrEnrich(member: CrewMember, preferOverride: Boolean = false) {
+      val email = member.normalizedEmail
+      if (email.isBlank()) return
+      val existing = byEmail[email]
+      if (existing == null) {
+        byEmail[email] = member
+      } else if (
+        (preferOverride && member.displayName.isNotBlank()) ||
+        (existing.displayName.isBlank() && member.displayName.isNotBlank())
+      ) {
+        byEmail[email] = member
+      }
+    }
+
+    workerProfiles.forEach { ficha ->
+      val email = ficha.normalizedEmail
+      if (email.isNotBlank()) {
+        putIfAbsentOrEnrich(CrewMember(email = email, displayName = ficha.bestDisplayName()), preferOverride = true)
+      }
+    }
+    project.memberProfiles.forEach { prof ->
+      val email = prof.email.trim().lowercase(Locale.ROOT)
+      if (email.isNotBlank()) {
+        putIfAbsentOrEnrich(
+          CrewMember(
+            email = email,
+            displayName = prof.displayName.ifBlank { email.substringBefore("@") },
+          )
+        )
+      }
+    }
+    project.memberEmails.forEach { raw ->
+      val email = raw.trim().lowercase(Locale.ROOT)
+      if (email.isNotBlank()) {
+        val label = if (email.equals(currentUserEmail, ignoreCase = true) && currentUserDisplayName.isNotBlank()) {
+          currentUserDisplayName
+        } else {
+          email.substringBefore("@")
+        }
+        putIfAbsentOrEnrich(CrewMember(email = email, displayName = label))
+      }
+    }
+    project.crewRoster.forEach { member ->
+      putIfAbsentOrEnrich(member)
+    }
+    projectCrews
+      .filter { it.projectId == project.id }
+      .flatMap { it.members }
+      .forEach { member ->
+        putIfAbsentOrEnrich(member)
+      }
+    previousRecords
+      .filter { it.projectId == project.id }
+      .forEach { rec ->
+        val email = rec.normalizedEmail
+        if (email.isNotBlank()) {
+          putIfAbsentOrEnrich(
+            CrewMember(
+              email = email,
+              displayName = rec.userName.ifBlank { email.substringBefore("@") },
+            )
+          )
+        }
+      }
+    extraMembers.forEach { member ->
+      putIfAbsentOrEnrich(member)
+    }
+    return deduplicateCrewMembersByEmailAndName(byEmail.values.toList())
+  }
+
+  fun resolvedCrewForDate(
+    project: Project,
+    targetDateKey: String,
+    manualSelection: Map<String, List<CrewMember>> = _manualCrewSelectionByProject.value,
+    records: List<AttendanceRecord> = allAttendanceState.value,
+    workerProfiles: List<WorkerProfile> = workerProfilesState.value,
+  ): Pair<List<CrewMember>, Boolean> {
+    if (isStandaloneAttendanceProjectId(project.id) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+      return listOf(defaultSelfCrewMember()) to false
+    }
+    val predefined = predefinedMembersForProject(
+      project = project,
+      extraMembers = _extraCrewMembersByProject.value[project.id].orEmpty(),
+      workerProfiles = workerProfiles,
+    )
+    val predefinedByEmail = predefined.associateBy { it.normalizedEmail }
+    val predefinedEmails = predefinedByEmail.keys
+    fun enrichName(member: CrewMember): CrewMember {
+      val fichaName = workerProfiles
+        .firstOrNull { it.normalizedEmail == member.normalizedEmail }
+        ?.displayName
+        ?.trim()
+        ?.takeIf { it.isNotBlank() }
+      val profileName = project.memberProfiles
+        .firstOrNull { it.email.equals(member.normalizedEmail, ignoreCase = true) }
+        ?.displayName
+        ?.trim()
+        ?.takeIf { it.isNotBlank() }
+      val resolved = fichaName ?: profileName
+      return if (resolved != null) member.copy(displayName = resolved) else member
+    }
+
+    val override = manualSelection[project.id]
+    if (override != null) {
+      val scoped = if (predefinedEmails.isEmpty()) {
+        override
+      } else {
+        override.filter { it.normalizedEmail in predefinedEmails }
+      }
+      return deduplicateCrewMembersByEmailAndName(scoped.map(::enrichName)) to false
+    }
+
+    val suggested = suggestCrewFromPreviousDay(records, project.id, targetDateKey)
+      .let { list ->
+        if (predefinedEmails.isEmpty()) list else list.filter { it.normalizedEmail in predefinedEmails }
+      }
+    if (suggested.isNotEmpty()) {
+      return deduplicateCrewMembersByEmailAndName(suggested.map(::enrichName)) to true
+    }
+
+    val sameDayExisting = records.filter {
+      it.projectId == project.id && it.dateKey == targetDateKey
+    }.distinctBy { it.normalizedEmail.ifBlank { it.userId } }
+      .map { rec ->
+        enrichName(
+          CrewMember(
+            email = rec.normalizedEmail.ifBlank { rec.userId },
+            displayName = rec.userName.ifBlank { rec.normalizedEmail.substringBefore("@") },
+          )
+        )
+      }
+      .let { list ->
+        if (predefinedEmails.isEmpty()) list else list.filter { it.normalizedEmail in predefinedEmails }
+      }
+    if (sameDayExisting.isNotEmpty()) return deduplicateCrewMembersByEmailAndName(sameDayExisting) to false
+
+    val selfDefault = defaultSelfCrewMember()
+    if (predefinedEmails.isEmpty() || selfDefault.normalizedEmail in predefinedEmails) {
+      return listOf(selfDefault) to false
+    }
+    return deduplicateCrewMembersByEmailAndName(predefined.take(1)) to false
+  }
+
+  fun toggleTodayCrewMember(project: Project, member: CrewMember) {
+    val current = resolvedCrewForDate(project, todayDateKey()).first
+    val targetEmail = member.normalizedEmail
+    val exists = current.any { it.normalizedEmail == targetEmail }
+    val updated = if (exists) {
+      current.filterNot { it.normalizedEmail == targetEmail }
+    } else {
+      current + member
+    }
+    _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value + (project.id to updated)
+  }
+
+  fun addCustomCrewMember(project: Project, rawInput: String): CrewMember? {
+    val clean = rawInput.trim().take(100)
+    if (clean.isBlank()) return null
+    val isEmail = clean.contains("@")
+    val emailKey = clean.lowercase(Locale.ROOT)
+    val label = if (isEmail) clean.substringBefore("@") else clean
+
+    // Prevent duplicates: reuse existing member if same email/key or matching display name
+    val existingPool = availableProjectCrewMembers(project)
+    val existingMatch = existingPool.firstOrNull { member ->
+      member.normalizedEmail == emailKey ||
+        (!isEmail && member.bestLabel().equals(clean, ignoreCase = true))
+    }
+    val memberToUse = existingMatch ?: CrewMember(email = emailKey, displayName = label)
+
+    if (existingMatch == null) {
+      val existingExtras = _extraCrewMembersByProject.value[project.id].orEmpty()
+      if (existingExtras.none { it.normalizedEmail == memberToUse.normalizedEmail }) {
+        _extraCrewMembersByProject.value =
+          _extraCrewMembersByProject.value + (project.id to (existingExtras + memberToUse))
+      }
+      viewModelScope.launch {
+        val result = repository.addCrewMembersToProjectRoster(project, listOf(memberToUse))
+        result
+          .onSuccess {
+            _feedbackMessage.value = "${memberToUse.bestLabel()} agregado al equipo del proyecto"
+          }
+          .onFailure { error ->
+            _feedbackMessage.value = error.localizedMessage ?: "Integrante agregado localmente"
+          }
+      }
+    } else {
+      _feedbackMessage.value = "${memberToUse.bestLabel()} ya existe en el equipo y fue seleccionado"
+    }
+
+    val current = resolvedCrewForDate(project, todayDateKey()).first
+    if (current.none { it.normalizedEmail == memberToUse.normalizedEmail }) {
+      _manualCrewSelectionByProject.value =
+        _manualCrewSelectionByProject.value + (project.id to (current + memberToUse))
+    }
+    return memberToUse
+  }
+
+  fun applyPresetCrew(project: Project, crew: AttendanceCrew) {
+    val existingExtras = _extraCrewMembersByProject.value[project.id].orEmpty().toMutableList()
+    crew.members.forEach { member ->
+      val key = member.normalizedEmail
+      if (key.isNotBlank() &&
+        project.memberEmails.none { it.equals(key, ignoreCase = true) } &&
+        existingExtras.none { it.normalizedEmail == key }
+      ) {
+        existingExtras.add(member)
+      }
+    }
+    _extraCrewMembersByProject.value = _extraCrewMembersByProject.value + (project.id to existingExtras)
+    _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value + (project.id to crew.members)
+    _feedbackMessage.value = "Equipo \"${crew.name}\" seleccionado (${crew.members.size})"
+  }
+
+  fun selectAllProjectMembersForCrew(project: Project) {
+    val all = availableProjectCrewMembers(project)
+    _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value + (project.id to all)
+  }
+
+  fun resetCrewToPreviousDaySuggestion(project: Project) {
+    _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value - project.id
+  }
+
+  fun savePresetCrew(project: Project, crewName: String, members: List<CrewMember>) {
+    if (_isMutating.value) return
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.saveAttendanceCrew(project, crewName, members)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Equipo \"$crewName\" guardado" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al guardar equipo"
+        }
+    }
+  }
+
+  fun deletePresetCrew(crew: AttendanceCrew) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.deleteAttendanceCrew(crew.projectId, crew.id)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Equipo \"${crew.name}\" eliminado" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al eliminar equipo"
+        }
+    }
+  }
+
+  private fun findExistingRecordForMember(
+    projectId: String,
+    dateKey: String,
+    member: CrewMember,
+  ): AttendanceRecord? {
+    val cleanEmail = member.normalizedEmail
+    return allAttendanceState.value.firstOrNull { rec ->
+      rec.projectId == projectId &&
+        rec.dateKey == dateKey &&
+        (rec.normalizedEmail == cleanEmail ||
+          (cleanEmail.equals(currentUserEmail, ignoreCase = true) && rec.userId == currentUserId))
+    }
+  }
+
+  private fun isRecordAlreadyMarked(rec: AttendanceRecord?): Boolean =
+    rec != null && (
+      rec.entryTime.isNotBlank() ||
+        rec.exitTime.isNotBlank() ||
+        rec.resolvedWorkType == AttendanceWorkType.CASA
+      )
+
+  private fun submitApprovalRequestsBatch(
+    project: Project,
+    requestType: ApprovalRequestType,
+    members: List<CrewMember>,
+    workType: AttendanceWorkType = AttendanceWorkType.PROYECTO,
+    modality: AttendanceModality = AttendanceModality.NORMAL,
+    dateKey: String,
+    displayDate: String,
+    monthKey: String,
+    entryTime: String = "",
+    lunchTime: String = "",
+    exitTime: String = "",
+    holiday: Boolean = false,
+    latitude: Double? = null,
+    longitude: Double? = null,
+    note: String = "",
+    targetRecordId: String = "",
+    originalSummary: String = "",
+    successMessage: String,
+    customActivityId: String = "",
+    manualTime: Boolean = false,
+  ) {
+    val requesterRole = effectiveRoleFor(project)
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.submitAttendanceApprovalRequests(
+        project = project,
+        requestType = requestType,
+        members = members,
+        workType = workType,
+        modality = modality,
+        dateKey = dateKey,
+        displayDate = displayDate,
+        monthKey = monthKey,
+        entryTime = entryTime,
+        lunchTime = lunchTime,
+        exitTime = exitTime,
+        holiday = holiday,
+        latitude = latitude,
+        longitude = longitude,
+        note = note,
+        targetRecordId = targetRecordId,
+        originalSummary = originalSummary,
+        requesterRole = requesterRole,
+        knownWorkerProfiles = workerProfilesState.value,
+        customActivityId = customActivityId,
+        codeCatalog = workspaceCodeCatalog.value,
+        manualTime = manualTime,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val offlineSuffix = if (!repository.isDeviceOnlineNow() && !successMessage.contains("Sin conexión", ignoreCase = true)) {
+            " · Sin conexión: guardado en Pendiente de carga (se subirá al recuperar señal)"
+          } else {
+            ""
+          }
+          _feedbackMessage.value = "$successMessage$offlineSuffix"
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al enviar solicitud de aprobación"
+        }
+    }
+  }
+
+  private fun clampModalityForWorkType(
+    workType: AttendanceWorkType,
+    modality: AttendanceModality,
+  ): AttendanceModality =
+    if (workType == AttendanceWorkType.PROYECTO) modality else AttendanceModality.NORMAL
+
+  fun approveAttendanceRequest(request: AttendanceApprovalRequest) {
+    val project = resolveProjectForRecordOrRequest(request.projectId, request.adminEmails)
+    if (project == null) {
+      _feedbackMessage.value = "Proyecto de la solicitud no disponible"
+      return
+    }
+    val canApprove = if (request.resolvedType.requiresAdminOnly) {
+      effectiveIsApproverAdmin(project)
+    } else {
+      effectiveIsApproverAdmin(project) || effectiveIsSupervisor(project)
+    }
+    if (!canApprove) {
+      _feedbackMessage.value = if (effectiveIsAdmin(project)) {
+        "El Administrativo Corporativo no aprueba solicitudes; solo recibe confirmaciones de las suyas"
+      } else if (request.resolvedType.requiresAdminOnly) {
+        "Solo un Administrativo autorizado puede aprobar ediciones o eliminaciones"
+      } else {
+        "Solo un Supervisor o Administrativo autorizado puede aprobar esta solicitud"
+      }
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.approveAttendanceRequest(
+        project = project,
+        request = request,
+        knownWorkerProfiles = workerProfilesState.value,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess { outcome ->
+          _feedbackMessage.value = "Solicitud aprobada: ${request.targetUserName} (${request.displayDate})"
+          val approverName = workerProfilesState.value
+            .firstOrNull { it.normalizedEmail == currentUserEmail.trim().lowercase(Locale.ROOT) }
+            ?.bestDisplayName()
+            ?.takeIf { it.isNotBlank() }
+            ?: currentUserDisplayName.ifBlank { currentUserEmail.substringBefore("@") }
+
+          if (request.resolvedType == ApprovalRequestType.DELETE_ATTENDANCE) {
+            outcome.deletedRecord?.let { deleted ->
+              syncTelegramOnAttendanceDeleted(project, deleted)
+            }
+          } else {
+            val upsertedRec = outcome.upsertedRecords.firstOrNull()
+            val hasStoredTelegramId = upsertedRec != null &&
+              (upsertedRec.telegramEntryMessageId > 0L || upsertedRec.telegramExitMessageId > 0L)
+            if (request.resolvedType == ApprovalRequestType.EDIT_ATTENDANCE && hasStoredTelegramId) {
+              syncTelegramMessagesForUpdatedRecords(
+                project = project,
+                updatedRecords = outcome.upsertedRecords,
+                approvedByName = approverName,
+              )
+            } else {
+              val targetEmail = request.targetUserEmail.trim().lowercase(Locale.ROOT)
+                .ifBlank { request.requesterEmail.trim().lowercase(Locale.ROOT) }
+              val resolvedName = request.targetUserName.trim().ifBlank { targetEmail.substringBefore("@") }
+              val wt = request.resolvedWorkType
+              val isManualExitApproval = request.resolvedType == ApprovalRequestType.MANUAL_ENTRY &&
+                request.exitTime.isNotBlank() &&
+                request.targetRecordId.isNotBlank()
+              val hasEntryAndExit = !isManualExitApproval &&
+                request.entryTime.isNotBlank() &&
+                request.exitTime.isNotBlank()
+              val isEntryMsg = !isManualExitApproval && request.exitTime.isBlank()
+              val primaryTime = when {
+                wt == AttendanceWorkType.CASA -> ""
+                isManualExitApproval -> request.exitTime
+                hasEntryAndExit -> request.entryTime
+                request.exitTime.isNotBlank() -> request.exitTime
+                else -> request.entryTime
+              }
+              val effectiveManualFlag = upsertedRec?.manualTime == true ||
+                request.manualTime ||
+                request.resolvedType == ApprovalRequestType.MANUAL_ENTRY
+              launchAttendanceTelegramDispatch(
+                isEntry = if (hasEntryAndExit) true else isEntryMsg,
+                project = project,
+                displayDate = request.displayDate,
+                timeHhMm = primaryTime,
+                members = listOf(CrewMember(email = targetEmail, displayName = resolvedName)),
+                isHoliday = request.holiday,
+                exitTimeHhMm = if (hasEntryAndExit) request.exitTime else null,
+                workType = wt,
+                latitude = request.latitude,
+                longitude = request.longitude,
+                lunchTimeHhMm = if (isManualExitApproval || hasEntryAndExit) request.lunchTime else "",
+                modality = request.resolvedModality,
+                customActivityId = request.customActivityId,
+                note = request.note,
+                approvedByName = approverName,
+                isManualTime = effectiveManualFlag,
+                projectIdForMessageId = project.id,
+                recordIdsForMessageId = outcome.upsertedRecords.map { it.id },
+              )
+            }
+          }
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo aprobar la solicitud"
+        }
+    }
+  }
+
+  fun rejectAttendanceRequest(request: AttendanceApprovalRequest, reason: String = "") {
+    val project = resolveProjectForRecordOrRequest(request.projectId, request.adminEmails)
+    if (project == null) {
+      _feedbackMessage.value = "Proyecto de la solicitud no disponible"
+      return
+    }
+    val canReject = if (request.resolvedType.requiresAdminOnly) {
+      effectiveIsApproverAdmin(project)
+    } else {
+      effectiveIsApproverAdmin(project) || effectiveIsSupervisor(project)
+    }
+    if (!canReject) {
+      _feedbackMessage.value = if (effectiveIsAdmin(project)) {
+        "El Administrativo Corporativo no rechaza solicitudes; solo recibe confirmaciones de las suyas"
+      } else {
+        "No tienes permisos para rechazar esta solicitud"
+      }
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.rejectAttendanceRequest(
+        project = project,
+        request = request,
+        reason = reason,
+        knownWorkerProfiles = workerProfilesState.value,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Solicitud rechazada"
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo rechazar la solicitud"
+        }
+    }
+  }
+
+  fun toggleTodayHoliday(
+    project: Project,
+    currentIsHoliday: Boolean,
+    todayRecordsForProject: List<AttendanceRecord>,
+  ) {
+    val nextHoliday = !currentIsHoliday
+    if (todayRecordsForProject.isEmpty()) {
+      _todayHolidayOverrideByProject.value =
+        _todayHolidayOverrideByProject.value + (project.id to nextHoliday)
+      _feedbackMessage.value = if (nextHoliday) {
+        "Hoy marcado como feriado (100%)"
+      } else {
+        "Feriado de hoy desactivado"
+      }
+      return
+    }
+    if (!effectiveIsApproverAdmin(project)) {
+      val firstRec = todayRecordsForProject.first()
+      val member = CrewMember(
+        email = firstRec.normalizedEmail.ifBlank { firstRec.userId },
+        displayName = firstRec.userName,
+      )
+      submitApprovalRequestsBatch(
+        project = project,
+        requestType = ApprovalRequestType.EDIT_ATTENDANCE,
+        members = listOf(member),
+        workType = firstRec.resolvedWorkType,
+        modality = firstRec.resolvedModality,
+        dateKey = firstRec.dateKey,
+        displayDate = firstRec.displayDate,
+        monthKey = firstRec.monthKey,
+        entryTime = firstRec.entryTime,
+        lunchTime = firstRec.lunchTime,
+        exitTime = firstRec.exitTime,
+        holiday = nextHoliday,
+        note = firstRec.note,
+        targetRecordId = firstRec.id,
+        originalSummary = "Feriado: ${if (firstRec.holiday) "Sí" else "No"} -> ${if (nextHoliday) "Sí" else "No"}",
+        successMessage = "Cambio de feriado enviado a Administrativo para aprobación",
+      )
+      return
+    }
+    _todayHolidayOverrideByProject.value =
+      _todayHolidayOverrideByProject.value + (project.id to nextHoliday)
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.setAttendanceHolidayForDate(
+        projectId = project.id,
+        recordsForDate = todayRecordsForProject,
+        holiday = nextHoliday,
+        project = project,
+        knownWorkerProfiles = workerProfilesState.value,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (nextHoliday) {
+            "Hoy marcado como feriado (pago 100%)"
+          } else {
+            "Feriado de hoy desactivado"
+          }
+          syncTelegramMessagesForUpdatedRecords(
+            project = project,
+            updatedRecords = todayRecordsForProject.map { it.copy(holiday = nextHoliday) },
+          )
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al actualizar feriado"
+        }
+    }
+  }
+
+  fun toggleRecordHoliday(record: AttendanceRecord) {
+    val nextHoliday = !record.holiday
+    val project = resolveProjectForRecordOrRequest(record.projectId, record.adminEmails)
+    if (project != null && !effectiveIsApproverAdmin(project)) {
+      val member = CrewMember(
+        email = record.normalizedEmail.ifBlank { record.userId },
+        displayName = record.userName,
+      )
+      submitApprovalRequestsBatch(
+        project = project,
+        requestType = ApprovalRequestType.EDIT_ATTENDANCE,
+        members = listOf(member),
+        workType = record.resolvedWorkType,
+        modality = record.resolvedModality,
+        dateKey = record.dateKey,
+        displayDate = record.displayDate,
+        monthKey = record.monthKey,
+        entryTime = record.entryTime,
+        lunchTime = record.lunchTime,
+        exitTime = record.exitTime,
+        holiday = nextHoliday,
+        note = record.note,
+        targetRecordId = record.id,
+        originalSummary = "Feriado ${record.displayDate}: ${if (record.holiday) "Sí" else "No"} -> ${if (nextHoliday) "Sí" else "No"}",
+        successMessage = "Solicitud de cambio de feriado (${record.displayDate}) enviada a Administrativo",
+      )
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.setAttendanceHolidayForDate(
+        projectId = record.projectId,
+        recordsForDate = listOf(record),
+        holiday = nextHoliday,
+        project = project,
+        knownWorkerProfiles = workerProfilesState.value,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (nextHoliday) {
+            "Día ${record.displayDate} marcado como feriado (100%)"
+          } else {
+            "Feriado quitado de ${record.displayDate}"
+          }
+          if (project != null) {
+            syncTelegramMessagesForUpdatedRecords(
+              project = project,
+              updatedRecords = listOf(record.copy(holiday = nextHoliday)),
+            )
+          }
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al actualizar feriado"
+        }
+    }
+  }
+
+  fun markTodayEntry(
+    project: Project,
+    members: List<CrewMember>,
+    manualTime: String? = null,
+    isManualClock: Boolean = manualTime != null,
+    isHoliday: Boolean? = null,
+    workType: AttendanceWorkType = AttendanceWorkType.PROYECTO,
+    modality: AttendanceModality = AttendanceModality.NORMAL,
+    lunchTime: String? = null,
+    latitude: Double? = null,
+    longitude: Double? = null,
+    customActivityId: String = "",
+    note: String = "",
+  ) {
+    if (members.isEmpty()) {
+      _feedbackMessage.value = "Selecciona al menos un integrante"
+      return
+    }
+    val now = Date()
+    val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+    val displayDate = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(now)
+    val monthKey = SimpleDateFormat("yyyy-MM", Locale.US).format(now)
+    val time = if (workType == AttendanceWorkType.CASA) {
+      ""
+    } else {
+      manualTime ?: SimpleDateFormat("HH:mm", Locale.US).format(now)
+    }
+    val effectiveHoliday = if (workType == AttendanceWorkType.CASA) {
+      false
+    } else {
+      isHoliday ?: _todayHolidayOverrideByProject.value[project.id]
+    }
+    val resolvedModality = clampModalityForWorkType(workType, modality)
+    val cleanNote = note.trim().take(150)
+    val isAdmin = effectiveIsApproverAdmin(project)
+    val isSupervisor = effectiveIsSupervisor(project)
+
+    if (!isAdmin) {
+      val alreadyMarkedMembers = members.filter { m ->
+        isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
+      }
+      val unmarkedMembers = members.filterNot { m ->
+        isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
+      }
+
+      if (alreadyMarkedMembers.isNotEmpty()) {
+        alreadyMarkedMembers.forEach { member ->
+          val ex = findExistingRecordForMember(project.id, dateKey, member)
+          submitApprovalRequestsBatch(
+            project = project,
+            requestType = ApprovalRequestType.EDIT_ATTENDANCE,
+            members = listOf(member),
+            workType = workType,
+            modality = resolvedModality,
+            dateKey = dateKey,
+            displayDate = displayDate,
+            monthKey = monthKey,
+            entryTime = time,
+            lunchTime = lunchTime ?: ex?.lunchTime.orEmpty(),
+            exitTime = ex?.exitTime.orEmpty(),
+            holiday = effectiveHoliday ?: ex?.holiday ?: false,
+            latitude = latitude,
+            longitude = longitude,
+            note = cleanNote.ifBlank { ex?.note.orEmpty() },
+            targetRecordId = ex?.id.orEmpty(),
+            originalSummary = "Ingreso previo: ${ex?.entryTime?.ifBlank { "--:--" } ?: "--:--"}",
+            successMessage = "Ya existía registro hoy: solicitud de edición enviada a Administrativo",
+            customActivityId = customActivityId,
+            manualTime = isManualClock,
+          )
+        }
+        if (unmarkedMembers.isEmpty()) return
+      }
+
+      if (!isSupervisor) {
+        val reqType = if (isManualClock) ApprovalRequestType.MANUAL_ENTRY else ApprovalRequestType.ENTRY
+        val label = if (isManualClock) "hora manual" else "ingreso"
+        submitApprovalRequestsBatch(
+          project = project,
+          requestType = reqType,
+          members = unmarkedMembers,
+          workType = workType,
+          modality = resolvedModality,
+          dateKey = dateKey,
+          displayDate = displayDate,
+          monthKey = monthKey,
+          entryTime = time,
+          lunchTime = lunchTime.orEmpty(),
+          holiday = effectiveHoliday ?: false,
+          latitude = latitude,
+          longitude = longitude,
+          note = cleanNote,
+          successMessage = "Solicitud de $label enviada para autorización de Supervisor o Administrativo",
+          customActivityId = customActivityId,
+          manualTime = isManualClock,
+        )
+        return
+      }
+
+      // Supervisor registering unmarked members today -> direct write & Telegram
+      saveAttendanceBatchEntryExit(
+        project = project,
+        members = unmarkedMembers,
+        dateKey = dateKey,
+        displayDate = displayDate,
+        monthKey = monthKey,
+        entryTime = time,
+        exitTime = null,
+        lunchTime = lunchTime,
+        workType = workType,
+        modality = resolvedModality,
+        latitude = latitude,
+        longitude = longitude,
+        holiday = effectiveHoliday,
+        note = cleanNote.takeIf { it.isNotBlank() },
+        customActivityId = customActivityId,
+        notifyTelegram = true,
+        manualTime = isManualClock,
+      )
+      return
+    }
+
+    saveAttendanceBatchEntryExit(
+      project = project,
+      members = members,
+      dateKey = dateKey,
+      displayDate = displayDate,
+      monthKey = monthKey,
+      entryTime = time,
+      exitTime = null,
+      lunchTime = lunchTime,
+      workType = workType,
+      modality = resolvedModality,
+      latitude = latitude,
+      longitude = longitude,
+      holiday = effectiveHoliday,
+      note = cleanNote.takeIf { it.isNotBlank() },
+      customActivityId = customActivityId,
+      notifyTelegram = true,
+      manualTime = isManualClock,
+    )
+  }
+
+  fun markTodayExit(
+    project: Project,
+    members: List<CrewMember>,
+    manualTime: String? = null,
+    isManualClock: Boolean = manualTime != null,
+    isHoliday: Boolean? = null,
+    workType: AttendanceWorkType = AttendanceWorkType.PROYECTO,
+    modality: AttendanceModality = AttendanceModality.NORMAL,
+    lunchTime: String? = null,
+    latitude: Double? = null,
+    longitude: Double? = null,
+    customActivityId: String = "",
+    note: String = "",
+  ) {
+    if (members.isEmpty()) {
+      _feedbackMessage.value = "Selecciona al menos un integrante"
+      return
+    }
+    val now = Date()
+    val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+    val displayDate = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(now)
+    val monthKey = SimpleDateFormat("yyyy-MM", Locale.US).format(now)
+    val time = if (workType == AttendanceWorkType.CASA) {
+      ""
+    } else {
+      manualTime ?: SimpleDateFormat("HH:mm", Locale.US).format(now)
+    }
+    val effectiveHoliday = if (workType == AttendanceWorkType.CASA) {
+      false
+    } else {
+      isHoliday ?: _todayHolidayOverrideByProject.value[project.id]
+    }
+    val missingEntryMembers = if (workType == AttendanceWorkType.CASA) {
+      emptyList()
+    } else {
+      members.filter { m ->
+        val ex = findExistingRecordForMember(project.id, dateKey, m)
+        ex == null || ex.entryTime.isBlank()
+      }
+    }
+    if (missingEntryMembers.isNotEmpty()) {
+      val who = missingEntryMembers.joinToString(", ") { it.bestLabel() }
+      _feedbackMessage.value = if (missingEntryMembers.size == 1) {
+        "$who debe registrar primero un ingreso antes de marcar la salida"
+      } else {
+        "Deben registrar primero un ingreso antes de marcar la salida ($who)"
+      }
+      return
+    }
+
+    val resolvedModality = clampModalityForWorkType(workType, modality)
+    val cleanNote = note.trim().take(150)
+    val isAdmin = effectiveIsApproverAdmin(project)
+    val isSupervisor = effectiveIsSupervisor(project)
+
+    if (!isAdmin) {
+      val closedMembers = members.filter { m ->
+        val ex = findExistingRecordForMember(project.id, dateKey, m)
+        ex != null && ex.exitTime.isNotBlank()
+      }
+      if (closedMembers.isNotEmpty()) {
+        closedMembers.forEach { member ->
+          val ex = findExistingRecordForMember(project.id, dateKey, member)!!
+          submitApprovalRequestsBatch(
+            project = project,
+            requestType = ApprovalRequestType.EDIT_ATTENDANCE,
+            members = listOf(member),
+            workType = workType,
+            modality = resolvedModality,
+            dateKey = dateKey,
+            displayDate = displayDate,
+            monthKey = monthKey,
+            entryTime = ex.entryTime,
+            lunchTime = lunchTime ?: ex.lunchTime,
+            exitTime = time,
+            holiday = effectiveHoliday ?: ex.holiday,
+            latitude = latitude,
+            longitude = longitude,
+            note = cleanNote.ifBlank { ex.note },
+            targetRecordId = ex.id,
+            originalSummary = "Salida previa: ${ex.exitTime}",
+            successMessage = "Salida ya marcada: solicitud de edición enviada a Administrativo",
+            customActivityId = customActivityId,
+            manualTime = isManualClock,
+          )
+        }
+      }
+      val openShiftMembers = (members - closedMembers.toSet()).filter { m ->
+        val ex = findExistingRecordForMember(project.id, dateKey, m)
+        ex != null && ex.entryTime.isNotBlank() && ex.exitTime.isBlank()
+      }
+      if (openShiftMembers.isNotEmpty()) {
+        if (!isSupervisor && isManualClock) {
+          openShiftMembers.forEach { member ->
+            val ex = findExistingRecordForMember(project.id, dateKey, member)!!
+            submitApprovalRequestsBatch(
+              project = project,
+              requestType = ApprovalRequestType.MANUAL_ENTRY,
+              members = listOf(member),
+              workType = workType,
+              modality = resolvedModality,
+              dateKey = dateKey,
+              displayDate = displayDate,
+              monthKey = monthKey,
+              entryTime = ex.entryTime,
+              lunchTime = lunchTime ?: ex.lunchTime,
+              exitTime = time,
+              holiday = effectiveHoliday ?: ex.holiday,
+              latitude = latitude,
+              longitude = longitude,
+              note = cleanNote.ifBlank { ex.note },
+              targetRecordId = ex.id,
+              originalSummary = "Salida con hora manual: $time",
+              successMessage = "Solicitud de salida manual enviada para autorización de Supervisor o Administrativo",
+              customActivityId = customActivityId,
+              manualTime = true,
+            )
+          }
+        } else {
+          saveAttendanceBatchEntryExit(
+            project = project,
+            members = openShiftMembers,
+            dateKey = dateKey,
+            displayDate = displayDate,
+            monthKey = monthKey,
+            entryTime = null,
+            exitTime = time,
+            lunchTime = lunchTime,
+            workType = workType,
+            modality = resolvedModality,
+            latitude = latitude,
+            longitude = longitude,
+            holiday = effectiveHoliday,
+            note = cleanNote.takeIf { it.isNotBlank() },
+            customActivityId = customActivityId,
+            notifyTelegram = true,
+            manualTime = isManualClock,
+          )
+        }
+      }
+      return
+    }
+
+    saveAttendanceBatchEntryExit(
+      project = project,
+      members = members,
+      dateKey = dateKey,
+      displayDate = displayDate,
+      monthKey = monthKey,
+      entryTime = null,
+      exitTime = time,
+      lunchTime = lunchTime,
+      workType = workType,
+      modality = resolvedModality,
+      latitude = latitude,
+      longitude = longitude,
+      holiday = effectiveHoliday,
+      note = cleanNote.takeIf { it.isNotBlank() },
+      customActivityId = customActivityId,
+      notifyTelegram = true,
+      manualTime = isManualClock,
+    )
+  }
+
+  fun markTodayLunch(
+    project: Project,
+    members: List<CrewMember>,
+    lunchTimeHhMm: String,
+    workType: AttendanceWorkType = AttendanceWorkType.PROYECTO,
+    modality: AttendanceModality = AttendanceModality.NORMAL,
+    customActivityId: String = "",
+  ) {
+    if (members.isEmpty()) {
+      _feedbackMessage.value = "Selecciona al menos un integrante"
+      return
+    }
+    if (workType == AttendanceWorkType.CASA) return
+    val now = Date()
+    val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+    val displayDate = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(now)
+    val monthKey = SimpleDateFormat("yyyy-MM", Locale.US).format(now)
+    val resolvedModality = clampModalityForWorkType(workType, modality)
+    val isAdmin = effectiveIsApproverAdmin(project)
+
+    if (!isAdmin) {
+      val needsAdminApproval = members.filter { m ->
+        val ex = findExistingRecordForMember(project.id, dateKey, m)
+        ex != null && (ex.lunchTime.isNotBlank() || ex.exitTime.isNotBlank())
+      }
+      if (needsAdminApproval.isNotEmpty()) {
+        needsAdminApproval.forEach { member ->
+          val ex = findExistingRecordForMember(project.id, dateKey, member)!!
+          submitApprovalRequestsBatch(
+            project = project,
+            requestType = ApprovalRequestType.EDIT_ATTENDANCE,
+            members = listOf(member),
+            workType = ex.resolvedWorkType,
+            modality = ex.resolvedModality,
+            dateKey = dateKey,
+            displayDate = displayDate,
+            monthKey = monthKey,
+            entryTime = ex.entryTime,
+            lunchTime = lunchTimeHhMm.trim(),
+            exitTime = ex.exitTime,
+            holiday = ex.holiday,
+            targetRecordId = ex.id,
+            originalSummary = "Almuerzo previo: ${ex.lunchTime.ifBlank { "Sin registro" }}",
+            successMessage = "Edición de almuerzo enviada a Administrativo para aprobación",
+            customActivityId = ex.customActivityId,
+          )
+        }
+        val directOpen = members - needsAdminApproval.toSet()
+        if (directOpen.isEmpty()) return
+        saveAttendanceBatchEntryExit(
+          project = project,
+          members = directOpen,
+          dateKey = dateKey,
+          displayDate = displayDate,
+          monthKey = monthKey,
+          entryTime = null,
+          exitTime = null,
+          lunchTime = lunchTimeHhMm.trim(),
+          workType = workType,
+          modality = resolvedModality,
+          customActivityId = customActivityId,
+        )
+        return
+      }
+    }
+
+    saveAttendanceBatchEntryExit(
+      project = project,
+      members = members,
+      dateKey = dateKey,
+      displayDate = displayDate,
+      monthKey = monthKey,
+      entryTime = null,
+      exitTime = null,
+      lunchTime = lunchTimeHhMm.trim(),
+      workType = workType,
+      modality = resolvedModality,
+      customActivityId = customActivityId,
+    )
+  }
+
+  private fun launchAttendanceTelegramDispatch(
+    isEntry: Boolean,
+    project: Project,
+    displayDate: String,
+    timeHhMm: String,
+    members: List<CrewMember>,
+    isHoliday: Boolean = false,
+    exitTimeHhMm: String? = null,
+    workType: AttendanceWorkType = AttendanceWorkType.PROYECTO,
+    latitude: Double? = null,
+    longitude: Double? = null,
+    lunchTimeHhMm: String = "",
+    modality: AttendanceModality = AttendanceModality.NORMAL,
+    customActivityId: String = "",
+    note: String = "",
+    approvedByName: String = "",
+    isManualTime: Boolean = false,
+    projectIdForMessageId: String = project.id,
+    recordIdsForMessageId: List<String> = emptyList(),
+  ) {
+    if (!TelegramBotClient.isConfigured()) return
+    val catalog = workspaceCodeCatalog.value
+    val resolvedCode = when (workType) {
+      AttendanceWorkType.PROYECTO -> project.code
+      AttendanceWorkType.CUSTOM -> catalog.codeFor(AttendanceWorkType.CUSTOM, customActivityId)
+      else -> catalog.codeFor(workType)
+    }
+    val resolvedPlace = when (workType) {
+      AttendanceWorkType.PROYECTO -> project.name
+      AttendanceWorkType.CUSTOM -> catalog.labelFor(AttendanceWorkType.CUSTOM, customActivityId)
+      else -> catalog.labelFor(workType)
+    }
+    val hasCombinedExit = workType != AttendanceWorkType.CASA && !exitTimeHhMm.isNullOrBlank()
+    val html = buildAttendanceTelegramHtmlMessage(
+      isEntry = isEntry,
+      projectName = resolvedPlace,
+      displayDate = displayDate,
+      timeHhMm = timeHhMm,
+      members = members,
+      isHoliday = if (workType == AttendanceWorkType.CASA) false else isHoliday,
+      exitTimeHhMm = if (workType == AttendanceWorkType.CASA) null else exitTimeHhMm,
+      workType = workType,
+      latitude = latitude,
+      longitude = longitude,
+      projectCode = resolvedCode,
+      lunchTimeHhMm = if (workType == AttendanceWorkType.CASA) "" else lunchTimeHhMm,
+      modality = if (workType == AttendanceWorkType.PROYECTO) modality else AttendanceModality.NORMAL,
+      customActivityLabel = if (workType == AttendanceWorkType.CUSTOM) resolvedPlace else "",
+      codeCatalog = catalog,
+      note = note,
+      approvedByName = approvedByName,
+      isManualTime = isManualTime,
+    )
+    viewModelScope.launch {
+      if (!repository.isDeviceOnlineNow()) {
+        preferencesStore.enqueuePendingTelegramMessage(
+          htmlText = html,
+          projectId = projectIdForMessageId,
+          recordIds = recordIdsForMessageId,
+          isEntry = isEntry,
+        )
+        return@launch
+      }
+      val sendRes = TelegramBotClient.sendHtmlMessage(html)
+      if (sendRes.isSuccess) {
+        val messageId = sendRes.getOrDefault(0L)
+        if (messageId > 0L && projectIdForMessageId.isNotBlank() && recordIdsForMessageId.isNotEmpty()) {
+          repository.updateAttendanceTelegramMessageIds(
+            projectId = projectIdForMessageId,
+            recordIds = recordIdsForMessageId,
+            isEntry = isEntry,
+            messageId = messageId,
+            setBothEntryAndExit = hasCombinedExit,
+          )
+        }
+        flushPendingTelegramQueue()
+      } else {
+        val err = sendRes.exceptionOrNull()
+        Log.w(TAG, "Telegram attendance dispatch failed: ${err?.message}")
+        if (TelegramBotClient.isRetryableNetworkFailure(err)) {
+          preferencesStore.enqueuePendingTelegramMessage(
+            htmlText = html,
+            projectId = projectIdForMessageId,
+            recordIds = recordIdsForMessageId,
+            isEntry = isEntry,
+          )
+        }
+      }
+    }
+  }
+
+  private fun buildTelegramHtmlForRecordGroup(
+    project: Project,
+    group: List<AttendanceRecord>,
+    isEntry: Boolean,
+    isCombined: Boolean,
+    approvedByName: String = "",
+  ): String? {
+    if (group.isEmpty()) return null
+    val rep = group.firstOrNull {
+      if (isEntry) it.entryTime.isNotBlank() || it.resolvedWorkType == AttendanceWorkType.CASA
+      else it.exitTime.isNotBlank()
+    } ?: group.first()
+    val wt = rep.resolvedWorkType
+    val catalog = workspaceCodeCatalog.value
+    val resolvedCode = when (wt) {
+      AttendanceWorkType.PROYECTO -> project.code.ifBlank { rep.projectCode }
+      AttendanceWorkType.CUSTOM -> catalog.codeFor(AttendanceWorkType.CUSTOM, rep.customActivityId).ifBlank { rep.projectCode }
+      else -> catalog.codeFor(wt).ifBlank { rep.projectCode }
+    }
+    val resolvedPlace = when (wt) {
+      AttendanceWorkType.PROYECTO -> project.name.ifBlank { rep.projectName }
+      AttendanceWorkType.CUSTOM -> catalog.labelFor(AttendanceWorkType.CUSTOM, rep.customActivityId).ifBlank { rep.projectName }
+      else -> catalog.labelFor(wt).ifBlank { rep.projectName }
+    }
+    val members = group.map { rec ->
+      CrewMember(
+        email = rec.normalizedEmail.ifBlank { rec.userId },
+        displayName = rec.userName.ifBlank { rec.normalizedEmail.substringBefore("@") },
+      )
+    }.distinctBy { it.normalizedEmail.ifBlank { it.displayName } }
+
+    return buildAttendanceTelegramHtmlMessage(
+      isEntry = isEntry,
+      projectName = resolvedPlace,
+      displayDate = rep.displayDate,
+      timeHhMm = when {
+        wt == AttendanceWorkType.CASA -> ""
+        isEntry -> rep.entryTime
+        else -> rep.exitTime
+      },
+      members = members,
+      isHoliday = if (wt == AttendanceWorkType.CASA) false else group.any { it.holiday },
+      exitTimeHhMm = if (isCombined && wt != AttendanceWorkType.CASA) rep.exitTime.takeIf { it.isNotBlank() } else null,
+      workType = wt,
+      latitude = if (isEntry) rep.entryLat else (rep.exitLat ?: rep.entryLat),
+      longitude = if (isEntry) rep.entryLon else (rep.exitLon ?: rep.entryLon),
+      projectCode = resolvedCode,
+      lunchTimeHhMm = if (wt == AttendanceWorkType.CASA || (isEntry && !isCombined)) "" else rep.lunchTime,
+      modality = if (wt == AttendanceWorkType.PROYECTO) rep.resolvedModality else AttendanceModality.NORMAL,
+      customActivityLabel = if (wt == AttendanceWorkType.CUSTOM) resolvedPlace else "",
+      codeCatalog = catalog,
+      note = group.mapNotNull { it.note.trim().takeIf { n -> n.isNotBlank() } }.firstOrNull().orEmpty(),
+      approvedByName = approvedByName,
+      isManualTime = group.any { it.manualTime },
+    )
+  }
+
+  private fun editTelegramMessageOrEnqueue(messageId: Long, htmlText: String) {
+    if (messageId <= 0L || htmlText.isBlank() || !TelegramBotClient.isConfigured()) return
+    viewModelScope.launch {
+      if (!repository.isDeviceOnlineNow()) {
+        preferencesStore.enqueuePendingTelegramEdit(messageId, htmlText)
+        return@launch
+      }
+      val res = TelegramBotClient.editHtmlMessage(messageId, htmlText)
+      if (res.isFailure) {
+        val err = res.exceptionOrNull()
+        Log.w(TAG, "Telegram edit message failed: ${err?.message}")
+        if (TelegramBotClient.isRetryableNetworkFailure(err)) {
+          preferencesStore.enqueuePendingTelegramEdit(messageId, htmlText)
+        }
+      }
+    }
+  }
+
+  private fun deleteTelegramMessageOrEnqueue(messageId: Long) {
+    if (messageId <= 0L || !TelegramBotClient.isConfigured()) return
+    viewModelScope.launch {
+      if (!repository.isDeviceOnlineNow()) {
+        preferencesStore.enqueuePendingTelegramDelete(messageId)
+        return@launch
+      }
+      val res = TelegramBotClient.deleteMessage(messageId)
+      if (res.isFailure) {
+        val err = res.exceptionOrNull()
+        Log.w(TAG, "Telegram delete message failed: ${err?.message}")
+        if (TelegramBotClient.isRetryableNetworkFailure(err)) {
+          preferencesStore.enqueuePendingTelegramDelete(messageId)
+        }
+      }
+    }
+  }
+
+  private fun syncTelegramMessagesForUpdatedRecords(
+    project: Project,
+    updatedRecords: List<AttendanceRecord>,
+    approvedByName: String = "",
+  ) {
+    if (!TelegramBotClient.isConfigured() || updatedRecords.isEmpty()) return
+    val mergedInProject = LinkedHashMap<String, AttendanceRecord>().apply {
+      allAttendanceState.value
+        .filter { it.projectId == project.id }
+        .forEach { put(it.id, it) }
+      updatedRecords.forEach { put(it.id, it) }
+    }.values.toList()
+
+    val handledCombinedIds = mutableSetOf<Long>()
+    val entryMsgIds = updatedRecords.map { it.telegramEntryMessageId }.filter { it > 0L }.distinct()
+    entryMsgIds.forEach { entryMsgId ->
+      val group = mergedInProject.filter { it.telegramEntryMessageId == entryMsgId }
+      val isCombined = group.any { it.telegramExitMessageId == entryMsgId && it.exitTime.isNotBlank() }
+      if (isCombined) handledCombinedIds.add(entryMsgId)
+      val html = buildTelegramHtmlForRecordGroup(
+        project = project,
+        group = group,
+        isEntry = true,
+        isCombined = isCombined,
+        approvedByName = approvedByName,
+      )
+      if (!html.isNullOrBlank()) {
+        editTelegramMessageOrEnqueue(entryMsgId, html)
+      }
+    }
+
+    val exitMsgIds = updatedRecords.map { it.telegramExitMessageId }.filter { it > 0L && it !in handledCombinedIds }.distinct()
+    exitMsgIds.forEach { exitMsgId ->
+      val group = mergedInProject.filter { it.telegramExitMessageId == exitMsgId }
+      val html = buildTelegramHtmlForRecordGroup(
+        project = project,
+        group = group,
+        isEntry = false,
+        isCombined = false,
+        approvedByName = approvedByName,
+      )
+      if (!html.isNullOrBlank()) {
+        editTelegramMessageOrEnqueue(exitMsgId, html)
+      }
+    }
+  }
+
+  private fun syncTelegramOnAttendanceDeleted(
+    project: Project?,
+    deletedRecord: AttendanceRecord,
+  ) {
+    if (!TelegramBotClient.isConfigured()) return
+    val remainingInProject = allAttendanceState.value.filter {
+      it.projectId == deletedRecord.projectId && it.id != deletedRecord.id
+    }
+    val entryMsgId = deletedRecord.telegramEntryMessageId
+    if (entryMsgId > 0L) {
+      val remainingGroup = remainingInProject.filter { it.telegramEntryMessageId == entryMsgId }
+      if (remainingGroup.isEmpty() || project == null) {
+        deleteTelegramMessageOrEnqueue(entryMsgId)
+      } else {
+        val isCombined = remainingGroup.any { it.telegramExitMessageId == entryMsgId && it.exitTime.isNotBlank() }
+        val html = buildTelegramHtmlForRecordGroup(
+          project = project,
+          group = remainingGroup,
+          isEntry = true,
+          isCombined = isCombined,
+        )
+        if (!html.isNullOrBlank()) {
+          editTelegramMessageOrEnqueue(entryMsgId, html)
+        }
+      }
+    }
+    val exitMsgId = deletedRecord.telegramExitMessageId
+    if (exitMsgId > 0L && exitMsgId != entryMsgId) {
+      val remainingGroup = remainingInProject.filter { it.telegramExitMessageId == exitMsgId }
+      if (remainingGroup.isEmpty() || project == null) {
+        deleteTelegramMessageOrEnqueue(exitMsgId)
+      } else {
+        val html = buildTelegramHtmlForRecordGroup(
+          project = project,
+          group = remainingGroup,
+          isEntry = false,
+          isCombined = false,
+        )
+        if (!html.isNullOrBlank()) {
+          editTelegramMessageOrEnqueue(exitMsgId, html)
+        }
+      }
+    }
+  }
+
+  private fun saveAttendanceBatchEntryExit(
+    project: Project,
+    members: List<CrewMember>,
+    dateKey: String,
+    displayDate: String,
+    monthKey: String,
+    entryTime: String?,
+    exitTime: String?,
+    lunchTime: String? = null,
+    workType: AttendanceWorkType = AttendanceWorkType.PROYECTO,
+    modality: AttendanceModality? = null,
+    latitude: Double? = null,
+    longitude: Double? = null,
+    holiday: Boolean? = null,
+    note: String? = null,
+    existingOverride: List<AttendanceRecord>? = null,
+    customActivityId: String = "",
+    notifyTelegram: Boolean = false,
+    manualTime: Boolean = false,
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.upsertAttendanceBatch(
+        project = project,
+        members = members,
+        dateKey = dateKey,
+        displayDate = displayDate,
+        monthKey = monthKey,
+        entryTime = entryTime,
+        exitTime = exitTime,
+        lunchTime = lunchTime,
+        workType = workType,
+        modality = modality,
+        latitude = latitude,
+        longitude = longitude,
+        holiday = holiday,
+        note = note,
+        existingRecordsForDate = existingOverride ?: allAttendanceState.value,
+        knownWorkerProfiles = workerProfilesState.value,
+        customActivityId = customActivityId,
+        codeCatalog = workspaceCodeCatalog.value,
+        manualTime = manualTime,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess { savedRecords ->
+          val count = savedRecords.size
+          val who = if (count > 1) "$count integrantes" else members.firstOrNull()?.bestLabel().orEmpty()
+          val msg = when {
+            workType == AttendanceWorkType.CASA -> "Registrado en casa para $who ($displayDate)"
+            entryTime != null && exitTime != null -> "Asistencia guardada para $who ($displayDate)"
+            entryTime != null -> "Ingreso marcado para $who: $entryTime ($displayDate)"
+            exitTime != null -> "Salida marcada para $who: $exitTime ($displayDate)"
+            lunchTime != null -> {
+              if (lunchTime.isBlank()) "Hora de almuerzo quitada para $who ($displayDate)"
+              else "Almuerzo (1h) marcado para $who: ${formatLunchWindow(lunchTime)} ($displayDate)"
+            }
+            else -> "Asistencia actualizada"
+          }
+          val offlineSuffix = if (!repository.isDeviceOnlineNow()) {
+            " · Sin conexión: guardado en Pendiente de carga (se subirá al recuperar señal)"
+          } else {
+            ""
+          }
+          _feedbackMessage.value = "$msg$offlineSuffix"
+          if (notifyTelegram && (entryTime != null || exitTime != null || workType == AttendanceWorkType.CASA)) {
+            val resolvedIsEntry = entryTime != null || workType == AttendanceWorkType.CASA
+            val hasCombinedExit = entryTime != null && !exitTime.isNullOrBlank()
+            val primaryTime = if (resolvedIsEntry) entryTime.orEmpty() else exitTime.orEmpty()
+            val anyManual = manualTime || savedRecords.any { it.manualTime }
+            launchAttendanceTelegramDispatch(
+              isEntry = resolvedIsEntry,
+              project = project,
+              displayDate = displayDate,
+              timeHhMm = primaryTime,
+              members = members,
+              isHoliday = holiday ?: (_todayHolidayOverrideByProject.value[project.id] ?: false),
+              exitTimeHhMm = if (hasCombinedExit) exitTime else null,
+              workType = workType,
+              latitude = latitude,
+              longitude = longitude,
+              lunchTimeHhMm = lunchTime.orEmpty(),
+              modality = modality ?: AttendanceModality.NORMAL,
+              customActivityId = customActivityId,
+              note = note.orEmpty(),
+              isManualTime = anyManual,
+              projectIdForMessageId = project.id,
+              recordIdsForMessageId = savedRecords.map { it.id },
+            )
+          } else if (!notifyTelegram && existingOverride != null) {
+            syncTelegramMessagesForUpdatedRecords(
+              project = project,
+              updatedRecords = savedRecords,
+            )
+          }
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al registrar asistencia"
+        }
+    }
+  }
+
+  fun savePastAttendance(
+    project: Project,
+    utcDateMillis: Long,
+    members: List<CrewMember>,
+    entryTime: String,
+    exitTime: String,
+    lunchTime: String = "",
+    holiday: Boolean,
+    note: String,
+    workType: AttendanceWorkType = AttendanceWorkType.PROYECTO,
+    modality: AttendanceModality = AttendanceModality.NORMAL,
+    latitude: Double? = null,
+    longitude: Double? = null,
+    customActivityId: String = "",
+  ) {
+    if (members.isEmpty()) {
+      _feedbackMessage.value = "Selecciona al menos un integrante"
+      return
+    }
+    val utc = TimeZone.getTimeZone("UTC")
+    val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = utc }.format(Date(utcDateMillis))
+    val displayDate = SimpleDateFormat("dd/MM/yyyy", Locale.US).apply { timeZone = utc }.format(Date(utcDateMillis))
+    val monthKey = SimpleDateFormat("yyyy-MM", Locale.US).apply { timeZone = utc }.format(Date(utcDateMillis))
+
+    val cleanEntry = if (workType == AttendanceWorkType.CASA) "" else entryTime.trim()
+    val cleanExit = if (workType == AttendanceWorkType.CASA) "" else exitTime.trim()
+    val cleanLunch = if (workType == AttendanceWorkType.CASA) "" else lunchTime.trim()
+    val resolvedModality = clampModalityForWorkType(workType, modality)
+    val resolvedHoliday = if (workType == AttendanceWorkType.CASA) false else holiday
+
+    val isAdmin = effectiveIsApproverAdmin(project)
+    val isSupervisor = effectiveIsSupervisor(project)
+
+    if (!isAdmin) {
+      val alreadyMarkedMembers = members.filter { m ->
+        isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
+      }
+      val unmarkedMembers = members.filterNot { m ->
+        isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
+      }
+
+      if (alreadyMarkedMembers.isNotEmpty()) {
+        alreadyMarkedMembers.forEach { member ->
+          val ex = findExistingRecordForMember(project.id, dateKey, member)!!
+          submitApprovalRequestsBatch(
+            project = project,
+            requestType = ApprovalRequestType.EDIT_ATTENDANCE,
+            members = listOf(member),
+            workType = workType,
+            modality = resolvedModality,
+            dateKey = dateKey,
+            displayDate = displayDate,
+            monthKey = monthKey,
+            entryTime = cleanEntry,
+            lunchTime = cleanLunch,
+            exitTime = cleanExit,
+            holiday = resolvedHoliday,
+            latitude = latitude,
+            longitude = longitude,
+            note = note.trim(),
+            targetRecordId = ex.id,
+            originalSummary = "Previo: ${ex.entryTime.ifBlank { "--:--" }} - ${ex.exitTime.ifBlank { "--:--" }}",
+            successMessage = "Fecha ya marcada ($displayDate): solicitud de edición enviada a Administrativo",
+            customActivityId = customActivityId,
+          )
+        }
+        if (unmarkedMembers.isEmpty()) {
+          _selectedAttendanceMonth.value = monthKey
+          return
+        }
+      }
+
+      if (!isSupervisor) {
+        submitApprovalRequestsBatch(
+          project = project,
+          requestType = ApprovalRequestType.PAST_DATE,
+          members = unmarkedMembers,
+          workType = workType,
+          modality = resolvedModality,
+          dateKey = dateKey,
+          displayDate = displayDate,
+          monthKey = monthKey,
+          entryTime = cleanEntry,
+          lunchTime = cleanLunch,
+          exitTime = cleanExit,
+          holiday = resolvedHoliday,
+          latitude = latitude,
+          longitude = longitude,
+          note = note.trim(),
+          successMessage = "Solicitud de fecha anterior ($displayDate) enviada para aprobación",
+          customActivityId = customActivityId,
+        )
+        _selectedAttendanceMonth.value = monthKey
+        return
+      }
+
+      saveAttendanceBatchEntryExit(
+        project = project,
+        members = unmarkedMembers,
+        dateKey = dateKey,
+        displayDate = displayDate,
+        monthKey = monthKey,
+        entryTime = cleanEntry,
+        exitTime = cleanExit,
+        lunchTime = cleanLunch,
+        workType = workType,
+        modality = resolvedModality,
+        latitude = latitude,
+        longitude = longitude,
+        holiday = resolvedHoliday,
+        note = note.trim(),
+        customActivityId = customActivityId,
+        notifyTelegram = true,
+      )
+      _selectedAttendanceMonth.value = monthKey
+      return
+    }
+
+    saveAttendanceBatchEntryExit(
+      project = project,
+      members = members,
+      dateKey = dateKey,
+      displayDate = displayDate,
+      monthKey = monthKey,
+      entryTime = cleanEntry,
+      exitTime = cleanExit,
+      lunchTime = cleanLunch,
+      workType = workType,
+      modality = resolvedModality,
+      latitude = latitude,
+      longitude = longitude,
+      holiday = resolvedHoliday,
+      note = note.trim(),
+      customActivityId = customActivityId,
+      notifyTelegram = true,
+    )
+    _selectedAttendanceMonth.value = monthKey
+  }
+
+  fun updateAttendanceTime(
+    record: AttendanceRecord,
+    project: Project,
+    isEntry: Boolean,
+    newTime: String,
+  ) {
+    val member = CrewMember(
+      email = record.normalizedEmail.ifBlank { record.userId },
+      displayName = record.userName.ifBlank { record.normalizedEmail.substringBefore("@") },
+    )
+    if (!effectiveIsApproverAdmin(project)) {
+      val prevValue = if (isEntry) record.entryTime.ifBlank { "--:--" } else record.exitTime.ifBlank { "--:--" }
+      val fieldLabel = if (isEntry) "Entrada" else "Salida"
+      submitApprovalRequestsBatch(
+        project = project,
+        requestType = ApprovalRequestType.EDIT_ATTENDANCE,
+        members = listOf(member),
+        workType = record.resolvedWorkType,
+        modality = record.resolvedModality,
+        dateKey = record.dateKey,
+        displayDate = record.displayDate,
+        monthKey = record.monthKey,
+        entryTime = if (isEntry) newTime.trim() else record.entryTime,
+        lunchTime = record.lunchTime,
+        exitTime = if (!isEntry) newTime.trim() else record.exitTime,
+        holiday = record.holiday,
+        note = record.note,
+        targetRecordId = record.id,
+        originalSummary = "$fieldLabel ${record.displayDate}: $prevValue -> ${newTime.ifBlank { "Vacío" }}",
+        successMessage = "Solicitud de edición de hora enviada a Administrativo",
+      )
+      return
+    }
+    saveAttendanceBatchEntryExit(
+      project = project,
+      members = listOf(member),
+      dateKey = record.dateKey,
+      displayDate = record.displayDate,
+      monthKey = record.monthKey,
+      entryTime = if (isEntry) newTime else null,
+      exitTime = if (!isEntry) newTime else null,
+      lunchTime = null,
+      workType = record.resolvedWorkType,
+      modality = null,
+      existingOverride = listOf(record),
+    )
+  }
+
+  fun updateAttendanceLunch(
+    record: AttendanceRecord,
+    project: Project,
+    newLunchTime: String,
+  ) {
+    val member = CrewMember(
+      email = record.normalizedEmail.ifBlank { record.userId },
+      displayName = record.userName.ifBlank { record.normalizedEmail.substringBefore("@") },
+    )
+    if (!effectiveIsApproverAdmin(project)) {
+      submitApprovalRequestsBatch(
+        project = project,
+        requestType = ApprovalRequestType.EDIT_ATTENDANCE,
+        members = listOf(member),
+        workType = record.resolvedWorkType,
+        modality = record.resolvedModality,
+        dateKey = record.dateKey,
+        displayDate = record.displayDate,
+        monthKey = record.monthKey,
+        entryTime = record.entryTime,
+        lunchTime = newLunchTime.trim(),
+        exitTime = record.exitTime,
+        holiday = record.holiday,
+        note = record.note,
+        targetRecordId = record.id,
+        originalSummary = "Almuerzo ${record.displayDate}: ${record.lunchTime.ifBlank { "Sin almuerzo" }} -> ${newLunchTime.ifBlank { "Sin almuerzo" }}",
+        successMessage = "Solicitud de edición de almuerzo enviada a Administrativo",
+      )
+      return
+    }
+    saveAttendanceBatchEntryExit(
+      project = project,
+      members = listOf(member),
+      dateKey = record.dateKey,
+      displayDate = record.displayDate,
+      monthKey = record.monthKey,
+      entryTime = null,
+      exitTime = null,
+      lunchTime = newLunchTime.trim(),
+      workType = record.resolvedWorkType,
+      modality = null,
+      existingOverride = listOf(record),
+    )
+  }
+
+  fun updateAttendanceModality(
+    record: AttendanceRecord,
+    project: Project,
+    newModality: AttendanceModality,
+  ) {
+    if (record.resolvedWorkType != AttendanceWorkType.PROYECTO && newModality == AttendanceModality.STANDBY) {
+      _feedbackMessage.value = "Standby solo puede marcarse con la opción En proyecto"
+      return
+    }
+    if (!effectiveIsApproverAdmin(project)) {
+      val member = CrewMember(
+        email = record.normalizedEmail.ifBlank { record.userId },
+        displayName = record.userName.ifBlank { record.normalizedEmail.substringBefore("@") },
+      )
+      submitApprovalRequestsBatch(
+        project = project,
+        requestType = ApprovalRequestType.EDIT_ATTENDANCE,
+        members = listOf(member),
+        workType = record.resolvedWorkType,
+        modality = newModality,
+        dateKey = record.dateKey,
+        displayDate = record.displayDate,
+        monthKey = record.monthKey,
+        entryTime = record.entryTime,
+        lunchTime = record.lunchTime,
+        exitTime = record.exitTime,
+        holiday = record.holiday,
+        note = record.note,
+        targetRecordId = record.id,
+        originalSummary = "Modalidad ${record.displayDate}: ${record.resolvedModality.label} -> ${newModality.label}",
+        successMessage = "Solicitud de cambio de modalidad enviada a Administrativo",
+      )
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.setAttendanceModalityForDate(
+        projectId = record.projectId,
+        recordsForDate = listOf(record),
+        modality = newModality,
+        project = project,
+        knownWorkerProfiles = workerProfilesState.value,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Modalidad de ${record.displayDate}: ${newModality.label}"
+          syncTelegramMessagesForUpdatedRecords(
+            project = project,
+            updatedRecords = listOf(record.copy(modality = newModality.name)),
+          )
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al cambiar modalidad"
+        }
+    }
+  }
+
+  fun deleteAttendanceRecord(record: AttendanceRecord) {
+    val project = resolveProjectForRecordOrRequest(record.projectId, record.adminEmails)
+    val isLegacyUnlinked = !record.normalizedEmail.contains("@")
+    if (project != null && !effectiveIsApproverAdmin(project) && !isLegacyUnlinked) {
+      val member = CrewMember(
+        email = record.normalizedEmail.ifBlank { record.userId },
+        displayName = record.userName.ifBlank { record.normalizedEmail.substringBefore("@") },
+      )
+      submitApprovalRequestsBatch(
+        project = project,
+        requestType = ApprovalRequestType.DELETE_ATTENDANCE,
+        members = listOf(member),
+        workType = record.resolvedWorkType,
+        modality = record.resolvedModality,
+        dateKey = record.dateKey,
+        displayDate = record.displayDate,
+        monthKey = record.monthKey,
+        entryTime = record.entryTime,
+        lunchTime = record.lunchTime,
+        exitTime = record.exitTime,
+        holiday = record.holiday,
+        note = record.note,
+        targetRecordId = record.id,
+        originalSummary = "${record.resolvedPlaceName()} · ${record.entryTime.ifBlank { "--:--" }} - ${record.exitTime.ifBlank { "--:--" }}",
+        successMessage = "Solicitud de eliminación (${record.displayDate}) enviada a Administrativo",
+      )
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.deleteAttendance(record.projectId, record.id)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Registro de asistencia eliminado"
+          syncTelegramOnAttendanceDeleted(project, record)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al eliminar asistencia"
+        }
+    }
+  }
+
+  fun toggleAttendanceSection(sectionKey: String) {
+    viewModelScope.launch {
+      preferencesStore.toggleAttendanceSectionCollapsed(sectionKey)
+    }
+  }
+
+  fun linkAttendanceNameToEmail(
+    legacyKeyOrName: String,
+    targetEmail: String,
+    targetDisplayName: String,
+  ) {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    if (activeProjects.isEmpty()) return
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.linkAttendanceNameToEmail(
+        projects = activeProjects,
+        legacyKeyOrName = legacyKeyOrName,
+        targetEmail = targetEmail,
+        targetDisplayName = targetDisplayName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess { count ->
+          val cleanTarget = targetEmail.trim().lowercase(Locale.ROOT)
+          val cleanLegacy = legacyKeyOrName.trim().lowercase(Locale.ROOT)
+          val nameToShow = targetDisplayName.trim().ifBlank { cleanTarget.substringBefore("@") }
+          _extraCrewMembersByProject.value = _extraCrewMembersByProject.value.mapValues { (_, list) ->
+            list.map { m ->
+              if (m.normalizedEmail == cleanLegacy) CrewMember(cleanTarget, nameToShow) else m
+            }.distinctBy { it.normalizedEmail }
+          }
+          _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value.mapValues { (_, list) ->
+            list.map { m ->
+              if (m.normalizedEmail == cleanLegacy) CrewMember(cleanTarget, nameToShow) else m
+            }.distinctBy { it.normalizedEmail }
+          }
+          _feedbackMessage.value = if (count > 0) {
+            "Vinculados $count registros de \"$legacyKeyOrName\" a $cleanTarget"
+          } else {
+            "Equipos actualizados con $cleanTarget"
+          }
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al vincular con correo"
+        }
+    }
+  }
+
+  private fun currentMonthKey(): String =
+    SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
+
+  private companion object {
+    const val TAG = "ProjectsVM"
+    const val STOP_TIMEOUT_MILLIS = 5000L
+    const val TWENTY_FOUR_HOURS_MILLIS = 24L * 60L * 60L * 1000L
+  }
+}

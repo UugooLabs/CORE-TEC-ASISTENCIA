@@ -1,0 +1,31 @@
+{
+  "name": "Avance WTG · Control en Campo",
+  "short_name": "Avance WTG",
+  "description": "Control de proyectos eólicos, asistencia en campo, aprobaciones, fichas de perfil y exportación Excel.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F6F7F6",
+  "theme_color": "#397A50",
+  "lang": "es",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

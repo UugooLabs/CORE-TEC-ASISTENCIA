@@ -1,0 +1,1747 @@
+import {
+  ADMIN_TIERS,
+  APPROVAL_STATUS,
+  APPROVAL_TYPES,
+  ASSIGNABLE_ROLES,
+  COLLABORATOR_ROLES,
+  EDITABLE_BUILT_IN_WORK_TYPES,
+  STANDALONE_OFICINA_PROJECT_ID,
+  WORK_TYPES,
+  approvalNotificationKey,
+  codeForWorkType,
+  computeUserMonthlyProfileStats,
+  createStandaloneAttendanceProject,
+  currentTodayDateKey,
+  defaultOvertimePolicy,
+  defaultReminderConfig,
+  effectiveIsApproverAdmin,
+  effectiveIsSupervisor,
+  formatDurationMinutes,
+  formatHoursDecimal,
+  formatIsoDateShortDisplay,
+  isStandaloneAttendanceProjectId,
+  labelForWorkType,
+  normalizeCodeCatalog,
+  normalizeEmail,
+  normalizePolicy,
+  normalizeReminderConfig,
+  resolveConciseCargoLabel,
+  resolveProfileDisplayName,
+  roleForProject,
+  sanitizeIsoDateKey,
+} from './models.js';
+import {
+  approveAttendanceRequest,
+  collectLiveBackupBundle,
+  createCloudBackup,
+  createProject,
+  deleteCloudBackup,
+  deleteWorkerProfile,
+  loadCloudBackupBundle,
+  migrateOwnAccountEmail,
+  rejectAttendanceRequest,
+  restoreBackupBundle,
+  restoreCloudBackup,
+  updateOwnWorkerProfilePhoto,
+  updateProjectDetails,
+  updateWorkspaceCodeCatalog,
+  upsertWorkerProfile,
+} from './repository.js';
+import {
+  parsePortableBackupJson,
+  summarizeBackupBundle,
+} from './backup.js';
+import {
+  compressImageToDataUrl,
+  esc,
+  openModal,
+  renderAvatar,
+  showToast,
+} from './ui-helpers.js';
+
+export function renderProfilesTab(state) {
+  const activeProjects = state.projects.filter((p) => !p.deleted);
+  const allApprovals = Object.values(state.approvalsByProject).flat();
+  const caps = state.capabilities;
+  const isCorporateOnly = caps.effectiveAdminTier === 'CORPORATE';
+
+  // Unread confirmations for my requests
+  const unreadMine = allApprovals
+    .filter(
+      (r) =>
+        normalizeEmail(r.requesterEmail) === state.userEmail &&
+        r.status !== 'PENDING' &&
+        !state.acknowledgedApprovalKeys.includes(approvalNotificationKey(r))
+    )
+    .sort((a, b) => (b.resolvedAtMillis || 0) - (a.resolvedAtMillis || 0));
+
+  // Filter visible requests according to role & AdminTier
+  let inboxRequests = [];
+  let inboxTitle = 'Historial de mis solicitudes';
+  let inboxSubtitle = 'Estado de tus solicitudes enviadas';
+
+  if (isCorporateOnly) {
+    inboxRequests = allApprovals.filter((r) => normalizeEmail(r.requesterEmail) === state.userEmail);
+    inboxTitle = 'Confirmaciones de mis solicitudes';
+    inboxSubtitle = 'Administrativo Corporativo: solo confirmaciones de tus solicitudes (no aprueba terceros).';
+  } else if (caps.canApproveAllAttendanceRequests) {
+    inboxRequests = allApprovals.filter((r) => {
+      if (isStandaloneAttendanceProjectId(r.projectId)) return true;
+      const p = activeProjects.find((pr) => pr.id === r.projectId);
+      return (p && effectiveIsApproverAdmin(p, caps, state.userEmail, state.userUid)) || normalizeEmail(r.requesterEmail) === state.userEmail;
+    });
+    inboxTitle = 'Bandeja de Solicitudes (Administrativo)';
+    inboxSubtitle = 'Aprueba o rechaza ingresos, fechas pasadas, ediciones y eliminaciones';
+  } else if (caps.isAnySupervisorEffective) {
+    inboxRequests = allApprovals.filter((r) => {
+      const p = activeProjects.find((pr) => pr.id === r.projectId);
+      const isSup = p && effectiveIsSupervisor(p, caps, state.userEmail);
+      const isForSup = !APPROVAL_TYPES[r.requestType]?.requiresAdminOnly;
+      return (isSup && isForSup) || normalizeEmail(r.requesterEmail) === state.userEmail;
+    });
+    inboxTitle = 'Bandeja del Supervisor';
+    inboxSubtitle = 'Autoriza ingresos, horas manuales y fechas anteriores de tu proyecto';
+  } else {
+    inboxRequests = allApprovals.filter((r) => normalizeEmail(r.requesterEmail) === state.userEmail);
+  }
+
+  const hasPendingActionable =
+    !isCorporateOnly &&
+    caps.canApproveSupervisorInbox &&
+    inboxRequests.some((r) => canResolveApprovalRequest(r, activeProjects, caps, state));
+
+  const renderInboxSection = () => `
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <div class="section-title">${esc(inboxTitle)}</div>
+          <div class="section-subtitle">${esc(inboxSubtitle)}</div>
+        </div>
+      </div>
+      ${
+        inboxRequests.length === 0
+          ? `<div class="muted" style="text-align:center;padding:14px;">Sin solicitudes registradas.</div>`
+          : `<div class="list-stack">
+              ${inboxRequests
+                .slice(0, 30)
+                .map((r) => renderApprovalCard(r, activeProjects, caps, state))
+                .join('')}
+            </div>`
+      }
+    </div>
+  `;
+
+  // Self unified profile/ficha data
+  const cards = buildWorkerDirectoryCards(state, activeProjects);
+  const selfCard =
+    cards.find((c) => c.email === state.userEmail) || {
+      email: state.userEmail,
+      displayName: state.userDisplayName || state.userEmail.split('@')[0],
+      photoUrl: state.userPhotoUrl || resolveKnownGooglePhoto(state.userEmail, state, activeProjects),
+      userCode: '',
+      role: caps.isAnyAdminEffective ? 'ADMIN' : 'EDITOR',
+      roleLabel: caps.isAnyAdminEffective ? 'Administrativo' : 'Mi Ficha',
+      isAdmin: caps.isAnyAdminEffective,
+      ficha: null,
+    };
+  const selfAssignments = activeProjects
+    .filter((p) => (p.memberEmails || []).some((e) => normalizeEmail(e) === state.userEmail))
+    .map((p) => ({ project: p, role: roleForProject(p, state.userEmail, state.userUid) }));
+  const selfConciseCargo = resolveConciseCargoLabel(state.userEmail, selfAssignments, state.workerProfiles);
+  const selfTierLabel = selfConciseCargo === 'Administrativo'
+    ? `Administrativo · ${ADMIN_TIERS[caps.effectiveAdminTier || 'NORMAL']?.shortLabel || 'Gold'}`
+    : selfConciseCargo;
+
+  // Monthly labor summary for docked self section
+  const allRecords = Object.values(state.attendanceByProject || {}).flat();
+  const monthKey = state.attSelectedMonth || currentTodayDateKey().slice(0, 7);
+  const policyByProject = {};
+  activeProjects.forEach((p) => {
+    policyByProject[p.id] = normalizePolicy(p.overtimePolicy || defaultOvertimePolicy());
+  });
+  if (state.workspaceSchedules) {
+    Object.entries(state.workspaceSchedules).forEach(([k, v]) => {
+      if (v) policyByProject[k] = normalizePolicy(v);
+    });
+  }
+  const selfStats = computeUserMonthlyProfileStats({
+    allRecords,
+    monthKey,
+    targetUserEmail: state.userEmail,
+    targetDisplayName: selfCard.displayName,
+    defaultPolicy: defaultOvertimePolicy(),
+    policyByProject,
+    projects: activeProjects,
+    workerProfiles: state.workerProfiles,
+  });
+
+  // Collaborator fichas excluding self (visible to Platinum / Gold admins)
+  const otherFichas = (state.workerProfiles || [])
+    .filter((w) => {
+      const em = normalizeEmail(w.email);
+      return em && em !== state.userEmail;
+    })
+    .sort((a, b) => String(a.displayName || a.email).localeCompare(String(b.displayName || b.email)));
+
+  // Collaborators across projects for 3x4 cards
+  const projectCollabEntries = buildProjectCollaboratorDirectory(state, activeProjects);
+
+  return `
+    <div class="list-stack">
+      ${
+        unreadMine.length > 0
+          ? `<div class="card" style="border-color:var(--primary);">
+              <div class="row-between" style="margin-bottom:8px;">
+                <strong style="font-size:14.5px;">Confirmaciones recientes (${unreadMine.length})</strong>
+                <button class="btn btn-tonal btn-sm" data-action="ack-all-confirmations">Marcar leídas</button>
+              </div>
+              <div class="list-stack">
+                ${unreadMine
+                  .slice(0, 5)
+                  .map((r) => {
+                    const approved = r.status === 'APPROVED';
+                    return `<div class="banner ${approved ? 'banner-approved' : 'banner-rejected'}" style="padding:9px 11px;">
+                      <div class="row-between">
+                        <strong>${approved ? '✓ Aprobada' : '✕ Rechazada'} · ${esc(r.projectName)}</strong>
+                        <span class="muted" style="color:inherit;">${esc(r.displayDate || r.dateKey)}</span>
+                      </div>
+                      <div style="font-size:12.5px;">
+                        ${esc(APPROVAL_TYPES[r.requestType]?.label || r.requestType)} · ${esc(r.targetUserName || r.targetUserEmail)}
+                        ${r.resolvedByName ? `<br/>Por: ${esc(r.resolvedByName)} (${r.resolvedByRole === 'SUPERVISOR' ? 'Supervisor' : 'Administrativo'})` : ''}
+                        ${r.resolutionNote ? `<br/><strong>Motivo:</strong> ${esc(r.resolutionNote)}` : ''}
+                      </div>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+
+      ${hasPendingActionable ? renderInboxSection() : ''}
+
+      <div class="card" style="border-color:var(--primary);">
+        <button type="button" style="display:flex;align-items:center;gap:14px;width:100%;background:none;border:none;padding:0;margin-bottom:10px;text-align:left;cursor:pointer;color:inherit;" data-action="open-ficha" data-email="${esc(state.userEmail)}">
+          ${renderAvatar(selfCard.photoUrl, selfCard.displayName, true)}
+          <div style="flex:1;min-width:0;">
+            <div style="font-weight:800;font-size:17px;line-height:1.2;">${esc(selfCard.displayName)}</div>
+            <div class="muted" style="font-size:12.5px;word-break:break-all;">${esc(state.userEmail)}</div>
+            <div style="font-size:11.5px;color:var(--primary);font-weight:700;margin-top:2px;">✓ Sincronizado con Google Cloud</div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">
+              <span class="badge ${selfCard.isAdmin ? 'badge-amber' : 'badge-green'}">${esc(selfTierLabel)}</span>
+              ${selfCard.userCode ? `<span class="badge">Cód. ${esc(selfCard.userCode)}</span>` : ''}
+              ${selfAssignments.length > 0 ? `<span class="badge">${selfAssignments.length} proyecto${selfAssignments.length === 1 ? '' : 's'}</span>` : ''}
+            </div>
+          </div>
+          <span class="muted" style="font-size:18px;font-weight:800;flex-shrink:0;">›</span>
+        </button>
+
+        ${
+          selfCard.ficha && (selfCard.ficha.irataLevel || selfCard.ficha.gwoCert || selfCard.ficha.driverLicense)
+            ? `<div class="chips-row" style="margin-bottom:10px;">
+                ${selfCard.ficha.irataLevel ? `<span class="badge badge-green">IRATA: ${esc(selfCard.ficha.irataLevel)}${selfCard.ficha.irataRenewalDate ? ` · ${esc(selfCard.ficha.irataRenewalDate)}` : ''}</span>` : ''}
+                ${selfCard.ficha.gwoCert ? `<span class="badge badge-amber">GWO: ${esc(selfCard.ficha.gwoCert)}${selfCard.ficha.gwoRenewalDate ? ` · ${esc(selfCard.ficha.gwoRenewalDate)}` : ''}</span>` : ''}
+                ${selfCard.ficha.driverLicense ? `<span class="badge">Lic. ${esc(selfCard.ficha.driverLicense)}</span>` : ''}
+              </div>`
+            : ''
+        }
+
+        <div style="border-top:1px solid var(--outline-variant);padding-top:10px;">
+          <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:4px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-self-labor-ficha">
+            <div>
+              <div style="font-weight:800;font-size:13.5px;">Mi Ficha Laboral · ${esc(monthKey)}</div>
+              <div class="muted" style="font-size:12px;">
+                ${esc(formatDurationMinutes(selfStats.totalMinutes))} · Proy ${selfStats.projectDaysCount}d · Bod ${selfStats.bodegaDaysCount}d · Casa ${selfStats.casaDaysCount}d
+              </div>
+            </div>
+            <span style="font-size:14px;font-weight:800;">${state.selfLaborFichaExpanded ? '▲' : '▼'}</span>
+          </button>
+          ${
+            state.selfLaborFichaExpanded
+              ? `<div style="margin-top:10px;">
+                  <div class="kpi-grid">
+                    <div class="kpi-box"><div class="kpi-label">Total</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.totalMinutes))}</div></div>
+                    <div class="kpi-box"><div class="kpi-label">Extra 50%</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.overtime50Minutes))}</div></div>
+                    <div class="kpi-box"><div class="kpi-label">Extra 100%</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.overtime100Minutes))}</div></div>
+                    <div class="kpi-box"><div class="kpi-label">Standby</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.standbyMinutes))}</div></div>
+                  </div>
+                  <button class="btn btn-secondary btn-sm btn-block" style="margin-top:8px;" data-action="open-ficha" data-email="${esc(state.userEmail)}">Ver calendario completo</button>
+                </div>`
+              : ''
+          }
+        </div>
+      </div>
+
+      ${!hasPendingActionable ? renderInboxSection() : ''}
+
+      ${
+        caps.canManageWorkerProfiles
+          ? `<div class="card">
+              <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-fichas">
+                <div>
+                  <div class="section-title">Fichas de Colaboradores (${otherFichas.length})</div>
+                  <div class="section-subtitle">Certificaciones, proyectos asignados, correo y foto</div>
+                </div>
+                <span style="font-size:14px;font-weight:800;">${state.fichasExpanded ? '▲' : '▼'}</span>
+              </button>
+              ${
+                state.fichasExpanded
+                  ? `<div style="margin-top:12px;border-top:1px solid var(--outline-variant);padding-top:12px;">
+                      <button class="btn btn-primary btn-sm btn-block" style="margin-bottom:10px;" data-action="new-worker-ficha">+ Nueva ficha</button>
+                      ${
+                        otherFichas.length === 0
+                          ? `<div class="muted" style="text-align:center;padding:12px;">Aún no hay fichas de otros colaboradores.</div>`
+                          : `<div class="list-stack">
+                              ${otherFichas
+                                .map((f) => renderCollaboratorFichaCardHtml(f, state, activeProjects))
+                                .join('')}
+                            </div>`
+                      }
+                    </div>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+
+      <div class="card">
+        <div class="section-header">
+          <div>
+            <div class="section-title">Colaboradores en tus proyectos (${projectCollabEntries.length})</div>
+            <div class="section-subtitle">Toca una ficha para ver cargo y certificaciones</div>
+          </div>
+        </div>
+        ${
+          projectCollabEntries.length === 0
+            ? `<div class="muted" style="text-align:center;padding:12px;">Aún no hay proyectos compartidos.</div>`
+            : `<div class="collab-grid-3">
+                ${projectCollabEntries
+                  .map((entry) => {
+                    const isSelf = entry.email === state.userEmail;
+                    const badgeCls =
+                      entry.conciseCargo === 'Administrativo' || entry.conciseCargo === 'Corporativo'
+                        ? 'badge-amber'
+                        : entry.conciseCargo === 'Invitado'
+                        ? ''
+                        : 'badge-green';
+                    return `<button type="button" class="collab-card-3x4 ${isSelf ? 'is-self' : ''}" data-action="open-ficha" data-email="${esc(entry.email)}">
+                      ${renderAvatar(entry.photoUrl, entry.displayName, false)}
+                      <div class="collab-name">${esc(isSelf ? `${entry.displayName} (Tú)` : entry.displayName)}</div>
+                      <span class="badge ${badgeCls}" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(entry.conciseCargo)}</span>
+                    </button>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>
+
+      ${caps.canManageWorkerProfiles ? renderCodesProjectsSettingsCard(state, activeProjects, caps) : ''}
+
+      ${renderShiftReminderSettingsCard(state)}
+
+      ${renderBackupRecoveryCard(state)}
+
+      <div class="card">
+        <div class="section-header" style="margin-bottom:8px;">
+          <div>
+            <div class="section-title">Apariencia (Claro / Oscuro)</div>
+            <div class="section-subtitle">Elige el tema visual de la aplicación</div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <button class="btn ${state.themeMode === 'light' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="set-theme" data-theme-val="light">☀️ Claro</button>
+          <button class="btn ${state.themeMode === 'dark' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="set-theme" data-theme-val="dark">🌙 Oscuro</button>
+        </div>
+      </div>
+
+      ${
+        caps.canRotateRoles
+          ? `<div class="card">
+              <div class="section-header" style="margin-bottom:8px;">
+                <div>
+                  <div class="section-title">Rotación de perfiles (Platinum)</div>
+                  <div class="section-subtitle">${caps.isPreviewActive ? `Vista activa: ${esc(caps.activePreview.label)}` : 'Simula la interfaz de cualquier cargo sin afectar tus permisos'}</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-tonal btn-sm" style="flex:1;" data-shell-action="rotate-role">🎭 ${caps.isPreviewActive ? esc(caps.activePreview.shortLabel) : 'Cambiar vista'}</button>
+                ${caps.isPreviewActive ? `<button class="btn btn-secondary btn-sm" data-shell-action="reset-role">Volver a Platinum</button>` : ''}
+              </div>
+            </div>`
+          : ''
+      }
+
+      <div class="card" style="padding:12px;">
+        <button class="btn btn-danger btn-block" data-shell-action="sign-out">Cerrar sesión</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderCodesProjectsSettingsCard(state, activeProjects, caps) {
+  const expanded = !!state.settingsCodesExpanded;
+  const catalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
+  const customActivities = catalog.customActivities || [];
+  return `
+    <div class="card">
+      <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-settings-codes">
+        <div>
+          <div class="section-title">Ajustes · Códigos y Proyectos</div>
+          <div class="section-subtitle">Editar códigos de asistencia, actividades y proyectos</div>
+        </div>
+        <span style="font-size:14px;font-weight:800;">${expanded ? '▲' : '▼'}</span>
+      </button>
+      ${
+        expanded
+          ? `<div style="margin-top:12px;border-top:1px solid var(--outline-variant);padding-top:12px;" class="list-stack">
+              <div class="card-subtle">
+                <div style="font-weight:800;font-size:13.5px;margin-bottom:8px;">Códigos de asistencia globales</div>
+                <form id="settings-builtin-codes-form" class="list-stack">
+                  ${EDITABLE_BUILT_IN_WORK_TYPES.map((wtKey) => {
+                    const baseLabel = WORK_TYPES[wtKey]?.label || wtKey;
+                    const curCode = codeForWorkType(catalog, wtKey);
+                    const curLabel = labelForWorkType(catalog, wtKey);
+                    return `<div style="display:grid;grid-template-columns:90px 1fr;gap:8px;align-items:end;">
+                      <div class="field" style="margin:0;">
+                        <label>Cód. ${esc(baseLabel)}</label>
+                        <input class="input" data-builtin-code="${wtKey}" value="${esc(curCode)}" maxlength="30" />
+                      </div>
+                      <div class="field" style="margin:0;">
+                        <label>Nombre visible</label>
+                        <input class="input" data-builtin-label="${wtKey}" value="${esc(curLabel)}" maxlength="60" required />
+                      </div>
+                    </div>`;
+                  }).join('')}
+                  <button class="btn btn-primary btn-sm btn-block" type="submit" style="margin-top:4px;">Guardar códigos base</button>
+                </form>
+              </div>
+
+              <div class="card-subtle">
+                <div class="row-between" style="margin-bottom:8px;">
+                  <div style="font-weight:800;font-size:13.5px;">Actividades personalizadas (${customActivities.length})</div>
+                  <button class="btn btn-tonal btn-sm" type="button" data-action="add-custom-activity">+ Agregar</button>
+                </div>
+                ${
+                  customActivities.length === 0
+                    ? `<div class="muted">Sin actividades personalizadas. Agrega una para usarla al marcar asistencia.</div>`
+                    : `<div class="list-stack">
+                        ${customActivities
+                          .map(
+                            (act) => `<div class="card" style="padding:10px;" data-custom-row="${esc(act.id)}">
+                              <div class="row-between">
+                                <div>
+                                  <strong>${esc(act.code)} · ${esc(act.label)}</strong>
+                                </div>
+                                <button class="btn btn-danger btn-sm" type="button" data-action="delete-custom-activity" data-act-id="${esc(act.id)}">Eliminar</button>
+                              </div>
+                            </div>`
+                          )
+                          .join('')}
+                      </div>`
+                }
+              </div>
+
+              <div class="card-subtle">
+                <div class="row-between" style="margin-bottom:8px;">
+                  <div style="font-weight:800;font-size:13.5px;">Proyectos (${activeProjects.length})</div>
+                  ${caps.isPlatinumEffective ? `<button class="btn btn-primary btn-sm" type="button" data-action="settings-new-project">+ Nuevo proyecto</button>` : ''}
+                </div>
+                ${
+                  activeProjects.length === 0
+                    ? `<div class="muted">No hay proyectos activos.</div>`
+                    : `<div class="list-stack">
+                        ${activeProjects
+                          .map(
+                            (p) => `<div class="card" style="padding:10px;">
+                              <div class="row-between">
+                                <div style="min-width:0;flex:1;">
+                                  <div style="font-weight:700;">${p.code ? `${esc(p.code)} · ` : ''}${esc(p.name)}</div>
+                                  <div class="muted">${esc(p.siteName || 'Parque eólico')}${p.displaced ? ' · Desplazado (fuera de casa)' : ''}${(p.startDate || p.endDate) ? ` · ${esc(formatIsoDateShortDisplay(p.startDate) || '—')} a ${esc(formatIsoDateShortDisplay(p.endDate) || '—')}` : ''}</div>
+                                </div>
+                                <button class="btn btn-secondary btn-sm" type="button" data-action="settings-edit-project" data-id="${esc(p.id)}">Editar</button>
+                              </div>
+                            </div>`
+                          )
+                          .join('')}
+                      </div>`
+                }
+              </div>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function renderCollaboratorFichaCardHtml(ficha, state, activeProjects) {
+  const cleanEmail = normalizeEmail(ficha.email);
+  const photoUrl = ficha.photoUrl || resolveKnownGooglePhoto(cleanEmail, state, activeProjects);
+  const memberProjs = activeProjects.filter((p) =>
+    (p.memberEmails || []).some((e) => normalizeEmail(e) === cleanEmail)
+  );
+  const roleShort =
+    ficha.role === 'ADMIN' || ficha.role === 'OWNER'
+      ? `Administrativo · ${ADMIN_TIERS[ficha.adminTier || 'NORMAL']?.shortLabel || 'Gold'}`
+      : COLLABORATOR_ROLES[ficha.role]?.shortLabel || 'Técnico';
+  const contractEndFmt = formatIsoDateShortDisplay(ficha.contractEndDate);
+  const assignByProjId = new Map(
+    (Array.isArray(ficha.projectAssignments) ? ficha.projectAssignments : []).map((a) => [a.projectId, a])
+  );
+  const projDisplayList = memberProjs.map((p) => {
+    const base = p.code ? `${p.code} · ${p.name}` : p.name;
+    const pa = assignByProjId.get(p.id);
+    const sFmt = formatIsoDateShortDisplay(pa?.startDate);
+    const eFmt = formatIsoDateShortDisplay(pa?.endDate);
+    return sFmt || eFmt ? `${base} [${sFmt || '—'} - ${eFmt || '—'}]` : base;
+  });
+
+  return `
+    <div class="card-subtle" style="cursor:pointer;" data-action="open-ficha" data-email="${esc(cleanEmail)}">
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
+        ${renderAvatar(photoUrl, ficha.displayName || cleanEmail, false)}
+        <div style="flex:1;min-width:0;">
+          <div style="font-weight:800;font-size:14.5px;line-height:1.2;">${esc(ficha.displayName || cleanEmail.split('@')[0])}</div>
+          <div class="muted" style="font-size:12px;word-break:break-all;">${esc(cleanEmail)}</div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
+            <span class="badge ${ficha.role === 'ADMIN' || ficha.role === 'OWNER' ? 'badge-amber' : 'badge-green'}">${esc(roleShort)}</span>
+            ${ficha.userCode ? `<span class="badge">Cód. ${esc(ficha.userCode)}</span>` : ''}
+          </div>
+        </div>
+        <span class="muted" style="font-weight:800;">›</span>
+      </div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px;">
+        ${ficha.irataLevel ? `<span class="badge badge-green">IRATA: ${esc(ficha.irataLevel)}${ficha.irataRenewalDate ? ` · ${esc(ficha.irataRenewalDate)}` : ''}</span>` : ''}
+        ${ficha.gwoCert ? `<span class="badge badge-amber">GWO: ${esc(ficha.gwoCert)}${ficha.gwoRenewalDate ? ` · ${esc(ficha.gwoRenewalDate)}` : ''}</span>` : ''}
+        ${ficha.driverLicense ? `<span class="badge">Lic. ${esc(ficha.driverLicense)}</span>` : ''}
+        ${contractEndFmt ? `<span class="badge">Fin contrato: ${esc(contractEndFmt)}</span>` : ''}
+        ${!ficha.irataLevel && !ficha.gwoCert && !ficha.driverLicense && !contractEndFmt ? `<span class="muted" style="font-size:11.5px;">Certificaciones: sin registros</span>` : ''}
+      </div>
+      <div class="muted" style="font-size:11.5px;">
+        <strong>Proyectos:</strong> ${
+          projDisplayList.length === 0
+            ? 'Solo ficha (sin proyecto asignado)'
+            : esc(projDisplayList.join(', '))
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderShiftReminderSettingsCard(state) {
+  const expanded = !!state.reminderSettingsExpanded;
+  const cfg = normalizeReminderConfig(state.reminderConfig);
+  const inSummary = [
+    cfg.entryBeforeMinutes > 0 ? `${cfg.entryBeforeMinutes}m antes` : '',
+    cfg.entryAfterMinutes > 0 ? `${cfg.entryAfterMinutes}m después` : '',
+  ]
+    .filter(Boolean)
+    .join(' / ') || 'desactivado';
+  const outSummary = [
+    cfg.exitBeforeMinutes > 0 ? `${cfg.exitBeforeMinutes}m antes` : '',
+    cfg.exitAfterRepeatMinutes > 0 ? `cada ${cfg.exitAfterRepeatMinutes}m` : '',
+  ]
+    .filter(Boolean)
+    .join(' / ') || 'desactivado';
+  const summary = cfg.enabled
+    ? `Ingreso: ${inSummary} · Salida: ${outSummary}`
+    : 'Recordatorios desactivados';
+  const needsWebPerm =
+    typeof Notification !== 'undefined' && Notification.permission !== 'granted';
+
+  return `
+    <div class="card">
+      <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-reminder-settings">
+        <div>
+          <div class="section-title">Notificaciones de jornada</div>
+          <div class="section-subtitle">${esc(summary)}</div>
+        </div>
+        <span style="font-size:14px;font-weight:800;">${expanded ? '▲' : '▼'}</span>
+      </button>
+      ${
+        expanded
+          ? `<div style="margin-top:12px;border-top:1px solid var(--outline-variant);padding-top:12px;" class="list-stack">
+              ${
+                needsWebPerm
+                  ? `<div class="banner banner-pending" style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;">
+                      <span>Permiso de notificaciones del navegador pendiente.</span>
+                      <button type="button" class="btn btn-tonal btn-sm" data-action="request-notification-perm">Activar permiso</button>
+                    </div>`
+                  : ''
+              }
+              <form id="settings-reminder-form" class="list-stack">
+                <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
+                  <div>
+                    <strong style="font-size:13px;">Recordatorios de ingreso y salida</strong>
+                    <div class="muted">Usa 0 para omitir un aviso puntual</div>
+                  </div>
+                  <input type="checkbox" id="rem-enabled" ${cfg.enabled ? 'checked' : ''} />
+                </label>
+                <div class="grid-2">
+                  <div class="field" style="margin:0;">
+                    <label>Antes de ingreso (min)</label>
+                    <input class="input" type="number" min="0" max="120" id="rem-entry-before" value="${cfg.entryBeforeMinutes}" />
+                  </div>
+                  <div class="field" style="margin:0;">
+                    <label>Después si no marca (min)</label>
+                    <input class="input" type="number" min="0" max="120" id="rem-entry-after" value="${cfg.entryAfterMinutes}" />
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field" style="margin:0;">
+                    <label>Antes de salida (min)</label>
+                    <input class="input" type="number" min="0" max="120" id="rem-exit-before" value="${cfg.exitBeforeMinutes}" />
+                  </div>
+                  <div class="field" style="margin:0;">
+                    <label>Repetir tras salida (min)</label>
+                    <input class="input" type="number" min="0" max="180" id="rem-exit-repeat" value="${cfg.exitAfterRepeatMinutes}" />
+                  </div>
+                </div>
+                <div class="grid-2" style="margin-top:4px;">
+                  <button class="btn btn-secondary btn-sm" type="button" data-action="reset-reminder-config">Por defecto</button>
+                  <button class="btn btn-primary btn-sm" type="submit">Guardar</button>
+                </div>
+              </form>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function renderBackupRecoveryCard(state) {
+  const backups = Array.isArray(state.backups) ? state.backups : [];
+  const expanded = !!state.backupsExpanded;
+  const formatDate = (ms) => {
+    if (!ms) return 'Sin fecha';
+    try {
+      return new Intl.DateTimeFormat('es-CL', {
+        day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+      }).format(new Date(ms));
+    } catch {
+      return new Date(ms).toLocaleString();
+    }
+  };
+  const lastMs = backups[0]?.createdAtMillis || 0;
+
+  return `
+    <div class="card">
+      <button class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-backups">
+        <div>
+          <div class="section-title">Copias de respaldo y recuperación</div>
+          <div class="section-subtitle">${lastMs ? `Último: ${esc(formatDate(lastMs))}` : 'Auto cada 24h · Archivo .json'} · ${backups.length} en nube</div>
+        </div>
+        <span style="font-size:14px;font-weight:800;">${expanded ? '▲' : '▼'}</span>
+      </button>
+
+      ${
+        expanded
+          ? `<div style="margin-top:12px;border-top:1px solid var(--outline-variant);padding-top:12px;">
+              <div class="list-stack" style="margin-bottom:12px;">
+                <button class="btn btn-primary btn-block" data-action="create-cloud-backup">Crear respaldo en la nube ahora</button>
+                <div class="grid-2">
+                  <button class="btn btn-tonal btn-sm" data-action="export-backup-json">Exportar .json</button>
+                  <label class="btn btn-secondary btn-sm" style="cursor:pointer;display:flex;align-items:center;justify-content:center;gap:4px;">
+                    Recuperar .json
+                    <input type="file" accept=".json,application/json" id="import-backup-file" style="display:none;" />
+                  </label>
+                </div>
+              </div>
+
+              ${
+                backups.length === 0
+                  ? `<div class="muted" style="text-align:center;padding:8px;">Aún no hay respaldos en la nube.</div>`
+                  : `<div class="list-stack">
+                      ${backups
+                        .slice(0, 12)
+                        .map(
+                          (b) => `<div class="card-subtle">
+                            <div class="row-between" style="gap:8px;">
+                              <div>
+                                <strong style="font-size:13.5px;">${esc(b.label || formatDate(b.createdAtMillis))}</strong>
+                                <div class="muted">${b.projectCount || 0} proyectos · ${b.taskCount || 0} turbinas/palas</div>
+                              </div>
+                              <div style="display:flex;gap:6px;flex-shrink:0;">
+                                <button class="btn btn-primary btn-sm" data-action="restore-cloud-backup" data-backup-id="${esc(b.id)}">Recuperar</button>
+                                <button class="btn btn-tonal btn-sm" data-action="export-cloud-backup" data-backup-id="${esc(b.id)}" title="Exportar JSON">⬇</button>
+                                <button class="btn btn-danger btn-sm" data-action="delete-cloud-backup" data-backup-id="${esc(b.id)}" title="Eliminar">🗑</button>
+                              </div>
+                            </div>
+                          </div>`
+                        )
+                        .join('')}
+                    </div>`
+              }
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function canResolveApprovalRequest(req, activeProjects, caps, state) {
+  const proj = resolveApprovalProject(req, activeProjects, state);
+  const typeMeta = APPROVAL_TYPES[req.requestType] || APPROVAL_TYPES.ENTRY;
+  const isStandalone = isStandaloneAttendanceProjectId(req.projectId);
+  return (
+    req.status === 'PENDING' &&
+    proj &&
+    caps.effectiveAdminTier !== 'CORPORATE' &&
+    (isStandalone
+      ? caps.canApproveAllAttendanceRequests
+      : effectiveIsApproverAdmin(proj, caps, state.userEmail, state.userUid) ||
+        (!typeMeta.requiresAdminOnly && effectiveIsSupervisor(proj, caps, state.userEmail)))
+  );
+}
+
+function resolveApprovalProject(req, activeProjects, state) {
+  const realProj = activeProjects.find((p) => p.id === req.projectId);
+  if (realProj) return realProj;
+  if (isStandaloneAttendanceProjectId(req.projectId)) {
+    return createStandaloneAttendanceProject({
+      isCorporate: req.projectId === STANDALONE_OFICINA_PROJECT_ID,
+      ownerId: req.ownerId,
+      ownerEmail: req.requesterEmail,
+      adminEmails: [...(req.adminEmails || []), state.userEmail],
+      adminTiers: req.adminTiers || {},
+    });
+  }
+  return null;
+}
+
+function renderApprovalCard(req, activeProjects, caps, state) {
+  const proj = resolveApprovalProject(req, activeProjects, state);
+  const typeMeta = APPROVAL_TYPES[req.requestType] || APPROVAL_TYPES.ENTRY;
+  const statusMeta = APPROVAL_STATUS[req.status] || APPROVAL_STATUS.PENDING;
+  const badgeCls =
+    req.status === 'APPROVED' ? 'badge-green' : req.status === 'REJECTED' ? 'badge-red' : 'badge-amber';
+
+  const isStandalone = isStandaloneAttendanceProjectId(req.projectId);
+  const canResolve =
+    req.status === 'PENDING' &&
+    proj &&
+    caps.effectiveAdminTier !== 'CORPORATE' &&
+    (isStandalone
+      ? caps.canApproveAllAttendanceRequests
+      : (effectiveIsApproverAdmin(proj, caps, state.userEmail, state.userUid) ||
+          (!typeMeta.requiresAdminOnly && effectiveIsSupervisor(proj, caps, state.userEmail))));
+
+  return `
+    <div class="card-subtle" style="${req.status === 'REJECTED' ? 'border-color:var(--error);background:var(--error-bg);' : ''}">
+      <div class="row-between" style="margin-bottom:4px;">
+        <strong>${esc(typeMeta.label)}</strong>
+        <span class="badge ${badgeCls}">${esc(statusMeta.label)}</span>
+      </div>
+      <div style="font-size:13px;font-weight:700;">${esc(req.projectName)} · ${esc(req.displayDate || req.dateKey)}</div>
+      <div class="muted" style="color:inherit;opacity:0.85;">
+        Técnico: ${esc(req.targetUserName || req.targetUserEmail)} · Solicitado por: ${esc(req.requesterName || req.requesterEmail)}
+        <br/>
+        ${req.workType === 'CASA' ? '001 · En casa' : `Ing ${esc(req.entryTime || '--:--')}${req.exitTime ? ` · Sal ${esc(req.exitTime)}` : ''} · ${req.workType === 'PROYECTO' && req.modality === 'STANDBY' ? 'Standby' : 'Normal'}`}
+        ${req.resolvedByName ? `<br/>Resuelto por: ${esc(req.resolvedByName)} (${req.resolvedByRole === 'SUPERVISOR' ? 'Supervisor' : 'Administrativo'})` : ''}
+        ${req.resolutionNote ? `<br/><strong>Motivo rechazo:</strong> ${esc(req.resolutionNote)}` : ''}
+      </div>
+      ${
+        canResolve
+          ? `<div class="grid-2" style="margin-top:8px;">
+              <button class="btn btn-primary btn-sm" data-action="approve-req" data-project="${esc(req.projectId)}" data-req="${esc(req.id)}">Aprobar</button>
+              <button class="btn btn-danger btn-sm" data-action="reject-req" data-project="${esc(req.projectId)}" data-req="${esc(req.id)}">Rechazar</button>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function resolveKnownGooglePhoto(emailLower, state, activeProjects) {
+  const clean = normalizeEmail(emailLower);
+  if (!clean) return '';
+  if (clean === state.userEmail && state.userPhotoUrl) return state.userPhotoUrl;
+  const fromFicha = (state.workerProfiles || []).find((w) => normalizeEmail(w.email) === clean && w.photoUrl)?.photoUrl;
+  if (fromFicha) return fromFicha;
+  for (const p of activeProjects || []) {
+    const mp = (p.memberProfiles || []).find((m) => normalizeEmail(m.email) === clean && m.photoUrl);
+    if (mp?.photoUrl) return mp.photoUrl;
+  }
+  return '';
+}
+
+function buildWorkerDirectoryCards(state, activeProjects) {
+  const map = new Map();
+  const canManageFichas = state.capabilities.canManageWorkerProfiles;
+
+  for (const w of state.workerProfiles || []) {
+    const em = normalizeEmail(w.email);
+    if (!em) continue;
+    if (!canManageFichas && em !== state.userEmail) continue;
+    map.set(em, {
+      email: em,
+      displayName: w.displayName || em.split('@')[0],
+      photoUrl: w.photoUrl || resolveKnownGooglePhoto(em, state, activeProjects),
+      userCode: String(w.userCode || '').trim(),
+      role: w.role || 'EDITOR',
+      roleLabel: COLLABORATOR_ROLES[w.role]?.shortLabel || 'Técnico',
+      isAdmin: w.role === 'ADMIN' || w.role === 'OWNER',
+      ficha: w,
+    });
+  }
+
+  for (const p of activeProjects) {
+    for (const mp of p.memberProfiles || []) {
+      const em = normalizeEmail(mp.email);
+      if (!em) continue;
+      if (!canManageFichas && em !== state.userEmail) continue;
+      if (!map.has(em)) {
+        map.set(em, {
+          email: em,
+          displayName: resolveProfileDisplayName(em, mp.displayName, state.workerProfiles, activeProjects),
+          photoUrl: mp.photoUrl || resolveKnownGooglePhoto(em, state, activeProjects),
+          userCode: '',
+          role: mp.role || 'EDITOR',
+          roleLabel: COLLABORATOR_ROLES[mp.role]?.shortLabel || 'Integrante',
+          isAdmin: mp.role === 'ADMIN' || mp.role === 'OWNER',
+          ficha: null,
+        });
+      }
+    }
+  }
+
+  if (!map.has(state.userEmail)) {
+    map.set(state.userEmail, {
+      email: state.userEmail,
+      displayName: state.userDisplayName || state.userEmail.split('@')[0],
+      photoUrl: state.userPhotoUrl || '',
+      userCode: '',
+      role: state.capabilities.isAnyAdminEffective ? 'ADMIN' : 'EDITOR',
+      roleLabel: state.capabilities.isAnyAdminEffective ? 'Administrativo' : 'Mi Ficha',
+      isAdmin: state.capabilities.isAnyAdminEffective,
+      ficha: null,
+    });
+  }
+
+  return [...map.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
+}
+
+function buildProjectCollaboratorDirectory(state, activeProjects) {
+  const byEmail = new Map();
+  for (const proj of activeProjects || []) {
+    const members = [...new Set([...(proj.memberEmails || []), proj.ownerEmail].map(normalizeEmail).filter(Boolean))];
+    for (const em of members) {
+      const role = roleForProject(proj, em, em === state.userEmail ? state.userUid : '');
+      const mp = (proj.memberProfiles || []).find((m) => normalizeEmail(m.email) === em);
+      if (!byEmail.has(em)) {
+        const displayName = resolveProfileDisplayName(em, mp?.displayName || '', state.workerProfiles, activeProjects);
+        const photoUrl = resolveKnownGooglePhoto(em, state, activeProjects) || mp?.photoUrl || '';
+        byEmail.set(em, {
+          email: em,
+          displayName,
+          photoUrl,
+          projectAssignments: [{ project: proj, role }],
+        });
+      } else {
+        byEmail.get(em).projectAssignments.push({ project: proj, role });
+      }
+    }
+  }
+  return [...byEmail.values()]
+    .map((entry) => ({
+      ...entry,
+      conciseCargo: resolveConciseCargoLabel(entry.email, entry.projectAssignments, state.workerProfiles),
+    }))
+    .sort((a, b) => {
+      const aSelf = a.email === state.userEmail ? 1 : 0;
+      const bSelf = b.email === state.userEmail ? 1 : 0;
+      if (aSelf !== bSelf) return bSelf - aSelf;
+      return a.displayName.localeCompare(b.displayName);
+    });
+}
+
+export function bindProfilesEvents(root, getState, { ackAllConfirmations, setState, setThemeMode, saveReminderConfig }) {
+  root.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const state = getState();
+    const activeProjects = state.projects.filter((p) => !p.deleted);
+    const allApprovals = Object.values(state.approvalsByProject).flat();
+    const action = btn.dataset.action;
+
+    if (action === 'ack-all-confirmations') {
+      const keys = allApprovals
+        .filter((r) => normalizeEmail(r.requesterEmail) === state.userEmail && r.status !== 'PENDING')
+        .map(approvalNotificationKey);
+      ackAllConfirmations(keys);
+      showToast('Confirmaciones marcadas como leídas');
+    } else if (action === 'approve-req') {
+      const req = allApprovals.find((r) => r.id === btn.dataset.req && r.projectId === btn.dataset.project);
+      const proj = req ? resolveApprovalProject(req, activeProjects, state) : null;
+      if (proj && req) {
+        try {
+          await approveAttendanceRequest(proj, req, state.workerProfiles);
+          showToast('Solicitud aprobada');
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    } else if (action === 'reject-req') {
+      const req = allApprovals.find((r) => r.id === btn.dataset.req && r.projectId === btn.dataset.project);
+      const proj = req ? resolveApprovalProject(req, activeProjects, state) : null;
+      if (proj && req) {
+        openModal(
+          'Rechazar solicitud',
+          `<form id="reject-form">
+            <div class="field"><label>Motivo del rechazo (opcional)</label><textarea class="textarea" id="rj-reason" placeholder="Ej. Horario fuera de turno asignado"></textarea></div>
+            <button class="btn btn-danger btn-block" type="submit">Confirmar rechazo</button>
+          </form>`,
+          (body, close) => {
+            body.querySelector('#reject-form').onsubmit = async (ev) => {
+              ev.preventDefault();
+              try {
+                await rejectAttendanceRequest(proj, req, body.querySelector('#rj-reason').value, state.workerProfiles);
+                close();
+                showToast('Solicitud rechazada');
+              } catch (err) {
+                showToast(err.message);
+              }
+            };
+          }
+        );
+      }
+    } else if (action === 'new-worker-ficha') {
+      openEditFichaModal(null, state, activeProjects);
+    } else if (action === 'open-ficha') {
+      openWorkerFichaDetailModal(btn.dataset.email, state, activeProjects);
+    } else if (action === 'create-cloud-backup') {
+      if (activeProjects.length === 0) {
+        showToast('No hay proyectos activos para respaldar');
+        return;
+      }
+      try {
+        showToast('Creando respaldo en la nube...');
+        await createCloudBackup('MANUAL', activeProjects);
+        showToast('Copia de respaldo creada');
+      } catch (err) {
+        showToast(err.message || 'Error al crear respaldo');
+      }
+    } else if (action === 'export-backup-json') {
+      if (activeProjects.length === 0) {
+        showToast('No hay proyectos activos para exportar');
+        return;
+      }
+      try {
+        showToast('Preparando archivo .json...');
+        const bundle = await collectLiveBackupBundle(activeProjects, true);
+        downloadBackupBundleJson(bundle);
+        const s = summarizeBackupBundle(bundle);
+        showToast(`Respaldo descargado (${s.projectCount} proy. · ${s.taskCount} elem. · ${s.attendanceCount} asist.)`);
+      } catch (err) {
+        showToast(err.message || 'No se pudo exportar el respaldo');
+      }
+    } else if (action === 'export-cloud-backup') {
+      const backupId = btn.dataset.backupId;
+      if (!backupId) return;
+      try {
+        const bundle = await loadCloudBackupBundle(backupId);
+        downloadBackupBundleJson(bundle);
+        showToast('Respaldo descargado (.json)');
+      } catch (err) {
+        showToast(err.message || 'No se pudo exportar este respaldo');
+      }
+    } else if (action === 'restore-cloud-backup') {
+      const backup = (state.backups || []).find((b) => b.id === btn.dataset.backupId);
+      if (!backup) return;
+      openBackupRecoveryModal({
+        title: 'Recuperar respaldo en la nube',
+        subtitle: `${backup.projectCount || 0} proyectos · ${backup.taskCount || 0} turbinas/palas desde "${backup.label || ''}".`,
+        projectNames: [],
+        onConfirm: async (mode) => {
+          const summary = await restoreCloudBackup(backup.id, mode);
+          showToast(formatWebRestoreSummary(summary));
+        },
+      });
+    } else if (action === 'toggle-backups') {
+      setState?.({ backupsExpanded: !state.backupsExpanded });
+    } else if (action === 'toggle-fichas') {
+      setState?.({ fichasExpanded: !state.fichasExpanded });
+    } else if (action === 'toggle-settings-codes') {
+      setState?.({ settingsCodesExpanded: !state.settingsCodesExpanded });
+    } else if (action === 'toggle-reminder-settings') {
+      setState?.({ reminderSettingsExpanded: !state.reminderSettingsExpanded });
+    } else if (action === 'request-notification-perm') {
+      if (typeof Notification !== 'undefined' && typeof Notification.requestPermission === 'function') {
+        try {
+          const perm = await Notification.requestPermission();
+          setState?.({});
+          showToast(perm === 'granted' ? 'Permiso activado' : 'Permiso no concedido');
+        } catch {
+          showToast('No se pudo solicitar el permiso');
+        }
+      }
+    } else if (action === 'reset-reminder-config') {
+      const defCfg = defaultReminderConfig();
+      saveReminderConfig?.(defCfg);
+      showToast('Recordatorios restablecidos (10/5/10/20 min)');
+    } else if (action === 'toggle-self-labor-ficha') {
+      setState?.({ selfLaborFichaExpanded: !state.selfLaborFichaExpanded });
+    } else if (action === 'add-custom-activity') {
+      openAddCustomActivityModal(state, activeProjects);
+    } else if (action === 'delete-custom-activity') {
+      const actId = btn.dataset.actId;
+      if (!actId) return;
+      const curCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
+      const nextCatalog = {
+        ...curCatalog,
+        customActivities: (curCatalog.customActivities || []).filter((a) => a.id !== actId),
+      };
+      try {
+        await updateWorkspaceCodeCatalog(nextCatalog, activeProjects);
+        showToast('Actividad personalizada eliminada');
+      } catch (err) {
+        showToast(err.message || 'Error al eliminar actividad');
+      }
+    } else if (action === 'settings-new-project') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede crear proyectos');
+      openSettingsNewProjectModal();
+    } else if (action === 'settings-edit-project') {
+      const p = activeProjects.find((x) => x.id === btn.dataset.id);
+      if (p) openSettingsEditProjectModal(p);
+    } else if (action === 'set-theme') {
+      setThemeMode?.(btn.dataset.themeVal);
+    } else if (action === 'change-self-email') {
+      openChangeSelfEmailModal(state, activeProjects);
+    } else if (action === 'delete-cloud-backup') {
+      const backupId = btn.dataset.backupId;
+      if (!backupId) return;
+      try {
+        await deleteCloudBackup(backupId);
+        showToast('Respaldo eliminado');
+      } catch (err) {
+        showToast(err.message || 'No se pudo eliminar');
+      }
+    }
+  });
+
+  root.addEventListener('submit', async (e) => {
+    const remForm = e.target.closest('#settings-reminder-form');
+    if (remForm) {
+      e.preventDefault();
+      const nextCfg = normalizeReminderConfig({
+        enabled: !!remForm.querySelector('#rem-enabled')?.checked,
+        entryBeforeMinutes: Number(remForm.querySelector('#rem-entry-before')?.value || 0),
+        entryAfterMinutes: Number(remForm.querySelector('#rem-entry-after')?.value || 0),
+        exitBeforeMinutes: Number(remForm.querySelector('#rem-exit-before')?.value || 0),
+        exitAfterRepeatMinutes: Number(remForm.querySelector('#rem-exit-repeat')?.value || 0),
+      });
+      saveReminderConfig?.(nextCfg);
+      showToast(nextCfg.enabled ? 'Frecuencia de notificaciones guardada' : 'Recordatorios desactivados');
+      return;
+    }
+    const form = e.target.closest('#settings-builtin-codes-form');
+    if (!form) return;
+    e.preventDefault();
+    const state = getState();
+    const activeProjects = state.projects.filter((p) => !p.deleted);
+    const curCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
+    const nextActivityCodes = {};
+    for (const wtKey of EDITABLE_BUILT_IN_WORK_TYPES) {
+      const c = form.querySelector(`[data-builtin-code="${wtKey}"]`)?.value?.trim() || '';
+      const l = form.querySelector(`[data-builtin-label="${wtKey}"]`)?.value?.trim() || WORK_TYPES[wtKey].label;
+      nextActivityCodes[wtKey] = { code: c, label: l };
+    }
+    try {
+      await updateWorkspaceCodeCatalog(
+        { activityCodes: nextActivityCodes, customActivities: curCatalog.customActivities || [] },
+        activeProjects
+      );
+      showToast('Códigos globales guardados');
+    } catch (err) {
+      showToast(err.message || 'No se pudieron guardar los códigos');
+    }
+  });
+
+  root.addEventListener('change', async (e) => {
+    const fileInput = e.target.closest('#import-backup-file');
+    if (!fileInput) return;
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const bundle = parsePortableBackupJson(text);
+      const s = summarizeBackupBundle(bundle);
+      openBackupRecoveryModal({
+        title: 'Recuperar desde archivo',
+        subtitle: `${s.projectCount} proyectos · ${s.taskCount} turbinas/palas · ${s.attendanceCount} asistencias · ${s.crewCount} cuadrillas · ${s.workerProfileCount} fichas`,
+        projectNames: (bundle.projects || []).map((p) => `${p.code ? `${p.code} · ` : ''}${p.name} (${p.tasks?.length || 0} elem.)`),
+        onConfirm: async (mode) => {
+          const summary = await restoreBackupBundle(bundle, mode);
+          showToast(formatWebRestoreSummary(summary));
+        },
+      });
+    } catch (err) {
+      showToast(err.message || 'Archivo de respaldo inválido');
+    } finally {
+      fileInput.value = '';
+    }
+  });
+}
+
+function openAddCustomActivityModal(state, activeProjects) {
+  openModal(
+    'Nueva actividad personalizada',
+    `<form id="custom-act-form" class="list-stack">
+      <div class="field"><label>Código obligatorio *</label><input class="input" id="ca-code" maxlength="30" placeholder="Ej. 007" required /></div>
+      <div class="field"><label>Nombre de actividad *</label><input class="input" id="ca-label" maxlength="60" placeholder="Ej. Inspección drones" required /></div>
+      <button class="btn btn-primary btn-block" type="submit">Agregar actividad</button>
+    </form>`,
+    (body, close) => {
+      body.querySelector('#custom-act-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const code = body.querySelector('#ca-code').value.trim().slice(0, 30);
+        const label = body.querySelector('#ca-label').value.trim().slice(0, 60);
+        if (!code || !label) return showToast('Código y nombre son obligatorios');
+        const curCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
+        const nextAct = {
+          id: `act_${Date.now().toString(36)}`,
+          code,
+          label,
+        };
+        try {
+          await updateWorkspaceCodeCatalog(
+            {
+              activityCodes: curCatalog.activityCodes || {},
+              customActivities: [...(curCatalog.customActivities || []), nextAct].slice(0, 30),
+            },
+            activeProjects
+          );
+          close();
+          showToast('Actividad agregada');
+        } catch (err) {
+          showToast(err.message || 'No se pudo agregar la actividad');
+        }
+      };
+    }
+  );
+}
+
+function openSettingsNewProjectModal() {
+  openModal(
+    'Nuevo Proyecto',
+    `<form id="settings-new-proj-form">
+      <div class="field"><label>Código obligatorio *</label><input class="input" id="snp-code" placeholder="Ej. P-014" required /></div>
+      <div class="field"><label>Nombre del proyecto *</label><input class="input" id="snp-name" placeholder="Ej. Parque Eólico Sur" required /></div>
+      <div class="field"><label>Parque / Ubicación</label><input class="input" id="snp-site" placeholder="Ej. Zona Norte" /></div>
+      <div class="field"><label>Tipo de trabajo</label>
+        <select class="select" id="snp-type">
+          <option value="POLIPASTO">Certificación de Polipasto</option>
+          <option value="REPARACION">Reparación de Palas</option>
+          <option value="LIMPIEZA">Limpieza de Turbinas</option>
+        </select>
+      </div>
+      <div class="grid-2">
+        <div class="field"><label>Fecha de inicio</label><input class="input" type="date" id="snp-start" /></div>
+        <div class="field"><label>Fecha de fin</label><input class="input" type="date" id="snp-end" /></div>
+      </div>
+      <label class="card-subtle" style="display:flex;align-items:flex-start;gap:10px;margin-bottom:12px;cursor:pointer;">
+        <input type="checkbox" id="snp-displaced" style="margin-top:3px;" />
+        <div>
+          <strong style="font-size:13px;">Proyecto desplazado (fuera de casa)</strong>
+          <div class="muted">Autocompleta los días sin marca como proyecto (0:00) en lugar de En casa.</div>
+        </div>
+      </label>
+      <button class="btn btn-primary btn-block" type="submit">Crear proyecto</button>
+    </form>`,
+    (body, close) => {
+      body.querySelector('#settings-new-proj-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        try {
+          await createProject({
+            code: body.querySelector('#snp-code').value,
+            name: body.querySelector('#snp-name').value,
+            siteName: body.querySelector('#snp-site').value,
+            projectType: body.querySelector('#snp-type').value,
+            displaced: !!body.querySelector('#snp-displaced')?.checked,
+            startDate: sanitizeIsoDateKey(body.querySelector('#snp-start')?.value),
+            endDate: sanitizeIsoDateKey(body.querySelector('#snp-end')?.value),
+          });
+          close();
+          showToast('Proyecto creado');
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+  );
+}
+
+function openSettingsEditProjectModal(project) {
+  openModal(
+    'Editar Código / Proyecto',
+    `<form id="settings-edit-proj-form">
+      <div class="field"><label>Código *</label><input class="input" id="sep-code" value="${esc(project.code || '')}" required /></div>
+      <div class="field"><label>Nombre *</label><input class="input" id="sep-name" value="${esc(project.name || '')}" required /></div>
+      <div class="field"><label>Parque / Ubicación</label><input class="input" id="sep-site" value="${esc(project.siteName || '')}" /></div>
+      <div class="grid-2">
+        <div class="field"><label>Fecha de inicio</label><input class="input" type="date" id="sep-start" value="${esc(sanitizeIsoDateKey(project.startDate))}" /></div>
+        <div class="field"><label>Fecha de fin</label><input class="input" type="date" id="sep-end" value="${esc(sanitizeIsoDateKey(project.endDate))}" /></div>
+      </div>
+      <label class="card-subtle" style="display:flex;align-items:flex-start;gap:10px;margin-bottom:12px;cursor:pointer;">
+        <input type="checkbox" id="sep-displaced" ${project.displaced ? 'checked' : ''} style="margin-top:3px;" />
+        <div>
+          <strong style="font-size:13px;">Proyecto desplazado (fuera de casa)</strong>
+          <div class="muted">Autocompleta los días sin marca como proyecto (0:00) en lugar de En casa.</div>
+        </div>
+      </label>
+      <button class="btn btn-primary btn-block" type="submit">Guardar cambios</button>
+    </form>`,
+    (body, close) => {
+      body.querySelector('#settings-edit-proj-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        try {
+          await updateProjectDetails(project.id, {
+            code: body.querySelector('#sep-code').value,
+            name: body.querySelector('#sep-name').value,
+            siteName: body.querySelector('#sep-site').value,
+            displaced: !!body.querySelector('#sep-displaced')?.checked,
+            startDate: sanitizeIsoDateKey(body.querySelector('#sep-start')?.value),
+            endDate: sanitizeIsoDateKey(body.querySelector('#sep-end')?.value),
+          });
+          close();
+          showToast('Proyecto actualizado');
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+  );
+}
+
+function openChangeSelfEmailModal(state, activeProjects) {
+  const canMigrateSelf = !!state.capabilities.canManageWorkerProfiles;
+  const selfFicha = (state.workerProfiles || []).find((w) => normalizeEmail(w.email) === state.userEmail) || null;
+  openModal(
+    'Actualizar / Cambiar correo',
+    `<form id="change-email-form" class="list-stack">
+      <div class="muted" style="font-size:12.5px;"><strong>Cuenta actual:</strong> ${esc(state.userEmail)}</div>
+      ${
+        canMigrateSelf
+          ? `<div style="font-size:13px;">Si cambias a otra cuenta Google, se transferirá tu ficha, certificaciones, proyectos, cuadrillas y asistencias al nuevo correo.</div>
+             <div class="field"><label>Nuevo correo Google *</label><input class="input" type="email" id="new-account-email-input" placeholder="nuevo.correo@gmail.com" required /></div>
+             <button class="btn btn-primary btn-block" type="submit" id="confirm-change-email-btn">Migrar cuenta</button>`
+          : `<div class="card-subtle" style="font-size:13px;">Por seguridad e integridad de permisos, solicita a un Administrativo Platinum o Gold que edite tu correo desde tu Ficha de Perfil. Al hacerlo, se transferirán todos tus registros y proyectos.</div>`
+      }
+    </form>`,
+    (body, close) => {
+      const form = body.querySelector('#change-email-form');
+      if (!form || !canMigrateSelf) return;
+      form.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const btn = body.querySelector('#confirm-change-email-btn');
+        const nextEmail = body.querySelector('#new-account-email-input')?.value || '';
+        btn.disabled = true;
+        btn.textContent = 'Migrando...';
+        try {
+          const baseProfile = selfFicha || {
+            email: state.userEmail,
+            displayName: state.userDisplayName || state.userEmail.split('@')[0],
+            photoUrl: state.userPhotoUrl || '',
+            role: 'ADMIN',
+            adminTier: state.capabilities.effectiveAdminTier || 'NORMAL',
+          };
+          await migrateOwnAccountEmail(nextEmail, baseProfile, activeProjects);
+          close();
+          showToast(`Cuenta migrada a ${normalizeEmail(nextEmail)}`);
+        } catch (err) {
+          showToast(err.message || 'No se pudo migrar el correo');
+          btn.disabled = false;
+          btn.textContent = 'Migrar cuenta';
+        }
+      };
+    }
+  );
+}
+
+function downloadBackupBundleJson(bundle) {
+  const json = JSON.stringify(bundle, null, 2);
+  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const fileName = `avance_wtg_respaldo_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}.json`;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, 500);
+}
+
+function formatWebRestoreSummary(summary) {
+  const parts = [`${summary.projectCount} proy.`];
+  if (summary.taskCount > 0) parts.push(`${summary.taskCount} elem.`);
+  if (summary.attendanceCount > 0) parts.push(`${summary.attendanceCount} asist.`);
+  if (summary.crewCount > 0) parts.push(`${summary.crewCount} cuadrillas`);
+  if (summary.workerProfileCount > 0) parts.push(`${summary.workerProfileCount} fichas`);
+  return `Respaldo recuperado (${parts.join(' · ')})`;
+}
+
+function openBackupRecoveryModal({ title, subtitle, projectNames, onConfirm }) {
+  openModal(
+    title,
+    `<form id="recover-form" class="list-stack">
+      <div class="muted">${esc(subtitle)}</div>
+      ${
+        projectNames.length > 0
+          ? `<div class="card-subtle" style="font-size:12.5px;">
+              ${projectNames.slice(0, 4).map((n) => `<div>• ${esc(n)}</div>`).join('')}
+              ${projectNames.length > 4 ? `<div class="muted">...y ${projectNames.length - 4} más</div>` : ''}
+            </div>`
+          : ''
+      }
+      <label class="card-subtle" style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
+        <input type="radio" name="restoreMode" value="RESTORE_IN_PLACE" checked />
+        <div>
+          <strong style="font-size:13px;">Restaurar originales</strong>
+          <div class="muted">Recupera proyectos eliminados con su ID original y actualiza los que administras.</div>
+        </div>
+      </label>
+      <label class="card-subtle" style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
+        <input type="radio" name="restoreMode" value="RESTORE_AS_COPIES" />
+        <div>
+          <strong style="font-size:13px;">Recuperar como copias nuevas</strong>
+          <div class="muted">Crea proyectos nuevos sin sobrescribir tus proyectos actuales.</div>
+        </div>
+      </label>
+      <button class="btn btn-primary btn-block" type="submit" id="recover-submit-btn">Recuperar ahora</button>
+    </form>`,
+    (body, close) => {
+      body.querySelector('#recover-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const submitBtn = body.querySelector('#recover-submit-btn');
+        const mode = body.querySelector('input[name="restoreMode"]:checked')?.value || 'RESTORE_IN_PLACE';
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Recuperando...';
+        try {
+          await onConfirm(mode);
+          close();
+        } catch (err) {
+          showToast(err.message || 'Error al recuperar respaldo');
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Recuperar ahora';
+        }
+      };
+    }
+  );
+}
+
+export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
+  const cleanEmail = normalizeEmail(targetEmail);
+  const ficha = (state.workerProfiles || []).find((w) => normalizeEmail(w.email) === cleanEmail) || null;
+  const displayName = resolveProfileDisplayName(cleanEmail, ficha?.displayName || '', state.workerProfiles, activeProjects);
+  const photoUrl = ficha?.photoUrl || resolveKnownGooglePhoto(cleanEmail, state, activeProjects);
+  const isOwn = cleanEmail === state.userEmail;
+  const canEditAll = !!state.capabilities.canManageWorkerProfiles;
+  const showMonthlyStats = isOwn || canEditAll;
+
+  const allRecords = Object.values(state.attendanceByProject).flat();
+  const monthKey = state.attSelectedMonth || currentTodayDateKey().slice(0, 7);
+  const policyByProject = {};
+  activeProjects.forEach((p) => {
+    policyByProject[p.id] = normalizePolicy(p.overtimePolicy || defaultOvertimePolicy());
+  });
+  if (state.workspaceSchedules) {
+    Object.entries(state.workspaceSchedules).forEach(([k, v]) => {
+      if (v) policyByProject[k] = normalizePolicy(v);
+    });
+  }
+  const stats = showMonthlyStats
+    ? computeUserMonthlyProfileStats({
+        allRecords,
+        monthKey,
+        targetUserEmail: cleanEmail,
+        targetDisplayName: displayName,
+        defaultPolicy: defaultOvertimePolicy(),
+        policyByProject,
+        projects: activeProjects,
+        workerProfiles: state.workerProfiles,
+      })
+    : null;
+
+  const memberProjects = activeProjects.filter((p) => (p.memberEmails || []).some((e) => normalizeEmail(e) === cleanEmail));
+  const detailAssignMap = new Map(
+    (Array.isArray(ficha?.projectAssignments) ? ficha.projectAssignments : []).map((a) => [a.projectId, a])
+  );
+  const memberProjectNamesWithDates = memberProjects.map((p) => {
+    const base = p.code ? `${p.code} · ${p.name}` : p.name;
+    const pa = detailAssignMap.get(p.id);
+    const sFmt = formatIsoDateShortDisplay(pa?.startDate);
+    const eFmt = formatIsoDateShortDisplay(pa?.endDate);
+    return sFmt || eFmt ? `${base} [${sFmt || '—'} - ${eFmt || '—'}]` : base;
+  });
+  const detailContractEndFmt = formatIsoDateShortDisplay(ficha?.contractEndDate);
+
+  const calPad = stats ? (() => {
+    const firstDow = stats.calendarDays[0]?.dayOfWeekMondayFirst || 1;
+    const pad = [...Array(firstDow - 1).fill(null), ...stats.calendarDays];
+    while (pad.length % 7 !== 0) pad.push(null);
+    return pad;
+  })() : [];
+
+  openModal(
+    `Ficha · ${displayName}`,
+    `<div class="list-stack">
+      <div class="row-between">
+        <div style="display:flex;align-items:center;gap:12px;">
+          ${renderAvatar(photoUrl, displayName, true)}
+          <div>
+            <div style="font-weight:800;font-size:16px;">${esc(displayName)}</div>
+            <div class="muted">${esc(cleanEmail)}</div>
+            <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">
+              ${ficha?.userCode ? `<span class="badge">Cód. ${esc(ficha.userCode)}</span>` : ''}
+              <span class="badge badge-green">${esc(COLLABORATOR_ROLES[ficha?.role || 'EDITOR']?.shortLabel || 'Técnico')}</span>
+              ${ficha?.role === 'ADMIN' && ficha?.adminTier ? `<span class="badge badge-amber">${esc(ADMIN_TIERS[ficha.adminTier]?.shortLabel || ficha.adminTier)}</span>` : ''}
+            </div>
+          </div>
+        </div>
+        ${canEditAll ? `<button class="btn btn-tonal btn-sm" id="ficha-edit-btn">Editar ficha</button>` : ''}
+      </div>
+
+      ${
+        isOwn || canEditAll
+          ? `<div class="card-subtle">
+              <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+                <span style="font-size:12.5px;font-weight:700;">Foto y cuenta</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+                    Cambiar foto
+                    <input type="file" accept="image/*" id="ficha-photo-input" style="display:none;" />
+                  </label>
+                  ${isOwn ? `<button type="button" class="btn btn-tonal btn-sm" id="ficha-change-email-btn">Actualizar correo</button>` : ''}
+                </div>
+              </div>
+            </div>`
+          : ''
+      }
+
+      <div class="card-subtle">
+        <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Certificaciones y Proyectos</div>
+        <div class="muted">
+          <strong>Proyectos:</strong> ${esc(memberProjectNamesWithDates.join(', ') || 'Sin proyecto asignado (perfil activo solo con ficha)')}<br/>
+          ${detailContractEndFmt ? `<strong>Fin contrato:</strong> ${esc(detailContractEndFmt)}<br/>` : ''}
+          <strong>IRATA:</strong> ${esc(ficha?.irataLevel || '—')}${ficha?.irataRenewalDate ? ` (Renov: ${esc(ficha.irataRenewalDate)})` : ''}<br/>
+          <strong>GWO:</strong> ${esc(ficha?.gwoCert || '—')}${ficha?.gwoRenewalDate ? ` (Renov: ${esc(ficha.gwoRenewalDate)})` : ''}<br/>
+          <strong>Licencia conducir:</strong> ${esc(ficha?.driverLicense || '—')}
+          ${ficha?.notes ? `<br/><strong>Notas:</strong> ${esc(ficha.notes)}` : ''}
+        </div>
+      </div>
+
+      ${
+        showMonthlyStats && stats
+          ? `<div class="kpi-grid">
+              <div class="kpi-box"><div class="kpi-label">Total (${esc(monthKey)})</div><div class="kpi-value">${esc(formatHoursDecimal(stats.totalMinutes))}</div></div>
+              <div class="kpi-box"><div class="kpi-label">Extra 50%</div><div class="kpi-value">${esc(formatHoursDecimal(stats.overtime50Minutes))}</div></div>
+              <div class="kpi-box"><div class="kpi-label">Extra 100%</div><div class="kpi-value">${esc(formatHoursDecimal(stats.overtime100Minutes))}</div></div>
+              <div class="kpi-box"><div class="kpi-label">Standby</div><div class="kpi-value">${esc(formatHoursDecimal(stats.standbyMinutes))}</div></div>
+              <div class="kpi-box"><div class="kpi-label">Días Proy / Bod / Casa</div><div class="kpi-value" style="font-size:15px;">${stats.projectDaysCount} / ${stats.bodegaDaysCount} / ${stats.casaDaysCount}</div></div>
+            </div>
+
+            <div class="card-subtle">
+              <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Horas por semana</div>
+              ${stats.weeklyBreakdown
+                .map(
+                  (w) => `<div class="row-between" style="font-size:12.5px;padding:3px 0;border-bottom:1px solid var(--outline-variant);">
+                    <span>${esc(w.weekLabel)}</span>
+                    <strong>${esc(formatHoursDecimal(w.totalMinutes))}</strong>
+                  </div>`
+                )
+                .join('')}
+            </div>
+
+            <div>
+              <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Calendario del mes (${esc(monthKey)})</div>
+              <div class="calendar-grid">
+                ${['L', 'M', 'X', 'J', 'V', 'S', 'D'].map((d) => `<div class="cal-head">${d}</div>`).join('')}
+                ${calPad
+                  .map((cell) => {
+                    if (!cell) return `<div class="cal-cell cal-FUTURE"></div>`;
+                    const shortLabel =
+                      cell.category === 'CASA' ? 'Casa' :
+                      cell.category === 'FUTURE' ? '—' :
+                      cell.category === 'WORK_100' ? '100%' :
+                      cell.category === 'STANDBY' ? 'SB' :
+                      cell.category === 'OFICINA' ? 'Ofic' :
+                      cell.category === 'BODEGA' ? 'Bod' :
+                      cell.category === 'CUSTOM' ? 'Act.' :
+                      `${(cell.totalMinutes / 60).toFixed(1)}h`;
+                    return `<div class="cal-cell cal-${cell.category}">
+                      <span class="cal-day">${cell.dayOfMonth}</span>
+                      <span>${esc(shortLabel)}</span>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+    </div>`,
+    (body, close) => {
+      body.querySelector('#ficha-edit-btn')?.addEventListener('click', () => {
+        close();
+        openEditFichaModal(ficha || { email: cleanEmail, displayName, photoUrl }, state, activeProjects);
+      });
+      body.querySelector('#ficha-change-email-btn')?.addEventListener('click', () => {
+        close();
+        openChangeSelfEmailModal(state, activeProjects);
+      });
+      body.querySelector('#ficha-photo-input')?.addEventListener('change', async (ev) => {
+        const file = ev.target.files?.[0];
+        if (!file) return;
+        try {
+          const dataUrl = await compressImageToDataUrl(file);
+          if (isOwn && !canEditAll) {
+            await updateOwnWorkerProfilePhoto(ficha, dataUrl, activeProjects, displayName);
+          } else {
+            await upsertWorkerProfile(
+              { ...(ficha || { email: cleanEmail, displayName }), photoUrl: dataUrl },
+              activeProjects,
+              null,
+              '',
+              state.workerProfiles
+            );
+          }
+          close();
+          showToast('Foto de perfil actualizada');
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    }
+  );
+}
+
+function openEditFichaModal(ficha, state, activeProjects) {
+  const isNew = !ficha?.id;
+  const cleanEmailLower = normalizeEmail(ficha?.email || '');
+  const adminProjs = activeProjects.filter(
+    (p) =>
+      p.ownerId === state.userUid ||
+      normalizeEmail(p.ownerEmail) === state.userEmail ||
+      (p.adminEmails || []).some((e) => normalizeEmail(e) === state.userEmail)
+  );
+  const preselectedIds = new Set(
+    cleanEmailLower
+      ? adminProjs
+          .filter((p) => (p.memberEmails || []).some((e) => normalizeEmail(e) === cleanEmailLower))
+          .map((p) => p.id)
+      : []
+  );
+
+  const existingWithFicha = new Set((state.workerProfiles || []).map((w) => normalizeEmail(w.email)));
+  const collabSuggestions = [];
+  const seenEmails = new Set();
+  for (const p of activeProjects) {
+    for (const mp of p.memberProfiles || []) {
+      const em = normalizeEmail(mp.email);
+      if (!em || seenEmails.has(em) || (isNew && existingWithFicha.has(em))) continue;
+      seenEmails.add(em);
+      collabSuggestions.push({
+        email: em,
+        displayName: mp.displayName || em.split('@')[0],
+        photoUrl: mp.photoUrl || resolveKnownGooglePhoto(em, state, activeProjects),
+        role: mp.role || 'EDITOR',
+      });
+    }
+  }
+
+  let currentPhotoUrl = ficha?.photoUrl || resolveKnownGooglePhoto(cleanEmailLower, state, activeProjects);
+  const existingAssignMap = new Map(
+    (Array.isArray(ficha?.projectAssignments) ? ficha.projectAssignments : []).map((a) => [a.projectId, a])
+  );
+
+  openModal(
+    isNew ? 'Nueva ficha de usuario' : `Editar ficha · ${ficha.displayName}`,
+    `<form id="ficha-form">
+      <div class="card-subtle" style="display:flex;align-items:center;gap:12px;margin-bottom:10px;">
+        <div id="ff-avatar-preview">${renderAvatar(currentPhotoUrl, ficha?.displayName || cleanEmailLower || 'N', true)}</div>
+        <div style="flex:1;min-width:0;">
+          <div style="font-weight:700;font-size:13px;" id="ff-photo-status">
+            ${currentPhotoUrl ? 'Foto de perfil vinculada' : 'Foto de Google automática'}
+          </div>
+          <div class="muted" style="font-size:12px;">
+            ${currentPhotoUrl ? 'Se guardará en su ficha.' : 'Aparecerá su foto de Google automáticamente apenas inicie sesión con este correo.'}
+          </div>
+        </div>
+      </div>
+      ${
+        isNew && collabSuggestions.length > 0
+          ? `<div class="field">
+              <label>Colaboradores con cuenta Google</label>
+              <div class="chips-row" id="ff-suggestions">
+                ${collabSuggestions
+                  .slice(0, 8)
+                  .map(
+                    (c) => `<button type="button" class="chip" data-suggest-email="${esc(c.email)}">
+                      ${esc(c.displayName)}
+                    </button>`
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+      <div class="field"><label>Nombre completo *</label><input class="input" id="ff-name" value="${esc(ficha?.displayName || '')}" required /></div>
+      <div class="grid-2">
+        <div class="field"><label>Correo Google acoplado *</label><input class="input" type="email" id="ff-email" value="${esc(ficha?.email || '')}" required /></div>
+        <div class="field"><label>Código usuario (opcional)</label><input class="input" id="ff-user-code" maxlength="30" value="${esc(ficha?.userCode || '')}" placeholder="Ej. TEC-014" /></div>
+      </div>
+      <div class="grid-2">
+        <div class="field"><label>Categoría / Rol</label>
+          <select class="select" id="ff-role">
+            ${ASSIGNABLE_ROLES.map((r) => `<option value="${r}" ${(ficha?.role || 'EDITOR') === r ? 'selected' : ''}>${COLLABORATOR_ROLES[r].shortLabel}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field"><label>Nivel Administrativo</label>
+          <select class="select" id="ff-tier">
+            <option value="NORMAL" ${(ficha?.adminTier || 'NORMAL') === 'NORMAL' ? 'selected' : ''}>Gold</option>
+            <option value="CORPORATE" ${ficha?.adminTier === 'CORPORATE' ? 'selected' : ''}>Corporativo</option>
+            <option value="PLATINUM" ${ficha?.adminTier === 'PLATINUM' ? 'selected' : ''}>Platinum</option>
+          </select>
+        </div>
+      </div>
+      <div class="field"><label>Fecha término de contrato (opcional)</label><input class="input" type="date" id="ff-contract-end" value="${esc(sanitizeIsoDateKey(ficha?.contractEndDate))}" /></div>
+      ${
+        adminProjs.length > 0
+          ? `<div class="field">
+              <label>Proyectos asignados (opcional · define inicio/fin por proyecto si aplica)</label>
+              <div class="list-stack" id="ff-projects-wrap">
+                ${adminProjs
+                  .map((p) => {
+                    const checked = preselectedIds.has(p.id);
+                    const pa = existingAssignMap.get(p.id) || {};
+                    return `<div class="card-subtle" style="padding:8px 10px;">
+                      <label class="chip ${checked ? 'selected' : ''}" style="cursor:pointer;">
+                        <input type="checkbox" value="${esc(p.id)}" ${checked ? 'checked' : ''} style="display:none;" />
+                        <span>${checked ? '✓ ' : ''}${esc(p.code ? `${p.code} · ${p.name}` : p.name)}</span>
+                      </label>
+                      <div class="grid-2" data-assign-dates="${esc(p.id)}" style="margin-top:8px;${checked ? 'display:grid;' : 'display:none;'}">
+                        <div class="field" style="margin:0;"><label>Inicio asign.</label><input class="input" type="date" data-assign-start="${esc(p.id)}" value="${esc(sanitizeIsoDateKey(pa.startDate))}" /></div>
+                        <div class="field" style="margin:0;"><label>Fin asign.</label><input class="input" type="date" data-assign-end="${esc(p.id)}" value="${esc(sanitizeIsoDateKey(pa.endDate))}" /></div>
+                      </div>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+      <div class="grid-2">
+        <div class="field"><label>IRATA (ej. L2)</label><input class="input" id="ff-irata" value="${esc(ficha?.irataLevel || '')}" /></div>
+        <div class="field"><label>Renovación IRATA</label><input class="input" type="date" id="ff-irata-date" value="${esc(ficha?.irataRenewalDate || '')}" /></div>
+      </div>
+      <div class="grid-2">
+        <div class="field"><label>GWO (ej. BST & ART)</label><input class="input" id="ff-gwo" value="${esc(ficha?.gwoCert || '')}" /></div>
+        <div class="field"><label>Renovación GWO</label><input class="input" type="date" id="ff-gwo-date" value="${esc(ficha?.gwoRenewalDate || '')}" /></div>
+      </div>
+      <div class="field"><label>Licencia de conducir</label><input class="input" id="ff-lic" value="${esc(ficha?.driverLicense || '')}" /></div>
+      <div class="field"><label>Notas</label><textarea class="textarea" id="ff-notes">${esc(ficha?.notes || '')}</textarea></div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-primary btn-block" type="submit">Guardar ficha</button>
+        ${!isNew ? `<button class="btn btn-danger" type="button" id="ff-delete">Eliminar</button>` : ''}
+      </div>
+    </form>`,
+    (body, close) => {
+      const emailInput = body.querySelector('#ff-email');
+      const nameInput = body.querySelector('#ff-name');
+      const roleSel = body.querySelector('#ff-role');
+      const previewEl = body.querySelector('#ff-avatar-preview');
+      const statusEl = body.querySelector('#ff-photo-status');
+
+      const refreshPreview = () => {
+        const em = normalizeEmail(emailInput.value);
+        const resolved = ficha?.photoUrl || resolveKnownGooglePhoto(em, state, activeProjects);
+        currentPhotoUrl = resolved;
+        previewEl.innerHTML = renderAvatar(resolved, nameInput.value || em || 'N', true);
+        if (statusEl) statusEl.textContent = resolved ? 'Foto de perfil vinculada' : 'Foto de Google automática';
+      };
+
+      emailInput.addEventListener('input', refreshPreview);
+      nameInput.addEventListener('input', refreshPreview);
+
+      body.querySelectorAll('[data-suggest-email]').forEach((chip) => {
+        chip.onclick = () => {
+          const picked = collabSuggestions.find((c) => c.email === chip.dataset.suggestEmail);
+          if (!picked) return;
+          emailInput.value = picked.email;
+          if (!nameInput.value.trim()) nameInput.value = picked.displayName;
+          roleSel.value = picked.role === 'OWNER' ? 'ADMIN' : picked.role;
+          refreshPreview();
+        };
+      });
+
+      body.querySelectorAll('#ff-projects-wrap input[type="checkbox"]').forEach((cb) => {
+        cb.onchange = () => {
+          const chip = cb.closest('.chip');
+          const span = chip?.querySelector('span');
+          const p = adminProjs.find((pr) => pr.id === cb.value);
+          const labelText = p ? (p.code ? `${p.code} · ${p.name}` : p.name) : cb.value;
+          chip?.classList.toggle('selected', cb.checked);
+          if (span) span.textContent = `${cb.checked ? '✓ ' : ''}${labelText}`;
+          const datesRow = cb.closest('.card-subtle')?.querySelector(`[data-assign-dates="${cb.value}"]`);
+          if (datesRow) datesRow.style.display = cb.checked ? 'grid' : 'none';
+        };
+      });
+      body.querySelector('#ff-delete')?.addEventListener('click', async () => {
+        try {
+          await deleteWorkerProfile(ficha.id);
+          close();
+          showToast('Ficha eliminada');
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+      body.querySelector('#ficha-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const pickedProjIds = [...body.querySelectorAll('#ff-projects-wrap input[type="checkbox"]:checked')].map((cb) => cb.value);
+        const projectAssignments = pickedProjIds.map((pid) => ({
+          projectId: pid,
+          startDate: sanitizeIsoDateKey(body.querySelector(`[data-assign-start="${pid}"]`)?.value),
+          endDate: sanitizeIsoDateKey(body.querySelector(`[data-assign-end="${pid}"]`)?.value),
+        }));
+        const cleanTypedEmail = normalizeEmail(emailInput.value);
+        const finalPhoto = currentPhotoUrl || resolveKnownGooglePhoto(cleanTypedEmail, state, activeProjects);
+        try {
+          await upsertWorkerProfile(
+            {
+              ...(ficha || {}),
+              displayName: nameInput.value,
+              email: emailInput.value,
+              photoUrl: finalPhoto,
+              role: roleSel.value,
+              adminTier: body.querySelector('#ff-tier').value,
+              userCode: body.querySelector('#ff-user-code')?.value || '',
+              contractEndDate: sanitizeIsoDateKey(body.querySelector('#ff-contract-end')?.value),
+              projectAssignments,
+              irataLevel: body.querySelector('#ff-irata').value,
+              irataRenewalDate: body.querySelector('#ff-irata-date').value,
+              gwoCert: body.querySelector('#ff-gwo').value,
+              gwoRenewalDate: body.querySelector('#ff-gwo-date').value,
+              driverLicense: body.querySelector('#ff-lic').value,
+              notes: body.querySelector('#ff-notes').value,
+            },
+            activeProjects,
+            pickedProjIds,
+            cleanEmailLower,
+            state.workerProfiles
+          );
+          close();
+          showToast(
+            cleanEmailLower && cleanTypedEmail && cleanEmailLower !== cleanTypedEmail
+              ? `Correo actualizado y datos migrados a ${cleanTypedEmail}`
+              : 'Ficha guardada'
+          );
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+  );
+}

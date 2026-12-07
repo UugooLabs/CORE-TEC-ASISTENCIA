@@ -1,0 +1,1132 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+             ('email' in request.auth.token) &&
+             request.auth.token.email is string &&
+             request.auth.token.email_verified == true;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidMemberProfile(entry) {
+      return entry is map &&
+             entry.keys().hasAll(['email', 'displayName', 'photoUrl', 'role']) &&
+             entry.keys().hasOnly(['email', 'displayName', 'photoUrl', 'role']) &&
+             entry.email is string && entry.email.size() >= 3 && entry.email.size() <= 120 &&
+             entry.displayName is string && entry.displayName.size() <= 100 &&
+              entry.photoUrl is string && entry.photoUrl.size() <= 500 &&
+              entry.role in ['OWNER', 'ADMIN', 'SUPERVISOR', 'EDITOR', 'BODEGUERO', 'VIEWER'];
+    }
+
+    function isValidOptionalEmailList(data, fieldName) {
+      return !(fieldName in data) ||
+             (data[fieldName] is list && data[fieldName].size() >= 1 && data[fieldName].size() <= 30);
+    }
+
+    function isValidOptionalEmailListAllowEmpty(data, fieldName) {
+      return !(fieldName in data) ||
+             (data[fieldName] is list && data[fieldName].size() <= 30);
+    }
+
+    function isValidAdminTiersMap(data) {
+      return !('adminTiers' in data) ||
+             (data.adminTiers is map && data.adminTiers.size() <= 30);
+    }
+
+    function isValidSharedProjectCore(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.siteName is string && data.siteName.size() <= 80 &&
+             (!('code' in data) || (data.code is string && data.code.size() <= 30)) &&
+             data.projectType in ['POLIPASTO', 'REPARACION', 'LIMPIEZA'] &&
+             (!('displaced' in data) || data.displaced is bool) &&
+             (!('startDate' in data) || (data.startDate is string && (data.startDate == '' || data.startDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))) &&
+             (!('endDate' in data) || (data.endDate is string && (data.endDate == '' || data.endDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))) &&
+             data.totalTasks is int && data.totalTasks >= 0 && data.totalTasks <= 1000 &&
+             data.completedTasks is int && data.completedTasks >= 0 && data.completedTasks <= 1000 &&
+             data.partialTasks is int && data.partialTasks >= 0 && data.partialTasks <= 1000 &&
+             data.totalSteps is int && data.totalSteps >= 0 && data.totalSteps <= 10000 &&
+             data.completedSteps is int && data.completedSteps >= 0 && data.completedSteps <= 10000 &&
+             (data.progressPercent is int || data.progressPercent is float) && data.progressPercent >= 0 && data.progressPercent <= 100 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.memberEmails[0] is string &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.editorEmails[0] is string &&
+             isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
+             isValidOptionalEmailList(data, 'adminEmails') &&
+             isValidAdminTiersMap(data) &&
+             data.deleted is bool &&
+             data.deletedAtMillis is int && data.deletedAtMillis >= 0 &&
+             data.deletedByEmail is string && data.deletedByEmail.size() <= 120;
+    }
+
+    function isValidSharedProjectUpdate(data) {
+      return (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 120)) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.siteName is string && data.siteName.size() <= 80 &&
+             (!('code' in data) || (data.code is string && data.code.size() <= 30)) &&
+             (!('displaced' in data) || data.displaced is bool) &&
+             (!('startDate' in data) || (data.startDate is string && (data.startDate == '' || data.startDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))) &&
+             (!('endDate' in data) || (data.endDate is string && (data.endDate == '' || data.endDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))) &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
+             isValidOptionalEmailList(data, 'adminEmails') &&
+             isValidAdminTiersMap(data) &&
+             data.deleted is bool &&
+             data.deletedAtMillis is int &&
+             data.deletedByEmail is string;
+    }
+
+    function isValidProjectReportFields(data) {
+      return (!('reportManagerName' in data) || (data.reportManagerName is string && data.reportManagerName.size() <= 80)) &&
+             (!('reportRecipientEmail' in data) || (data.reportRecipientEmail is string && data.reportRecipientEmail.size() <= 300)) &&
+             (!('reportCcEmails' in data) || (data.reportCcEmails is string && data.reportCcEmails.size() <= 500));
+    }
+
+    function isValidMemberProfilesList(data) {
+      return data.memberProfiles is list &&
+             data.memberProfiles.size() <= 30 &&
+             (
+               data.memberProfiles.size() == 0 ||
+               (
+                 data.memberProfiles[0] is map &&
+                 data.memberProfiles[0].role in ['OWNER', 'ADMIN', 'SUPERVISOR', 'EDITOR', 'BODEGUERO', 'VIEWER']
+               )
+             );
+    }
+
+    function isValidCrewRoster(data) {
+      return !('crewRoster' in data) ||
+             (
+               data.crewRoster is list &&
+               data.crewRoster.size() <= 60 &&
+               (data.crewRoster.size() == 0 || data.crewRoster[0] is map)
+             );
+    }
+
+    function isValidOvertimePolicyInner(p) {
+      return p is map &&
+             p.size() >= 12 &&
+             p.size() <= 21 &&
+             p.useDailySchedule is bool &&
+             p.weeklyStandardHours is int && p.weeklyStandardHours >= 1 && p.weeklyStandardHours <= 80 &&
+             p.monMinutes is int && p.tueMinutes is int && p.wedMinutes is int &&
+             p.thuMinutes is int && p.friMinutes is int && p.satMinutes is int && p.sunMinutes is int &&
+             p.saturday100 is bool &&
+             p.sunday100 is bool &&
+             p.holiday100 is bool;
+    }
+
+    function isValidOvertimePolicyMap(data) {
+      return !('overtimePolicy' in data) ||
+             data.overtimePolicy == null ||
+             isValidOvertimePolicyInner(data.overtimePolicy);
+    }
+
+    function isValidWorkerProfile(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.sourceProjectId is string && isValidId(data.sourceProjectId) &&
+             data.adminEmails is list && data.adminEmails.size() >= 1 && data.adminEmails.size() <= 30 &&
+             data.adminEmails[0] is string &&
+             (!('viewerEmails' in data) || (data.viewerEmails is list && data.viewerEmails.size() <= 100)) &&
+             data.email is string && data.email.size() >= 5 && data.email.size() <= 120 && data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$') &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             data.photoUrl is string && data.photoUrl.size() <= 80000 &&
+             data.role in ['OWNER', 'ADMIN', 'SUPERVISOR', 'EDITOR', 'BODEGUERO', 'VIEWER'] &&
+             (!('adminTier' in data) || data.adminTier in ['PLATINUM', 'CORPORATE', 'NORMAL']) &&
+             (!('userCode' in data) || (data.userCode is string && data.userCode.size() <= 30)) &&
+             data.irataLevel is string && data.irataLevel.size() <= 40 &&
+             data.irataRenewalDate is string && data.irataRenewalDate.size() <= 32 &&
+             data.gwoCert is string && data.gwoCert.size() <= 80 &&
+             data.gwoRenewalDate is string && data.gwoRenewalDate.size() <= 32 &&
+             data.driverLicense is string && data.driverLicense.size() <= 40 &&
+             (!('contractEndDate' in data) || (data.contractEndDate is string && (data.contractEndDate == '' || data.contractEndDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))) &&
+             (!('projectAssignments' in data) || (
+               data.projectAssignments is list &&
+               data.projectAssignments.size() <= 40 &&
+               (
+                 data.projectAssignments.size() == 0 ||
+                 (
+                   data.projectAssignments[0] is map &&
+                   data.projectAssignments[0].keys().hasOnly(['projectId', 'startDate', 'endDate']) &&
+                   data.projectAssignments[0].projectId is string && data.projectAssignments[0].projectId.size() <= 128
+                 )
+               )
+             )) &&
+             data.notes is string && data.notes.size() <= 200;
+    }
+
+    function isValidStageEntry(stage) {
+      return stage is map &&
+             stage.keys().hasAll(['stageId', 'name', 'completed']) &&
+             stage.keys().hasOnly(['stageId', 'name', 'completed', 'completedDate']) &&
+             stage.stageId is string && stage.stageId.size() >= 1 && stage.stageId.size() <= 64 &&
+             stage.name is string && stage.name.size() >= 1 && stage.name.size() <= 80 &&
+             stage.completed is bool &&
+             (!('completedDate' in stage) || (stage.completedDate is string && stage.completedDate.size() <= 32));
+    }
+
+    function isValidSharedTask(data, projectId) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.projectId is string && data.projectId == projectId &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.memberEmails[0] is string &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.editorEmails[0] is string &&
+             isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
+             isValidOptionalEmailList(data, 'adminEmails') &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.subtitle is string && data.subtitle.size() <= 100 &&
+             data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 1000000 &&
+             data.progressPercent is int && data.progressPercent >= 0 && data.progressPercent <= 100 &&
+             data.firstPartDate is string && data.firstPartDate.size() <= 32 &&
+             data.secondPartDate is string && data.secondPartDate.size() <= 32 &&
+             (!('hoistResult' in data) || (data.hoistResult is string && data.hoistResult in ['', 'CERTIFICADO', 'NO_CERTIFICADO'])) &&
+             data.observation is string && data.observation.size() <= 150 &&
+             data.stages is list && data.stages.size() <= 30 &&
+             (data.stages.size() == 0 || isValidStageEntry(data.stages[0])) &&
+             data.deleted is bool &&
+             data.deletedAtMillis is int && data.deletedAtMillis >= 0 &&
+             data.deletedByEmail is string && data.deletedByEmail.size() <= 120;
+    }
+
+    function isValidGeoCoord(val) {
+      return val == null || val is float || val is int;
+    }
+
+    function isValidTimeOrEmpty(val) {
+      return val is string && (val == '' || val.matches('^[0-2][0-9]:[0-5][0-9]$'));
+    }
+
+    function isValidAttendanceRecord(data, projectId) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.userEmail is string && data.userEmail.size() >= 1 && data.userEmail.size() <= 120 &&
+             data.userName is string && data.userName.size() <= 100 &&
+             (!('markedByEmail' in data) || (data.markedByEmail is string && data.markedByEmail.size() <= 120)) &&
+             (!('markedByName' in data) || (data.markedByName is string && data.markedByName.size() <= 100)) &&
+             (!('markedAtMillis' in data) || (data.markedAtMillis is int && data.markedAtMillis >= 0)) &&
+             data.projectId is string && data.projectId == projectId &&
+             data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 80 &&
+             (!('projectCode' in data) || (data.projectCode is string && data.projectCode.size() <= 30)) &&
+             (!('customActivityId' in data) || (data.customActivityId is string && data.customActivityId.size() <= 64)) &&
+             (!('workType' in data) || (data.workType in ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'])) &&
+             (!('modality' in data) || (
+               data.modality in ['NORMAL', 'STANDBY'] &&
+               (data.modality != 'STANDBY' || ('workType' in data && data.workType == 'PROYECTO'))
+             )) &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
+             isValidOptionalEmailList(data, 'adminEmails') &&
+             data.dateKey is string && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+             data.displayDate is string && data.displayDate.size() >= 8 && data.displayDate.size() <= 20 &&
+             data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+             isValidTimeOrEmpty(data.entryTime) &&
+             (!('lunchTime' in data) || isValidTimeOrEmpty(data.lunchTime)) &&
+             isValidTimeOrEmpty(data.exitTime) &&
+             (!('entryLat' in data) || isValidGeoCoord(data.entryLat)) &&
+             (!('entryLon' in data) || isValidGeoCoord(data.entryLon)) &&
+             (!('exitLat' in data) || isValidGeoCoord(data.exitLat)) &&
+             (!('exitLon' in data) || isValidGeoCoord(data.exitLon)) &&
+             (!('holiday' in data) || data.holiday is bool) &&
+             (!('manualTime' in data) || data.manualTime is bool) &&
+             (!('telegramEntryMessageId' in data) || (data.telegramEntryMessageId is int && data.telegramEntryMessageId >= 0)) &&
+             (!('telegramExitMessageId' in data) || (data.telegramExitMessageId is int && data.telegramExitMessageId >= 0)) &&
+             data.note is string && data.note.size() <= 150;
+    }
+
+    function isValidAttendanceUpdate(data) {
+      return (!('customActivityId' in data) || (data.customActivityId is string && data.customActivityId.size() <= 64)) &&
+             (!('workType' in data) || (data.workType in ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'])) &&
+             (!('modality' in data) || (
+               data.modality in ['NORMAL', 'STANDBY'] &&
+               (data.modality != 'STANDBY' || ('workType' in data && data.workType == 'PROYECTO'))
+             )) &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
+             isValidOptionalEmailList(data, 'adminEmails') &&
+             data.dateKey is string && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+             data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+             isValidTimeOrEmpty(data.entryTime) &&
+             (!('lunchTime' in data) || isValidTimeOrEmpty(data.lunchTime)) &&
+             isValidTimeOrEmpty(data.exitTime) &&
+             (!('holiday' in data) || data.holiday is bool) &&
+             (!('manualTime' in data) || data.manualTime is bool) &&
+             (!('telegramEntryMessageId' in data) || (data.telegramEntryMessageId is int && data.telegramEntryMessageId >= 0)) &&
+             (!('telegramExitMessageId' in data) || (data.telegramExitMessageId is int && data.telegramExitMessageId >= 0)) &&
+             data.note is string && data.note.size() <= 150;
+    }
+
+    function isValidCrewMemberEntry(entry) {
+      return entry is map &&
+             entry.keys().hasAll(['email', 'displayName']) &&
+             entry.keys().hasOnly(['email', 'displayName']) &&
+             entry.email is string && entry.email.size() >= 1 && entry.email.size() <= 120 &&
+             entry.displayName is string && entry.displayName.size() <= 100;
+    }
+
+    function isValidAttendanceCrew(data, projectId) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.projectId is string && data.projectId == projectId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.memberEmails[0] is string &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.editorEmails[0] is string &&
+             isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
+             isValidOptionalEmailList(data, 'adminEmails') &&
+             data.members is list && data.members.size() >= 1 && data.members.size() <= 30 &&
+             isValidCrewMemberEntry(data.members[0]) &&
+             data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 120;
+    }
+
+    function isValidApprovalRequest(data, projectId) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.projectId == projectId &&
+             data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 80 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
+             isValidOptionalEmailList(data, 'adminEmails') &&
+             data.requestType in ['ENTRY', 'MANUAL_ENTRY', 'PAST_DATE', 'EDIT_ATTENDANCE', 'DELETE_ATTENDANCE'] &&
+             data.status in ['PENDING', 'APPROVED', 'REJECTED'] &&
+             data.requesterEmail is string && data.requesterEmail.size() >= 3 && data.requesterEmail.size() <= 120 &&
+             (!('requesterRole' in data) || (data.requesterRole is string && data.requesterRole in ['OWNER', 'ADMIN', 'SUPERVISOR', 'EDITOR', 'BODEGUERO', 'VIEWER'])) &&
+             data.targetUserEmail is string && data.targetUserEmail.size() >= 1 && data.targetUserEmail.size() <= 120 &&
+             (!('customActivityId' in data) || (data.customActivityId is string && data.customActivityId.size() <= 64)) &&
+             data.workType in ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'] &&
+             data.modality in ['NORMAL', 'STANDBY'] &&
+             (data.modality != 'STANDBY' || data.workType == 'PROYECTO') &&
+             data.dateKey is string && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+             data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+             data.entryTime is string && (data.entryTime == '' || data.entryTime.matches('^[0-2][0-9]:[0-5][0-9]$')) &&
+             data.lunchTime is string && (data.lunchTime == '' || data.lunchTime.matches('^[0-2][0-9]:[0-5][0-9]$')) &&
+             data.exitTime is string && (data.exitTime == '' || data.exitTime.matches('^[0-2][0-9]:[0-5][0-9]$')) &&
+             data.holiday is bool &&
+             (!('manualTime' in data) || data.manualTime is bool) &&
+             (!('resolvedByRole' in data) || (data.resolvedByRole is string && data.resolvedByRole in ['', 'OWNER', 'ADMIN', 'SUPERVISOR'])) &&
+             data.note is string && data.note.size() <= 200;
+    }
+
+    function matchesParentMember(data, proj) {
+      return isProjectMember(proj) &&
+             data.ownerId == proj.ownerId &&
+             data.memberEmails == proj.memberEmails &&
+             data.editorEmails == proj.editorEmails;
+    }
+
+    function matchesParentEditor(data, proj) {
+      return isProjectEditor(proj) &&
+             data.ownerId == proj.ownerId &&
+             data.memberEmails == proj.memberEmails &&
+             data.editorEmails == proj.editorEmails;
+    }
+
+    function isProjectMember(data) {
+      return (isSignedIn() && data.ownerId == request.auth.uid) ||
+             (hasVerifiedEmail() && userEmail() in data.memberEmails);
+    }
+
+    function isProjectAdmin(data) {
+      return isSignedIn() && (
+        data.ownerId == request.auth.uid ||
+        (hasVerifiedEmail() && ('adminEmails' in data) && data.adminEmails is list && userEmail() in data.adminEmails)
+      );
+    }
+
+    function isProjectPlatinumAdmin(data) {
+      return isSignedIn() && (
+        data.ownerId == request.auth.uid ||
+        (hasVerifiedEmail() && ('ownerEmail' in data) && data.ownerEmail == userEmail()) ||
+        (hasVerifiedEmail() && ('adminTiers' in data) && data.adminTiers is map && data.adminTiers.get(userEmail(), '') == 'PLATINUM')
+      );
+    }
+
+    function isProjectCorporateAdmin(projData) {
+      return projData.ownerId != request.auth.uid &&
+             ('adminTiers' in projData) &&
+             projData.adminTiers.get(userEmail(), 'NORMAL') == 'CORPORATE';
+    }
+
+    function isProjectApproverAdmin(projId, childData) {
+      return isProjectAdmin(childData) &&
+             (
+               childData.ownerId == request.auth.uid ||
+               (
+                 exists(/databases/$(database)/documents/projects/$(projId)) &&
+                 !isProjectCorporateAdmin(get(/databases/$(database)/documents/projects/$(projId)).data)
+               )
+             );
+    }
+
+    function isProjectSupervisor(data) {
+      return hasVerifiedEmail() &&
+             ('supervisorEmails' in data) &&
+             data.supervisorEmails is list &&
+             userEmail() in data.supervisorEmails;
+    }
+
+    function isProjectEditor(data) {
+      return isSignedIn() && (
+        data.ownerId == request.auth.uid ||
+        (
+          hasVerifiedEmail() && (
+            userEmail() in data.editorEmails ||
+            (('adminEmails' in data) && data.adminEmails is list && userEmail() in data.adminEmails) ||
+            (('supervisorEmails' in data) && data.supervisorEmails is list && userEmail() in data.supervisorEmails) ||
+            (('bodegueroEmails' in data) && data.bodegueroEmails is list && userEmail() in data.bodegueroEmails)
+          )
+        )
+      );
+    }
+
+    function isValidProjectTaskStats(data) {
+      return data.totalTasks is int && data.totalTasks >= 0 && data.totalTasks <= 1000 &&
+             data.completedTasks is int && data.completedTasks >= 0 && data.completedTasks <= 1000 &&
+             data.partialTasks is int && data.partialTasks >= 0 && data.partialTasks <= 1000 &&
+             data.totalSteps is int && data.totalSteps >= 0 && data.totalSteps <= 10000 &&
+             data.completedSteps is int && data.completedSteps >= 0 && data.completedSteps <= 10000 &&
+             (data.progressPercent is int || data.progressPercent is float) && data.progressPercent >= 0 && data.progressPercent <= 100;
+    }
+
+    // Shared Collaborative Projects Collection
+    match /projects/{projectId} {
+      allow get: if isValidId(projectId) && (
+        (resource == null && hasVerifiedEmail()) ||
+        (resource != null && isProjectMember(existing()))
+      );
+      allow list: if hasVerifiedEmail() && userEmail() in existing().memberEmails;
+
+      allow create: if hasVerifiedEmail() &&
+                       isValidId(projectId) &&
+                       incoming().keys().hasAll(['ownerId', 'ownerEmail', 'name', 'siteName', 'projectType', 'totalTasks', 'completedTasks', 'partialTasks', 'totalSteps', 'completedSteps', 'progressPercent', 'memberEmails', 'editorEmails', 'memberProfiles', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'ownerEmail', 'name', 'siteName', 'code', 'projectType', 'displaced', 'startDate', 'endDate', 'totalTasks', 'completedTasks', 'partialTasks', 'totalSteps', 'completedSteps', 'progressPercent', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'memberProfiles', 'crewRoster', 'overtimePolicy', 'reportManagerName', 'reportRecipientEmail', 'reportCcEmails', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().ownerEmail == userEmail() &&
+                       userEmail() in incoming().memberEmails &&
+                       userEmail() in incoming().editorEmails &&
+                       (!('adminEmails' in incoming()) || userEmail() in incoming().adminEmails) &&
+                       isValidSharedProjectCore(incoming()) &&
+                       isValidProjectReportFields(incoming()) &&
+                       isValidMemberProfilesList(incoming()) &&
+                       isValidCrewRoster(incoming()) &&
+                       isValidOvertimePolicyMap(incoming()) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+
+      allow update: if isValidId(projectId) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (
+                         // Action 1: Owner or Administrativo management (only Platinum may trash/restore project deleted state)
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'name', 'siteName', 'code', 'displaced', 'startDate', 'endDate', 'totalTasks', 'completedTasks', 'partialTasks', 'totalSteps', 'completedSteps', 'progressPercent', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'memberProfiles', 'crewRoster', 'overtimePolicy', 'reportManagerName', 'reportRecipientEmail', 'reportCcEmails', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'updatedAt']) &&
+                           isProjectAdmin(existing()) &&
+                           (
+                             (
+                               incoming().deleted == existing().deleted &&
+                               incoming().deletedAtMillis == existing().deletedAtMillis &&
+                               incoming().deletedByEmail == existing().deletedByEmail
+                             ) ||
+                             isProjectPlatinumAdmin(existing())
+                           ) &&
+                           (incoming().ownerEmail == existing().ownerEmail || existing().ownerId == request.auth.uid) &&
+                           incoming().ownerEmail in incoming().memberEmails &&
+                           incoming().ownerEmail in incoming().editorEmails &&
+                           (!('adminEmails' in incoming()) || incoming().ownerEmail in incoming().adminEmails) &&
+                           isValidSharedProjectUpdate(incoming())
+                         ) ||
+                         // Action 2: Técnico / Supervisor / Bodeguero updates task summary, crewRoster, overtimePolicy, report contacts, or profile sync
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['totalTasks', 'completedTasks', 'partialTasks', 'totalSteps', 'completedSteps', 'progressPercent', 'memberProfiles', 'crewRoster', 'overtimePolicy', 'reportManagerName', 'reportRecipientEmail', 'reportCcEmails', 'updatedAt']) &&
+                           isProjectEditor(existing())
+                         ) ||
+                         // Action 3: Invitado (Member) syncs memberProfiles or shared attendance crewRoster
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberProfiles', 'crewRoster', 'updatedAt']) &&
+                           isProjectMember(existing())
+                         )
+                       ) &&
+                       isValidProjectTaskStats(incoming()) &&
+                       isValidProjectReportFields(incoming()) &&
+                       isValidMemberProfilesList(incoming()) &&
+                       isValidCrewRoster(incoming()) &&
+                       isValidOvertimePolicyMap(incoming());
+
+      allow delete: if isValidId(projectId) && isProjectPlatinumAdmin(existing());
+
+      match /tasks/{taskId} {
+        allow get: if isValidId(projectId) && isValidId(taskId) && (
+          (resource != null && isProjectMember(existing())) ||
+          (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
+        );
+        allow list: if isValidId(projectId) && hasVerifiedEmail() && userEmail() in existing().memberEmails;
+
+        allow create: if isValidId(projectId) &&
+                         isValidId(taskId) &&
+                         hasVerifiedEmail() &&
+                         incoming().keys().hasAll(['ownerId', 'projectId', 'memberEmails', 'editorEmails', 'title', 'subtitle', 'sortOrder', 'progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'observation', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['ownerId', 'projectId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'title', 'subtitle', 'sortOrder', 'progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
+                         isValidSharedTask(incoming(), projectId) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
+                         isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
+                         matchesParentEditor(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data);
+
+        allow update: if isValidId(projectId) &&
+                         isValidId(taskId) &&
+                         request.resource.data.ownerId == resource.data.ownerId &&
+                         request.resource.data.projectId == resource.data.projectId &&
+                         request.resource.data.createdAt == resource.data.createdAt &&
+                         isValidTimestamp(request.resource.data.updatedAt) &&
+                         (
+                           // Action 1: ONLY Administrativo Platinum can edit task metadata, add/remove stages, or trash/restore tasks
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'subtitle', 'sortOrder', 'progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'updatedAt']) &&
+                             exists(/databases/$(database)/documents/projects/$(projectId)) &&
+                             isProjectPlatinumAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data)
+                           ) ||
+                           // Action 2: Gold Admin, Supervisor, Técnico, Bodeguero can mark progress on existing stages, dates, hoistResult, and observations, but CANNOT add/delete stages or soft-delete tasks
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'updatedAt']) &&
+                             request.resource.data.deleted == resource.data.deleted &&
+                             request.resource.data.stages.size() == resource.data.stages.size() &&
+                             isProjectEditor(resource.data)
+                           ) ||
+                           // Action 3: Admin/Owner syncs memberEmails/editorEmails/bodegueroEmails/supervisorEmails/adminEmails when project team changes
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
+                             isProjectAdmin(resource.data)
+                           )
+                         ) &&
+                         isValidSharedTask(request.resource.data, projectId);
+
+        allow delete: if isValidId(projectId) &&
+                         isValidId(taskId) &&
+                         exists(/databases/$(database)/documents/projects/$(projectId)) &&
+                         isProjectPlatinumAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data);
+      }
+
+      match /attendance/{attendanceId} {
+        allow get: if isValidId(projectId) && isValidId(attendanceId) && (
+          (resource != null && (isProjectMember(existing()) || existing().userId == request.auth.uid || (hasVerifiedEmail() && existing().userEmail == userEmail()))) ||
+          (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
+        );
+        allow list: if isValidId(projectId) && hasVerifiedEmail() && userEmail() in existing().memberEmails;
+
+        allow create: if isValidId(projectId) &&
+                         isValidId(attendanceId) &&
+                         hasVerifiedEmail() &&
+                         incoming().keys().hasAll(['ownerId', 'userId', 'userEmail', 'userName', 'projectId', 'projectName', 'memberEmails', 'editorEmails', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'exitTime', 'note', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['ownerId', 'userId', 'userEmail', 'userName', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'createdAt', 'updatedAt']) &&
+                         isValidAttendanceRecord(incoming(), projectId) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
+                         matchesParentMember(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
+                         (
+                           !('markedByEmail' in incoming()) ||
+                           incoming().markedByEmail == userEmail() ||
+                           isProjectAdmin(incoming()) ||
+                           isProjectSupervisor(incoming())
+                         );
+
+        allow update: if isValidId(projectId) &&
+                         isValidId(attendanceId) &&
+                         request.resource.data.ownerId == resource.data.ownerId &&
+                         request.resource.data.userId == resource.data.userId &&
+                         request.resource.data.userEmail == resource.data.userEmail &&
+                         request.resource.data.projectId == resource.data.projectId &&
+                         request.resource.data.createdAt == resource.data.createdAt &&
+                         isValidTimestamp(request.resource.data.updatedAt) &&
+                         (
+                           // Action 1: Administrativo habilitado (no Corporativo) can edit any attendance record field (team fields excluded by hasOnly)
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'updatedAt']) &&
+                             isProjectApproverAdmin(projectId, resource.data)
+                           ) ||
+                           // Action 2: Non-approver (Corporate Admin, Supervisor, Técnico, Bodeguero, Invitado) can ONLY close/add lunch/exit on an open shift (exitTime == ''), NEVER edit already-closed records or mutate entryTime/dateKey/workType
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectName', 'projectCode', 'modality', 'displayDate', 'monthKey', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramExitMessageId', 'note', 'updatedAt']) &&
+                             resource.data.exitTime == '' &&
+                             request.resource.data.entryTime == resource.data.entryTime &&
+                             request.resource.data.dateKey == resource.data.dateKey &&
+                             (!('workType' in resource.data) || request.resource.data.workType == resource.data.workType) &&
+                             (isProjectMember(resource.data) || resource.data.userId == request.auth.uid)
+                           ) ||
+                           // Action 3: Admin team & email migration sync
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'markedByEmail', 'markedByName', 'updatedAt']) &&
+                             isProjectAdmin(resource.data)
+                           ) ||
+                           // Action 4: Persist Telegram message IDs after sending/updating notification
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['telegramEntryMessageId', 'telegramExitMessageId', 'updatedAt']) &&
+                             (isProjectMember(resource.data) || resource.data.userId == request.auth.uid)
+                           )
+                         ) &&
+                         isValidAttendanceUpdate(request.resource.data);
+
+        allow delete: if isValidId(projectId) &&
+                         isValidId(attendanceId) &&
+                         (
+                           isProjectApproverAdmin(projectId, resource.data) ||
+                           (isProjectMember(resource.data) && !resource.data.userEmail.matches('.*@.*'))
+                         );
+      }
+
+      match /crews/{crewId} {
+        allow get: if isValidId(projectId) && isValidId(crewId) && (
+          (resource != null && isProjectMember(existing())) ||
+          (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
+        );
+        allow list: if isValidId(projectId) && hasVerifiedEmail() && userEmail() in existing().memberEmails;
+
+        allow create: if isValidId(projectId) &&
+                         isValidId(crewId) &&
+                         hasVerifiedEmail() &&
+                         incoming().keys().hasAll(['ownerId', 'projectId', 'name', 'memberEmails', 'editorEmails', 'members', 'createdByEmail', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['ownerId', 'projectId', 'name', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'members', 'createdByEmail', 'createdAt', 'updatedAt']) &&
+                         incoming().createdByEmail == userEmail() &&
+                         isValidAttendanceCrew(incoming(), projectId) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
+                         matchesParentMember(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data);
+
+        allow update: if isValidId(projectId) &&
+                         isValidId(crewId) &&
+                         request.resource.data.ownerId == resource.data.ownerId &&
+                         request.resource.data.projectId == resource.data.projectId &&
+                         request.resource.data.createdAt == resource.data.createdAt &&
+                         isValidTimestamp(request.resource.data.updatedAt) &&
+                         (
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'members', 'updatedAt']) &&
+                             request.resource.data.createdByEmail == resource.data.createdByEmail &&
+                             isProjectMember(resource.data)
+                           ) ||
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'createdByEmail', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
+                             isProjectAdmin(resource.data)
+                           )
+                         ) &&
+                         isValidAttendanceCrew(request.resource.data, projectId);
+
+        allow delete: if isValidId(projectId) && isValidId(crewId) && isProjectMember(existing());
+      }
+
+      match /approvalRequests/{requestId} {
+        allow get: if isValidId(projectId) && isValidId(requestId) && (
+          (resource != null && isProjectMember(existing())) ||
+          (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
+        );
+        allow list: if isValidId(projectId) && hasVerifiedEmail() && userEmail() in existing().memberEmails;
+
+        allow create: if isValidId(projectId) &&
+                         isValidId(requestId) &&
+                         hasVerifiedEmail() &&
+                         incoming().keys().hasAll(['ownerId', 'projectId', 'projectName', 'memberEmails', 'editorEmails', 'requestType', 'status', 'requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'holiday', 'note', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['ownerId', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'requestType', 'status', 'requesterEmail', 'requesterName', 'requesterRole', 'targetRecordId', 'targetUserEmail', 'targetUserName', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'originalSummary', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().requesterEmail == userEmail() &&
+                         incoming().status == 'PENDING' &&
+                         isValidApprovalRequest(incoming(), projectId) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
+                         matchesParentMember(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data);
+
+        allow update: if isValidId(projectId) &&
+                         isValidId(requestId) &&
+                         request.resource.data.ownerId == resource.data.ownerId &&
+                         request.resource.data.projectId == resource.data.projectId &&
+                         request.resource.data.requestType == resource.data.requestType &&
+                         request.resource.data.createdAt == resource.data.createdAt &&
+                         isValidTimestamp(request.resource.data.updatedAt) &&
+                         (
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'resolvedAtMillis', 'updatedAt']) &&
+                             resource.data.status == 'PENDING' &&
+                             request.resource.data.status in ['APPROVED', 'REJECTED'] &&
+                             hasVerifiedEmail() &&
+                             request.resource.data.resolvedByEmail == userEmail() &&
+                             (
+                               isProjectApproverAdmin(projectId, resource.data) ||
+                               (
+                                 resource.data.requestType in ['ENTRY', 'MANUAL_ENTRY', 'PAST_DATE'] &&
+                                 isProjectSupervisor(resource.data) &&
+                                 !isProjectAdmin(resource.data)
+                               )
+                             )
+                           ) ||
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
+                             isProjectAdmin(resource.data)
+                           ) ||
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
+                             request.resource.data.status == resource.data.status &&
+                             isProjectApproverAdmin(projectId, resource.data)
+                           )
+                         ) &&
+                         isValidApprovalRequest(request.resource.data, projectId);
+
+        allow delete: if isValidId(projectId) &&
+                         isValidId(requestId) &&
+                         (
+                           isProjectApproverAdmin(projectId, resource.data) ||
+                           (hasVerifiedEmail() && resource.data.requesterEmail == userEmail() && resource.data.status == 'PENDING')
+                         );
+      }
+    }
+
+    // Admin-managed Worker Profile Fichas coupled to verified Google emails
+    match /workerProfiles/{profileId} {
+      allow get: if hasVerifiedEmail() && isValidId(profileId) && (
+        (resource == null) ||
+        (
+          resource != null &&
+          (
+            (('ownerId' in existing()) && existing().ownerId == request.auth.uid) ||
+            (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
+            (('viewerEmails' in existing()) && existing().viewerEmails is list && userEmail() in existing().viewerEmails) ||
+            (('email' in existing()) && existing().email is string && existing().email == userEmail())
+          )
+        )
+      );
+
+      allow list: if hasVerifiedEmail() && (
+        userEmail() in existing().adminEmails ||
+        userEmail() in existing().viewerEmails ||
+        existing().email == userEmail()
+      );
+
+      allow create: if hasVerifiedEmail() &&
+                       isValidId(profileId) &&
+                       incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'adminEmails', 'email', 'displayName', 'photoUrl', 'role', 'irataLevel', 'irataRenewalDate', 'gwoCert', 'gwoRenewalDate', 'driverLicense', 'notes', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'adminEmails', 'viewerEmails', 'email', 'displayName', 'photoUrl', 'role', 'adminTier', 'userCode', 'irataLevel', 'irataRenewalDate', 'gwoCert', 'gwoRenewalDate', 'driverLicense', 'contractEndDate', 'projectAssignments', 'notes', 'createdAt', 'updatedAt']) &&
+                       incoming().ownerId == request.auth.uid &&
+                       isValidWorkerProfile(incoming()) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
+                       (
+                         (
+                           isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data)
+                         ) ||
+                         (
+                           incoming().email == userEmail() &&
+                           isProjectMember(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                           incoming().role in ['SUPERVISOR', 'EDITOR', 'BODEGUERO', 'VIEWER'] &&
+                           !(userEmail() in incoming().adminEmails)
+                         )
+                       );
+
+      allow update: if hasVerifiedEmail() &&
+                       isValidId(profileId) &&
+                       isValidWorkerProfile(incoming()) &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (
+                         (
+                           userEmail() in existing().adminEmails &&
+                           existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
+                           isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['sourceProjectId', 'adminEmails', 'viewerEmails', 'email', 'displayName', 'photoUrl', 'role', 'adminTier', 'userCode', 'irataLevel', 'irataRenewalDate', 'gwoCert', 'gwoRenewalDate', 'driverLicense', 'contractEndDate', 'projectAssignments', 'notes', 'updatedAt'])
+                         ) ||
+                         (
+                           existing().email == userEmail() &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['photoUrl', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if hasVerifiedEmail() &&
+                       isValidId(profileId) &&
+                       (
+                         existing().ownerId == request.auth.uid ||
+                         userEmail() in existing().adminEmails
+                       );
+    }
+
+    function isValidWorkspaceSchedulePolicy(val) {
+      return val == null || isValidOvertimePolicyInner(val);
+    }
+
+    function isValidWorkspaceSchedules(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.sourceProjectId is string && isValidId(data.sourceProjectId) &&
+             (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120)) &&
+             (!('oficinaPolicy' in data) || isValidWorkspaceSchedulePolicy(data.oficinaPolicy)) &&
+             (!('bodegaPolicy' in data) || isValidWorkspaceSchedulePolicy(data.bodegaPolicy));
+    }
+
+    function isValidActivityCodeEntry(entry) {
+      return entry is map &&
+             entry.keys().hasAll(['code', 'label']) &&
+             entry.keys().hasOnly(['code', 'label']) &&
+             entry.code is string && entry.code.size() <= 30 &&
+             entry.label is string && entry.label.size() >= 1 && entry.label.size() <= 60;
+    }
+
+    function isValidCustomActivityEntry(entry) {
+      return entry is map &&
+             entry.keys().hasAll(['id', 'code', 'label']) &&
+             entry.keys().hasOnly(['id', 'code', 'label']) &&
+             entry.id is string && entry.id.size() >= 1 && entry.id.size() <= 64 &&
+             entry.code is string && entry.code.size() >= 1 && entry.code.size() <= 30 &&
+             entry.label is string && entry.label.size() >= 1 && entry.label.size() <= 60;
+    }
+
+    function isValidWorkspaceCodes(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.sourceProjectId is string && isValidId(data.sourceProjectId) &&
+             (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120)) &&
+             (!('activityCodes' in data) || (
+               data.activityCodes is map &&
+               data.activityCodes.size() <= 12 &&
+               (!('OFICINA' in data.activityCodes) || isValidActivityCodeEntry(data.activityCodes.OFICINA)) &&
+               (!('BODEGA' in data.activityCodes) || isValidActivityCodeEntry(data.activityCodes.BODEGA)) &&
+               (!('VIAJE' in data.activityCodes) || isValidActivityCodeEntry(data.activityCodes.VIAJE)) &&
+               (!('CURSO' in data.activityCodes) || isValidActivityCodeEntry(data.activityCodes.CURSO)) &&
+               (!('CONGRESO' in data.activityCodes) || isValidActivityCodeEntry(data.activityCodes.CONGRESO)) &&
+               (!('CASA' in data.activityCodes) || isValidActivityCodeEntry(data.activityCodes.CASA))
+             )) &&
+             (!('customActivities' in data) || (
+               data.customActivities is list &&
+               data.customActivities.size() <= 30 &&
+               (data.customActivities.size() == 0 || isValidCustomActivityEntry(data.customActivities[0]))
+             ));
+    }
+
+    function isStandaloneAdmin(data) {
+      return hasVerifiedEmail() &&
+             ('adminEmails' in data) &&
+             data.adminEmails is list &&
+             userEmail() in data.adminEmails;
+    }
+
+    function isStandaloneApproverAdmin(data) {
+      return isStandaloneAdmin(data) &&
+             (
+               !('adminTiers' in data) ||
+               !(data.adminTiers is map) ||
+               data.adminTiers.get(userEmail(), 'NORMAL') != 'CORPORATE'
+             );
+    }
+
+    function isValidTelegramDaily(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.sourceProjectId is string && isValidId(data.sourceProjectId) &&
+             data.lastSentDateKey is string && data.lastSentDateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+             data.sentAtMillis is int && data.sentAtMillis >= 0 &&
+             (!('sentByEmail' in data) || (data.sentByEmail is string && data.sentByEmail.size() <= 120));
+    }
+
+    // Shared Workspace Config (Schedules, Activity Codes & Daily Telegram Dispatch)
+    match /workspaceConfig/{configId} {
+      allow get: if hasVerifiedEmail() && isValidId(configId);
+
+      allow create: if hasVerifiedEmail() &&
+                       incoming().ownerId == request.auth.uid &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
+                       isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                       !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                       (
+                         (
+                           configId == 'schedules' &&
+                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'oficinaPolicy', 'bodegaPolicy', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceSchedules(incoming())
+                         ) ||
+                         (
+                           configId == 'codes' &&
+                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'activityCodes', 'customActivities', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceCodes(incoming())
+                         ) ||
+                         (
+                           configId == 'telegramDaily' &&
+                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'sentByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidTelegramDaily(incoming())
+                         )
+                       );
+
+      allow update: if hasVerifiedEmail() &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
+                       isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                       !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                       (
+                         (
+                           configId == 'schedules' &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'oficinaPolicy', 'bodegaPolicy', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceSchedules(incoming())
+                         ) ||
+                         (
+                           configId == 'codes' &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'activityCodes', 'customActivities', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceCodes(incoming())
+                         ) ||
+                         (
+                           configId == 'telegramDaily' &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'sentByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidTelegramDaily(incoming())
+                         )
+                       );
+    }
+
+    // Standalone Attendance for Corporativo (Oficina) and Bodeguero (Bodega) without required project membership
+    match /standaloneAttendance/{attendanceId} {
+      allow get: if hasVerifiedEmail() && isValidId(attendanceId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        existing().userEmail == userEmail() ||
+        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
+        userEmail() in existing().memberEmails
+      );
+
+      allow list: if hasVerifiedEmail() && (
+        existing().ownerId == request.auth.uid ||
+        existing().userEmail == userEmail() ||
+        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
+        userEmail() in existing().memberEmails
+      );
+
+      allow create: if hasVerifiedEmail() &&
+                       isValidId(attendanceId) &&
+                       incoming().keys().hasAll(['ownerId', 'userId', 'userEmail', 'userName', 'projectId', 'projectName', 'memberEmails', 'editorEmails', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'exitTime', 'note', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'userId', 'userEmail', 'userName', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'createdAt', 'updatedAt']) &&
+                       incoming().projectId in ['standalone_oficina', 'standalone_bodega'] &&
+                       (!('modality' in incoming()) || incoming().modality == 'NORMAL') &&
+                       (!('workType' in incoming()) || incoming().workType in ['OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM']) &&
+                       isValidAdminTiersMap(incoming()) &&
+                       isValidAttendanceRecord(incoming(), incoming().projectId) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (
+                         (incoming().ownerId == request.auth.uid && incoming().userEmail == userEmail()) ||
+                         isStandaloneApproverAdmin(incoming())
+                       ) &&
+                       (
+                         !('markedByEmail' in incoming()) ||
+                         incoming().markedByEmail == userEmail() ||
+                         isStandaloneApproverAdmin(incoming())
+                       );
+
+      allow update: if hasVerifiedEmail() &&
+                       isValidId(attendanceId) &&
+                       request.resource.data.ownerId == resource.data.ownerId &&
+                       request.resource.data.userId == resource.data.userId &&
+                       request.resource.data.userEmail == resource.data.userEmail &&
+                       request.resource.data.projectId == resource.data.projectId &&
+                       request.resource.data.createdAt == resource.data.createdAt &&
+                       isValidTimestamp(request.resource.data.updatedAt) &&
+                       (!('modality' in request.resource.data) || request.resource.data.modality == 'NORMAL') &&
+                       isValidAdminTiersMap(request.resource.data) &&
+                       (
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'updatedAt']) &&
+                           isStandaloneApproverAdmin(resource.data)
+                         ) ||
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectName', 'projectCode', 'modality', 'displayDate', 'monthKey', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramExitMessageId', 'note', 'updatedAt']) &&
+                           resource.data.exitTime == '' &&
+                           request.resource.data.entryTime == resource.data.entryTime &&
+                           request.resource.data.dateKey == resource.data.dateKey &&
+                           (!('workType' in resource.data) || request.resource.data.workType == resource.data.workType) &&
+                           (resource.data.userEmail == userEmail() || resource.data.userId == request.auth.uid)
+                         ) ||
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
+                           isStandaloneAdmin(resource.data)
+                         ) ||
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'markedByEmail', 'markedByName', 'updatedAt']) &&
+                           isStandaloneApproverAdmin(resource.data)
+                         ) ||
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['telegramEntryMessageId', 'telegramExitMessageId', 'updatedAt']) &&
+                           (isStandaloneAdmin(resource.data) || resource.data.userEmail == userEmail() || resource.data.userId == request.auth.uid)
+                         )
+                       ) &&
+                       isValidAttendanceUpdate(request.resource.data);
+
+      allow delete: if hasVerifiedEmail() &&
+                       isValidId(attendanceId) &&
+                       isStandaloneApproverAdmin(resource.data);
+    }
+
+    // Standalone Approval Requests for Corporativo (Oficina) and Bodeguero (Bodega)
+    match /standaloneApprovals/{requestId} {
+      allow get: if hasVerifiedEmail() && isValidId(requestId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        existing().requesterEmail == userEmail() ||
+        existing().targetUserEmail == userEmail() ||
+        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails)
+      );
+
+      allow list: if hasVerifiedEmail() && (
+        existing().ownerId == request.auth.uid ||
+        existing().requesterEmail == userEmail() ||
+        existing().targetUserEmail == userEmail() ||
+        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails)
+      );
+
+      allow create: if hasVerifiedEmail() &&
+                       isValidId(requestId) &&
+                       incoming().keys().hasAll(['ownerId', 'projectId', 'projectName', 'memberEmails', 'editorEmails', 'requestType', 'status', 'requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'holiday', 'note', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'requestType', 'status', 'requesterEmail', 'requesterName', 'requesterRole', 'targetRecordId', 'targetUserEmail', 'targetUserName', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'originalSummary', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
+                       incoming().projectId in ['standalone_oficina', 'standalone_bodega'] &&
+                       incoming().modality == 'NORMAL' &&
+                       incoming().workType in ['OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'] &&
+                       incoming().requesterEmail == userEmail() &&
+                       incoming().status == 'PENDING' &&
+                       incoming().ownerId == request.auth.uid &&
+                       isValidAdminTiersMap(incoming()) &&
+                       isValidApprovalRequest(incoming(), incoming().projectId) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+
+      allow update: if hasVerifiedEmail() &&
+                       isValidId(requestId) &&
+                       request.resource.data.ownerId == resource.data.ownerId &&
+                       request.resource.data.projectId == resource.data.projectId &&
+                       request.resource.data.requestType == resource.data.requestType &&
+                       request.resource.data.createdAt == resource.data.createdAt &&
+                       isValidTimestamp(request.resource.data.updatedAt) &&
+                       isValidAdminTiersMap(request.resource.data) &&
+                       (
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'resolvedAtMillis', 'updatedAt']) &&
+                           resource.data.status == 'PENDING' &&
+                           request.resource.data.status in ['APPROVED', 'REJECTED'] &&
+                           request.resource.data.resolvedByEmail == userEmail() &&
+                           isStandaloneApproverAdmin(resource.data)
+                         ) ||
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
+                           isStandaloneAdmin(resource.data)
+                         ) ||
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
+                           request.resource.data.status == resource.data.status &&
+                           isStandaloneApproverAdmin(resource.data)
+                         )
+                       ) &&
+                       isValidApprovalRequest(request.resource.data, request.resource.data.projectId);
+
+      allow delete: if hasVerifiedEmail() &&
+                       isValidId(requestId) &&
+                       (
+                         isStandaloneApproverAdmin(resource.data) ||
+                         (resource.data.requesterEmail == userEmail() && resource.data.status == 'PENDING')
+                       );
+    }
+
+    // 24h & Manual Backups per user
+    function isValidBackupRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.triggerType in ['AUTO_24H', 'MANUAL'] &&
+             data.createdAtMillis is int && data.createdAtMillis >= 0 &&
+             data.projectCount is int && data.projectCount >= 0 && data.projectCount <= 500 &&
+             data.taskCount is int && data.taskCount >= 0 && data.taskCount <= 10000 &&
+             data.label is string && data.label.size() >= 1 && data.label.size() <= 120;
+    }
+
+    function isValidBackupSnapshot(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.originalProjectId is string && data.originalProjectId.size() >= 1 && data.originalProjectId.size() <= 128 &&
+             data.projectData is map &&
+             data.tasksData is list && data.tasksData.size() <= 500;
+    }
+
+    match /users/{userId}/backups/{backupId} {
+      allow get: if isOwner(userId) && isValidId(backupId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidId(backupId) &&
+                       incoming().keys().hasAll(['userId', 'triggerType', 'createdAtMillis', 'projectCount', 'taskCount', 'label', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'triggerType', 'createdAtMillis', 'projectCount', 'taskCount', 'label', 'createdAt', 'updatedAt']) &&
+                       isValidBackupRecord(incoming(), userId) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if isOwner(userId) && isValidId(backupId);
+
+      match /snapshots/{snapshotId} {
+        allow get: if isOwner(userId) && isValidId(backupId) && isValidId(snapshotId);
+        allow list: if isOwner(userId) && isValidId(backupId);
+        allow create: if isOwner(userId) &&
+                         isValidId(backupId) &&
+                         isValidId(snapshotId) &&
+                         incoming().keys().hasAll(['userId', 'originalProjectId', 'projectData', 'tasksData', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'originalProjectId', 'projectData', 'tasksData', 'createdAt', 'updatedAt']) &&
+                         isValidBackupSnapshot(incoming(), userId) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         existsAfter(/databases/$(database)/documents/users/$(userId)/backups/$(backupId));
+        allow delete: if isOwner(userId) && isValidId(backupId) && isValidId(snapshotId);
+      }
+    }
+
+    // Legacy per-user projects path kept read/delete-safe for transparent migration
+    match /users/{userId}/projects/{projectId} {
+      allow get, list, delete: if isOwner(userId);
+      match /tasks/{taskId} {
+        allow get, list, delete: if isOwner(userId);
+      }
+    }
+  }
+}

@@ -1,0 +1,3073 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocFromCache,
+  getDocs,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+import { auth, db } from './firebase-config.js';
+import {
+  ADMIN_TIERS,
+  APPROVAL_TYPES,
+  DEFAULT_CLEANING_PARTS,
+  DEFAULT_REPAIR_STAGES,
+  STANDALONE_BODEGA_PROJECT_ID,
+  STANDALONE_OFICINA_PROJECT_ID,
+  WORK_TYPES,
+  adminTierForEmail,
+  attendanceDocId,
+  attendanceMemberKeyId,
+  calculateHoistPercent,
+  clampModalityForWorkType,
+  codeForWorkType,
+  computeProjectSummary,
+  isProjectAdmin,
+  isProjectSupervisor,
+  isStandaloneAttendanceProjectId,
+  labelForWorkType,
+  normalizeCodeCatalog,
+  normalizeEmail,
+  normalizeStagesForSave,
+  resolveProfileDisplayName,
+  resolvedAdminEmails,
+  sanitizeIsoDateKey,
+  workerProfileDocId,
+} from './models.js';
+import {
+  buildFirestoreSnapshotPayload,
+  buildPortableBackupBundle,
+  isValidFirestoreId,
+  parseFirestoreSnapshot,
+  summarizeBackupBundle,
+} from './backup.js';
+
+function requireUser() {
+  const user = auth.currentUser;
+  if (!user || !user.uid) throw new Error('Debes iniciar sesión con Google para continuar.');
+  const email = normalizeEmail(user.email);
+  if (!email) throw new Error('Tu cuenta de Google no tiene un correo verificado.');
+  return { uid: user.uid, email, displayName: user.displayName || '', photoURL: user.photoURL || '' };
+}
+
+function isDeviceOnline() {
+  return typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+}
+
+function isOfflineFirestoreError(err) {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    msg.includes('offline') ||
+    msg.includes('unavailable') ||
+    msg.includes('failed to get document') ||
+    msg.includes('network')
+  );
+}
+
+async function getDocCacheFirst(ref, timeoutMs = 2500) {
+  try {
+    const cached = await getDocFromCache(ref);
+    if (cached && cached.exists()) return cached;
+  } catch {
+    // not in cache yet
+  }
+  if (!isDeviceOnline()) return null;
+  try {
+    return await Promise.race([
+      getDoc(ref),
+      new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+  } catch (err) {
+    if (isOfflineFirestoreError(err)) return null;
+    throw err;
+  }
+}
+
+async function commitWriteQueued(promise, timeoutMs = 2500) {
+  if (!isDeviceOnline()) {
+    await Promise.race([
+      promise.catch((err) => {
+        if (!isOfflineFirestoreError(err)) throw err;
+      }),
+      new Promise((resolve) => setTimeout(resolve, 180)),
+    ]);
+    return;
+  }
+  await Promise.race([
+    promise.catch((err) => {
+      if (!isOfflineFirestoreError(err)) throw err;
+    }),
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+function resolveActorName(actorEmail, project, workerProfiles = []) {
+  const user = auth.currentUser;
+  return resolveProfileDisplayName(actorEmail, user?.displayName || '', workerProfiles, project ? [project] : []);
+}
+
+export function observeProjects(emailLower, onData, onError) {
+  const clean = normalizeEmail(emailLower);
+  if (!clean) return () => {};
+  const q = query(collection(db, 'projects'), where('memberEmails', 'array-contains', clean));
+  return onSnapshot(
+    q,
+    { includeMetadataChanges: true },
+    (snap) => {
+      const list = snap.docs.map((d) => ({
+        id: d.id,
+        ...d.data(),
+        _hasPendingWrites: !!d.metadata?.hasPendingWrites,
+      }));
+      list.sort((a, b) => {
+        const tb = b.updatedAt?.toMillis?.() || b.createdAt?.toMillis?.() || 0;
+        const ta = a.updatedAt?.toMillis?.() || a.createdAt?.toMillis?.() || 0;
+        return tb - ta;
+      });
+      onData(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export function observeProjectSubcollection(projectId, subName, onData, onError, emailLower = '') {
+  if (!projectId) return () => {};
+  const clean = normalizeEmail(emailLower || auth.currentUser?.email || '');
+  if (!clean) return () => {};
+  const q = query(collection(db, 'projects', projectId, subName), where('memberEmails', 'array-contains', clean));
+  return onSnapshot(
+    q,
+    { includeMetadataChanges: true },
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...d.data(),
+        _hasPendingWrites: !!d.metadata?.hasPendingWrites,
+      }));
+      onData(items);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+function collectWorkspacePlatinumAdmins(projects = [], fichas = []) {
+  const out = new Set();
+  for (const proj of projects || []) {
+    if (!proj || proj.deleted) continue;
+    const ownerEm = normalizeEmail(proj.ownerEmail);
+    if (ownerEm) out.add(ownerEm);
+    for (const em of resolvedAdminEmails(proj)) {
+      const clean = normalizeEmail(em);
+      if (clean && adminTierForEmail(proj, clean) === 'PLATINUM') out.add(clean);
+    }
+    for (const [k, tier] of Object.entries(proj.adminTiers || {})) {
+      const clean = normalizeEmail(k);
+      if (clean && String(tier || '').toUpperCase() === 'PLATINUM') out.add(clean);
+    }
+  }
+  for (const wp of fichas || []) {
+    const clean = normalizeEmail(wp?.email);
+    if (
+      clean &&
+      (wp.role === 'ADMIN' || wp.role === 'OWNER') &&
+      String(wp.adminTier || '').toUpperCase() === 'PLATINUM'
+    ) {
+      out.add(clean);
+    }
+  }
+  return [...out].slice(0, 30);
+}
+
+function computeViewerEmailsForProfile(
+  targetEmail,
+  projects = [],
+  adminEmails = [],
+  existingViewerEmails = []
+) {
+  const out = new Set();
+  const cleanTarget = normalizeEmail(targetEmail);
+  if (cleanTarget) out.add(cleanTarget);
+  for (const em of adminEmails || []) {
+    const clean = normalizeEmail(em);
+    if (clean) out.add(clean);
+  }
+  for (const proj of projects || []) {
+    if (!proj || proj.deleted) continue;
+    const ownerEm = normalizeEmail(proj.ownerEmail);
+    if (ownerEm) out.add(ownerEm);
+    for (const em of proj.memberEmails || []) {
+      const clean = normalizeEmail(em);
+      if (clean) out.add(clean);
+    }
+    for (const em of resolvedAdminEmails(proj)) {
+      const clean = normalizeEmail(em);
+      if (clean) out.add(clean);
+    }
+  }
+  for (const em of existingViewerEmails || []) {
+    const clean = normalizeEmail(em);
+    if (clean) out.add(clean);
+  }
+  return [...out].slice(0, 100);
+}
+
+function sanitizeProjectAssignmentsForSave(rawList) {
+  const seen = new Set();
+  const out = [];
+  for (const entry of Array.isArray(rawList) ? rawList : []) {
+    const pid = String(entry?.projectId || '').trim().slice(0, 128);
+    if (!pid || seen.has(pid)) continue;
+    seen.add(pid);
+    out.push({
+      projectId: pid,
+      startDate: sanitizeIsoDateKey(entry?.startDate),
+      endDate: sanitizeIsoDateKey(entry?.endDate),
+    });
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+
+export function observeWorkerProfiles(emailLower, isAnyAdmin, onData) {
+  const clean = normalizeEmail(emailLower);
+  if (!clean) {
+    onData([]);
+    return () => {};
+  }
+  const ownMap = new Map();
+  const viewerMap = new Map();
+  const adminMap = new Map();
+  let ownSettled = false;
+  let viewerSettled = false;
+  let adminSettled = !isAnyAdmin;
+  const emit = () => {
+    if (!ownSettled || !viewerSettled || !adminSettled) return;
+    const merged = new Map([...adminMap, ...viewerMap, ...ownMap]);
+    onData([...merged.values()]);
+  };
+  const unsubOwn = onSnapshot(
+    query(collection(db, 'workerProfiles'), where('email', '==', clean)),
+    (snap) => {
+      ownMap.clear();
+      snap.docs.forEach((d) => ownMap.set(d.id, { id: d.id, ...d.data() }));
+      ownSettled = true;
+      emit();
+    },
+    () => {
+      ownSettled = true;
+      emit();
+    }
+  );
+  const unsubViewer = onSnapshot(
+    query(collection(db, 'workerProfiles'), where('viewerEmails', 'array-contains', clean)),
+    (snap) => {
+      viewerMap.clear();
+      snap.docs.forEach((d) => viewerMap.set(d.id, { id: d.id, ...d.data() }));
+      viewerSettled = true;
+      emit();
+    },
+    () => {
+      viewerSettled = true;
+      emit();
+    }
+  );
+  let unsubAdmin = () => {};
+  if (isAnyAdmin) {
+    unsubAdmin = onSnapshot(
+      query(collection(db, 'workerProfiles'), where('adminEmails', 'array-contains', clean)),
+      (snap) => {
+        adminMap.clear();
+        snap.docs.forEach((d) => adminMap.set(d.id, { id: d.id, ...d.data() }));
+        adminSettled = true;
+        emit();
+      },
+      () => {
+        adminSettled = true;
+        emit();
+      }
+    );
+  }
+  return () => {
+    unsubOwn();
+    unsubViewer();
+    unsubAdmin();
+  };
+}
+
+export function observeWorkspaceSchedules(onData, onError) {
+  return onSnapshot(
+    doc(db, 'workspaceConfig', 'schedules'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({});
+        return;
+      }
+      const d = snap.data() || {};
+      const out = {};
+      if (d.oficinaPolicy && typeof d.oficinaPolicy === 'object') {
+        out[STANDALONE_OFICINA_PROJECT_ID] = d.oficinaPolicy;
+      }
+      if (d.bodegaPolicy && typeof d.bodegaPolicy === 'object') {
+        out[STANDALONE_BODEGA_PROJECT_ID] = d.bodegaPolicy;
+      }
+      onData(out);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function updateWorkspaceSchedulePolicy(targetId, policy, adminProjects) {
+  const { uid, email } = requireUser();
+  const eligible = (adminProjects || []).filter(
+    (p) => !p.deleted && isProjectAdmin(p, email, uid) && adminTierForEmail(p, email) !== 'CORPORATE'
+  );
+  if (eligible.length === 0) {
+    throw new Error('Necesitas al menos un proyecto administrado por Platinum o Gold para sincronizar jornadas globales.');
+  }
+  const sourceProj = eligible[0];
+  const fieldKey = targetId === STANDALONE_BODEGA_PROJECT_ID ? 'bodegaPolicy' : 'oficinaPolicy';
+  const ref = doc(db, 'workspaceConfig', 'schedules');
+  const snap = await getDocCacheFirst(ref);
+  if (snap?.exists?.() !== true) {
+    await setDoc(ref, {
+      ownerId: uid,
+      sourceProjectId: sourceProj.id,
+      [fieldKey]: policy,
+      updatedByEmail: email,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    await updateDoc(ref, {
+      sourceProjectId: sourceProj.id,
+      [fieldKey]: policy,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    });
+  }
+}
+
+export function observeWorkspaceCodeCatalog(onData, onError) {
+  return onSnapshot(
+    doc(db, 'workspaceConfig', 'codes'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(normalizeCodeCatalog(null));
+        return;
+      }
+      onData(normalizeCodeCatalog(snap.data() || {}));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function updateWorkspaceCodeCatalog(catalog, adminProjects) {
+  const { uid, email } = requireUser();
+  const eligible = (adminProjects || []).filter(
+    (p) => !p.deleted && isProjectAdmin(p, email, uid) && adminTierForEmail(p, email) !== 'CORPORATE'
+  );
+  if (eligible.length === 0) {
+    throw new Error('Necesitas al menos un proyecto administrado por Platinum o Gold para guardar códigos globales.');
+  }
+  const sourceProj = eligible[0];
+  const clean = normalizeCodeCatalog(catalog);
+  const activityCodesPayload = {};
+  for (const [k, v] of Object.entries(clean.activityCodes || {})) {
+    const meta = WORK_TYPES[k];
+    if (!meta || !meta.fixedCode) continue;
+    const finalLabel = String(v?.label || '').trim() || meta.excelLabel || meta.label;
+    const finalCode = String(v?.code || '').trim();
+    activityCodesPayload[k] = {
+      code: finalCode.slice(0, 30),
+      label: finalLabel.slice(0, 60),
+    };
+  }
+  const customActivitiesPayload = (clean.customActivities || [])
+    .filter((item) => String(item.code || '').trim() && String(item.label || '').trim())
+    .slice(0, 30)
+    .map((item, idx) => ({
+      id: String(item.id || `act_${idx + 1}`).trim().slice(0, 64),
+      code: String(item.code || '').trim().slice(0, 30),
+      label: String(item.label || '').trim().slice(0, 60),
+    }));
+
+  const ref = doc(db, 'workspaceConfig', 'codes');
+  const snap = await getDocCacheFirst(ref);
+  if (snap?.exists?.() !== true) {
+    await setDoc(ref, {
+      ownerId: uid,
+      sourceProjectId: sourceProj.id,
+      activityCodes: activityCodesPayload,
+      customActivities: customActivitiesPayload,
+      updatedByEmail: email,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    await updateDoc(ref, {
+      sourceProjectId: sourceProj.id,
+      activityCodes: activityCodesPayload,
+      customActivities: customActivitiesPayload,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    });
+  }
+}
+
+export function observeStandaloneAttendance(emailLower, includeAdminManaged, onData, onError) {
+  const clean = normalizeEmail(emailLower);
+  if (!clean) {
+    onData([]);
+    return () => {};
+  }
+  const ownMap = new Map();
+  const adminMap = new Map();
+  let ownSettled = false;
+  let adminSettled = !includeAdminManaged;
+  const emit = () => {
+    if (!ownSettled || !adminSettled) return;
+    const merged = new Map([...adminMap, ...ownMap]);
+    onData([...merged.values()]);
+  };
+  const unsubOwn = onSnapshot(
+    query(collection(db, 'standaloneAttendance'), where('userEmail', '==', clean)),
+    { includeMetadataChanges: true },
+    (snap) => {
+      ownMap.clear();
+      snap.docs.forEach((d) =>
+        ownMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+      );
+      ownSettled = true;
+      emit();
+    },
+    (err) => {
+      ownSettled = true;
+      emit();
+      onError?.(err);
+    }
+  );
+  let unsubAdmin = () => {};
+  if (includeAdminManaged) {
+    unsubAdmin = onSnapshot(
+      query(collection(db, 'standaloneAttendance'), where('adminEmails', 'array-contains', clean)),
+      { includeMetadataChanges: true },
+      (snap) => {
+        adminMap.clear();
+        snap.docs.forEach((d) =>
+          adminMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+        );
+        adminSettled = true;
+        emit();
+      },
+      (err) => {
+        adminSettled = true;
+        emit();
+        onError?.(err);
+      }
+    );
+  }
+  return () => {
+    unsubOwn();
+    unsubAdmin();
+  };
+}
+
+export function observeStandaloneApprovalRequests(emailLower, includeAdminManaged, onData, onError) {
+  const clean = normalizeEmail(emailLower);
+  if (!clean) {
+    onData([]);
+    return () => {};
+  }
+  const ownMap = new Map();
+  const adminMap = new Map();
+  let ownSettled = false;
+  let adminSettled = !includeAdminManaged;
+  const emit = () => {
+    if (!ownSettled || !adminSettled) return;
+    const merged = new Map([...adminMap, ...ownMap]);
+    onData([...merged.values()]);
+  };
+  const unsubOwn = onSnapshot(
+    query(collection(db, 'standaloneApprovals'), where('requesterEmail', '==', clean)),
+    { includeMetadataChanges: true },
+    (snap) => {
+      ownMap.clear();
+      snap.docs.forEach((d) =>
+        ownMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+      );
+      ownSettled = true;
+      emit();
+    },
+    (err) => {
+      ownSettled = true;
+      emit();
+      onError?.(err);
+    }
+  );
+  let unsubAdmin = () => {};
+  if (includeAdminManaged) {
+    unsubAdmin = onSnapshot(
+      query(collection(db, 'standaloneApprovals'), where('adminEmails', 'array-contains', clean)),
+      { includeMetadataChanges: true },
+      (snap) => {
+        adminMap.clear();
+        snap.docs.forEach((d) =>
+          adminMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+        );
+        adminSettled = true;
+        emit();
+      },
+      (err) => {
+        adminSettled = true;
+        emit();
+        onError?.(err);
+      }
+    );
+  }
+  return () => {
+    unsubOwn();
+    unsubAdmin();
+  };
+}
+
+export async function createProject({
+  name,
+  siteName,
+  code,
+  projectType,
+  displaced = false,
+  startDate = '',
+  endDate = '',
+}) {
+  const { uid, email, displayName, photoURL } = requireUser();
+  const cleanName = String(name || '').trim().slice(0, 80);
+  const cleanCode = String(code || '').trim().slice(0, 30);
+  const cleanSite = String(siteName || '').trim().slice(0, 80);
+  if (!cleanName) throw new Error('El nombre del proyecto es obligatorio.');
+  if (!cleanCode) throw new Error('El código del proyecto es obligatorio.');
+
+  const ref = doc(collection(db, 'projects'));
+  await setDoc(ref, {
+    ownerId: uid,
+    ownerEmail: email,
+    name: cleanName,
+    siteName: cleanSite,
+    code: cleanCode,
+    projectType: projectType || 'POLIPASTO',
+    displaced: !!displaced,
+    startDate: sanitizeIsoDateKey(startDate),
+    endDate: sanitizeIsoDateKey(endDate),
+    totalTasks: 0,
+    completedTasks: 0,
+    partialTasks: 0,
+    totalSteps: 0,
+    completedSteps: 0,
+    progressPercent: 0,
+    memberEmails: [email],
+    editorEmails: [email],
+    bodegueroEmails: [],
+    supervisorEmails: [],
+    adminEmails: [email],
+    adminTiers: { [email]: 'PLATINUM' },
+    memberProfiles: [
+      {
+        email,
+        displayName: String(displayName || email.split('@')[0]).slice(0, 100),
+        photoUrl: String(photoURL || '').slice(0, 500),
+        role: 'OWNER',
+      },
+    ],
+    crewRoster: [
+      {
+        email,
+        displayName: String(displayName || email.split('@')[0]).slice(0, 100),
+      },
+    ],
+    deleted: false,
+    deletedAtMillis: 0,
+    deletedByEmail: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  return ref.id;
+}
+
+export async function updateProjectDetails(
+  projectId,
+  { name, siteName, code, displaced = null, startDate = null, endDate = null }
+) {
+  requireUser();
+  const cleanName = String(name || '').trim().slice(0, 80);
+  const cleanCode = String(code || '').trim().slice(0, 30);
+  if (!cleanName) throw new Error('El nombre del proyecto es obligatorio.');
+  if (!cleanCode) throw new Error('El código del proyecto es obligatorio.');
+  const updates = {
+    name: cleanName,
+    siteName: String(siteName || '').trim().slice(0, 80),
+    code: cleanCode,
+    updatedAt: serverTimestamp(),
+  };
+  if (displaced !== null && displaced !== undefined) {
+    updates.displaced = !!displaced;
+  }
+  if (startDate !== null && startDate !== undefined) {
+    updates.startDate = sanitizeIsoDateKey(startDate);
+  }
+  if (endDate !== null && endDate !== undefined) {
+    updates.endDate = sanitizeIsoDateKey(endDate);
+  }
+  await updateDoc(doc(db, 'projects', projectId), updates);
+}
+
+export async function moveProjectToTrash(projectId) {
+  const { email } = requireUser();
+  await updateDoc(doc(db, 'projects', projectId), {
+    deleted: true,
+    deletedAtMillis: Date.now(),
+    deletedByEmail: email,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function restoreProjectFromTrash(projectId) {
+  requireUser();
+  await updateDoc(doc(db, 'projects', projectId), {
+    deleted: false,
+    deletedAtMillis: 0,
+    deletedByEmail: '',
+    updatedAt: serverTimestamp(),
+  });
+}
+
+async function commitTeamChange(project, {
+  memberEmails,
+  editorEmails,
+  bodegueroEmails,
+  supervisorEmails,
+  adminEmails,
+  adminTiers,
+  memberProfiles,
+  crewRoster = null,
+  changedMemberEmail = null,
+  changedMemberRole = null,
+  changedMemberAdminTier = null,
+  skipWorkerProfileSync = false,
+}) {
+  const batch = writeBatch(db);
+  const projRef = doc(db, 'projects', project.id);
+  const projUpdate = {
+    memberEmails,
+    editorEmails,
+    bodegueroEmails,
+    supervisorEmails,
+    adminEmails,
+    adminTiers,
+    memberProfiles,
+    updatedAt: serverTimestamp(),
+  };
+  if (Array.isArray(crewRoster)) {
+    projUpdate.crewRoster = crewRoster.slice(0, 60);
+  }
+  batch.update(projRef, projUpdate);
+
+  const teamSync = {
+    memberEmails,
+    editorEmails,
+    bodegueroEmails,
+    supervisorEmails,
+    adminEmails,
+    updatedAt: serverTimestamp(),
+  };
+
+  const { uid, email } = requireUser();
+  for (const sub of ['tasks', 'attendance', 'crews', 'approvalRequests']) {
+    const snap = await getDocs(
+      query(collection(db, 'projects', project.id, sub), where('memberEmails', 'array-contains', email))
+    );
+    snap.docs.forEach((d) => batch.update(d.ref, teamSync));
+  }
+  await batch.commit();
+
+  if (!skipWorkerProfileSync) {
+    try {
+      const myProjsSnap = await getDocs(
+        query(collection(db, 'projects'), where('memberEmails', 'array-contains', email))
+      );
+      const allActiveProjs = myProjsSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .filter((p) => !p.deleted)
+        .map((p) => (p.id === project.id ? { ...p, memberEmails, adminEmails, adminTiers } : p));
+      const actorAdminProjects = allActiveProjs.filter((p) => p.id === project.id || isProjectAdmin(p, email, uid));
+      const platinumAdmins = collectWorkspacePlatinumAdmins(allActiveProjs);
+      const allAdminEmailsAcrossWorkspace = [
+        ...new Set([
+          email,
+          ...platinumAdmins,
+          ...adminEmails.map(normalizeEmail),
+          ...actorAdminProjects.filter((p) => p.id !== project.id).flatMap((p) => resolvedAdminEmails(p)),
+        ].filter(Boolean)),
+      ].slice(0, 30);
+      const validAdminProjIds = new Set([...actorAdminProjects.map((p) => p.id), project.id]);
+
+      const managedSnap = await getDocs(
+        query(collection(db, 'workerProfiles'), where('adminEmails', 'array-contains', email))
+      );
+      for (const wpDoc of managedSnap.docs) {
+        const wpData = wpDoc.data() || {};
+        const wpEmail = normalizeEmail(wpData.email);
+        const nextSource = validAdminProjIds.has(wpData.sourceProjectId) ? wpData.sourceProjectId : project.id;
+        const nextViewers = computeViewerEmailsForProfile(
+          wpEmail,
+          allActiveProjs,
+          allAdminEmailsAcrossWorkspace,
+          wpData.viewerEmails || []
+        );
+        const wpUpdates = {
+          sourceProjectId: nextSource,
+          adminEmails: allAdminEmailsAcrossWorkspace,
+          viewerEmails: nextViewers,
+          updatedAt: serverTimestamp(),
+        };
+        if (changedMemberEmail && changedMemberRole && wpEmail === normalizeEmail(changedMemberEmail)) {
+          const safeRole = changedMemberRole === 'OWNER' ? 'ADMIN' : changedMemberRole;
+          wpUpdates.role = safeRole;
+          if (safeRole === 'ADMIN' && changedMemberAdminTier) {
+            wpUpdates.adminTier = changedMemberAdminTier;
+          }
+        }
+        try {
+          await updateDoc(wpDoc.ref, wpUpdates);
+        } catch {}
+      }
+    } catch {}
+  }
+}
+
+export async function inviteCollaborator(project, targetEmail, role = 'EDITOR', adminTier = 'NORMAL') {
+  requireUser();
+  const clean = normalizeEmail(targetEmail);
+  if (!clean || !clean.includes('@')) throw new Error('Ingresa un correo de Google válido.');
+  if (clean === normalizeEmail(project.ownerEmail)) throw new Error('El creador ya pertenece al proyecto.');
+
+  const members = [...new Set([...(project.memberEmails || []), clean])].slice(0, 30);
+  let editors = (project.editorEmails || []).filter((e) => normalizeEmail(e) !== clean);
+  let bodegueros = (project.bodegueroEmails || []).filter((e) => normalizeEmail(e) !== clean);
+  let supervisors = (project.supervisorEmails || []).filter((e) => normalizeEmail(e) !== clean);
+  const baseAdmins = resolvedAdminEmails(project);
+  let admins = baseAdmins.filter((e) => normalizeEmail(e) !== clean);
+  const tiers = { ...(project.adminTiers || {}) };
+  const ownerClean = normalizeEmail(project.ownerEmail);
+  if (ownerClean && !tiers[ownerClean]) tiers[ownerClean] = 'PLATINUM';
+
+  const normalizedTier = ADMIN_TIERS[adminTier] ? adminTier : 'NORMAL';
+  if (role === 'ADMIN') {
+    admins.push(clean);
+    editors.push(clean);
+    tiers[clean] = normalizedTier;
+  } else if (role === 'SUPERVISOR') {
+    supervisors.push(clean);
+    editors.push(clean);
+    delete tiers[clean];
+  } else if (role === 'BODEGUERO') {
+    bodegueros.push(clean);
+    editors.push(clean);
+    delete tiers[clean];
+  } else if (role === 'EDITOR') {
+    editors.push(clean);
+    delete tiers[clean];
+  } else {
+    delete tiers[clean];
+  }
+
+  let workerMatch = null;
+  try {
+    const wpSnap = await getDocs(query(collection(db, 'workerProfiles'), where('email', '==', clean)));
+    workerMatch = wpSnap.docs[0]?.data() || null;
+  } catch {}
+
+  const existingProfile = (project.memberProfiles || []).find((m) => normalizeEmail(m.email) === clean);
+  const existingRoster = (project.crewRoster || []).find((m) => normalizeEmail(m.email) === clean);
+  const resolvedName = String(
+    workerMatch?.displayName ||
+      existingProfile?.displayName ||
+      existingRoster?.displayName ||
+      clean.split('@')[0]
+  ).trim().slice(0, 100);
+  const rawWpPhoto = String(workerMatch?.photoUrl || '');
+  const safeWpPhoto = rawWpPhoto.startsWith('https://') && rawWpPhoto.length <= 500 ? rawWpPhoto : '';
+  const resolvedPhoto = safeWpPhoto || String(existingProfile?.photoUrl || '').slice(0, 500);
+
+  const profiles = (project.memberProfiles || []).filter((m) => normalizeEmail(m.email) !== clean);
+  profiles.push({
+    email: clean,
+    displayName: resolvedName || clean.split('@')[0],
+    photoUrl: resolvedPhoto,
+    role,
+  });
+
+  const updatedRoster = [
+    ...(project.crewRoster || []).filter((m) => normalizeEmail(m.email) !== clean),
+    { email: clean, displayName: resolvedName || clean.split('@')[0] },
+  ].slice(0, 60);
+
+  await commitTeamChange(project, {
+    memberEmails: members,
+    editorEmails: [...new Set(editors)],
+    bodegueroEmails: [...new Set(bodegueros)],
+    supervisorEmails: [...new Set(supervisors)],
+    adminEmails: [...new Set(admins)],
+    adminTiers: tiers,
+    memberProfiles: profiles,
+    crewRoster: updatedRoster,
+    changedMemberEmail: clean,
+    changedMemberRole: role,
+    changedMemberAdminTier: role === 'ADMIN' ? normalizedTier : null,
+  });
+}
+
+export async function setCollaboratorRole(project, targetEmail, role, adminTier = 'NORMAL') {
+  return inviteCollaborator(project, targetEmail, role, adminTier);
+}
+
+export async function removeCollaborator(project, targetEmail) {
+  requireUser();
+  const clean = normalizeEmail(targetEmail);
+  if (clean === normalizeEmail(project.ownerEmail)) throw new Error('No se puede quitar al creador.');
+  const members = (project.memberEmails || []).filter((e) => normalizeEmail(e) !== clean);
+  const editors = (project.editorEmails || []).filter((e) => normalizeEmail(e) !== clean);
+  const bodegueros = (project.bodegueroEmails || []).filter((e) => normalizeEmail(e) !== clean);
+  const supervisors = (project.supervisorEmails || []).filter((e) => normalizeEmail(e) !== clean);
+  const admins = resolvedAdminEmails(project).filter((e) => normalizeEmail(e) !== clean);
+  const tiers = { ...(project.adminTiers || {}) };
+  delete tiers[clean];
+  const profiles = (project.memberProfiles || []).filter((m) => normalizeEmail(m.email) !== clean);
+  const roster = (project.crewRoster || []).filter((m) => normalizeEmail(m.email) !== clean);
+
+  await commitTeamChange(project, {
+    memberEmails: members,
+    editorEmails: editors,
+    bodegueroEmails: bodegueros,
+    supervisorEmails: supervisors,
+    adminEmails: admins,
+    adminTiers: tiers,
+    memberProfiles: profiles,
+    crewRoster: roster,
+  });
+}
+
+export async function updateProjectReportDefaults(projectId, { managerName = '', recipientEmail = '', ccEmails = '' }) {
+  requireUser();
+  if (!projectId) return;
+  await updateDoc(doc(db, 'projects', projectId), {
+    reportManagerName: String(managerName || '').trim().slice(0, 80),
+    reportRecipientEmail: String(recipientEmail || '').trim().slice(0, 300),
+    reportCcEmails: String(ccEmails || '').trim().slice(0, 500),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function syncCurrentUserProfileInProjects(projects) {
+  const user = auth.currentUser;
+  if (!user || !user.uid) return;
+  const emailLower = normalizeEmail(user.email);
+  if (!emailLower) return;
+  const displayName = String(user.displayName || '').trim().slice(0, 100);
+  const photoUrl = String(user.photoURL || '').trim().slice(0, 500);
+  const prefix = emailLower.split('@')[0];
+
+  for (const project of projects || []) {
+    if (!project || project.deleted) continue;
+    const existing = (project.memberProfiles || []).find((m) => normalizeEmail(m.email) === emailLower);
+    let expectedRole = 'VIEWER';
+    if (project.ownerId === user.uid || normalizeEmail(project.ownerEmail) === emailLower) expectedRole = 'OWNER';
+    else if (resolvedAdminEmails(project).includes(emailLower)) expectedRole = 'ADMIN';
+    else if (isProjectSupervisor(project, emailLower)) expectedRole = 'SUPERVISOR';
+    else if ((project.bodegueroEmails || []).some((e) => normalizeEmail(e) === emailLower)) expectedRole = 'BODEGUERO';
+    else if ((project.editorEmails || []).some((e) => normalizeEmail(e) === emailLower)) expectedRole = 'EDITOR';
+
+    const effectiveName = displayName || existing?.displayName || '';
+    const effectivePhoto = photoUrl || existing?.photoUrl || '';
+    const existingRoster = (project.crewRoster || []).find((c) => normalizeEmail(c.email) === emailLower);
+    const rosterNeedsUpdate =
+      !!effectiveName &&
+      (!existingRoster ||
+        !String(existingRoster.displayName || '').trim() ||
+        normalizeEmail(existingRoster.displayName) === normalizeEmail(prefix));
+    const profileNeedsUpdate =
+      !existing ||
+      (!!displayName && existing.displayName !== displayName) ||
+      (!!photoUrl && existing.photoUrl !== photoUrl) ||
+      existing.role !== expectedRole;
+
+    if (profileNeedsUpdate || rosterNeedsUpdate) {
+      const updatedProfiles = [
+        ...(project.memberProfiles || []).filter((m) => normalizeEmail(m.email) !== emailLower),
+        {
+          email: emailLower,
+          displayName: effectiveName || prefix,
+          photoUrl: effectivePhoto,
+          role: expectedRole,
+        },
+      ];
+      const updates = {
+        memberProfiles: updatedProfiles,
+        updatedAt: serverTimestamp(),
+      };
+      if (rosterNeedsUpdate) {
+        updates.crewRoster = [
+          ...(project.crewRoster || []).filter((c) => normalizeEmail(c.email) !== emailLower),
+          { email: emailLower, displayName: effectiveName },
+        ].slice(0, 60);
+      }
+      try {
+        await updateDoc(doc(db, 'projects', project.id), updates);
+      } catch {}
+    }
+  }
+}
+
+export async function syncProjectSummaryFromTasks(project) {
+  const { email } = requireUser();
+  const snap = await getDocs(
+    query(collection(db, 'projects', project.id, 'tasks'), where('memberEmails', 'array-contains', email))
+  );
+  const tasks = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const summary = computeProjectSummary(tasks, project.projectType);
+  await updateDoc(doc(db, 'projects', project.id), {
+    ...summary,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function addTasksBatch(project, specs) {
+  requireUser();
+  const batch = writeBatch(db);
+  const baseOrder = Date.now() % 100000;
+  specs.forEach((spec, idx) => {
+    const taskRef = doc(collection(db, 'projects', project.id, 'tasks'));
+    const stages = normalizeStagesForSave(spec.stages || []);
+    const payload = {
+      ownerId: project.ownerId,
+      projectId: project.id,
+      memberEmails: project.memberEmails || [project.ownerEmail],
+      editorEmails: project.editorEmails || [project.ownerEmail],
+      title: String(spec.title || '').trim().slice(0, 100),
+      subtitle: String(spec.subtitle || '').trim().slice(0, 100),
+      sortOrder: baseOrder + idx,
+      progressPercent: 0,
+      stages,
+      firstPartDate: '',
+      secondPartDate: '',
+      hoistResult: '',
+      observation: '',
+      deleted: false,
+      deletedAtMillis: 0,
+      deletedByEmail: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if ((project.bodegueroEmails || []).length > 0) payload.bodegueroEmails = project.bodegueroEmails;
+    if ((project.supervisorEmails || []).length > 0) payload.supervisorEmails = project.supervisorEmails;
+    if ((project.adminEmails || []).length > 0) payload.adminEmails = project.adminEmails;
+    batch.set(taskRef, payload);
+  });
+  await commitWriteQueued(batch.commit());
+  try {
+    await syncProjectSummaryFromTasks(project);
+  } catch (err) {
+    if (!isOfflineFirestoreError(err)) throw err;
+  }
+}
+
+export async function updateHoistTask(project, task, { firstPartDate, secondPartDate, hoistResult, observation }) {
+  requireUser();
+  const pct = calculateHoistPercent(firstPartDate, secondPartDate, hoistResult);
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', project.id, 'tasks', task.id), {
+      firstPartDate: String(firstPartDate || '').trim().slice(0, 32),
+      secondPartDate: String(secondPartDate || '').trim().slice(0, 32),
+      hoistResult: String(hoistResult || ''),
+      observation: String(observation || '').trim().slice(0, 150),
+      progressPercent: pct,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  try {
+    await syncProjectSummaryFromTasks(project);
+  } catch (err) {
+    if (!isOfflineFirestoreError(err)) throw err;
+  }
+}
+
+export async function updateTaskStages(project, task, stages, observation) {
+  requireUser();
+  const cleanStages = normalizeStagesForSave(stages);
+  const done = cleanStages.filter((s) => s.completed).length;
+  const pct = cleanStages.length === 0 ? 0 : Math.round((done * 100) / cleanStages.length);
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', project.id, 'tasks', task.id), {
+      stages: cleanStages,
+      progressPercent: pct,
+      observation: String(observation ?? task.observation ?? '').trim().slice(0, 150),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  try {
+    await syncProjectSummaryFromTasks(project);
+  } catch (err) {
+    if (!isOfflineFirestoreError(err)) throw err;
+  }
+}
+
+export async function moveTaskToTrash(project, taskId) {
+  const { email } = requireUser();
+  await updateDoc(doc(db, 'projects', project.id, 'tasks', taskId), {
+    deleted: true,
+    deletedAtMillis: Date.now(),
+    deletedByEmail: email,
+    updatedAt: serverTimestamp(),
+  });
+  await syncProjectSummaryFromTasks(project);
+}
+
+export async function restoreTaskFromTrash(project, taskId) {
+  requireUser();
+  await updateDoc(doc(db, 'projects', project.id, 'tasks', taskId), {
+    deleted: false,
+    deletedAtMillis: 0,
+    deletedByEmail: '',
+    updatedAt: serverTimestamp(),
+  });
+  await syncProjectSummaryFromTasks(project);
+}
+
+export async function updateProjectOvertimePolicy(projectId, policy) {
+  requireUser();
+  await updateDoc(doc(db, 'projects', projectId), {
+    overtimePolicy: policy,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function addCrewMembersToProjectRoster(project, newMembers) {
+  requireUser();
+  const current = Array.isArray(project.crewRoster) ? [...project.crewRoster] : [];
+  const map = new Map();
+  for (const m of current) {
+    const k = normalizeEmail(m.email) || m.displayName?.toLowerCase();
+    if (k) map.set(k, { email: normalizeEmail(m.email), displayName: String(m.displayName || '').slice(0, 100) });
+  }
+  for (const m of newMembers || []) {
+    const cleanEmail = normalizeEmail(m.email) || normalizeEmail(m.displayName);
+    if (!cleanEmail) continue;
+    map.set(cleanEmail, {
+      email: cleanEmail.slice(0, 120),
+      displayName: String(m.displayName || cleanEmail.split('@')[0]).trim().slice(0, 100),
+    });
+  }
+  await updateDoc(doc(db, 'projects', project.id), {
+    crewRoster: [...map.values()].slice(0, 60),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function saveAttendanceCrew(project, crewName, members) {
+  const { email } = requireUser();
+  const cleanName = String(crewName || '').trim().slice(0, 60);
+  if (!cleanName) throw new Error('Ingresa un nombre para el equipo.');
+  if (!members || members.length === 0) throw new Error('Selecciona al menos un integrante.');
+
+  const ref = doc(collection(db, 'projects', project.id, 'crews'));
+  const payload = {
+    ownerId: project.ownerId,
+    projectId: project.id,
+    name: cleanName,
+    memberEmails: project.memberEmails || [project.ownerEmail],
+    editorEmails: project.editorEmails || [project.ownerEmail],
+    members: members.slice(0, 30).map((m) => ({
+      email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
+      displayName: String(m.displayName || '').trim().slice(0, 100),
+    })),
+    createdByEmail: email,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if ((project.bodegueroEmails || []).length > 0) payload.bodegueroEmails = project.bodegueroEmails;
+  if ((project.supervisorEmails || []).length > 0) payload.supervisorEmails = project.supervisorEmails;
+  if ((project.adminEmails || []).length > 0) payload.adminEmails = project.adminEmails;
+  await setDoc(ref, payload);
+  return ref.id;
+}
+
+export async function upsertAttendanceBatch({
+  project,
+  members,
+  dateKey,
+  displayDate,
+  monthKey,
+  entryTime,
+  exitTime,
+  lunchTime = null,
+  workType = 'PROYECTO',
+  customActivityId = '',
+  codeCatalog = null,
+  modality = 'NORMAL',
+  latitude = null,
+  longitude = null,
+  holiday = null,
+  manualTime = false,
+  note = null,
+  existingRecordsForDate = [],
+  knownWorkerProfiles = [],
+}) {
+  const { uid, email: actorEmail } = requireUser();
+  const actorName = resolveActorName(actorEmail, project, knownWorkerProfiles);
+  const markedAtMillis = Date.now();
+  const isStandalone = isStandaloneAttendanceProjectId(project.id);
+  const wtKey = String(workType || 'PROYECTO').toUpperCase();
+  const cleanCustomId = wtKey === 'CUSTOM' ? String(customActivityId || '').trim().slice(0, 64) : '';
+  const resolvedCode =
+    wtKey === 'PROYECTO'
+      ? String(project.code || '').trim().slice(0, 30)
+      : String(codeForWorkType(codeCatalog, wtKey, cleanCustomId) || '').trim().slice(0, 30);
+  const resolvedPlace =
+    wtKey === 'PROYECTO'
+      ? String(project.name || 'Proyecto').slice(0, 80)
+      : String(labelForWorkType(codeCatalog, wtKey, cleanCustomId)).slice(0, 80);
+
+  const resolvedModality = isStandalone ? 'NORMAL' : clampModalityForWorkType(wtKey, modality);
+  const validLat = typeof latitude === 'number' && Number.isFinite(latitude) ? latitude : null;
+  const validLon = typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : null;
+
+  const cleanMembers = (members || [])
+    .map((m) => ({
+      email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
+      displayName: String(m.displayName || '').trim().slice(0, 100),
+    }))
+    .filter((m) => !!m.email);
+
+  const batch = writeBatch(db);
+  for (const m of cleanMembers) {
+    const targetEmail = m.email;
+    const resolvedName = resolveProfileDisplayName(targetEmail, m.displayName, knownWorkerProfiles, [project]);
+    const existing = existingRecordsForDate.find(
+      (r) => r.projectId === project.id && r.dateKey === dateKey && (normalizeEmail(r.userEmail) === targetEmail || (targetEmail === actorEmail && r.userId === uid))
+    );
+    const docId = existing?.id || (isStandalone ? `sa_${attendanceDocId(targetEmail, dateKey)}` : attendanceDocId(targetEmail, dateKey));
+    const attRef = isStandalone
+      ? doc(db, 'standaloneAttendance', docId)
+      : doc(db, 'projects', project.id, 'attendance', docId);
+    const snap = await getDocCacheFirst(attRef);
+    const docExists = snap?.exists?.() === true || !!existing;
+
+    const cleanEntry = wtKey === 'CASA' ? '' : String(entryTime ?? '').trim();
+    const cleanExit = wtKey === 'CASA' ? '' : String(exitTime ?? '').trim();
+    const cleanLunch = wtKey === 'CASA' ? '' : String(lunchTime ?? '').trim().slice(0, 16);
+    const existingDataForValidation = docExists ? (snap?.data?.() || existing || {}) : null;
+    const existingEntry = String(existingDataForValidation?.entryTime || '').trim();
+    const effectiveEntry = entryTime != null ? cleanEntry : existingEntry;
+    if (wtKey !== 'CASA' && cleanExit && !effectiveEntry) {
+      throw new Error('No se puede marcar salida sin un ingreso previo.');
+    }
+
+    if (!docExists) {
+      const payload = {
+        ownerId: project.ownerId || uid,
+        userId: existing?.userId || (targetEmail === actorEmail ? uid : attendanceMemberKeyId(targetEmail)),
+        userEmail: targetEmail,
+        userName: resolvedName,
+        markedByEmail: actorEmail,
+        markedByName: actorName,
+        markedAtMillis,
+        projectId: project.id,
+        projectCode: resolvedCode,
+        projectName: resolvedPlace,
+        workType: wtKey,
+        customActivityId: cleanCustomId,
+        modality: resolvedModality,
+        memberEmails: project.memberEmails?.length ? project.memberEmails : [targetEmail],
+        editorEmails: project.editorEmails?.length ? project.editorEmails : [targetEmail],
+        dateKey,
+        displayDate: String(displayDate || '').slice(0, 20),
+        monthKey,
+        entryTime: cleanEntry,
+        lunchTime: cleanLunch,
+        exitTime: cleanExit,
+        holiday: wtKey === 'CASA' ? false : !!holiday,
+        manualTime: wtKey === 'CASA' ? false : !!manualTime,
+        note: String(note || '').trim().slice(0, 150),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if ((project.bodegueroEmails || []).length > 0) payload.bodegueroEmails = project.bodegueroEmails;
+      if ((project.supervisorEmails || []).length > 0) payload.supervisorEmails = project.supervisorEmails;
+      if ((project.adminEmails || []).length > 0) payload.adminEmails = project.adminEmails;
+      if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
+        payload.adminTiers = project.adminTiers;
+      }
+      if ((entryTime != null || wtKey === 'CASA') && validLat != null && validLon != null) {
+        payload.entryLat = validLat;
+        payload.entryLon = validLon;
+      }
+      if (exitTime != null && wtKey !== 'CASA' && validLat != null && validLon != null) {
+        payload.exitLat = validLat;
+        payload.exitLon = validLon;
+      }
+      batch.set(attRef, payload);
+    } else {
+      const updates = {
+        userName: resolvedName,
+        markedByEmail: actorEmail,
+        markedByName: actorName,
+        markedAtMillis,
+        projectCode: resolvedCode,
+        projectName: resolvedPlace,
+        modality: resolvedModality,
+        displayDate: String(displayDate || '').slice(0, 20),
+        monthKey,
+        updatedAt: serverTimestamp(),
+      };
+      const existingData = snap?.data?.() || existing || {};
+      const isOpenShiftUpdateOnly =
+        !!existingData &&
+        (existingData.exitTime || '') === '' &&
+        !(isProjectAdmin(project, actorEmail, uid) && adminTierForEmail(project, actorEmail) !== 'CORPORATE');
+      if (!isOpenShiftUpdateOnly) {
+        updates.workType = wtKey;
+        updates.customActivityId = cleanCustomId;
+        updates.dateKey = dateKey;
+      }
+      if (wtKey === 'CASA' && !isOpenShiftUpdateOnly) {
+        updates.entryTime = '';
+        updates.lunchTime = '';
+        updates.exitTime = '';
+        updates.holiday = false;
+        updates.manualTime = false;
+      } else {
+        if (entryTime != null && !isOpenShiftUpdateOnly) updates.entryTime = cleanEntry;
+        if (lunchTime != null) updates.lunchTime = cleanLunch;
+        if (exitTime != null) updates.exitTime = cleanExit;
+        if (manualTime) {
+          updates.manualTime = true;
+        } else if (!isOpenShiftUpdateOnly && entryTime != null) {
+          updates.manualTime = false;
+        }
+        if (validLat != null && validLon != null) {
+          if (exitTime != null) {
+            updates.exitLat = validLat;
+            updates.exitLon = validLon;
+          } else {
+            updates.entryLat = validLat;
+            updates.entryLon = validLon;
+          }
+        }
+        if (holiday != null) updates.holiday = !!holiday;
+      }
+      if (note != null) updates.note = String(note).trim().slice(0, 150);
+      batch.update(attRef, updates);
+    }
+  }
+  await commitWriteQueued(batch.commit());
+
+  const known = new Set([
+    ...(project.memberEmails || []).map(normalizeEmail),
+    ...(project.crewRoster || []).map((c) => normalizeEmail(c.email)),
+  ]);
+  const newMembers = cleanMembers.filter((m) => !known.has(m.email));
+  if (!isStandalone && newMembers.length > 0) {
+    try {
+      await addCrewMembersToProjectRoster(project, newMembers);
+    } catch {
+      // ignore non-critical roster sync failure
+    }
+  }
+  return cleanMembers.length;
+}
+
+export async function deleteAttendanceRecord(projectId, recordId) {
+  requireUser();
+  if (isStandaloneAttendanceProjectId(projectId)) {
+    await deleteDoc(doc(db, 'standaloneAttendance', recordId));
+  } else {
+    await deleteDoc(doc(db, 'projects', projectId, 'attendance', recordId));
+  }
+}
+
+export async function submitAttendanceApprovalRequests({
+  project,
+  requestType,
+  members,
+  workType = 'PROYECTO',
+  customActivityId = '',
+  codeCatalog = null,
+  modality = 'NORMAL',
+  dateKey,
+  displayDate,
+  monthKey,
+  entryTime = '',
+  lunchTime = '',
+  exitTime = '',
+  holiday = false,
+  manualTime = false,
+  latitude = null,
+  longitude = null,
+  note = '',
+  targetRecordId = '',
+  originalSummary = '',
+  requesterRole = 'EDITOR',
+  knownWorkerProfiles = [],
+}) {
+  const { uid, email: actorEmail } = requireUser();
+  const actorName = resolveActorName(actorEmail, project, knownWorkerProfiles);
+  const nowMillis = Date.now();
+  const isStandalone = isStandaloneAttendanceProjectId(project.id);
+  const wtKey = String(workType || 'PROYECTO').toUpperCase();
+  const cleanCustomId = wtKey === 'CUSTOM' ? String(customActivityId || '').trim().slice(0, 64) : '';
+  const resolvedCode =
+    wtKey === 'PROYECTO'
+      ? String(project.code || '').trim().slice(0, 30)
+      : String(codeForWorkType(codeCatalog, wtKey, cleanCustomId) || '').trim().slice(0, 30);
+  const resolvedPlace =
+    wtKey === 'PROYECTO'
+      ? String(project.name || 'Proyecto').slice(0, 80)
+      : String(labelForWorkType(codeCatalog, wtKey, cleanCustomId)).slice(0, 80);
+  const effectiveModality = isStandalone ? 'NORMAL' : clampModalityForWorkType(wtKey, modality);
+
+  const cleanMembers = (members || [])
+    .map((m) => ({
+      email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
+      displayName: String(m.displayName || '').trim().slice(0, 100),
+    }))
+    .filter((m) => !!m.email);
+
+  const batch = writeBatch(db);
+  for (const m of cleanMembers) {
+    const reqRef = isStandalone
+      ? doc(collection(db, 'standaloneApprovals'))
+      : doc(collection(db, 'projects', project.id, 'approvalRequests'));
+    const targetName = resolveProfileDisplayName(m.email, m.displayName, knownWorkerProfiles, [project]);
+    const payload = {
+      ownerId: isStandalone ? uid : (project.ownerId || uid),
+      projectId: project.id,
+      projectName: resolvedPlace,
+      projectCode: resolvedCode,
+      memberEmails: project.memberEmails?.length ? project.memberEmails : [actorEmail],
+      editorEmails: project.editorEmails?.length ? project.editorEmails : [actorEmail],
+      requestType,
+      status: 'PENDING',
+      requesterEmail: actorEmail,
+      requesterName: actorName,
+      requesterRole,
+      targetRecordId: String(targetRecordId || '').slice(0, 160),
+      targetUserEmail: m.email,
+      targetUserName: targetName,
+      workType: wtKey,
+      customActivityId: cleanCustomId,
+      modality: effectiveModality,
+      dateKey,
+      displayDate: String(displayDate || '').slice(0, 20),
+      monthKey,
+      entryTime: String(entryTime || '').trim().slice(0, 16),
+      lunchTime: String(lunchTime || '').trim().slice(0, 16),
+      exitTime: String(exitTime || '').trim().slice(0, 16),
+      originalSummary: String(originalSummary || '').trim().slice(0, 180),
+      holiday: !!holiday,
+      manualTime: !!manualTime,
+      note: String(note || '').trim().slice(0, 200),
+      resolvedByEmail: '',
+      resolvedByName: '',
+      resolvedByRole: '',
+      resolutionNote: '',
+      requestedAtMillis: nowMillis,
+      resolvedAtMillis: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if ((project.bodegueroEmails || []).length > 0) payload.bodegueroEmails = project.bodegueroEmails;
+    if ((project.supervisorEmails || []).length > 0) payload.supervisorEmails = project.supervisorEmails;
+    if ((project.adminEmails || []).length > 0) payload.adminEmails = project.adminEmails;
+    if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
+      payload.adminTiers = project.adminTiers;
+    }
+    if (typeof latitude === 'number' && typeof longitude === 'number') {
+      payload.latitude = latitude;
+      payload.longitude = longitude;
+    }
+    batch.set(reqRef, payload);
+  }
+  await commitWriteQueued(batch.commit());
+  return cleanMembers.length;
+}
+
+export async function approveAttendanceRequest(project, request, knownWorkerProfiles = [], codeCatalog = null) {
+  const { uid, email: actorEmail } = requireUser();
+  const isAdmin = isProjectAdmin(project, actorEmail, uid);
+  const isCorp = isAdmin && adminTierForEmail(project, actorEmail) === 'CORPORATE';
+  if (isCorp) {
+    throw new Error('El Administrativo Corporativo no aprueba solicitudes; solo recibe confirmaciones de las suyas.');
+  }
+  const isApproverAdmin = isAdmin && !isCorp;
+  const isSupervisor = isProjectSupervisor(project, actorEmail);
+  const reqTypeMeta = APPROVAL_TYPES[request.requestType];
+  if (reqTypeMeta?.requiresAdminOnly && !isApproverAdmin) {
+    throw new Error('Solo un Administrativo habilitado puede aprobar ediciones o eliminaciones.');
+  }
+  if (!isApproverAdmin && !isSupervisor) {
+    throw new Error('Solo un Supervisor o Administrativo puede autorizar esta solicitud.');
+  }
+
+  const actorName = resolveActorName(actorEmail, project, knownWorkerProfiles);
+  const resolvedByRole = isApproverAdmin ? 'ADMIN' : 'SUPERVISOR';
+  const nowMillis = Date.now();
+  const isStandalone = isStandaloneAttendanceProjectId(project.id);
+  const reqRef = isStandalone
+    ? doc(db, 'standaloneApprovals', request.id)
+    : doc(db, 'projects', project.id, 'approvalRequests', request.id);
+  const approvalUpdates = {
+    status: 'APPROVED',
+    resolvedByEmail: actorEmail,
+    resolvedByName: actorName,
+    resolvedByRole,
+    resolutionNote: '',
+    resolvedAtMillis: nowMillis,
+    updatedAt: serverTimestamp(),
+  };
+
+  const batch = writeBatch(db);
+  if (request.requestType === 'DELETE_ATTENDANCE') {
+    if (request.targetRecordId) {
+      const delRef = isStandalone
+        ? doc(db, 'standaloneAttendance', request.targetRecordId)
+        : doc(db, 'projects', project.id, 'attendance', request.targetRecordId);
+      batch.delete(delRef);
+    }
+    batch.update(reqRef, approvalUpdates);
+    await commitWriteQueued(batch.commit());
+    return;
+  }
+
+  const targetEmail = normalizeEmail(request.targetUserEmail || request.requesterEmail);
+  const docId = request.targetRecordId || (isStandalone ? `sa_${attendanceDocId(targetEmail, request.dateKey)}` : attendanceDocId(targetEmail, request.dateKey));
+  const attRef = isStandalone
+    ? doc(db, 'standaloneAttendance', docId)
+    : doc(db, 'projects', project.id, 'attendance', docId);
+  const snap = await getDocCacheFirst(attRef);
+  const wt = String(request.workType || 'PROYECTO').toUpperCase();
+  const cleanCustomId = wt === 'CUSTOM' ? String(request.customActivityId || '').trim().slice(0, 64) : '';
+  const resolvedCode =
+    wt === 'PROYECTO'
+      ? String(project.code || '').trim().slice(0, 30)
+      : String(codeForWorkType(codeCatalog, wt, cleanCustomId) || request.projectCode || '').trim().slice(0, 30);
+  const resolvedPlace =
+    wt === 'PROYECTO'
+      ? String(project.name || 'Proyecto').slice(0, 80)
+      : String(
+          wt === 'CUSTOM' && !codeForWorkType(codeCatalog, wt, cleanCustomId) && request.projectName
+            ? request.projectName
+            : labelForWorkType(codeCatalog, wt, cleanCustomId)
+        ).slice(0, 80);
+  const resolvedModality = isStandalone ? 'NORMAL' : clampModalityForWorkType(wt, request.modality);
+  const cleanEntry = wt === 'CASA' ? '' : String(request.entryTime || '').trim();
+  const cleanLunch = wt === 'CASA' ? '' : String(request.lunchTime || '').trim();
+  const cleanExit = wt === 'CASA' ? '' : String(request.exitTime || '').trim();
+  const markerEmail = normalizeEmail(request.requesterEmail) || actorEmail;
+  const markerName = String(request.requesterName || actorName).slice(0, 100);
+
+  if (snap?.exists?.() !== true) {
+    const attPayload = {
+      ownerId: request.ownerId || project.ownerId || uid,
+      userId: targetEmail === actorEmail ? uid : attendanceMemberKeyId(targetEmail),
+      userEmail: targetEmail,
+      userName: String(request.targetUserName || targetEmail.split('@')[0]).slice(0, 100),
+      markedByEmail: markerEmail,
+      markedByName: markerName,
+      markedAtMillis: nowMillis,
+      projectId: project.id,
+      projectCode: resolvedCode,
+      projectName: resolvedPlace,
+      workType: wt,
+      customActivityId: cleanCustomId,
+      modality: resolvedModality,
+      memberEmails: project.memberEmails?.length ? project.memberEmails : [targetEmail],
+      editorEmails: project.editorEmails?.length ? project.editorEmails : [targetEmail],
+      dateKey: request.dateKey,
+      displayDate: String(request.displayDate || '').slice(0, 20),
+      monthKey: request.monthKey,
+      entryTime: cleanEntry,
+      lunchTime: cleanLunch,
+      exitTime: cleanExit,
+      holiday: wt === 'CASA' ? false : !!request.holiday,
+      manualTime: wt === 'CASA' ? false : !!(request.manualTime || request.requestType === 'MANUAL_ENTRY'),
+      note: String(request.note || '').trim().slice(0, 150),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if ((project.bodegueroEmails || []).length > 0) attPayload.bodegueroEmails = project.bodegueroEmails;
+    if ((project.supervisorEmails || []).length > 0) attPayload.supervisorEmails = project.supervisorEmails;
+    if ((project.adminEmails || []).length > 0) attPayload.adminEmails = project.adminEmails;
+    if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
+      attPayload.adminTiers = project.adminTiers;
+    }
+    if (typeof request.latitude === 'number' && typeof request.longitude === 'number') {
+      attPayload.entryLat = request.latitude;
+      attPayload.entryLon = request.longitude;
+    }
+    batch.set(attRef, attPayload);
+  } else {
+    const attUpdates = {
+      userName: String(request.targetUserName || targetEmail.split('@')[0]).slice(0, 100),
+      markedByEmail: markerEmail,
+      markedByName: markerName,
+      markedAtMillis: nowMillis,
+      projectCode: resolvedCode,
+      projectName: resolvedPlace,
+      workType: wt,
+      customActivityId: cleanCustomId,
+      modality: resolvedModality,
+      holiday: wt === 'CASA' ? false : !!request.holiday,
+      updatedAt: serverTimestamp(),
+    };
+    if (wt === 'CASA') {
+      attUpdates.entryTime = '';
+      attUpdates.lunchTime = '';
+      attUpdates.exitTime = '';
+      attUpdates.manualTime = false;
+    } else if (request.requestType === 'EDIT_ATTENDANCE') {
+      attUpdates.entryTime = cleanEntry;
+      attUpdates.lunchTime = cleanLunch;
+      attUpdates.exitTime = cleanExit;
+      if (request.manualTime) attUpdates.manualTime = true;
+    } else {
+      if (cleanEntry) attUpdates.entryTime = cleanEntry;
+      if (cleanLunch) attUpdates.lunchTime = cleanLunch;
+      if (cleanExit) attUpdates.exitTime = cleanExit;
+      if (request.manualTime || request.requestType === 'MANUAL_ENTRY') attUpdates.manualTime = true;
+    }
+    if (request.note) attUpdates.note = String(request.note).trim().slice(0, 150);
+    batch.update(attRef, attUpdates);
+  }
+  batch.update(reqRef, approvalUpdates);
+  await commitWriteQueued(batch.commit());
+}
+
+export async function rejectAttendanceRequest(project, request, reason = '', knownWorkerProfiles = []) {
+  const { uid, email: actorEmail } = requireUser();
+  const isAdmin = isProjectAdmin(project, actorEmail, uid);
+  const isCorp = isAdmin && adminTierForEmail(project, actorEmail) === 'CORPORATE';
+  if (isCorp) {
+    throw new Error('El Administrativo Corporativo no rechaza solicitudes; solo recibe confirmaciones de las suyas.');
+  }
+  const isApproverAdmin = isAdmin && !isCorp;
+  const isSupervisor = isProjectSupervisor(project, actorEmail);
+  const reqTypeMeta = APPROVAL_TYPES[request.requestType];
+  if (reqTypeMeta?.requiresAdminOnly && !isApproverAdmin) {
+    throw new Error('Solo un Administrativo habilitado puede rechazar ediciones o eliminaciones.');
+  }
+  if (!isApproverAdmin && !isSupervisor) {
+    throw new Error('Solo un Supervisor o Administrativo puede gestionar esta solicitud.');
+  }
+
+  const actorName = resolveActorName(actorEmail, project, knownWorkerProfiles);
+  const resolvedByRole = isApproverAdmin ? 'ADMIN' : 'SUPERVISOR';
+  const reqRef = isStandaloneAttendanceProjectId(project.id)
+    ? doc(db, 'standaloneApprovals', request.id)
+    : doc(db, 'projects', project.id, 'approvalRequests', request.id);
+  await commitWriteQueued(
+    updateDoc(reqRef, {
+      status: 'REJECTED',
+      resolvedByEmail: actorEmail,
+      resolvedByName: actorName,
+      resolvedByRole,
+      resolutionNote: String(reason || '').trim().slice(0, 150),
+      resolvedAtMillis: Date.now(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+function replaceEmailInListJs(list, oldEmail, newEmail, maxLen = 30) {
+  return [
+    ...new Set(
+      (list || [])
+        .map((e) => {
+          const clean = normalizeEmail(e);
+          return clean === oldEmail ? newEmail : clean;
+        })
+        .filter(Boolean)
+    ),
+  ].slice(0, maxLen);
+}
+
+function replaceEmailInProjectJs(proj, uid, oldEmail, newEmail, newDisplayName) {
+  const newOwnerEmail =
+    proj.ownerId === uid && normalizeEmail(proj.ownerEmail) === oldEmail
+      ? newEmail
+      : proj.ownerEmail;
+  const memberEmails = replaceEmailInListJs(proj.memberEmails, oldEmail, newEmail);
+  const editorEmails = replaceEmailInListJs(proj.editorEmails, oldEmail, newEmail);
+  const bodegueroEmails = replaceEmailInListJs(proj.bodegueroEmails, oldEmail, newEmail);
+  const supervisorEmails = replaceEmailInListJs(proj.supervisorEmails, oldEmail, newEmail);
+  const adminEmails = replaceEmailInListJs(resolvedAdminEmails(proj), oldEmail, newEmail);
+  const adminTiers = {};
+  Object.entries(proj.adminTiers || {}).forEach(([k, v]) => {
+    const cleanK = normalizeEmail(k);
+    if (cleanK) adminTiers[cleanK === oldEmail ? newEmail : cleanK] = v;
+  });
+  const seenMp = new Set();
+  const memberProfiles = [];
+  for (const mp of proj.memberProfiles || []) {
+    const em = normalizeEmail(mp.email);
+    const nextEm = em === oldEmail ? newEmail : em;
+    if (!nextEm || seenMp.has(nextEm)) continue;
+    seenMp.add(nextEm);
+    memberProfiles.push(
+      em === oldEmail
+        ? { ...mp, email: newEmail, displayName: (newDisplayName || mp.displayName || '').slice(0, 100) }
+        : { ...mp, email: em }
+    );
+  }
+  const seenCr = new Set();
+  const crewRoster = [];
+  for (const cm of proj.crewRoster || []) {
+    const em = normalizeEmail(cm.email);
+    const nextEm = em === oldEmail ? newEmail : em;
+    if (!nextEm || seenCr.has(nextEm)) continue;
+    seenCr.add(nextEm);
+    crewRoster.push(
+      em === oldEmail
+        ? { email: newEmail, displayName: (newDisplayName || cm.displayName || '').slice(0, 100) }
+        : { email: em, displayName: cm.displayName || '' }
+    );
+  }
+  return {
+    ...proj,
+    ownerEmail: newOwnerEmail,
+    memberEmails,
+    editorEmails,
+    bodegueroEmails,
+    supervisorEmails,
+    adminEmails,
+    adminTiers,
+    memberProfiles,
+    crewRoster: crewRoster.slice(0, 60),
+  };
+}
+
+async function migrateAttendanceRecordDocJs({
+  colRef,
+  oldRec,
+  newDocId,
+  newEmail,
+  newUserId,
+  newUserName,
+  oldEmail,
+  parentMemberEmails,
+  parentEditorEmails,
+  parentBodegueroEmails,
+  parentSupervisorEmails,
+  parentAdminEmails,
+  parentAdminTiers = null,
+  isStandalone = false,
+}) {
+  const newRef = doc(colRef, newDocId);
+  let existingTarget = null;
+  try {
+    existingTarget = await getDoc(newRef);
+  } catch {}
+  const migratedMarkedByEmail =
+    normalizeEmail(oldRec.markedByEmail) === oldEmail ? newEmail : oldRec.markedByEmail || '';
+  const migratedMarkedByName =
+    normalizeEmail(oldRec.markedByEmail) === oldEmail && newUserName
+      ? newUserName
+      : oldRec.markedByName || '';
+
+  if (existingTarget?.exists?.() !== true) {
+    const payload = {
+      ownerId: oldRec.ownerId,
+      userId: newUserId,
+      userEmail: newEmail,
+      userName: (newUserName || oldRec.userName || '').slice(0, 100),
+      projectId: oldRec.projectId,
+      projectName: String(oldRec.projectName || (isStandalone ? 'Oficina' : 'Proyecto')).slice(0, 80),
+      modality: isStandalone ? 'NORMAL' : oldRec.modality === 'STANDBY' ? 'STANDBY' : 'NORMAL',
+      memberEmails: parentMemberEmails,
+      editorEmails: parentEditorEmails,
+      dateKey: oldRec.dateKey,
+      displayDate: String(oldRec.displayDate || '').slice(0, 20),
+      monthKey: oldRec.monthKey,
+      entryTime: oldRec.entryTime || '',
+      exitTime: oldRec.exitTime || '',
+      holiday: !!oldRec.holiday,
+      manualTime: !!oldRec.manualTime,
+      note: String(oldRec.note || '').slice(0, 150),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (migratedMarkedByEmail) payload.markedByEmail = migratedMarkedByEmail;
+    if (migratedMarkedByName) payload.markedByName = migratedMarkedByName;
+    if (oldRec.markedAtMillis > 0) payload.markedAtMillis = oldRec.markedAtMillis;
+    if (oldRec.projectCode) payload.projectCode = String(oldRec.projectCode).slice(0, 30);
+    if (oldRec.workType) payload.workType = oldRec.workType;
+    if (parentBodegueroEmails?.length) payload.bodegueroEmails = parentBodegueroEmails;
+    if (parentSupervisorEmails?.length) payload.supervisorEmails = parentSupervisorEmails;
+    if (parentAdminEmails?.length) payload.adminEmails = parentAdminEmails;
+    if (isStandalone && parentAdminTiers && Object.keys(parentAdminTiers).length) {
+      payload.adminTiers = parentAdminTiers;
+    }
+    if (oldRec.lunchTime) payload.lunchTime = String(oldRec.lunchTime).slice(0, 16);
+    if (oldRec.entryLat != null) payload.entryLat = oldRec.entryLat;
+    if (oldRec.entryLon != null) payload.entryLon = oldRec.entryLon;
+    if (oldRec.exitLat != null) payload.exitLat = oldRec.exitLat;
+    if (oldRec.exitLon != null) payload.exitLon = oldRec.exitLon;
+    await setDoc(newRef, payload);
+  } else {
+    const cur = existingTarget.data() || {};
+    const updates = {
+      userName: (newUserName || cur.userName || '').slice(0, 100),
+      updatedAt: serverTimestamp(),
+    };
+    if (!cur.entryTime && oldRec.entryTime) updates.entryTime = oldRec.entryTime;
+    if (!cur.lunchTime && oldRec.lunchTime) updates.lunchTime = String(oldRec.lunchTime).slice(0, 16);
+    if (!cur.exitTime && oldRec.exitTime) updates.exitTime = oldRec.exitTime;
+    if (!cur.note && oldRec.note) updates.note = String(oldRec.note).slice(0, 150);
+    if (oldRec.holiday && !cur.holiday) updates.holiday = true;
+    if (oldRec.manualTime && !cur.manualTime) updates.manualTime = true;
+    await updateDoc(newRef, updates);
+  }
+  if (oldRec.id && oldRec.id !== newDocId) {
+    try {
+      await deleteDoc(doc(colRef, oldRec.id));
+    } catch {}
+  }
+}
+
+async function performEmailMigrationPreProjectPassesJs({
+  uid,
+  actorEmail,
+  oldEmail,
+  newEmail,
+  newDisplayName,
+  oldProfileId,
+  newProfileDocId,
+  eligibleAdminProjects,
+}) {
+  const migratedName = String(newDisplayName || newEmail.split('@')[0]).trim().slice(0, 100);
+  const newUserId = newEmail === actorEmail ? uid : attendanceMemberKeyId(newEmail);
+
+  // Pass 1: Per-project attendance docs for oldEmail while project doc still authorizes actorEmail
+  for (const proj of eligibleAdminProjects) {
+    try {
+      const colRef = collection(db, 'projects', proj.id, 'attendance');
+      const snap = await getDocs(query(colRef, where('memberEmails', 'array-contains', actorEmail)));
+      for (const d of snap.docs) {
+        const rec = { id: d.id, ...d.data() };
+        if (normalizeEmail(rec.userEmail) !== oldEmail) continue;
+        const newDocId = attendanceDocId(newEmail, rec.dateKey);
+        try {
+          await migrateAttendanceRecordDocJs({
+            colRef,
+            oldRec: rec,
+            newDocId,
+            newEmail,
+            newUserId,
+            newUserName: migratedName,
+            oldEmail,
+            parentMemberEmails: proj.memberEmails || [],
+            parentEditorEmails: proj.editorEmails || [],
+            parentBodegueroEmails: proj.bodegueroEmails || [],
+            parentSupervisorEmails: proj.supervisorEmails || [],
+            parentAdminEmails: resolvedAdminEmails(proj),
+            isStandalone: false,
+          });
+        } catch {}
+      }
+    } catch {}
+  }
+
+  // Pass 2: Standalone attendance & standalone approvals
+  try {
+    const sAttCol = collection(db, 'standaloneAttendance');
+    const sAttSnap = await getDocs(query(sAttCol, where('adminEmails', 'array-contains', actorEmail)));
+    for (const d of sAttSnap.docs) {
+      const rec = { id: d.id, ...d.data() };
+      if (normalizeEmail(rec.userEmail) === oldEmail) {
+        const newDocId = `sa_${attendanceDocId(newEmail, rec.dateKey)}`;
+        const replacedTiers = {};
+        Object.entries(rec.adminTiers || {}).forEach(([k, v]) => {
+          const cleanK = normalizeEmail(k);
+          if (cleanK) replacedTiers[cleanK === oldEmail ? newEmail : cleanK] = v;
+        });
+        try {
+          await migrateAttendanceRecordDocJs({
+            colRef: sAttCol,
+            oldRec: rec,
+            newDocId,
+            newEmail,
+            newUserId,
+            newUserName: migratedName,
+            oldEmail,
+            parentMemberEmails: replaceEmailInListJs(rec.memberEmails, oldEmail, newEmail),
+            parentEditorEmails: replaceEmailInListJs(rec.editorEmails, oldEmail, newEmail),
+            parentBodegueroEmails: replaceEmailInListJs(rec.bodegueroEmails, oldEmail, newEmail),
+            parentSupervisorEmails: replaceEmailInListJs(rec.supervisorEmails, oldEmail, newEmail),
+            parentAdminEmails: replaceEmailInListJs(rec.adminEmails, oldEmail, newEmail),
+            parentAdminTiers: replacedTiers,
+            isStandalone: true,
+          });
+        } catch {}
+      } else {
+        const markedBy = normalizeEmail(rec.markedByEmail);
+        const allLists = [
+          ...(rec.memberEmails || []),
+          ...(rec.editorEmails || []),
+          ...(rec.bodegueroEmails || []),
+          ...(rec.supervisorEmails || []),
+          ...(rec.adminEmails || []),
+        ];
+        const touchesOld =
+          markedBy === oldEmail ||
+          allLists.some((e) => normalizeEmail(e) === oldEmail) ||
+          Object.keys(rec.adminTiers || {}).some((k) => normalizeEmail(k) === oldEmail);
+        if (touchesOld) {
+          const replacedTiers = {};
+          Object.entries(rec.adminTiers || {}).forEach(([k, v]) => {
+            const cleanK = normalizeEmail(k);
+            if (cleanK) replacedTiers[cleanK === oldEmail ? newEmail : cleanK] = v;
+          });
+          const updates = {
+            memberEmails: replaceEmailInListJs(rec.memberEmails, oldEmail, newEmail),
+            editorEmails: replaceEmailInListJs(rec.editorEmails, oldEmail, newEmail),
+            bodegueroEmails: replaceEmailInListJs(rec.bodegueroEmails, oldEmail, newEmail),
+            supervisorEmails: replaceEmailInListJs(rec.supervisorEmails, oldEmail, newEmail),
+            adminEmails: replaceEmailInListJs(rec.adminEmails, oldEmail, newEmail),
+            adminTiers: replacedTiers,
+            updatedAt: serverTimestamp(),
+          };
+          if (markedBy === oldEmail) {
+            updates.markedByEmail = newEmail;
+            updates.markedByName = migratedName;
+          }
+          try {
+            await updateDoc(d.ref, updates);
+          } catch {}
+        }
+      }
+    }
+  } catch {}
+
+  try {
+    const sAppCol = collection(db, 'standaloneApprovals');
+    const sAppSnap = await getDocs(query(sAppCol, where('adminEmails', 'array-contains', actorEmail)));
+    for (const d of sAppSnap.docs) {
+      const data = d.data() || {};
+      const reqEmail = normalizeEmail(data.requesterEmail);
+      const tgtEmail = normalizeEmail(data.targetUserEmail);
+      const resEmail = normalizeEmail(data.resolvedByEmail);
+      const allLists = [
+        ...(data.memberEmails || []),
+        ...(data.editorEmails || []),
+        ...(data.bodegueroEmails || []),
+        ...(data.supervisorEmails || []),
+        ...(data.adminEmails || []),
+      ];
+      const touchesOld =
+        reqEmail === oldEmail ||
+        tgtEmail === oldEmail ||
+        resEmail === oldEmail ||
+        allLists.some((e) => normalizeEmail(e) === oldEmail) ||
+        Object.keys(data.adminTiers || {}).some((k) => normalizeEmail(k) === oldEmail);
+      if (touchesOld) {
+        const replacedTiers = {};
+        Object.entries(data.adminTiers || {}).forEach(([k, v]) => {
+          const cleanK = normalizeEmail(k);
+          if (cleanK) replacedTiers[cleanK === oldEmail ? newEmail : cleanK] = v;
+        });
+        const updates = {
+          memberEmails: replaceEmailInListJs(data.memberEmails, oldEmail, newEmail),
+          editorEmails: replaceEmailInListJs(data.editorEmails, oldEmail, newEmail),
+          bodegueroEmails: replaceEmailInListJs(data.bodegueroEmails, oldEmail, newEmail),
+          supervisorEmails: replaceEmailInListJs(data.supervisorEmails, oldEmail, newEmail),
+          adminEmails: replaceEmailInListJs(data.adminEmails, oldEmail, newEmail),
+          adminTiers: replacedTiers,
+          updatedAt: serverTimestamp(),
+        };
+        if (reqEmail === oldEmail) {
+          updates.requesterEmail = newEmail;
+          updates.requesterName = migratedName;
+        }
+        if (tgtEmail === oldEmail) {
+          updates.targetUserEmail = newEmail;
+          updates.targetUserName = migratedName;
+        }
+        if (resEmail === oldEmail) {
+          updates.resolvedByEmail = newEmail;
+          updates.resolvedByName = migratedName;
+        }
+        try {
+          await updateDoc(d.ref, updates);
+        } catch {}
+      }
+    }
+  } catch {}
+
+  // Pass 3: Update adminEmails & viewerEmails on other managed workerProfiles before parent project swaps actorEmail
+  try {
+    const wpSnap = await getDocs(
+      query(collection(db, 'workerProfiles'), where('adminEmails', 'array-contains', actorEmail))
+    );
+    for (const d of wpSnap.docs) {
+      if (d.id === oldProfileId || d.id === newProfileDocId) continue;
+      const wpData = d.data() || {};
+      const admins = wpData.adminEmails || [];
+      const viewers = wpData.viewerEmails || [];
+      const touchesAdmins = admins.some((e) => normalizeEmail(e) === oldEmail);
+      const touchesViewers = viewers.some((e) => normalizeEmail(e) === oldEmail);
+      if (touchesAdmins || touchesViewers) {
+        const updates = { updatedAt: serverTimestamp() };
+        if (touchesAdmins) updates.adminEmails = replaceEmailInListJs(admins, oldEmail, newEmail, 30);
+        if (touchesViewers) updates.viewerEmails = replaceEmailInListJs(viewers, oldEmail, newEmail, 100);
+        try {
+          await updateDoc(d.ref, updates);
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+async function performEmailMigrationProjectPassesJs({
+  uid,
+  actorEmail,
+  oldEmail,
+  newEmail,
+  newDisplayName,
+  projects,
+}) {
+  const migratedName = String(newDisplayName || newEmail.split('@')[0]).trim().slice(0, 100);
+  for (const proj of projects) {
+    const touchesProj =
+      normalizeEmail(proj.ownerEmail) === oldEmail ||
+      (proj.memberEmails || []).some((e) => normalizeEmail(e) === oldEmail) ||
+      (proj.editorEmails || []).some((e) => normalizeEmail(e) === oldEmail) ||
+      (proj.bodegueroEmails || []).some((e) => normalizeEmail(e) === oldEmail) ||
+      (proj.supervisorEmails || []).some((e) => normalizeEmail(e) === oldEmail) ||
+      resolvedAdminEmails(proj).some((e) => normalizeEmail(e) === oldEmail) ||
+      Object.keys(proj.adminTiers || {}).some((k) => normalizeEmail(k) === oldEmail) ||
+      (proj.memberProfiles || []).some((mp) => normalizeEmail(mp.email) === oldEmail) ||
+      (proj.crewRoster || []).some((cm) => normalizeEmail(cm.email) === oldEmail);
+    if (!touchesProj) continue;
+
+    const replaced = replaceEmailInProjectJs(proj, uid, oldEmail, newEmail, migratedName);
+    const projectAdmins = replaced.adminEmails;
+
+    try {
+      const tSnap = await getDocs(query(collection(db, 'projects', proj.id, 'tasks'), where('memberEmails', 'array-contains', actorEmail)));
+      for (let i = 0; i < tSnap.docs.length; i += 350) {
+        const batch = writeBatch(db);
+        tSnap.docs.slice(i, i + 350).forEach((d) => {
+          batch.update(d.ref, {
+            memberEmails: replaced.memberEmails,
+            editorEmails: replaced.editorEmails,
+            bodegueroEmails: replaced.bodegueroEmails,
+            supervisorEmails: replaced.supervisorEmails,
+            adminEmails: projectAdmins,
+            updatedAt: serverTimestamp(),
+          });
+        });
+        await batch.commit();
+      }
+    } catch {}
+
+    try {
+      const aSnap = await getDocs(query(collection(db, 'projects', proj.id, 'attendance'), where('memberEmails', 'array-contains', actorEmail)));
+      for (let i = 0; i < aSnap.docs.length; i += 350) {
+        const batch = writeBatch(db);
+        aSnap.docs.slice(i, i + 350).forEach((d) => {
+          const markedBy = normalizeEmail(d.data()?.markedByEmail);
+          const updates = {
+            memberEmails: replaced.memberEmails,
+            editorEmails: replaced.editorEmails,
+            bodegueroEmails: replaced.bodegueroEmails,
+            supervisorEmails: replaced.supervisorEmails,
+            adminEmails: projectAdmins,
+            updatedAt: serverTimestamp(),
+          };
+          if (markedBy === oldEmail) {
+            updates.markedByEmail = newEmail;
+            updates.markedByName = migratedName;
+          }
+          batch.update(d.ref, updates);
+        });
+        await batch.commit();
+      }
+    } catch {}
+
+    try {
+      const cSnap = await getDocs(query(collection(db, 'projects', proj.id, 'crews'), where('memberEmails', 'array-contains', actorEmail)));
+      for (let i = 0; i < cSnap.docs.length; i += 350) {
+        const batch = writeBatch(db);
+        cSnap.docs.slice(i, i + 350).forEach((d) => {
+          const data = d.data() || {};
+          const createdBy = normalizeEmail(data.createdByEmail);
+          const updatedMembers = (data.members || []).map((entry) => {
+            const em = normalizeEmail(entry?.email);
+            return em === oldEmail
+              ? { email: newEmail, displayName: migratedName || entry?.displayName || '' }
+              : { email: em, displayName: entry?.displayName || '' };
+          });
+          const updates = {
+            members: updatedMembers,
+            memberEmails: replaced.memberEmails,
+            editorEmails: replaced.editorEmails,
+            bodegueroEmails: replaced.bodegueroEmails,
+            supervisorEmails: replaced.supervisorEmails,
+            adminEmails: projectAdmins,
+            updatedAt: serverTimestamp(),
+          };
+          if (createdBy === oldEmail) updates.createdByEmail = newEmail;
+          batch.update(d.ref, updates);
+        });
+        await batch.commit();
+      }
+    } catch {}
+
+    try {
+      const rSnap = await getDocs(query(collection(db, 'projects', proj.id, 'approvalRequests'), where('memberEmails', 'array-contains', actorEmail)));
+      for (let i = 0; i < rSnap.docs.length; i += 350) {
+        const batch = writeBatch(db);
+        rSnap.docs.slice(i, i + 350).forEach((d) => {
+          const data = d.data() || {};
+          const reqEmail = normalizeEmail(data.requesterEmail);
+          const tgtEmail = normalizeEmail(data.targetUserEmail);
+          const resEmail = normalizeEmail(data.resolvedByEmail);
+          const updates = {
+            memberEmails: replaced.memberEmails,
+            editorEmails: replaced.editorEmails,
+            bodegueroEmails: replaced.bodegueroEmails,
+            supervisorEmails: replaced.supervisorEmails,
+            adminEmails: projectAdmins,
+            updatedAt: serverTimestamp(),
+          };
+          if (reqEmail === oldEmail) {
+            updates.requesterEmail = newEmail;
+            updates.requesterName = migratedName;
+          }
+          if (tgtEmail === oldEmail) {
+            updates.targetUserEmail = newEmail;
+            updates.targetUserName = migratedName;
+          }
+          if (resEmail === oldEmail) {
+            updates.resolvedByEmail = newEmail;
+            updates.resolvedByName = migratedName;
+          }
+          batch.update(d.ref, updates);
+        });
+        await batch.commit();
+      }
+    } catch {}
+
+    // Parent project doc LAST
+    try {
+      const projUpdates = {
+        memberEmails: replaced.memberEmails,
+        editorEmails: replaced.editorEmails,
+        bodegueroEmails: replaced.bodegueroEmails,
+        supervisorEmails: replaced.supervisorEmails,
+        adminEmails: projectAdmins,
+        adminTiers: replaced.adminTiers,
+        memberProfiles: replaced.memberProfiles,
+        crewRoster: replaced.crewRoster,
+        updatedAt: serverTimestamp(),
+      };
+      if (replaced.ownerEmail !== proj.ownerEmail) {
+        projUpdates.ownerEmail = replaced.ownerEmail;
+      }
+      await updateDoc(doc(db, 'projects', proj.id), projUpdates);
+    } catch {}
+  }
+}
+
+export async function upsertWorkerProfile(
+  profile,
+  adminProjects,
+  assignedProjectIds = null,
+  previousEmail = '',
+  knownFichas = []
+) {
+  const { uid, email: actorEmail, photoURL } = requireUser();
+  const eligible = (adminProjects || []).filter((p) => !p.deleted && isProjectAdmin(p, actorEmail, uid));
+  if (eligible.length === 0) {
+    throw new Error('Solo un Administrativo puede crear o modificar fichas de perfil.');
+  }
+  const cleanAssignedIds = Array.isArray(assignedProjectIds)
+    ? new Set(assignedProjectIds.filter(Boolean))
+    : null;
+  const sourceProject =
+    eligible.find((p) => cleanAssignedIds?.has(p.id)) ||
+    eligible.find((p) => p.id === profile.sourceProjectId) ||
+    eligible[0];
+  const cleanEmail = normalizeEmail(profile.email);
+  if (!cleanEmail || !cleanEmail.includes('@')) throw new Error('Ingresa un correo de Google válido.');
+  const cleanPrevEmail = normalizeEmail(previousEmail);
+  const isEmailMigration = !!cleanPrevEmail && cleanPrevEmail.includes('@') && cleanPrevEmail !== cleanEmail;
+
+  const cleanName = String(profile.displayName || '').trim().slice(0, 100);
+  if (!cleanName) throw new Error('El nombre es obligatorio.');
+
+  const docId = isEmailMigration
+    ? workerProfileDocId(cleanEmail)
+    : profile.id || workerProfileDocId(cleanEmail);
+  const ref = doc(db, 'workerProfiles', docId);
+  const snap = await getDocCacheFirst(ref);
+  const existingAdmins = snap?.exists?.()
+    ? (snap.data()?.adminEmails || []).map(normalizeEmail).filter(Boolean)
+    : [];
+  const existingViewers = snap?.exists?.()
+    ? (snap.data()?.viewerEmails || []).map(normalizeEmail).filter(Boolean)
+    : [];
+  const targetRole = profile.role === 'OWNER' ? 'ADMIN' : profile.role || 'EDITOR';
+  const targetTier = ADMIN_TIERS[profile.adminTier] ? profile.adminTier : 'NORMAL';
+  const targetIsAdmin = targetRole === 'ADMIN' || targetRole === 'OWNER';
+  const workspacePlatinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, knownFichas);
+  const rawAdminEmails = [
+    actorEmail,
+    ...workspacePlatinumAdmins,
+    ...eligible.flatMap((p) => resolvedAdminEmails(p)),
+    ...existingAdmins,
+    ...((profile.adminEmails || []).map(normalizeEmail).filter(Boolean)),
+  ].filter(Boolean);
+  const adminEmails = [
+    ...new Set(
+      isEmailMigration
+        ? rawAdminEmails
+            .map((em) => (em === cleanPrevEmail && targetIsAdmin ? cleanEmail : em))
+            .filter((em) => !(em === cleanPrevEmail && !targetIsAdmin))
+        : rawAdminEmails
+    ),
+  ].slice(0, 30);
+  if (adminEmails.length === 0) adminEmails.push(actorEmail);
+
+  const cleanContractEndDate = sanitizeIsoDateKey(profile.contractEndDate);
+  const cleanProjectAssignments = sanitizeProjectAssignmentsForSave(profile.projectAssignments);
+  const rawViewerEmails = computeViewerEmailsForProfile(
+    cleanEmail,
+    adminProjects,
+    adminEmails,
+    [...existingViewers, ...(profile.viewerEmails || [])]
+  );
+  const viewerEmails = [
+    ...new Set(
+      isEmailMigration
+        ? replaceEmailInListJs(rawViewerEmails, cleanPrevEmail, cleanEmail, 100)
+        : rawViewerEmails
+    ),
+  ].slice(0, 100);
+
+  let autoGooglePhoto = '';
+  if (cleanEmail === actorEmail) {
+    autoGooglePhoto = String(photoURL || '');
+  } else {
+    for (const p of adminProjects || []) {
+      const m = (p.memberProfiles || []).find((mp) => normalizeEmail(mp.email) === cleanEmail && mp.photoUrl);
+      if (m?.photoUrl) {
+        autoGooglePhoto = m.photoUrl;
+        break;
+      }
+    }
+  }
+  const cleanPhoto = String(profile.photoUrl || autoGooglePhoto || '').trim().slice(0, 80000);
+
+  if (isEmailMigration) {
+    await performEmailMigrationPreProjectPassesJs({
+      uid,
+      actorEmail,
+      oldEmail: cleanPrevEmail,
+      newEmail: cleanEmail,
+      newDisplayName: cleanName,
+      oldProfileId: String(profile.id || ''),
+      newProfileDocId: docId,
+      eligibleAdminProjects: eligible,
+    });
+  }
+
+  const baseData = {
+    sourceProjectId: sourceProject.id,
+    adminEmails,
+    viewerEmails,
+    email: cleanEmail,
+    displayName: cleanName,
+    photoUrl: cleanPhoto,
+    role: targetRole,
+    adminTier: targetTier,
+    userCode: String(profile.userCode || '').trim().slice(0, 30),
+    irataLevel: String(profile.irataLevel || '').trim().slice(0, 40),
+    irataRenewalDate: String(profile.irataRenewalDate || '').trim().slice(0, 32),
+    gwoCert: String(profile.gwoCert || '').trim().slice(0, 80),
+    gwoRenewalDate: String(profile.gwoRenewalDate || '').trim().slice(0, 32),
+    driverLicense: String(profile.driverLicense || '').trim().slice(0, 40),
+    contractEndDate: cleanContractEndDate,
+    projectAssignments: cleanProjectAssignments,
+    notes: String(profile.notes || '').trim().slice(0, 200),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (snap?.exists?.() !== true) {
+    await commitWriteQueued(
+      setDoc(ref, {
+        ownerId: uid,
+        ...baseData,
+        createdAt: serverTimestamp(),
+      })
+    );
+  } else {
+    await commitWriteQueued(updateDoc(ref, baseData));
+  }
+
+  if (isEmailMigration) {
+    const oldWpToDelete =
+      profile.id && profile.id !== docId
+        ? profile.id
+        : workerProfileDocId(cleanPrevEmail) !== docId
+        ? workerProfileDocId(cleanPrevEmail)
+        : '';
+    if (oldWpToDelete) {
+      try {
+        await deleteDoc(doc(db, 'workerProfiles', oldWpToDelete));
+      } catch {}
+    }
+    await performEmailMigrationProjectPassesJs({
+      uid,
+      actorEmail,
+      oldEmail: cleanPrevEmail,
+      newEmail: cleanEmail,
+      newDisplayName: cleanName,
+      projects: eligible,
+    });
+  }
+
+  const effectiveEligible = isEmailMigration
+    ? eligible.map((p) => replaceEmailInProjectJs(p, uid, cleanPrevEmail, cleanEmail, cleanName))
+    : eligible;
+
+  // Sync membership, role, adminTier, displayName, photoUrl, and crewRoster onto assigned/existing admin projects
+  const safeProjectPhoto = cleanPhoto.startsWith('https://') && cleanPhoto.length <= 500 ? cleanPhoto : '';
+  const projectsToSync = effectiveEligible.filter((p) => {
+    const isMember = (p.memberEmails || []).some((e) => normalizeEmail(e) === cleanEmail);
+    const isExplicit = cleanAssignedIds ? cleanAssignedIds.has(p.id) : false;
+    return cleanAssignedIds ? isExplicit : isMember;
+  });
+  const projectsToUnassign = cleanAssignedIds
+    ? effectiveEligible.filter((p) => {
+        const isMember = (p.memberEmails || []).some((e) => normalizeEmail(e) === cleanEmail);
+        const isProjOwner = cleanEmail === normalizeEmail(p.ownerEmail);
+        return isMember && !cleanAssignedIds.has(p.id) && !isProjOwner && cleanEmail !== actorEmail;
+      })
+    : [];
+
+  for (const proj of projectsToSync) {
+    const ownerClean = normalizeEmail(proj.ownerEmail);
+    const isProjOwner = cleanEmail === ownerClean;
+    const alreadyMember = (proj.memberEmails || []).some((e) => normalizeEmail(e) === cleanEmail);
+    if (!alreadyMember && (proj.memberEmails || []).length >= 30) continue;
+
+    const effectiveRole = isProjOwner ? 'OWNER' : targetRole;
+    const existingMember = (proj.memberProfiles || []).find((m) => normalizeEmail(m.email) === cleanEmail);
+    const resolvedPhoto = (safeProjectPhoto || existingMember?.photoUrl || '').slice(0, 500);
+
+    const updatedProfiles = [
+      ...(proj.memberProfiles || []).filter((m) => normalizeEmail(m.email) !== cleanEmail),
+      {
+        email: cleanEmail,
+        displayName: cleanName,
+        photoUrl: resolvedPhoto,
+        role: effectiveRole,
+      },
+    ];
+    const updatedRoster = [
+      ...(proj.crewRoster || []).filter((m) => normalizeEmail(m.email) !== cleanEmail),
+      { email: cleanEmail, displayName: cleanName },
+    ].slice(0, 60);
+
+    const newMembers = alreadyMember
+      ? proj.memberEmails || []
+      : [...new Set([...(proj.memberEmails || []), cleanEmail])].slice(0, 30);
+    const canEdit = ['OWNER', 'ADMIN', 'SUPERVISOR', 'BODEGUERO', 'EDITOR'].includes(effectiveRole);
+    const newEditors = canEdit
+      ? [...new Set([...(proj.editorEmails || []), cleanEmail])]
+      : (proj.editorEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail);
+    const newSupervisors =
+      effectiveRole === 'SUPERVISOR'
+        ? [...new Set([...(proj.supervisorEmails || []), cleanEmail])]
+        : (proj.supervisorEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail);
+    const newBodegueros =
+      effectiveRole === 'BODEGUERO'
+        ? [...new Set([...(proj.bodegueroEmails || []), cleanEmail])]
+        : (proj.bodegueroEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail);
+    const baseAdmins = resolvedAdminEmails(proj);
+    const newAdmins =
+      effectiveRole === 'OWNER' || effectiveRole === 'ADMIN'
+        ? [...new Set([...baseAdmins, cleanEmail])]
+        : baseAdmins.filter((e) => normalizeEmail(e) !== cleanEmail);
+    const newAdminTiers = { ...(proj.adminTiers || {}) };
+    if (ownerClean && !newAdminTiers[ownerClean]) newAdminTiers[ownerClean] = 'PLATINUM';
+    if (isProjOwner) newAdminTiers[cleanEmail] = 'PLATINUM';
+    else if (effectiveRole === 'ADMIN') newAdminTiers[cleanEmail] = targetTier;
+    else delete newAdminTiers[cleanEmail];
+
+    try {
+      await commitTeamChange(proj, {
+        memberEmails: newMembers,
+        editorEmails: newEditors,
+        bodegueroEmails: newBodegueros,
+        supervisorEmails: newSupervisors,
+        adminEmails: newAdmins,
+        adminTiers: newAdminTiers,
+        memberProfiles: updatedProfiles,
+        crewRoster: updatedRoster,
+        skipWorkerProfileSync: true,
+      });
+    } catch {}
+  }
+
+  for (const proj of projectsToUnassign) {
+    try {
+      await commitTeamChange(proj, {
+        memberEmails: (proj.memberEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail),
+        editorEmails: (proj.editorEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail),
+        bodegueroEmails: (proj.bodegueroEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail),
+        supervisorEmails: (proj.supervisorEmails || []).filter((e) => normalizeEmail(e) !== cleanEmail),
+        adminEmails: resolvedAdminEmails(proj).filter((e) => normalizeEmail(e) !== cleanEmail),
+        adminTiers: Object.fromEntries(
+          Object.entries(proj.adminTiers || {}).filter(([k]) => normalizeEmail(k) !== cleanEmail)
+        ),
+        memberProfiles: (proj.memberProfiles || []).filter((m) => normalizeEmail(m.email) !== cleanEmail),
+        crewRoster: (proj.crewRoster || []).filter((m) => normalizeEmail(m.email) !== cleanEmail),
+        skipWorkerProfileSync: true,
+      });
+    } catch {}
+  }
+
+  return docId;
+}
+
+export async function migrateOwnAccountEmail(newEmail, selfProfile, activeProjects) {
+  const { email: oldEmail } = requireUser();
+  const cleanNew = normalizeEmail(newEmail);
+  if (!cleanNew || !cleanNew.includes('@') || cleanNew.length < 5) {
+    throw new Error('Ingresa un correo de Google válido.');
+  }
+  if (cleanNew === oldEmail) {
+    throw new Error('El correo nuevo es igual al correo actual.');
+  }
+  return upsertWorkerProfile(
+    { ...(selfProfile || {}), email: cleanNew },
+    activeProjects,
+    null,
+    oldEmail
+  );
+}
+
+export async function syncAdminFichasAccess(adminProjects, currentFichas) {
+  const user = auth.currentUser;
+  if (!user || !user.uid) return;
+  const actorEmail = normalizeEmail(user.email);
+  if (!actorEmail) return;
+  const eligible = (adminProjects || []).filter((p) => !p.deleted && isProjectAdmin(p, actorEmail, user.uid));
+  if (eligible.length === 0) return;
+
+  const platinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, currentFichas);
+  const expectedAdmins = [
+    ...new Set([actorEmail, ...platinumAdmins, ...eligible.flatMap((p) => resolvedAdminEmails(p))].filter(Boolean)),
+  ].slice(0, 30);
+  const baseViewerEmails = computeViewerEmailsForProfile('', adminProjects, expectedAdmins, []);
+  const fallbackProjId = eligible[0].id;
+  const adminProjIds = new Set(eligible.map((p) => p.id));
+
+  for (const wp of currentFichas || []) {
+    if (!wp?.id) continue;
+    const currentAdmins = (wp.adminEmails || []).map(normalizeEmail).filter(Boolean);
+    if (!currentAdmins.includes(actorEmail)) continue;
+    const currentSet = new Set(currentAdmins);
+    const missingAdmin = expectedAdmins.some((em) => !currentSet.has(em));
+    const wpCleanEmail = normalizeEmail(wp.email);
+    const expectedViewersForWp = [
+      ...new Set([wpCleanEmail, ...baseViewerEmails].filter(Boolean)),
+    ].slice(0, 100);
+    const currentViewers = (wp.viewerEmails || []).map(normalizeEmail).filter(Boolean);
+    const currentViewerSet = new Set(currentViewers);
+    const missingViewer = expectedViewersForWp.some((em) => !currentViewerSet.has(em));
+    const validSourceId = adminProjIds.has(wp.sourceProjectId) ? wp.sourceProjectId : fallbackProjId;
+    if (!missingAdmin && !missingViewer && validSourceId === wp.sourceProjectId) continue;
+    const mergedAdmins = [...new Set([...currentAdmins, ...expectedAdmins])].slice(0, 30);
+    const mergedViewers = [...new Set([...currentViewers, ...expectedViewersForWp])].slice(0, 100);
+    try {
+      await updateDoc(doc(db, 'workerProfiles', wp.id), {
+        sourceProjectId: validSourceId,
+        adminEmails: mergedAdmins,
+        viewerEmails: mergedViewers,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {}
+  }
+}
+
+let lastSyncedWorkerPhotoKey = '';
+
+export async function syncCurrentUserGooglePhotoInWorkerProfile(workerProfiles) {
+  const user = auth.currentUser;
+  if (!user || !user.email || !user.photoURL) return;
+  const emailLower = normalizeEmail(user.email);
+  const googlePhoto = String(user.photoURL || '').trim().slice(0, 500);
+  if (!googlePhoto) return;
+
+  const selfFicha = (workerProfiles || []).find((w) => normalizeEmail(w.email) === emailLower && w.id);
+  if (!selfFicha) return;
+  const existing = String(selfFicha.photoUrl || '').trim();
+  const shouldUpdate = !existing || (existing.startsWith('https://') && existing !== googlePhoto);
+  if (!shouldUpdate) return;
+
+  const cacheKey = `${selfFicha.id}|${googlePhoto}`;
+  if (lastSyncedWorkerPhotoKey === cacheKey) return;
+  lastSyncedWorkerPhotoKey = cacheKey;
+
+  try {
+    await updateDoc(doc(db, 'workerProfiles', selfFicha.id), {
+      photoUrl: googlePhoto,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    lastSyncedWorkerPhotoKey = '';
+  }
+}
+
+export async function updateOwnWorkerProfilePhoto(existingProfile, newPhotoUrl, memberProjects, fallbackName) {
+  const { uid, email: actorEmail, displayName, photoURL } = requireUser();
+  const cleanPhoto = String(newPhotoUrl || photoURL || '').trim().slice(0, 80000);
+  if (existingProfile?.id) {
+    await updateDoc(doc(db, 'workerProfiles', existingProfile.id), {
+      photoUrl: cleanPhoto,
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  }
+  const active = (memberProjects || []).filter((p) => !p.deleted);
+  const source = active[0];
+  if (!source) throw new Error('Debes participar en un proyecto para guardar tu ficha.');
+  const docId = workerProfileDocId(actorEmail);
+  const ref = doc(db, 'workerProfiles', docId);
+  const snap = await getDoc(ref);
+  if (snap.exists()) {
+    await updateDoc(ref, { photoUrl: cleanPhoto, updatedAt: serverTimestamp() });
+  } else {
+    const adminEmails = [...new Set([
+      ...collectWorkspacePlatinumAdmins(active),
+      ...active.flatMap((p) => p.adminEmails || [p.ownerEmail]),
+    ].map(normalizeEmail).filter(Boolean))].slice(0, 30);
+    const viewerEmails = computeViewerEmailsForProfile(actorEmail, active, adminEmails, []);
+    await setDoc(ref, {
+      ownerId: uid,
+      sourceProjectId: source.id,
+      adminEmails,
+      viewerEmails,
+      email: actorEmail,
+      displayName: String(fallbackName || displayName || actorEmail.split('@')[0]).slice(0, 100),
+      photoUrl: cleanPhoto,
+      role: 'EDITOR',
+      adminTier: 'NORMAL',
+      userCode: '',
+      irataLevel: '',
+      irataRenewalDate: '',
+      gwoCert: '',
+      gwoRenewalDate: '',
+      driverLicense: '',
+      contractEndDate: '',
+      projectAssignments: [],
+      notes: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+}
+
+export async function deleteWorkerProfile(profileId) {
+  requireUser();
+  await deleteDoc(doc(db, 'workerProfiles', profileId));
+}
+
+export function observeBackups(uid, onData, onError) {
+  if (!uid) return () => {};
+  return onSnapshot(
+    collection(db, 'users', uid, 'backups'),
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      list.sort((a, b) => (b.createdAtMillis || 0) - (a.createdAtMillis || 0));
+      onData(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export async function collectLiveBackupBundle(projects, includeLargePhotos = true) {
+  const { email } = requireUser();
+  const activeProjects = (projects || []).filter((p) => !p.deleted);
+  const tasksByProject = {};
+  const attendanceByProject = {};
+  const crewsByProject = {};
+
+  for (const proj of activeProjects) {
+    const tSnap = await getDocs(
+      query(collection(db, 'projects', proj.id, 'tasks'), where('memberEmails', 'array-contains', email))
+    );
+    tasksByProject[proj.id] = tSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+
+    try {
+      const aSnap = await getDocs(
+        query(collection(db, 'projects', proj.id, 'attendance'), where('memberEmails', 'array-contains', email))
+      );
+      attendanceByProject[proj.id] = aSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    } catch {
+      attendanceByProject[proj.id] = [];
+    }
+
+    try {
+      const cSnap = await getDocs(
+        query(collection(db, 'projects', proj.id, 'crews'), where('memberEmails', 'array-contains', email))
+      );
+      crewsByProject[proj.id] = cSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    } catch {
+      crewsByProject[proj.id] = [];
+    }
+  }
+
+  const workersMap = new Map();
+  try {
+    const ownW = await getDocs(query(collection(db, 'workerProfiles'), where('email', '==', email)));
+    ownW.docs.forEach((d) => workersMap.set(normalizeEmail(d.data().email), { id: d.id, ...d.data() }));
+  } catch {}
+  try {
+    const viewW = await getDocs(query(collection(db, 'workerProfiles'), where('viewerEmails', 'array-contains', email)));
+    viewW.docs.forEach((d) => workersMap.set(normalizeEmail(d.data().email), { id: d.id, ...d.data() }));
+  } catch {}
+  try {
+    const admW = await getDocs(query(collection(db, 'workerProfiles'), where('adminEmails', 'array-contains', email)));
+    admW.docs.forEach((d) => workersMap.set(normalizeEmail(d.data().email), { id: d.id, ...d.data() }));
+  } catch {}
+
+  return buildPortableBackupBundle({
+    projects: activeProjects,
+    tasksByProject,
+    attendanceByProject,
+    crewsByProject,
+    workerProfiles: [...workersMap.values()],
+    exportedByEmail: email,
+    includeLargePhotos,
+  });
+}
+
+export async function createCloudBackup(triggerType, projects) {
+  const { uid } = requireUser();
+  const bundle = await collectLiveBackupBundle(projects, false);
+  const nowMillis = Date.now();
+  const dt = new Date(nowMillis);
+  const pad = (n) => String(n).padStart(2, '0');
+  const label = `${triggerType === 'AUTO_24H' ? 'Auto 24h' : 'Manual'} · ${pad(dt.getDate())}/${pad(dt.getMonth() + 1)}/${dt.getFullYear()} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  const summary = summarizeBackupBundle(bundle);
+  const backupRef = doc(collection(db, 'users', uid, 'backups'));
+
+  const headBatch = writeBatch(db);
+  headBatch.set(backupRef, {
+    userId: uid,
+    triggerType: triggerType === 'AUTO_24H' ? 'AUTO_24H' : 'MANUAL',
+    createdAtMillis: nowMillis,
+    projectCount: Math.min(500, summary.projectCount),
+    taskCount: Math.min(10000, summary.taskCount),
+    label: label.slice(0, 120),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  const snapPayloads = bundle.projects.map((entry, idx) => ({
+    projId: entry.originalProjectId,
+    data: {
+      userId: uid,
+      ...buildFirestoreSnapshotPayload(entry, idx === 0 ? bundle.workerProfiles : []),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+  }));
+
+  snapPayloads.slice(0, 350).forEach((sp) => {
+    headBatch.set(doc(db, 'users', uid, 'backups', backupRef.id, 'snapshots', sp.projId), sp.data);
+  });
+  await headBatch.commit();
+
+  for (let i = 350; i < snapPayloads.length; i += 350) {
+    const chunk = snapPayloads.slice(i, i + 350);
+    const extraBatch = writeBatch(db);
+    chunk.forEach((sp) => {
+      extraBatch.set(doc(db, 'users', uid, 'backups', backupRef.id, 'snapshots', sp.projId), sp.data);
+    });
+    await extraBatch.commit();
+  }
+
+  return backupRef.id;
+}
+
+export async function loadCloudBackupBundle(backupId) {
+  const { uid, email } = requireUser();
+  const backupRef = doc(db, 'users', uid, 'backups', backupId);
+  const headSnap = await getDoc(backupRef);
+  const createdAtMillis = headSnap.data()?.createdAtMillis || Date.now();
+  const snaps = await getDocs(collection(db, 'users', uid, 'backups', backupId, 'snapshots'));
+
+  const projects = [];
+  const workersMap = new Map();
+  for (const sDoc of snaps.docs) {
+    const sData = sDoc.data() || {};
+    const parsed = parseFirestoreSnapshot(sData.originalProjectId || sDoc.id, sData.projectData || {}, sData.tasksData || []);
+    projects.push(...parsed.projects);
+    parsed.workerProfiles.forEach((w) => workersMap.set(normalizeEmail(w.email), w));
+  }
+  return {
+    format: 'avance_wtg_backup',
+    version: 1,
+    exportedAtMillis: createdAtMillis,
+    exportedByEmail: email,
+    projects,
+    workerProfiles: [...workersMap.values()],
+  };
+}
+
+export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
+  const { uid, email, displayName, photoURL } = requireUser();
+  const actorName = String(displayName || email.split('@')[0]).slice(0, 100);
+  const ownerProfile = {
+    email,
+    displayName: actorName,
+    photoUrl: String(photoURL || '').slice(0, 500),
+    role: 'OWNER',
+  };
+
+  let restoredProjects = 0;
+  let restoredTasks = 0;
+  let restoredAttendance = 0;
+  let restoredCrews = 0;
+  let restoredWorkers = 0;
+  let firstAdminProjId = null;
+  let firstAdminList = [email];
+
+  for (const entry of bundle.projects || []) {
+    let existingSnap = null;
+    if (mode === 'RESTORE_IN_PLACE' && isValidFirestoreId(entry.originalProjectId)) {
+      try {
+        const s = await getDoc(doc(db, 'projects', entry.originalProjectId));
+        existingSnap = s;
+      } catch {
+        existingSnap = null;
+      }
+    }
+
+    const existingObj = existingSnap?.exists() ? { id: existingSnap.id, ...existingSnap.data() } : null;
+    const canUpdateInPlace = !!existingObj && isProjectAdmin(existingObj, email, uid);
+
+    let targetProjRef;
+    if (mode === 'RESTORE_AS_COPIES') {
+      targetProjRef = doc(collection(db, 'projects'));
+    } else if (existingSnap && !existingSnap.exists()) {
+      targetProjRef = doc(db, 'projects', entry.originalProjectId);
+    } else if (canUpdateInPlace) {
+      targetProjRef = existingSnap.ref;
+    } else {
+      targetProjRef = doc(collection(db, 'projects'));
+    }
+    const creatingNew = !existingObj || !canUpdateInPlace;
+
+    const members = !creatingNew ? [...new Set([...(existingObj.memberEmails || []), email])].slice(0, 30) : [email];
+    const editors = !creatingNew ? [...new Set([...(existingObj.editorEmails || []), email])].slice(0, 30) : [email];
+    const bodegueros = !creatingNew ? [...new Set(existingObj.bodegueroEmails || [])].slice(0, 30) : [];
+    const supervisors = !creatingNew ? [...new Set(existingObj.supervisorEmails || [])].slice(0, 30) : [];
+    const admins = !creatingNew ? [...new Set([...(existingObj.adminEmails || [existingObj.ownerEmail]), email])].slice(0, 30) : [email];
+    const isApproverAdmin = creatingNew || (!!existingObj && adminTierForEmail(existingObj, email) !== 'CORPORATE');
+    const ownerId = !creatingNew ? existingObj.ownerId || uid : uid;
+    const ownerEmail = !creatingNew ? existingObj.ownerEmail || email : email;
+
+    if (!firstAdminProjId) {
+      firstAdminProjId = targetProjRef.id;
+      firstAdminList = admins;
+    }
+
+    const summary = computeProjectSummary(entry.tasks || [], entry.projectType);
+    const restoredName =
+      mode === 'RESTORE_AS_COPIES' && !entry.name.endsWith('(Copia)')
+        ? `${entry.name.slice(0, 71)} (Copia)`
+        : entry.name.slice(0, 80);
+
+    const childOps = [];
+
+    for (const task of (entry.tasks || []).slice(0, 500)) {
+      const useTaskId = !creatingNew && isValidFirestoreId(task.taskId);
+      const tRef = useTaskId
+        ? doc(db, 'projects', targetProjRef.id, 'tasks', task.taskId)
+        : doc(collection(db, 'projects', targetProjRef.id, 'tasks'));
+      let existingTask = null;
+      if (useTaskId) {
+        try {
+          existingTask = await getDoc(tRef);
+        } catch {
+          existingTask = null;
+        }
+      }
+      const cleanStages = (task.stages || []).slice(0, 30).map((st, sIdx) => ({
+        stageId: String(st.stageId || `st_${sIdx}`).slice(0, 64),
+        name: String(st.name || 'Etapa').slice(0, 80),
+        completed: !!st.completed,
+        completedDate: st.completed ? String(st.completedDate || '').trim().slice(0, 32) : '',
+      }));
+      if (!existingTask || !existingTask.exists()) {
+        childOps.push((batch) => {
+          const payload = {
+            ownerId,
+            projectId: targetProjRef.id,
+            memberEmails: members,
+            editorEmails: editors,
+            adminEmails: admins,
+            title: String(task.title || 'WTG').slice(0, 100),
+            subtitle: String(task.subtitle || '').slice(0, 100),
+            sortOrder: Math.max(0, Math.min(1000000, Number(task.sortOrder || 0))),
+            progressPercent: Math.max(0, Math.min(100, Number(task.progressPercent || 0))),
+            stages: cleanStages,
+            firstPartDate: String(task.firstPartDate || '').slice(0, 32),
+            secondPartDate: String(task.secondPartDate || '').slice(0, 32),
+            hoistResult: task.hoistResult || '',
+            observation: String(task.observation || '').slice(0, 150),
+            deleted: false,
+            deletedAtMillis: 0,
+            deletedByEmail: '',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (bodegueros.length) payload.bodegueroEmails = bodegueros;
+          if (supervisors.length) payload.supervisorEmails = supervisors;
+          batch.set(tRef, payload);
+        });
+      } else {
+        childOps.push((batch) => {
+          batch.update(tRef, {
+            title: String(task.title || 'WTG').slice(0, 100),
+            subtitle: String(task.subtitle || '').slice(0, 100),
+            sortOrder: Math.max(0, Math.min(1000000, Number(task.sortOrder || 0))),
+            progressPercent: Math.max(0, Math.min(100, Number(task.progressPercent || 0))),
+            stages: cleanStages,
+            firstPartDate: String(task.firstPartDate || '').slice(0, 32),
+            secondPartDate: String(task.secondPartDate || '').slice(0, 32),
+            hoistResult: task.hoistResult || '',
+            observation: String(task.observation || '').slice(0, 150),
+            deleted: false,
+            deletedAtMillis: 0,
+            deletedByEmail: '',
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
+      restoredTasks++;
+    }
+
+    for (const rec of entry.attendance || []) {
+      const targetEmail = normalizeEmail(rec.userEmail) || email;
+      const docId = !creatingNew && isValidFirestoreId(rec.recordId)
+        ? rec.recordId
+        : attendanceDocId(targetEmail, rec.dateKey);
+      const aRef = doc(db, 'projects', targetProjRef.id, 'attendance', docId);
+      let existingAtt = null;
+      if (!creatingNew) {
+        try {
+          existingAtt = await getDoc(aRef);
+        } catch {
+          existingAtt = null;
+        }
+      }
+      const wt = rec.workType || 'PROYECTO';
+      const mod = clampModalityForWorkType(wt, rec.modality);
+      const place = wt === 'PROYECTO' ? restoredName : wt === 'CASA' ? 'En casa' : wt.charAt(0) + wt.slice(1).toLowerCase();
+      const code =
+        wt === 'OFICINA' ? '005' :
+        wt === 'BODEGA' ? '002' :
+        wt === 'VIAJE' ? '003' :
+        wt === 'CURSO' ? '004' :
+        wt === 'CONGRESO' ? '006' :
+        wt === 'CASA' ? '001' :
+        String(rec.projectCode || entry.code || '').slice(0, 30);
+
+      if (!existingAtt || !existingAtt.exists()) {
+        childOps.push((batch) => {
+          const payload = {
+            ownerId,
+            userId: rec.userId || (targetEmail === email ? uid : attendanceMemberKeyId(targetEmail)),
+            userEmail: targetEmail,
+            userName: String(rec.userName || targetEmail.split('@')[0]).slice(0, 100),
+            markedByEmail: rec.markedByEmail || email,
+            markedByName: String(rec.markedByName || actorName).slice(0, 100),
+            markedAtMillis: Math.max(0, Number(rec.markedAtMillis || 0)),
+            projectId: targetProjRef.id,
+            projectName: place.slice(0, 80),
+            projectCode: code,
+            workType: wt,
+            modality: mod,
+            memberEmails: members,
+            editorEmails: editors,
+            adminEmails: admins,
+            dateKey: rec.dateKey,
+            displayDate: rec.displayDate,
+            monthKey: rec.monthKey,
+            entryTime: rec.entryTime || '',
+            lunchTime: rec.lunchTime || '',
+            exitTime: rec.exitTime || '',
+            holiday: wt === 'CASA' ? false : !!rec.holiday,
+            manualTime: wt === 'CASA' ? false : !!rec.manualTime,
+            note: String(rec.note || '').slice(0, 150),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (bodegueros.length) payload.bodegueroEmails = bodegueros;
+          if (supervisors.length) payload.supervisorEmails = supervisors;
+          if (typeof rec.entryLat === 'number') payload.entryLat = rec.entryLat;
+          if (typeof rec.entryLon === 'number') payload.entryLon = rec.entryLon;
+          if (typeof rec.exitLat === 'number') payload.exitLat = rec.exitLat;
+          if (typeof rec.exitLon === 'number') payload.exitLon = rec.exitLon;
+          batch.set(aRef, payload);
+        });
+        restoredAttendance++;
+      } else if (isApproverAdmin) {
+        childOps.push((batch) => {
+          batch.update(aRef, {
+            userName: String(rec.userName || targetEmail.split('@')[0]).slice(0, 100),
+            markedByEmail: rec.markedByEmail || email,
+            markedByName: String(rec.markedByName || actorName).slice(0, 100),
+            markedAtMillis: Math.max(0, Number(rec.markedAtMillis || 0)),
+            projectName: place.slice(0, 80),
+            projectCode: code,
+            workType: wt,
+            modality: mod,
+            dateKey: rec.dateKey,
+            displayDate: rec.displayDate,
+            monthKey: rec.monthKey,
+            entryTime: rec.entryTime || '',
+            lunchTime: rec.lunchTime || '',
+            exitTime: rec.exitTime || '',
+            holiday: wt === 'CASA' ? false : !!rec.holiday,
+            manualTime: wt === 'CASA' ? false : !!rec.manualTime,
+            note: String(rec.note || '').slice(0, 150),
+            updatedAt: serverTimestamp(),
+          });
+        });
+        restoredAttendance++;
+      }
+    }
+
+    for (const crew of (entry.crews || []).slice(0, 50)) {
+      if (!crew.name || !crew.members?.length) continue;
+      const useCrewId = !creatingNew && isValidFirestoreId(crew.crewId);
+      const cRef = useCrewId
+        ? doc(db, 'projects', targetProjRef.id, 'crews', crew.crewId)
+        : doc(collection(db, 'projects', targetProjRef.id, 'crews'));
+      let existingCrew = null;
+      if (useCrewId) {
+        try {
+          existingCrew = await getDoc(cRef);
+        } catch {
+          existingCrew = null;
+        }
+      }
+      if (!existingCrew || !existingCrew.exists()) {
+        childOps.push((batch) => {
+          const payload = {
+            ownerId,
+            projectId: targetProjRef.id,
+            name: String(crew.name).slice(0, 60),
+            memberEmails: members,
+            editorEmails: editors,
+            adminEmails: admins,
+            members: crew.members.slice(0, 30),
+            createdByEmail: email,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (bodegueros.length) payload.bodegueroEmails = bodegueros;
+          if (supervisors.length) payload.supervisorEmails = supervisors;
+          batch.set(cRef, payload);
+        });
+        restoredCrews++;
+      }
+    }
+
+    const headBatch = writeBatch(db);
+    if (creatingNew) {
+      const payload = {
+        ownerId,
+        ownerEmail,
+        name: restoredName,
+        code: String(entry.code || '').slice(0, 30),
+        siteName: String(entry.siteName || '').slice(0, 80),
+        projectType: entry.projectType || 'POLIPASTO',
+        displaced: !!entry.displaced,
+        startDate: sanitizeIsoDateKey(entry.startDate),
+        endDate: sanitizeIsoDateKey(entry.endDate),
+        ...summary,
+        memberEmails: members,
+        editorEmails: editors,
+        bodegueroEmails: bodegueros,
+        supervisorEmails: supervisors,
+        adminEmails: admins,
+        adminTiers: { [ownerEmail]: 'PLATINUM' },
+        memberProfiles: [ownerProfile],
+        deleted: false,
+        deletedAtMillis: 0,
+        deletedByEmail: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (entry.reportManagerName) payload.reportManagerName = entry.reportManagerName;
+      if (entry.reportRecipientEmail) payload.reportRecipientEmail = entry.reportRecipientEmail;
+      if (entry.reportCcEmails) payload.reportCcEmails = entry.reportCcEmails;
+      if (entry.crewRoster?.length) payload.crewRoster = entry.crewRoster.slice(0, 60);
+      if (entry.overtimePolicy) payload.overtimePolicy = entry.overtimePolicy;
+      headBatch.set(targetProjRef, payload);
+    } else {
+      const updates = {
+        name: restoredName,
+        code: String(entry.code || '').slice(0, 30),
+        siteName: String(entry.siteName || '').slice(0, 80),
+        displaced: !!entry.displaced,
+        startDate: sanitizeIsoDateKey(entry.startDate),
+        endDate: sanitizeIsoDateKey(entry.endDate),
+        ...summary,
+        deleted: false,
+        deletedAtMillis: 0,
+        deletedByEmail: '',
+        updatedAt: serverTimestamp(),
+      };
+      if (entry.reportManagerName) updates.reportManagerName = entry.reportManagerName;
+      if (entry.reportRecipientEmail) updates.reportRecipientEmail = entry.reportRecipientEmail;
+      if (entry.reportCcEmails) updates.reportCcEmails = entry.reportCcEmails;
+      if (entry.crewRoster?.length) updates.crewRoster = entry.crewRoster.slice(0, 60);
+      if (entry.overtimePolicy) updates.overtimePolicy = entry.overtimePolicy;
+      headBatch.update(targetProjRef, updates);
+    }
+
+    childOps.slice(0, 350).forEach((fn) => fn(headBatch));
+    await headBatch.commit();
+
+    for (let i = 350; i < childOps.length; i += 350) {
+      const nextBatch = writeBatch(db);
+      childOps.slice(i, i + 350).forEach((fn) => fn(nextBatch));
+      await nextBatch.commit();
+    }
+    restoredProjects++;
+  }
+
+  if (firstAdminProjId && (bundle.workerProfiles || []).length > 0) {
+    const mergedAdmins = [...new Set([...firstAdminList, email])].slice(0, 30);
+    for (const wp of bundle.workerProfiles) {
+      const cleanEmail = normalizeEmail(wp.email);
+      if (!cleanEmail.includes('@')) continue;
+      const wpRef = doc(db, 'workerProfiles', workerProfileDocId(cleanEmail));
+      const cleanContractEndDate = sanitizeIsoDateKey(wp.contractEndDate);
+      const cleanProjectAssignments = sanitizeProjectAssignmentsForSave(wp.projectAssignments);
+      try {
+        const snap = await getDoc(wpRef);
+        if (!snap.exists()) {
+          const viewerEmails = computeViewerEmailsForProfile(cleanEmail, [], mergedAdmins, []);
+          await setDoc(wpRef, {
+            ownerId: uid,
+            sourceProjectId: firstAdminProjId,
+            adminEmails: mergedAdmins,
+            viewerEmails,
+            email: cleanEmail,
+            displayName: wp.displayName,
+            photoUrl: wp.photoUrl || '',
+            role: wp.role || 'EDITOR',
+            adminTier: wp.adminTier || 'NORMAL',
+            userCode: String(wp.userCode || '').trim().slice(0, 30),
+            irataLevel: wp.irataLevel || '',
+            irataRenewalDate: wp.irataRenewalDate || '',
+            gwoCert: wp.gwoCert || '',
+            gwoRenewalDate: wp.gwoRenewalDate || '',
+            driverLicense: wp.driverLicense || '',
+            contractEndDate: cleanContractEndDate,
+            projectAssignments: cleanProjectAssignments,
+            notes: wp.notes || '',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          restoredWorkers++;
+        } else {
+          const existingAdmins = (snap.data()?.adminEmails || []).map(normalizeEmail);
+          const existingViewers = (snap.data()?.viewerEmails || []).map(normalizeEmail);
+          if (existingAdmins.includes(email)) {
+            const nextAdmins = [...new Set([...existingAdmins, ...mergedAdmins])].slice(0, 30);
+            const nextViewers = computeViewerEmailsForProfile(cleanEmail, [], nextAdmins, existingViewers);
+            await updateDoc(wpRef, {
+              sourceProjectId: firstAdminProjId,
+              adminEmails: nextAdmins,
+              viewerEmails: nextViewers,
+              email: cleanEmail,
+              displayName: wp.displayName,
+              photoUrl: wp.photoUrl || '',
+              role: wp.role || 'EDITOR',
+              adminTier: wp.adminTier || 'NORMAL',
+              userCode: String(wp.userCode || '').trim().slice(0, 30),
+              irataLevel: wp.irataLevel || '',
+              irataRenewalDate: wp.irataRenewalDate || '',
+              gwoCert: wp.gwoCert || '',
+              gwoRenewalDate: wp.gwoRenewalDate || '',
+              driverLicense: wp.driverLicense || '',
+              contractEndDate: cleanContractEndDate,
+              projectAssignments: cleanProjectAssignments,
+              notes: wp.notes || '',
+              updatedAt: serverTimestamp(),
+            });
+            restoredWorkers++;
+          }
+        }
+      } catch {
+        // Ignore worker profile without admin permission
+      }
+    }
+  }
+
+  return {
+    projectCount: restoredProjects,
+    taskCount: restoredTasks,
+    attendanceCount: restoredAttendance,
+    crewCount: restoredCrews,
+    workerProfileCount: restoredWorkers,
+  };
+}
+
+export async function restoreCloudBackup(backupId, mode = 'RESTORE_IN_PLACE') {
+  const bundle = await loadCloudBackupBundle(backupId);
+  return restoreBackupBundle(bundle, mode);
+}
+
+export async function deleteCloudBackup(backupId) {
+  const { uid } = requireUser();
+  const backupRef = doc(db, 'users', uid, 'backups', backupId);
+  const snaps = await getDocs(collection(db, 'users', uid, 'backups', backupId, 'snapshots'));
+  const batch = writeBatch(db);
+  snaps.docs.forEach((d) => batch.delete(d.ref));
+  batch.delete(backupRef);
+  await batch.commit();
+}

@@ -1,0 +1,2597 @@
+package com.example
+
+import com.example.model.ProjectTask
+import com.example.model.ProjectType
+import com.example.model.TaskStage
+import com.example.model.TurbineRangeGenerator
+import com.example.model.calculateHoistPercent
+import com.example.model.computeProjectSummary
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class WindWorkModelsTest {
+
+  @Test
+  fun reparacion_calculatesProgressOverTotalGlobalStages() {
+    val blade1 = ProjectTask(
+      id = "b1",
+      title = "WTG 01 · Pala A",
+      progressPercent = 100L,
+      stages = List(5) { idx ->
+        TaskStage(stageId = "a$idx", name = "Etapa $idx", completed = true)
+      },
+    )
+    val blade2 = ProjectTask(
+      id = "b2",
+      title = "WTG 01 · Pala B",
+      progressPercent = 20L,
+      stages = List(5) { idx ->
+        TaskStage(stageId = "b$idx", name = "Etapa $idx", completed = idx == 0)
+      },
+    )
+    val blade3 = ProjectTask(
+      id = "b3",
+      title = "WTG 01 · Pala C",
+      progressPercent = 0L,
+      stages = List(5) { idx ->
+        TaskStage(stageId = "c$idx", name = "Etapa $idx", completed = false)
+      },
+    )
+
+    val summary = computeProjectSummary(listOf(blade1, blade2, blade3), ProjectType.REPARACION)
+    assertEquals(15L, summary.totalSteps)
+    assertEquals(6L, summary.completedSteps)
+    assertEquals(40.0, summary.progressPercent, 0.01)
+  }
+
+  @Test
+  fun limpieza_calculatesProgressOverTotalGlobalParts() {
+    val t1 = ProjectTask(
+      id = "t1",
+      title = "WTG 01",
+      progressPercent = 60L,
+      stages = listOf(
+        TaskStage("1", "Nacelle izquierda", true),
+        TaskStage("2", "Nacelle derecha", true),
+        TaskStage("3", "Techo de nacelle", true),
+        TaskStage("4", "Inferior de nacelle", false),
+        TaskStage("5", "Palas", false),
+      ),
+    )
+    val t2 = ProjectTask(
+      id = "t2",
+      title = "WTG 02",
+      progressPercent = 20L,
+      stages = listOf(
+        TaskStage("6", "Nacelle izquierda", true),
+        TaskStage("7", "Nacelle derecha", false),
+        TaskStage("8", "Techo de nacelle", false),
+        TaskStage("9", "Inferior de nacelle", false),
+        TaskStage("10", "Palas", false),
+      ),
+    )
+
+    val summary = computeProjectSummary(listOf(t1, t2), ProjectType.LIMPIEZA)
+    assertEquals(10L, summary.totalSteps)
+    assertEquals(4L, summary.completedSteps)
+    assertEquals(40.0, summary.progressPercent, 0.01)
+  }
+
+  @Test
+  fun polipasto_derivesStatusAndProgressFromPartDates() {
+    assertEquals(0L, calculateHoistPercent("", ""))
+    assertEquals(50L, calculateHoistPercent("03/12/2026", ""))
+    assertEquals(100L, calculateHoistPercent("03/12/2026", "04/12/2026"))
+    assertEquals(100L, calculateHoistPercent("", "04/12/2026"))
+
+    val pendingTask = ProjectTask(id = "1", title = "WTG 01")
+    val halfTask = ProjectTask(id = "2", title = "WTG 02", firstPartDate = "03/12/2026", progressPercent = 50L)
+    val certTask = ProjectTask(
+      id = "3",
+      title = "WTG 03",
+      firstPartDate = "03/12/2026",
+      secondPartDate = "04/12/2026",
+      progressPercent = 100L,
+    )
+    assertEquals("Pendiente", pendingTask.hoistStatusLabel)
+    assertEquals("50%", halfTask.hoistStatusLabel)
+    assertEquals("Certificado", certTask.hoistStatusLabel)
+
+    val summary = computeProjectSummary(listOf(pendingTask, halfTask, certTask), ProjectType.POLIPASTO)
+    assertEquals(50.0, summary.progressPercent, 0.01)
+  }
+
+  @Test
+  fun rangeGenerator_buildsNumericAndAlphaRanges() {
+    val numeric = TurbineRangeGenerator.generateNames("WTG ", 1, 23, 2)
+    assertEquals(23, numeric.size)
+    assertEquals("WTG 01", numeric.first())
+    assertEquals("WTG 23", numeric.last())
+
+    val alpha = TurbineRangeGenerator.generateNames("WTG A", 2, 12, 2)
+    assertEquals(11, alpha.size)
+    assertEquals("WTG A02", alpha.first())
+    assertEquals("WTG A12", alpha.last())
+  }
+
+  @Test
+  fun summary_excludesSoftDeletedTasksAndChecksPermissions() {
+    val active = ProjectTask(
+      id = "t1",
+      title = "WTG 01",
+      stages = listOf(
+        TaskStage("1", "Lijado", true),
+        TaskStage("2", "Pintura", false),
+      ),
+      progressPercent = 50L,
+      deleted = false,
+    )
+    val deletedTask = ProjectTask(
+      id = "t2",
+      title = "WTG 02",
+      stages = listOf(
+        TaskStage("3", "Lijado", true),
+        TaskStage("4", "Pintura", true),
+      ),
+      progressPercent = 100L,
+      deleted = true,
+    )
+    val summary = computeProjectSummary(listOf(active, deletedTask), ProjectType.REPARACION)
+    assertEquals(1L, summary.totalTasks)
+    assertEquals(2L, summary.totalSteps)
+    assertEquals(1L, summary.completedSteps)
+    assertEquals(50.0, summary.progressPercent, 0.01)
+
+    val project = com.example.model.Project(
+      id = "p1",
+      ownerId = "ownerUid",
+      ownerEmail = "owner@gmail.com",
+      memberEmails = listOf("owner@gmail.com", "admin@gmail.com", "editor@gmail.com", "viewer@gmail.com"),
+      editorEmails = listOf("owner@gmail.com", "admin@gmail.com", "editor@gmail.com"),
+      adminEmails = listOf("owner@gmail.com", "admin@gmail.com"),
+    )
+    assertEquals(true, project.isAdmin("owner@gmail.com", "ownerUid"))
+    assertEquals(true, project.isAdmin("admin@gmail.com", "adminUid"))
+    assertEquals(false, project.isAdmin("editor@gmail.com", "otherUid"))
+    assertEquals(true, project.canEdit("owner@gmail.com", "ownerUid"))
+    assertEquals(true, project.canEdit("admin@gmail.com", "adminUid"))
+    assertEquals(true, project.canEdit("editor@gmail.com", "otherUid"))
+    assertEquals(false, project.canEdit("viewer@gmail.com", "viewerUid"))
+    assertEquals(true, project.canDelete("admin@gmail.com", "adminUid"))
+    assertEquals(false, project.canDelete("editor@gmail.com", "otherUid"))
+    assertEquals(com.example.model.CollaboratorRole.OWNER, project.roleFor("owner@gmail.com", "ownerUid"))
+    assertEquals(com.example.model.CollaboratorRole.ADMIN, project.roleFor("admin@gmail.com", "adminUid"))
+    assertEquals(com.example.model.CollaboratorRole.EDITOR, project.roleFor("editor@gmail.com", "otherUid"))
+    assertEquals(com.example.model.CollaboratorRole.VIEWER, project.roleFor("viewer@gmail.com", "viewerUid"))
+  }
+
+  @Test
+  fun hoist_failedCertificationStaysAt50PercentAndNotCertifiedLabel() {
+    val failedPct = calculateHoistPercent("03/12/2026", "04/12/2026", ProjectTask.HOIST_RESULT_FAILED)
+    assertEquals(50L, failedPct)
+
+    val failedTask = ProjectTask(
+      id = "h1",
+      title = "WTG 05",
+      firstPartDate = "03/12/2026",
+      secondPartDate = "04/12/2026",
+      hoistResult = ProjectTask.HOIST_RESULT_FAILED,
+      progressPercent = failedPct,
+    )
+    assertEquals("No certificado", failedTask.hoistStatusLabel)
+    assertEquals(false, failedTask.isHoistCertified)
+    assertEquals(true, failedTask.isHoistFailed)
+  }
+
+  @Test
+  fun monthlyAttendance_computesUniqueDaysAndTotalHoursAcrossProjects() {
+    val records = listOf(
+      com.example.model.AttendanceRecord(
+        id = "u1_2026-12-01",
+        userId = "u1",
+        projectId = "p1",
+        projectName = "Polipasto Norte",
+        dateKey = "2026-12-01",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "16:30",
+      ),
+      com.example.model.AttendanceRecord(
+        id = "u1_2026-12-02",
+        userId = "u1",
+        projectId = "p2",
+        projectName = "Reparación Sur",
+        dateKey = "2026-12-02",
+        monthKey = "2026-12",
+        entryTime = "07:15",
+        exitTime = "15:15",
+      ),
+      com.example.model.AttendanceRecord(
+        id = "u1_2026-11-30",
+        userId = "u1",
+        projectId = "p1",
+        projectName = "Polipasto Norte",
+        dateKey = "2026-11-30",
+        monthKey = "2026-11",
+        entryTime = "08:00",
+        exitTime = "17:00",
+      ),
+    )
+    val summary = com.example.model.computeMonthlyAttendanceSummary(records, "2026-12", "u1")
+    assertEquals(2, summary.uniqueDaysCount)
+    assertEquals(2, summary.completedShiftsCount)
+    assertEquals(990, summary.totalMinutes)
+    assertEquals("16h 30m", com.example.model.formatDurationMinutes(summary.totalMinutes))
+    assertEquals(2, summary.byProject.size)
+  }
+
+  @Test
+  fun groupAttendance_matchesUserByEmailAndSuggestsPreviousDayCrew() {
+    val records = listOf(
+      com.example.model.AttendanceRecord(
+        id = com.example.model.attendanceDocId("ana@gmail.com", "2026-12-01"),
+        userId = "uidAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        markedByEmail = "ana@gmail.com",
+        projectId = "p1",
+        projectName = "Limpieza Norte",
+        dateKey = "2026-12-01",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "16:00",
+      ),
+      com.example.model.AttendanceRecord(
+        id = com.example.model.attendanceDocId("bob@gmail.com", "2026-12-01"),
+        userId = com.example.model.attendanceMemberKeyId("bob@gmail.com"),
+        userEmail = "bob@gmail.com",
+        userName = "Bob",
+        markedByEmail = "ana@gmail.com",
+        projectId = "p1",
+        projectName = "Limpieza Norte",
+        dateKey = "2026-12-01",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "16:00",
+      ),
+      com.example.model.AttendanceRecord(
+        id = com.example.model.attendanceDocId("carlos@gmail.com", "2026-12-02"),
+        userId = com.example.model.attendanceMemberKeyId("carlos@gmail.com"),
+        userEmail = "carlos@gmail.com",
+        userName = "Carlos",
+        markedByEmail = "ana@gmail.com",
+        projectId = "p1",
+        projectName = "Limpieza Norte",
+        dateKey = "2026-12-02",
+        monthKey = "2026-12",
+        entryTime = "09:00",
+        exitTime = "17:00",
+      ),
+    )
+
+    // Bob logs in on his own phone with his Firebase UID ("realBobUid") -> matched by email!
+    val bobSummary = com.example.model.computeMonthlyAttendanceSummary(
+      records = records,
+      monthKey = "2026-12",
+      filterUserId = "realBobUid",
+      filterUserEmail = "bob@gmail.com",
+    )
+    assertEquals(1, bobSummary.uniqueDaysCount)
+    assertEquals(480, bobSummary.totalMinutes)
+    assertEquals(true, records[1].belongsToUser("realBobUid", "BOB@gmail.com"))
+
+    // Team breakdown includes all 3 people with their own dates and hours
+    val teamSummary = com.example.model.computeMonthlyAttendanceSummary(records, "2026-12")
+    assertEquals(3, teamSummary.byPerson.size)
+    assertEquals(1440, teamSummary.totalMinutes)
+
+    // Suggest crew from previous day relative to 2026-12-03 picks 2026-12-02 (Carlos)
+    val suggestedDec3 = com.example.model.suggestCrewFromPreviousDay(records, "p1", "2026-12-03")
+    assertEquals(1, suggestedDec3.size)
+    assertEquals("carlos@gmail.com", suggestedDec3.first().normalizedEmail)
+
+    // Suggest crew relative to 2026-12-02 picks 2026-12-01 (Ana + Bob)
+    val suggestedDec2 = com.example.model.suggestCrewFromPreviousDay(records, "p1", "2026-12-02")
+    assertEquals(2, suggestedDec2.size)
+  }
+
+  @Test
+  fun polipasto_sortsBySecondDateDescendingChronologically() {
+    val tOld = ProjectTask(
+      id = "1",
+      title = "WTG 01",
+      sortOrder = 0L,
+      firstPartDate = "20/12/2025",
+      secondPartDate = "28/12/2025",
+    )
+    val tNewJan = ProjectTask(
+      id = "2",
+      title = "WTG 02",
+      sortOrder = 1L,
+      firstPartDate = "04/01/2026",
+      secondPartDate = "05/01/2026",
+    )
+    val tMidDec = ProjectTask(
+      id = "3",
+      title = "WTG 03",
+      sortOrder = 2L,
+      firstPartDate = "01/12/2026",
+      secondPartDate = "03/12/2026",
+    )
+    val tNoSecond = ProjectTask(
+      id = "4",
+      title = "WTG 04",
+      sortOrder = 3L,
+      firstPartDate = "10/12/2026",
+      secondPartDate = "",
+    )
+
+    val sorted = com.example.model.sortHoistTasksBySecondDateDesc(
+      listOf(tOld, tNoSecond, tNewJan, tMidDec),
+    )
+    assertEquals(listOf("WTG 03", "WTG 02", "WTG 01", "WTG 04"), sorted.map { it.title })
+    assertEquals(20261203L, com.example.model.parseDdMmYyyyToComparableKey("03/12/2026"))
+    assertEquals(0L, com.example.model.parseDdMmYyyyToComparableKey(""))
+  }
+
+  @Test
+  fun cleaningPresets_containsExactTenTurbineParts() {
+    assertEquals(
+      listOf(
+        "Pala A",
+        "Pala B",
+        "Pala C",
+        "Nacelle Lado Superior",
+        "Nacelle Lado Derecho",
+        "Nacelle Lado Izquierdo",
+        "Nacelle Lado inferior",
+        "Nacelle Lado Trasero",
+        "Hub",
+        "Torre",
+      ),
+      com.example.model.DefaultFieldPresets.cleaningParts,
+    )
+    assertEquals(
+      com.example.model.DefaultFieldPresets.cleaningParts,
+      com.example.model.DefaultFieldPresets.defaultCleaningSelection,
+    )
+  }
+
+  @Test
+  fun overtime_separatesNormal50PercentAnd100PercentPerPersonPerWeek() {
+    // Same week (Mon 2026-11-30 .. Sun 2026-12-06):
+    // Ana works Tue 12h + Wed 12h + Thu 12h + Fri 12h = 48h ordinary weekdays -> 45h normal + 3h @ 50%
+    // Plus Tue was marked? No, let's mark Fri as holiday=false, Sat 6h (100%), Sun 4h (100%).
+    // Also Bob works Tue 10h + Wed 10h = 20h -> isolated from Ana's 45h weekly cap (all 20h normal).
+    // Also Mon 2026-12-07 (holiday=true, 8h) -> 8h @ 100%.
+    val records = listOf(
+      com.example.model.AttendanceRecord(
+        id = "ana_1201",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-01",
+        monthKey = "2026-12",
+        entryTime = "07:00",
+        exitTime = "19:00", // 12h Tue
+      ),
+      com.example.model.AttendanceRecord(
+        id = "ana_1202",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-02",
+        monthKey = "2026-12",
+        entryTime = "07:00",
+        exitTime = "19:00", // 12h Wed
+      ),
+      com.example.model.AttendanceRecord(
+        id = "ana_1203",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-03",
+        monthKey = "2026-12",
+        entryTime = "07:00",
+        exitTime = "19:00", // 12h Thu
+      ),
+      com.example.model.AttendanceRecord(
+        id = "ana_1204",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-04",
+        monthKey = "2026-12",
+        entryTime = "07:00",
+        exitTime = "19:00", // 12h Fri -> reaches 48h -> 9h normal + 3h @ 50%
+      ),
+      com.example.model.AttendanceRecord(
+        id = "ana_1205",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-05",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "14:00", // 6h Sat -> 100%
+      ),
+      com.example.model.AttendanceRecord(
+        id = "ana_1206",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-06",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "12:00", // 4h Sun -> 100%
+      ),
+      com.example.model.AttendanceRecord(
+        id = "ana_1207",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-07",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "16:00", // 8h Mon holiday -> 100%
+        holiday = true,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "bob_1201",
+        userId = "uBob",
+        userEmail = "bob@gmail.com",
+        userName = "Bob",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-01",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "18:00", // 10h Tue
+      ),
+      com.example.model.AttendanceRecord(
+        id = "bob_1202",
+        userId = "uBob",
+        userEmail = "bob@gmail.com",
+        userName = "Bob",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-02",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "18:00", // 10h Wed
+      ),
+    )
+
+    val policy = com.example.model.OvertimePolicy(
+      useDailySchedule = false,
+      weeklyStandardHours = 45,
+      saturday100 = true,
+      sunday100 = true,
+      holiday100 = true,
+    )
+
+    val anaSummary = com.example.model.computeMonthlyAttendanceSummary(
+      records = records,
+      monthKey = "2026-12",
+      filterUserEmail = "ana@gmail.com",
+      overtimePolicy = policy,
+    )
+    assertEquals(45 * 60, anaSummary.normalMinutes)
+    assertEquals(3 * 60, anaSummary.overtime50Minutes)
+    assertEquals(18 * 60, anaSummary.overtime100Minutes)
+    assertEquals(66 * 60, anaSummary.totalMinutes)
+
+    // When Saturday is configured as NOT 100%, Sat 6h adds onto weekday pool -> extra 50% becomes 9h, 100% becomes 12h
+    val noSat100Summary = com.example.model.computeMonthlyAttendanceSummary(
+      records = records,
+      monthKey = "2026-12",
+      filterUserEmail = "ana@gmail.com",
+      overtimePolicy = policy.copy(saturday100 = false),
+    )
+    assertEquals(45 * 60, noSat100Summary.normalMinutes)
+    assertEquals(9 * 60, noSat100Summary.overtime50Minutes)
+    assertEquals(12 * 60, noSat100Summary.overtime100Minutes)
+
+    // Team summary preserves per-person isolation (Bob's 20h are all Normal, not overflowed by Ana)
+    val teamSummary = com.example.model.computeMonthlyAttendanceSummary(
+      records = records,
+      monthKey = "2026-12",
+      overtimePolicy = policy,
+    )
+    assertEquals(65 * 60, teamSummary.normalMinutes)
+    assertEquals(3 * 60, teamSummary.overtime50Minutes)
+    assertEquals(18 * 60, teamSummary.overtime100Minutes)
+  }
+
+  @Test
+  fun whatsappMessage_includesHeaderProjectDateTimeMembersAndHoliday() {
+    val msg = com.example.model.buildAttendanceWhatsAppMessage(
+      isEntry = true,
+      projectName = "Limpieza Chiloé",
+      displayDate = "03/12/2026",
+      timeHhMm = "07:45",
+      members = listOf(
+        com.example.model.CrewMember(email = "ana@gmail.com", displayName = "Ana"),
+        com.example.model.CrewMember(email = "luis", displayName = "Luis"),
+      ),
+      isHoliday = true,
+    )
+    assertEquals(true, msg.contains("*INGRESO A PARQUE*"))
+    assertEquals(true, msg.contains("Proyecto: Limpieza Chiloé"))
+    assertEquals(true, msg.contains("Fecha: 03/12/2026"))
+    assertEquals(true, msg.contains("Hora: 07:45"))
+    assertEquals(true, msg.contains("Día: Feriado"))
+    assertEquals(true, msg.contains("Integrantes (2):"))
+    assertEquals(true, msg.contains("• Ana"))
+    assertEquals(true, msg.contains("• Luis"))
+  }
+
+  @Test
+  fun overtime_dailyScheduleEvaluatesMonToThuAndFridayIndependently() {
+    // Schedule: Mon-Thu 10h (600m), Fri 5h (300m) -> total 45h
+    val dailyPolicy = com.example.model.OvertimePolicy(
+      useDailySchedule = true,
+      monMinutes = 600,
+      tueMinutes = 600,
+      wedMinutes = 600,
+      thuMinutes = 600,
+      friMinutes = 300,
+      monWindow = "",
+      tueWindow = "",
+      wedWindow = "",
+      thuWindow = "",
+      friWindow = "",
+      saturday100 = true,
+      sunday100 = true,
+      holiday100 = true,
+    )
+    // User did NOT work Mon-Wed, worked Thu 11h (10h normal + 1h @50%), Fri 8h (5h normal + 3h @50%), Sat 4h (4h @100%)
+    val records = listOf(
+      com.example.model.AttendanceRecord(
+        id = "u_thu",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        userName = "Tec",
+        projectId = "p1",
+        projectName = "Parque",
+        dateKey = "2026-12-03", // Thursday
+        monthKey = "2026-12",
+        entryTime = "07:00",
+        exitTime = "18:00", // 11h
+      ),
+      com.example.model.AttendanceRecord(
+        id = "u_fri",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        userName = "Tec",
+        projectId = "p1",
+        projectName = "Parque",
+        dateKey = "2026-12-04", // Friday
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "16:00", // 8h -> 5h normal + 3h @ 50%
+      ),
+      com.example.model.AttendanceRecord(
+        id = "u_sat",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        userName = "Tec",
+        projectId = "p1",
+        projectName = "Parque",
+        dateKey = "2026-12-05", // Saturday
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "12:00", // 4h -> 100%
+      ),
+    )
+
+    val summary = com.example.model.computeMonthlyAttendanceSummary(
+      records = records,
+      monthKey = "2026-12",
+      filterUserEmail = "tec@gmail.com",
+      overtimePolicy = dailyPolicy,
+    )
+    assertEquals(15 * 60, summary.normalMinutes)
+    assertEquals(4 * 60, summary.overtime50Minutes)
+    assertEquals(4 * 60, summary.overtime100Minutes)
+    assertEquals("Horario: L-J 10h · V 5h (45h 00m · 1h colación/día)", dailyPolicy.summaryScheduleLabel())
+  }
+
+  @Test
+  fun hoist_isHoistCompletedIncludesBothCertifiedAndNotCertified() {
+    val halfOnly = ProjectTask(
+      id = "1",
+      title = "WTG 01",
+      firstPartDate = "01/12/2026",
+      secondPartDate = "",
+      progressPercent = 50L,
+    )
+    val certified = ProjectTask(
+      id = "2",
+      title = "WTG 02",
+      firstPartDate = "01/12/2026",
+      secondPartDate = "02/12/2026",
+      hoistResult = ProjectTask.HOIST_RESULT_CERTIFIED,
+      progressPercent = 100L,
+    )
+    val notCertified = ProjectTask(
+      id = "3",
+      title = "WTG 03",
+      firstPartDate = "01/12/2026",
+      secondPartDate = "02/12/2026",
+      hoistResult = ProjectTask.HOIST_RESULT_FAILED,
+      progressPercent = 50L,
+    )
+    assertEquals(false, halfOnly.isHoistCompleted)
+    assertEquals(true, certified.isHoistCompleted)
+    assertEquals(true, notCertified.isHoistCompleted)
+  }
+
+  @Test
+  fun overtime_supportsIndependentPerProjectPolicies() {
+    val policyA = com.example.model.OvertimePolicy(
+      useDailySchedule = true,
+      monMinutes = 600,
+      tueMinutes = 600,
+      wedMinutes = 600,
+      thuMinutes = 600,
+      friMinutes = 300, // Friday 5h standard -> 8h shift gives 5h normal + 3h @ 50%
+      saturday100 = true,
+    )
+    val policyB = com.example.model.OvertimePolicy(
+      useDailySchedule = false,
+      weeklyStandardHours = 40,
+      saturday50 = false,
+      saturday100 = false, // Saturday in Project B goes to weekly normal/50% pool
+    )
+
+    val records = listOf(
+      com.example.model.AttendanceRecord(
+        id = "r_a",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        userName = "Tec",
+        projectId = "pA",
+        projectName = "Proyecto A",
+        dateKey = "2026-12-04", // Friday
+        displayDate = "04/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "16:00", // 8h on pA -> 5h normal + 3h @50%
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r_b",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        userName = "Tec",
+        projectId = "pB",
+        projectName = "Proyecto B",
+        dateKey = "2026-12-05", // Saturday
+        displayDate = "05/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "14:00", // 6h Sat on pB (saturday100=false, weekly 40h pool -> all 6h normal!)
+      ),
+    )
+
+    val summary = com.example.model.computeMonthlyAttendanceSummary(
+      records = records,
+      monthKey = "2026-12",
+      filterUserEmail = "tec@gmail.com",
+      policyByProject = mapOf("pA" to policyA, "pB" to policyB),
+    )
+    assertEquals(11 * 60, summary.normalMinutes)
+    assertEquals(3 * 60, summary.overtime50Minutes)
+    assertEquals(0, summary.overtime100Minutes)
+  }
+
+  @Test
+  fun excelDayTypeLabel_andPastWhatsApp_formatsCombinedEntryExitAndDayType() {
+    val normalRec = com.example.model.AttendanceRecord(dateKey = "2026-12-03", holiday = false) // Thu
+    val satRec = com.example.model.AttendanceRecord(dateKey = "2026-12-05", holiday = false) // Sat
+    val sunRec = com.example.model.AttendanceRecord(dateKey = "2026-12-06", holiday = false) // Sun
+    val holRec = com.example.model.AttendanceRecord(dateKey = "2026-12-03", holiday = true)
+
+    assertEquals("Normal", com.example.model.excelDayTypeLabel(normalRec))
+    assertEquals("Sábado", com.example.model.excelDayTypeLabel(satRec))
+    assertEquals("Domingo", com.example.model.excelDayTypeLabel(sunRec))
+    assertEquals("Feriado", com.example.model.excelDayTypeLabel(holRec))
+
+    val msg = com.example.model.buildAttendanceWhatsAppMessage(
+      isEntry = true,
+      projectName = "Reparación Sur",
+      displayDate = "01/12/2026",
+      timeHhMm = "08:00",
+      exitTimeHhMm = "17:30",
+      members = listOf(com.example.model.CrewMember(email = "ana@gmail.com", displayName = "Ana")),
+      isHoliday = false,
+    )
+    assertEquals(true, msg.contains("*REGISTRO DE ASISTENCIA*"))
+    assertEquals(true, msg.contains("Ingreso: 08:00"))
+    assertEquals(true, msg.contains("Salida: 17:30"))
+    assertEquals(true, msg.contains("• Ana"))
+  }
+
+  @Test
+  fun excelExporter_generatesMultiSheetWorkbookPerMonthWithAllColumnsAndTotals() {
+    val decPolicy = com.example.model.OvertimePolicy(
+      useDailySchedule = true,
+      monMinutes = 540, // 9h
+      tueMinutes = 540,
+      wedMinutes = 540,
+      thuMinutes = 540,
+      friMinutes = 300, // 5h -> Friday 8h = 5h normal + 3h @50%
+      saturday100 = true,
+      sunday100 = true,
+      holiday100 = true,
+    )
+    val records = listOf(
+      com.example.model.AttendanceRecord(
+        id = "a_dec4",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana Pérez",
+        markedByEmail = "supervisor@gmail.com",
+        markedByName = "Supervisor Jefe",
+        markedAtMillis = 1796389200000L, // 2026-12-04
+        projectId = "p1",
+        projectName = "Parque Norte",
+        projectCode = "PRJ-01",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        dateKey = "2026-12-04", // Friday
+        displayDate = "04/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "16:00", // 8h (5h normal + 3h @50%)
+        entryLat = -42.481234,
+        entryLon = -73.765432,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "l_dec5",
+        userId = "uLuis",
+        userEmail = "luis",
+        userName = "Luis",
+        markedByEmail = "ana@gmail.com",
+        markedByName = "Ana Pérez",
+        markedAtMillis = 1796475600000L,
+        projectId = "p2",
+        projectName = "Parque Sur",
+        workType = com.example.model.AttendanceWorkType.BODEGA.name,
+        dateKey = "2026-12-05", // Saturday
+        displayDate = "05/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "14:00", // 6h @100%
+        entryLat = -41.123456,
+        entryLon = -72.654321,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "a_nov20",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana Pérez",
+        markedByEmail = "ana@gmail.com",
+        markedByName = "Ana Pérez",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-11-20", // Friday holiday
+        displayDate = "20/11/2026",
+        monthKey = "2026-11",
+        entryTime = "09:00",
+        exitTime = "13:00", // 4h @100%
+        holiday = true,
+      ),
+    )
+
+    val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = records,
+      policyByProject = mapOf("p1" to decPolicy, "p2" to decPolicy),
+      defaultPolicy = decPolicy,
+      asOfDateKey = "2026-12-06",
+    )
+
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+
+    val workbookXml = entries["xl/workbook.xml"] ?: ""
+    assertEquals(true, workbookXml.contains("Diciembre 2026"))
+    assertEquals(true, workbookXml.contains("Noviembre 2026"))
+    assertEquals(true, workbookXml.contains("Ficha - Ana Pérez"))
+    assertEquals(true, workbookXml.contains("Ficha - Luis"))
+
+    val stylesXml = entries["xl/styles.xml"] ?: ""
+    assertEquals(true, stylesXml.contains("0.00&quot; h&quot;"))
+
+    val decSheetXml = entries["xl/worksheets/sheet1.xml"] ?: ""
+    val novSheetXml = entries["xl/worksheets/sheet2.xml"] ?: ""
+    val anaProfileXml = entries["xl/worksheets/sheet3.xml"] ?: ""
+    val luisProfileXml = entries["xl/worksheets/sheet4.xml"] ?: ""
+
+    listOf(
+      "Código",
+      "Proyecto",
+      "Fecha",
+      "Código Usuario",
+      "Técnico",
+      "Entrada",
+      "Hora de almuerzo",
+      "Salida",
+      "Modalidad",
+      "Horas totales (h)",
+      "Horas normales (h)",
+      "Extra 50% (h)",
+      "Extra 100% (h)",
+      "Standby (h)",
+      "Registrado por",
+      "Fecha y hora de registro",
+      "Ubicación GPS (Lat, Lon)",
+      "PRJ-01",
+      "Parque Norte",
+      "002",
+      "Bodega",
+      "001",
+      "En casa",
+      "Automático (sin ingreso)",
+      "Supervisor Jefe",
+      "-42.481234",
+      "Ana Pérez",
+      "Luis",
+      "Normal",
+      "Resumen de horas por integrante (en horas)",
+      "Días Proyecto",
+      "Días Bodega",
+      "Días Casa",
+      "Total (h)",
+      "TOTAL EQUIPO",
+      "SUM(",
+      ">3.00<",
+      ">6.00<",
+    ).forEach { expected ->
+      assertEquals("Missing '$expected' in December sheet", true, decSheetXml.contains(expected))
+    }
+
+    assertEquals(true, novSheetXml.contains("Normal"))
+    assertEquals(true, novSheetXml.contains(">4.00<"))
+    assertEquals(true, novSheetXml.contains("En casa"))
+
+    // Verify illustrative per-user profile sheets with calendar legend & weekly hours
+    assertEquals(true, anaProfileXml.contains("Ficha Laboral · Ana Pérez"))
+    assertEquals(true, anaProfileXml.contains("Leyenda calendario:"))
+    assertEquals(true, anaProfileXml.contains("Calendario Ilustrativo"))
+    assertEquals(true, anaProfileXml.contains("Horas trabajadas por semana") || anaProfileXml.contains("Total semana (h)"))
+    assertEquals(true, anaProfileXml.contains("100% Extra"))
+    assertEquals(true, luisProfileXml.contains("Ficha Laboral · Luis"))
+    assertEquals(true, luisProfileXml.contains("Bodega"))
+  }
+
+  @Test
+  fun autoCasaAndUserProfileStats_computesCalendarWeeklyHoursAndModes() {
+    val policy = com.example.model.OvertimePolicy(
+      useDailySchedule = false,
+      weeklyStandardHours = 45,
+      saturday100 = true,
+      sunday100 = true,
+      holiday100 = true,
+    )
+    val records = listOf(
+      com.example.model.AttendanceRecord(
+        id = "r1",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Chiloé",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        dateKey = "2026-12-01", // Tue
+        displayDate = "01/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "18:00", // 10h
+        entryLat = -42.5,
+        entryLon = -73.8,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r2",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Chiloé",
+        workType = com.example.model.AttendanceWorkType.BODEGA.name,
+        dateKey = "2026-12-03", // Thu
+        displayDate = "03/12/2026",
+        monthKey = "2026-12",
+        entryTime = "09:00",
+        exitTime = "17:00", // 8h Bodega
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r3",
+        userId = "uAna",
+        userEmail = "ana@gmail.com",
+        userName = "Ana",
+        projectId = "p1",
+        projectName = "Parque Chiloé",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        dateKey = "2026-12-05", // Sat -> 100%
+        displayDate = "05/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "12:00", // 4h 100%
+      ),
+    )
+
+    // Days 1..5 -> 01(Proj), 02(auto Casa), 03(Bodega), 04(auto Casa), 05(Sat 100%)
+    val filled = com.example.model.buildMonthRecordsWithAutoCasa(
+      monthKey = "2026-12",
+      userRecordsInMonth = records,
+      memberEmailOrKey = "ana@gmail.com",
+      memberDisplayName = "Ana",
+      asOfDateKey = "2026-12-05",
+    )
+    assertEquals(5, filled.size)
+    assertEquals(2, filled.count { it.resolvedWorkType == com.example.model.AttendanceWorkType.CASA })
+    assertEquals(0, filled.first { it.dateKey == "2026-12-02" }.durationMinutes)
+
+    val stats = com.example.model.computeUserMonthlyProfileStats(
+      allRecords = records,
+      monthKey = "2026-12",
+      targetUserId = "uAna",
+      targetUserEmail = "ana@gmail.com",
+      targetDisplayName = "Ana",
+      defaultPolicy = policy,
+      asOfDateKey = "2026-12-05",
+    )
+    assertEquals(2, stats.projectDaysCount) // Tue + Sat
+    assertEquals(1, stats.bodegaDaysCount) // Thu
+    assertEquals(2, stats.casaDaysCount) // Wed + Fri
+    assertEquals(1, stats.extra100DaysCount) // Sat
+    assertEquals(22 * 60, stats.totalMinutes)
+    assertEquals(18 * 60, stats.normalMinutes)
+    assertEquals(4 * 60, stats.overtime100Minutes)
+    assertEquals(
+      com.example.model.CalendarDayCategory.PROJECT,
+      stats.calendarDays.first { it.dayOfMonth == 1 }.category,
+    )
+    assertEquals(
+      com.example.model.CalendarDayCategory.CASA,
+      stats.calendarDays.first { it.dayOfMonth == 2 }.category,
+    )
+    assertEquals(
+      com.example.model.CalendarDayCategory.BODEGA,
+      stats.calendarDays.first { it.dayOfMonth == 3 }.category,
+    )
+    assertEquals(
+      com.example.model.CalendarDayCategory.WORK_100,
+      stats.calendarDays.first { it.dayOfMonth == 5 }.category,
+    )
+    assertEquals(
+      com.example.model.CalendarDayCategory.FUTURE,
+      stats.calendarDays.first { it.dayOfMonth == 6 }.category,
+    )
+    assertEquals("22.00 h", com.example.model.formatHoursDecimal(stats.totalMinutes))
+  }
+
+  @Test
+  fun whatsappMessage_includesGpsCoordinatesAndBodegaLocation() {
+    val msg = com.example.model.buildAttendanceWhatsAppMessage(
+      isEntry = true,
+      projectName = "Parque Chiloé",
+      displayDate = "04/12/2026",
+      timeHhMm = "08:15",
+      members = listOf(com.example.model.CrewMember("ana@gmail.com", "Ana")),
+      workType = com.example.model.AttendanceWorkType.BODEGA,
+      latitude = -42.481234,
+      longitude = -73.765432,
+    )
+    assertEquals(true, msg.contains("*INICIO · BODEGA*"))
+    assertEquals(true, msg.contains("Código: 002"))
+    assertEquals(true, msg.contains("Lugar: Bodega"))
+    assertEquals(true, msg.contains("Modalidad: Normal"))
+    assertEquals(true, msg.contains("Ubicación: Lat -42.481234, Lon -73.765432"))
+    assertEquals(true, msg.contains("https://maps.google.com/?q=-42.481234,-73.765432"))
+  }
+
+  @Test
+  fun defaultSchedulePolicy_countsOutsideWindowAndWeekendsAt50PercentAndHolidaysAt100Percent() {
+    val policy = com.example.model.OvertimePolicy.defaultSchedulePolicy()
+    assertEquals(true, policy.saturday50)
+    assertEquals(true, policy.sunday50)
+    assertEquals(false, policy.saturday100)
+    assertEquals(false, policy.sunday100)
+    assertEquals(true, policy.holiday100)
+    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–13:00 (41h 00m · 1h colación/día)", policy.summaryScheduleLabel())
+
+    val records = listOf(
+      // Thu 2026-12-03: 07:30-19:00 -> inside 08:00-18:00 = 10h gross (no lunch marked -> full scheduled span counts as normal), 07:30-08:00 + 18:00-19:00 = 90m @ 50%
+      com.example.model.AttendanceRecord(
+        id = "r_thu",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        projectId = "p1",
+        dateKey = "2026-12-03",
+        monthKey = "2026-12",
+        entryTime = "07:30",
+        exitTime = "19:00",
+      ),
+      // Fri 2026-12-04: 08:00-15:00 -> inside 08:00-13:00 = 5h normal, 2h outside = 120m @ 50%
+      com.example.model.AttendanceRecord(
+        id = "r_fri",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        projectId = "p1",
+        dateKey = "2026-12-04",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "15:00",
+      ),
+      // Sat 2026-12-05: 09:00-13:00 -> 4h @ 50% (weekend rule)
+      com.example.model.AttendanceRecord(
+        id = "r_sat",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        projectId = "p1",
+        dateKey = "2026-12-05",
+        monthKey = "2026-12",
+        entryTime = "09:00",
+        exitTime = "13:00",
+      ),
+      // Sun 2026-12-06: 09:00-12:00 -> 3h @ 50% (weekend rule)
+      com.example.model.AttendanceRecord(
+        id = "r_sun",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        projectId = "p1",
+        dateKey = "2026-12-06",
+        monthKey = "2026-12",
+        entryTime = "09:00",
+        exitTime = "12:00",
+      ),
+      // Mon 2026-12-07 holiday: 08:00-16:00 -> 8h @ 100%
+      com.example.model.AttendanceRecord(
+        id = "r_hol",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        projectId = "p1",
+        dateKey = "2026-12-07",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "16:00",
+        holiday = true,
+      ),
+    )
+
+    val summary = com.example.model.computeMonthlyAttendanceSummary(
+      records = records,
+      monthKey = "2026-12",
+      filterUserEmail = "tec@gmail.com",
+      overtimePolicy = policy,
+    )
+    assertEquals(15 * 60, summary.normalMinutes) // 10h Thu (gross within 08:00-18:00) + 5h Fri
+    assertEquals(90 + 120 + 240 + 180, summary.overtime50Minutes)
+    assertEquals(8 * 60, summary.overtime100Minutes) // 8h holiday only
+  }
+
+  @Test
+  fun collaboratorRoles_useAdministrativoTecnicoBodegueroAndInvitadoLabels() {
+    assertEquals("Administrativo · Creador", com.example.model.CollaboratorRole.OWNER.label)
+    assertEquals("Administrativo", com.example.model.CollaboratorRole.ADMIN.label)
+    assertEquals("Supervisor", com.example.model.CollaboratorRole.SUPERVISOR.label)
+    assertEquals("Técnico", com.example.model.CollaboratorRole.EDITOR.label)
+    assertEquals("Bodeguero", com.example.model.CollaboratorRole.BODEGUERO.label)
+    assertEquals("Invitado", com.example.model.CollaboratorRole.VIEWER.label)
+    assertEquals(true, com.example.model.CollaboratorRole.BODEGUERO.canEditContent)
+    assertEquals(true, com.example.model.CollaboratorRole.BODEGUERO.isBodegueroRole)
+  }
+
+  @Test
+  fun resolveProfileDisplayName_andExcelExporter_usesWorkerProfileNameForRegistradoPor() {
+    val adminProfile = com.example.model.WorkerProfile(
+      id = "wp_admin",
+      email = "admin.jefe@gmail.com",
+      displayName = "Carlos Mendoza",
+      role = com.example.model.CollaboratorRole.ADMIN.name,
+    )
+    val techProfile = com.example.model.WorkerProfile(
+      id = "wp_tech",
+      email = "pedro@gmail.com",
+      displayName = "Pedro Soto",
+      role = com.example.model.CollaboratorRole.EDITOR.name,
+    )
+
+    assertEquals(
+      "Carlos Mendoza",
+      com.example.model.resolveProfileDisplayName(
+        email = "admin.jefe@gmail.com",
+        fallbackName = "admin.jefe@gmail.com",
+        workerProfiles = listOf(adminProfile, techProfile),
+      ),
+    )
+
+    val record = com.example.model.AttendanceRecord(
+      id = "r1",
+      userId = "uPedro",
+      userEmail = "pedro@gmail.com",
+      userName = "",
+      markedByEmail = "admin.jefe@gmail.com",
+      markedByName = "",
+      projectId = "p1",
+      projectName = "Parque Chiloé",
+      workType = com.example.model.AttendanceWorkType.BODEGA.name,
+      dateKey = "2026-12-03",
+      displayDate = "03/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "18:00",
+    )
+
+    val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = listOf(record),
+      defaultPolicy = com.example.model.OvertimePolicy.defaultSchedulePolicy(),
+      workerProfiles = listOf(adminProfile, techProfile),
+      asOfDateKey = "2026-12-03",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val decXml = entries["xl/worksheets/sheet1.xml"] ?: ""
+    assertEquals(true, decXml.contains("Carlos Mendoza"))
+    assertEquals(true, decXml.contains("Pedro Soto"))
+    assertEquals(false, decXml.contains("admin.jefe@gmail.com"))
+
+    val stats = com.example.model.computeUserMonthlyProfileStats(
+      allRecords = listOf(record),
+      monthKey = "2026-12",
+      targetUserId = "uPedro",
+      targetUserEmail = "pedro@gmail.com",
+      targetDisplayName = "Pedro Soto",
+      defaultPolicy = com.example.model.OvertimePolicy.defaultSchedulePolicy(),
+      asOfDateKey = "2026-12-03",
+    )
+    assertEquals(0, stats.projectMinutes)
+    assertEquals(10 * 60, stats.bodegaMinutes)
+  }
+
+  @Test
+  fun fixedCodesLunchDeductionAndStandbyModality_computeCorrectHoursAndExcelColumns() {
+    assertEquals("001", com.example.model.AttendanceWorkType.CASA.fixedCode)
+    assertEquals("002", com.example.model.AttendanceWorkType.BODEGA.fixedCode)
+    assertEquals("003", com.example.model.AttendanceWorkType.VIAJE.fixedCode)
+    assertEquals("004", com.example.model.AttendanceWorkType.CURSO.fixedCode)
+    assertEquals("006", com.example.model.AttendanceWorkType.CONGRESO.fixedCode)
+    assertEquals(
+      listOf(
+        com.example.model.AttendanceWorkType.BODEGA,
+        com.example.model.AttendanceWorkType.VIAJE,
+        com.example.model.AttendanceWorkType.CURSO,
+        com.example.model.AttendanceWorkType.CONGRESO,
+      ),
+      com.example.model.AttendanceWorkType.todaySelectableFixedTypes,
+    )
+
+    val policy = com.example.model.OvertimePolicy.defaultSchedulePolicy()
+    val records = listOf(
+      // Tue 2026-12-01: Viaje 003, 08:00-18:00 with 1h lunch at 13:00 -> 9h normal
+      com.example.model.AttendanceRecord(
+        id = "r_viaje",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        userName = "Pedro",
+        projectId = "p1",
+        projectName = "Viaje",
+        projectCode = "003",
+        workType = com.example.model.AttendanceWorkType.VIAJE.name,
+        modality = com.example.model.AttendanceModality.NORMAL.name,
+        dateKey = "2026-12-01", // Tue
+        displayDate = "01/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        lunchTime = "13:00",
+        exitTime = "18:00",
+      ),
+      // Wed 2026-12-02: En proyecto PRJ-01, 09:00-17:00 with 1h lunch at 12:30, STANDBY -> 7h Standby
+      com.example.model.AttendanceRecord(
+        id = "r_proj_sb",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        userName = "Pedro",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        projectCode = "PRJ-01",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        modality = com.example.model.AttendanceModality.STANDBY.name,
+        dateKey = "2026-12-02", // Wed
+        displayDate = "02/12/2026",
+        monthKey = "2026-12",
+        entryTime = "09:00",
+        lunchTime = "12:30",
+        exitTime = "17:00",
+      ),
+      // Thu 2026-12-03: Congreso 006 with legacy STANDBY string -> clamped to NORMAL (Standby only allowed on PROYECTO!)
+      com.example.model.AttendanceRecord(
+        id = "r_congreso_clamped",
+        userId = "u1",
+        userEmail = "tec@gmail.com",
+        userName = "Pedro",
+        projectId = "p1",
+        projectName = "Congreso",
+        projectCode = "006",
+        workType = com.example.model.AttendanceWorkType.CONGRESO.name,
+        modality = com.example.model.AttendanceModality.STANDBY.name,
+        dateKey = "2026-12-03", // Thu
+        displayDate = "03/12/2026",
+        monthKey = "2026-12",
+        entryTime = "09:00",
+        lunchTime = "12:30",
+        exitTime = "16:00", // 6h Normal (NOT Standby)
+      ),
+    )
+
+    assertEquals(9 * 60, records[0].durationMinutes)
+    assertEquals(7 * 60, records[1].durationMinutes)
+    assertEquals(com.example.model.AttendanceModality.STANDBY, records[1].resolvedModality)
+    assertEquals(com.example.model.AttendanceModality.NORMAL, records[2].resolvedModality)
+
+    val summary = com.example.model.computeMonthlyAttendanceSummary(
+      records = records,
+      monthKey = "2026-12",
+      filterUserEmail = "tec@gmail.com",
+      overtimePolicy = policy,
+    )
+    assertEquals(15 * 60, summary.normalMinutes) // 9h Viaje + 6h Congreso (clamped)
+    assertEquals(0, summary.overtime50Minutes)
+    assertEquals(0, summary.overtime100Minutes)
+    assertEquals(7 * 60, summary.standbyMinutes)
+    assertEquals(22 * 60, summary.totalMinutes)
+
+    val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = records,
+      defaultPolicy = policy,
+      asOfDateKey = "2026-12-03",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val decXml = entries["xl/worksheets/sheet1.xml"] ?: ""
+    assertEquals(true, decXml.contains("003"))
+    assertEquals(true, decXml.contains("Viaje"))
+    assertEquals(true, decXml.contains("13:00 - 14:00 (1h)"))
+    assertEquals(true, decXml.contains("006"))
+    assertEquals(true, decXml.contains("Congreso"))
+    assertEquals(true, decXml.contains("PRJ-01"))
+    assertEquals(true, decXml.contains("Parque Norte"))
+    assertEquals(true, decXml.contains("12:30 - 13:30 (1h)"))
+    assertEquals(true, decXml.contains("Standby"))
+    assertEquals(true, decXml.contains(">7.00<"))
+    assertEquals(true, decXml.contains(">15.00<"))
+  }
+
+  @Test
+  fun supervisorRoleAdminTiersAndRoleRotation_enforceAccessAndCapabilities() {
+    val project = com.example.model.Project(
+      id = "p1",
+      ownerId = "ownerUid",
+      ownerEmail = "platinum@gmail.com",
+      memberEmails = listOf(
+        "platinum@gmail.com",
+        "corp@gmail.com",
+        "normal@gmail.com",
+        "sup@gmail.com",
+        "tec@gmail.com",
+        "bod@gmail.com",
+        "inv@gmail.com",
+      ),
+      editorEmails = listOf(
+        "platinum@gmail.com",
+        "corp@gmail.com",
+        "normal@gmail.com",
+        "sup@gmail.com",
+        "tec@gmail.com",
+        "bod@gmail.com",
+      ),
+      bodegueroEmails = listOf("bod@gmail.com"),
+      supervisorEmails = listOf("sup@gmail.com"),
+      adminEmails = listOf("platinum@gmail.com", "corp@gmail.com", "normal@gmail.com"),
+      adminTiers = mapOf(
+        "platinum@gmail.com" to com.example.model.AdminTier.PLATINUM.name,
+        "corp@gmail.com" to com.example.model.AdminTier.CORPORATE.name,
+        "normal@gmail.com" to com.example.model.AdminTier.NORMAL.name,
+      ),
+    )
+
+    assertEquals(com.example.model.CollaboratorRole.SUPERVISOR, project.roleFor("sup@gmail.com", "supUid"))
+    assertEquals(com.example.model.CollaboratorRole.BODEGUERO, project.roleFor("bod@gmail.com", "bodUid"))
+    assertEquals(true, project.isBodeguero("bod@gmail.com"))
+    assertEquals(true, project.canEdit("bod@gmail.com", "bodUid"))
+    assertEquals(false, project.canDelete("bod@gmail.com", "bodUid"))
+    assertEquals(true, project.isSupervisor("sup@gmail.com"))
+    assertEquals(false, project.isAdmin("sup@gmail.com", "supUid"))
+    assertEquals(true, project.canEdit("sup@gmail.com", "supUid"))
+    assertEquals(false, project.canDelete("sup@gmail.com", "supUid"))
+    assertEquals("Supervisor", com.example.model.CollaboratorRole.SUPERVISOR.label)
+
+    assertEquals(com.example.model.AdminTier.PLATINUM, project.adminTierForEmail("platinum@gmail.com"))
+    assertEquals(com.example.model.AdminTier.CORPORATE, project.adminTierForEmail("corp@gmail.com"))
+    assertEquals(com.example.model.AdminTier.NORMAL, project.adminTierForEmail("normal@gmail.com"))
+    assertEquals(null, project.adminTierForEmail("sup@gmail.com"))
+
+    // Platinum can rotate and see Projects unless previewing Corporate
+    val platinumReal = com.example.model.EffectiveUserCapabilities(
+      isRealPlatinum = true,
+      realAdminTier = com.example.model.AdminTier.PLATINUM,
+      activePreview = null,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      isAnySupervisorEffective = false,
+      effectiveAdminTier = com.example.model.AdminTier.PLATINUM,
+    )
+    assertEquals(true, platinumReal.canRotateRoles)
+    assertEquals(true, platinumReal.canSeeProjectsTab)
+    assertEquals(true, platinumReal.canApproveAllAttendanceRequests)
+    assertEquals(true, platinumReal.canApproveSupervisorInbox)
+
+    // Corporate hides Projects tab, cannot rotate, and does NOT approve/reject any inbox requests
+    val corporateCap = com.example.model.EffectiveUserCapabilities(
+      isRealPlatinum = false,
+      realAdminTier = com.example.model.AdminTier.CORPORATE,
+      activePreview = null,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      isAnySupervisorEffective = false,
+      effectiveAdminTier = com.example.model.AdminTier.CORPORATE,
+    )
+    assertEquals(false, corporateCap.canRotateRoles)
+    assertEquals(false, corporateCap.canSeeProjectsTab)
+    assertEquals(false, corporateCap.canApproveAllAttendanceRequests)
+    assertEquals(false, corporateCap.canApproveSupervisorInbox)
+
+    // Normal Admin sees Projects tab, cannot rotate, and approves all inbox items
+    val normalCap = com.example.model.EffectiveUserCapabilities(
+      isRealPlatinum = false,
+      realAdminTier = com.example.model.AdminTier.NORMAL,
+      activePreview = null,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      isAnySupervisorEffective = false,
+      effectiveAdminTier = com.example.model.AdminTier.NORMAL,
+    )
+    assertEquals(false, normalCap.canRotateRoles)
+    assertEquals(true, normalCap.canSeeProjectsTab)
+    assertEquals(true, normalCap.canApproveAllAttendanceRequests)
+
+    // Supervisor can approve basic inbox items, NOT admin-only edit/delete
+    val supervisorCap = com.example.model.EffectiveUserCapabilities(
+      isRealPlatinum = false,
+      realAdminTier = null,
+      activePreview = null,
+      isAnyAdminReal = false,
+      isAnyAdminEffective = false,
+      isAnySupervisorEffective = true,
+      effectiveAdminTier = null,
+    )
+    assertEquals(true, supervisorCap.canApproveSupervisorInbox)
+    assertEquals(false, supervisorCap.canApproveAllAttendanceRequests)
+    assertEquals(
+      com.example.model.RolePreviewOption.ADMIN_CORPORATE,
+      com.example.model.RolePreviewOption.ADMIN_PLATINUM.next(),
+    )
+    assertEquals(
+      com.example.model.RolePreviewOption.BODEGUERO,
+      com.example.model.RolePreviewOption.EDITOR.next(),
+    )
+  }
+
+  @Test
+  fun approvalRequestTypes_distinguishSupervisorVsAdminOnlyResolution() {
+    assertEquals(false, com.example.model.ApprovalRequestType.ENTRY.requiresAdminOnly)
+    assertEquals(false, com.example.model.ApprovalRequestType.MANUAL_ENTRY.requiresAdminOnly)
+    assertEquals(false, com.example.model.ApprovalRequestType.PAST_DATE.requiresAdminOnly)
+    assertEquals(true, com.example.model.ApprovalRequestType.EDIT_ATTENDANCE.requiresAdminOnly)
+    assertEquals(true, com.example.model.ApprovalRequestType.DELETE_ATTENDANCE.requiresAdminOnly)
+
+    val viajeReq = com.example.model.AttendanceApprovalRequest(
+      id = "req_1",
+      projectId = "p1",
+      requestType = com.example.model.ApprovalRequestType.PAST_DATE.name,
+      status = com.example.model.ApprovalStatus.PENDING.name,
+      workType = com.example.model.AttendanceWorkType.VIAJE.name,
+      modality = com.example.model.AttendanceModality.STANDBY.name,
+      requesterRole = com.example.model.CollaboratorRole.BODEGUERO.name,
+    )
+    assertEquals(com.example.model.ApprovalRequestType.PAST_DATE, viajeReq.resolvedType)
+    assertEquals(com.example.model.ApprovalStatus.PENDING, viajeReq.resolvedStatus)
+    assertEquals(true, viajeReq.isPending)
+    assertEquals(com.example.model.AttendanceWorkType.VIAJE, viajeReq.resolvedWorkType)
+    assertEquals(com.example.model.AttendanceModality.NORMAL, viajeReq.resolvedModality)
+    assertEquals(com.example.model.CollaboratorRole.BODEGUERO, viajeReq.resolvedRequesterRole)
+
+    val projectReq = viajeReq.copy(
+      workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+      modality = com.example.model.AttendanceModality.STANDBY.name,
+    )
+    assertEquals(com.example.model.AttendanceModality.STANDBY, projectReq.resolvedModality)
+  }
+
+  @Test
+  fun supervisorApprovalAuditSheet_exportsApprovedAndRejectedSupervisorResolutions() {
+    val supProject = com.example.model.Project(
+      id = "p1",
+      name = "Parque Norte",
+      code = "PRJ-01",
+      supervisorEmails = listOf("sup@gmail.com"),
+    )
+    val supProfile = com.example.model.WorkerProfile(
+      id = "wp_sup",
+      email = "sup@gmail.com",
+      displayName = "Marcos Supervisor",
+    )
+    val adminProfile = com.example.model.WorkerProfile(
+      id = "wp_adm",
+      email = "adm@gmail.com",
+      displayName = "Elena Admin",
+    )
+    val approvals = listOf(
+      com.example.model.AttendanceApprovalRequest(
+        id = "app_sup",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        projectCode = "PRJ-01",
+        requestType = com.example.model.ApprovalRequestType.PAST_DATE.name,
+        status = com.example.model.ApprovalStatus.APPROVED.name,
+        requesterEmail = "tec@gmail.com",
+        requesterName = "Pedro Técnico",
+        requesterRole = com.example.model.CollaboratorRole.EDITOR.name,
+        targetUserEmail = "tec@gmail.com",
+        targetUserName = "Pedro Técnico",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        modality = com.example.model.AttendanceModality.STANDBY.name,
+        dateKey = "2026-12-03",
+        displayDate = "03/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "17:00",
+        note = "Llegada con respaldo",
+        resolvedByEmail = "sup@gmail.com",
+        resolvedByName = "Marcos Supervisor",
+        resolvedByRole = com.example.model.CollaboratorRole.SUPERVISOR.name,
+        requestedAtMillis = 1796300000000L,
+        resolvedAtMillis = 1796303600000L,
+      ),
+      com.example.model.AttendanceApprovalRequest(
+        id = "rej_sup_legacy",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        projectCode = "PRJ-01",
+        requestType = com.example.model.ApprovalRequestType.MANUAL_ENTRY.name,
+        status = com.example.model.ApprovalStatus.REJECTED.name,
+        requesterEmail = "bod@gmail.com",
+        requesterName = "Luis Bodega",
+        requesterRole = com.example.model.CollaboratorRole.BODEGUERO.name,
+        targetUserEmail = "bod@gmail.com",
+        targetUserName = "Luis Bodega",
+        workType = com.example.model.AttendanceWorkType.BODEGA.name,
+        modality = com.example.model.AttendanceModality.NORMAL.name,
+        dateKey = "2026-12-04",
+        displayDate = "04/12/2026",
+        monthKey = "2026-12",
+        entryTime = "09:30",
+        exitTime = "18:00",
+        resolvedByEmail = "sup@gmail.com",
+        resolvedByName = "Marcos Supervisor",
+        resolvedByRole = "", // Legacy fallback via project.isSupervisor
+        resolutionNote = "Horario no corresponde a bodega",
+        requestedAtMillis = 1796380000000L,
+        resolvedAtMillis = 1796383600000L,
+      ),
+      com.example.model.AttendanceApprovalRequest(
+        id = "app_admin",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        requestType = com.example.model.ApprovalRequestType.EDIT_ATTENDANCE.name,
+        status = com.example.model.ApprovalStatus.APPROVED.name,
+        requesterEmail = "tec@gmail.com",
+        requesterName = "Pedro Técnico",
+        targetUserEmail = "tec@gmail.com",
+        targetUserName = "Pedro Técnico",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        dateKey = "2026-12-02",
+        displayDate = "02/12/2026",
+        monthKey = "2026-12",
+        resolvedByEmail = "adm@gmail.com",
+        resolvedByName = "Elena Admin",
+        resolvedByRole = com.example.model.CollaboratorRole.ADMIN.name,
+        requestedAtMillis = 1796200000000L,
+        resolvedAtMillis = 1796203600000L,
+      ),
+    )
+
+    assertEquals("Supervisor", approvals[0].resolvedByRoleLabel)
+    assertEquals("Administrativo", approvals[2].resolvedByRoleLabel)
+    assertEquals("app_sup_APPROVED_1796303600000", com.example.model.approvalNotificationKey(approvals[0]))
+
+    val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = emptyList(),
+      projects = listOf(supProject),
+      workerProfiles = listOf(supProfile, adminProfile),
+      approvalRequests = approvals,
+      asOfDateKey = "2026-12-04",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val workbookXml = entries["xl/workbook.xml"] ?: ""
+    assertEquals(true, workbookXml.contains("Aprobaciones Supervisor"))
+
+    val supSheetXml = entries["xl/worksheets/sheet2.xml"] ?: ""
+    assertEquals(true, supSheetXml.contains("Registro de Aprobaciones del Supervisor"))
+    assertEquals(true, supSheetXml.contains("Marcos Supervisor"))
+    assertEquals(true, supSheetXml.contains("Aprobada"))
+    assertEquals(true, supSheetXml.contains("Rechazada"))
+    assertEquals(true, supSheetXml.contains("Horario no corresponde a bodega"))
+    assertEquals(true, supSheetXml.contains("Pedro Técnico"))
+    assertEquals(true, supSheetXml.contains("Luis Bodega"))
+    assertEquals(false, supSheetXml.contains("Elena Admin"))
+  }
+
+  @Test
+  fun goldAdminLabelsPendingAccessLockAndBackupReportContacts_workAsExpected() {
+    assertEquals("Administrativo Gold", com.example.model.AdminTier.NORMAL.label)
+    assertEquals("Gold", com.example.model.AdminTier.NORMAL.shortLabel)
+    assertEquals("Administrativo Gold", com.example.model.RolePreviewOption.ADMIN_NORMAL.label)
+    assertEquals("Admin Gold", com.example.model.RolePreviewOption.ADMIN_NORMAL.shortLabel)
+
+    val unassignedCaps = com.example.model.EffectiveUserCapabilities(
+      isWorkspaceLoading = false,
+      hasWorkspaceAccess = false,
+      effectiveAdminTier = null,
+    )
+    assertEquals(false, unassignedCaps.canSeeProjectsTab)
+
+    val goldCaps = com.example.model.EffectiveUserCapabilities(
+      isWorkspaceLoading = false,
+      hasWorkspaceAccess = true,
+      isRealPlatinum = false,
+      realAdminTier = com.example.model.AdminTier.NORMAL,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      effectiveAdminTier = com.example.model.AdminTier.NORMAL,
+    )
+    assertEquals(true, goldCaps.canSeeProjectsTab)
+    assertEquals("Administrativo Gold", goldCaps.statusLabel)
+
+    val entry = com.example.data.ProjectBackupEntry(
+      originalProjectId = "p_gold",
+      name = "Parque Gold",
+      code = "PG-01",
+      reportManagerName = "Exequiel",
+      reportRecipientEmail = "exequiel@aes.com",
+      reportCcEmails = "sup@core-tec.cl",
+    )
+    val snapMap = com.example.data.BackupCodec.projectEntryToSnapshotProjectMap(entry)
+    val (snapRestored, _) = com.example.data.BackupCodec.snapshotDocToProjectEntry("p_gold", snapMap, emptyList())
+    assertEquals("Exequiel", snapRestored.reportManagerName)
+    assertEquals("exequiel@aes.com", snapRestored.reportRecipientEmail)
+    assertEquals("sup@core-tec.cl", snapRestored.reportCcEmails)
+  }
+
+  @Test
+  fun workerProfileCapabilities_distinguishCorporateFromGoldAndPlatinumWithoutProjects() {
+    val corporateCaps = com.example.model.EffectiveUserCapabilities(
+      isWorkspaceLoading = false,
+      hasWorkspaceAccess = true,
+      isRealPlatinum = false,
+      realAdminTier = com.example.model.AdminTier.CORPORATE,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      effectiveAdminTier = com.example.model.AdminTier.CORPORATE,
+    )
+    assertEquals(false, corporateCaps.canSeeProjectsTab)
+    assertEquals(false, corporateCaps.canManageWorkerProfiles)
+    assertEquals(false, corporateCaps.canApproveAllAttendanceRequests)
+    assertEquals("Administrativo Corporativo", corporateCaps.statusLabel)
+
+    val goldCaps = com.example.model.EffectiveUserCapabilities(
+      isWorkspaceLoading = false,
+      hasWorkspaceAccess = true,
+      isRealPlatinum = false,
+      realAdminTier = com.example.model.AdminTier.NORMAL,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      effectiveAdminTier = com.example.model.AdminTier.NORMAL,
+    )
+    assertEquals(true, goldCaps.canSeeProjectsTab)
+    assertEquals(true, goldCaps.canManageWorkerProfiles)
+    assertEquals(true, goldCaps.canApproveAllAttendanceRequests)
+  }
+
+  @Test
+  fun normalizeTaskStagesForSave_autoAssignsCompletionDateAndRespectsHasPendingWritesDefault() {
+    val normalized = com.example.model.normalizeTaskStagesForSave(
+      stages = listOf(
+        com.example.model.TaskStage(stageId = "s1", name = "Inspección y lijado", completed = true, completedDate = ""),
+        com.example.model.TaskStage(stageId = "s2", name = "Pala A", completed = true, completedDate = "01/12/2026"),
+        com.example.model.TaskStage(stageId = "s3", name = "Hub", completed = false, completedDate = "02/12/2026"),
+      ),
+      defaultDate = "05/12/2026",
+    )
+
+    assertEquals("05/12/2026", normalized[0].completedDate)
+    assertEquals("01/12/2026", normalized[1].completedDate)
+    assertEquals("", normalized[2].completedDate)
+
+    val rec = com.example.model.AttendanceRecord()
+    val req = com.example.model.AttendanceApprovalRequest()
+    val task = com.example.model.ProjectTask()
+    assertEquals(false, rec.hasPendingWrites)
+    assertEquals(false, req.hasPendingWrites)
+    assertEquals(false, task.hasPendingWrites)
+  }
+
+  @Test
+  fun filterMyAndMarkedAttendanceRecords_includesOwnAndMarkedForCrewExcludesOthers() {
+    val recs = listOf(
+      com.example.model.AttendanceRecord(
+        id = "r_other",
+        userId = "u_other",
+        userEmail = "otro@acme.com",
+        userName = "Otro Técnico",
+        markedByEmail = "jefe@acme.com",
+        projectId = "p1",
+        dateKey = "2026-12-05",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r_crew_marked_by_me",
+        userId = "",
+        userEmail = "colega@acme.com",
+        userName = "Colega Marcado",
+        markedByEmail = "yo@acme.com",
+        projectId = "p1",
+        dateKey = "2026-12-05",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r_own",
+        userId = "u_yo",
+        userEmail = "yo@acme.com",
+        userName = "Yo Mismo",
+        markedByEmail = "sup@acme.com",
+        projectId = "p1",
+        dateKey = "2026-12-05",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r_prev_month",
+        userId = "u_yo",
+        userEmail = "yo@acme.com",
+        markedByEmail = "yo@acme.com",
+        projectId = "p1",
+        dateKey = "2026-11-30",
+        monthKey = "2026-11",
+        entryTime = "08:00",
+      ),
+    )
+
+    val filtered = com.example.model.filterMyAndMarkedAttendanceRecords(
+      records = recs,
+      monthKey = "2026-12",
+      currentUserId = "u_yo",
+      currentUserEmail = "yo@acme.com",
+    )
+
+    assertEquals(listOf("r_own", "r_crew_marked_by_me"), filtered.map { it.id })
+  }
+
+  @Test
+  fun buildAttendanceMemberDetailGroups_groupsByProjectExcludingGuestsAndSeparatesCorporateAndBodeguero() {
+    val proj1 = com.example.model.Project(
+      id = "p1",
+      name = "Parque Norte",
+      code = "101",
+      ownerEmail = "platinum@acme.com",
+      adminEmails = listOf("platinum@acme.com", "gold@acme.com", "corp@acme.com"),
+      adminTiers = mapOf(
+        "platinum@acme.com" to com.example.model.AdminTier.PLATINUM.name,
+        "gold@acme.com" to com.example.model.AdminTier.NORMAL.name,
+        "corp@acme.com" to com.example.model.AdminTier.CORPORATE.name,
+      ),
+      supervisorEmails = listOf("sup@acme.com"),
+      bodegueroEmails = listOf("bod@acme.com"),
+      editorEmails = listOf("tec1@acme.com"),
+      memberEmails = listOf("platinum@acme.com", "gold@acme.com", "corp@acme.com", "sup@acme.com", "bod@acme.com", "tec1@acme.com", "guest@acme.com"),
+    )
+    val proj2 = com.example.model.Project(
+      id = "p2",
+      name = "Parque Sur",
+      code = "102",
+      ownerEmail = "platinum@acme.com",
+      adminEmails = listOf("platinum@acme.com"),
+      editorEmails = listOf("tec1@acme.com"),
+      memberEmails = listOf("platinum@acme.com", "tec1@acme.com"),
+    )
+    val profiles = listOf(
+      com.example.model.WorkerProfile(email = "corp@acme.com", displayName = "Sofia Corp", role = com.example.model.CollaboratorRole.ADMIN.name, adminTier = com.example.model.AdminTier.CORPORATE.name),
+      com.example.model.WorkerProfile(email = "bod@acme.com", displayName = "Luis Bodega", role = com.example.model.CollaboratorRole.BODEGUERO.name),
+      com.example.model.WorkerProfile(email = "guest@acme.com", displayName = "Invitado Externo", role = com.example.model.CollaboratorRole.VIEWER.name),
+    )
+    val records = listOf(
+      com.example.model.AttendanceRecord(
+        id = "rec_tec1",
+        userEmail = "tec1@acme.com",
+        userName = "Pedro Tec",
+        projectId = "p1",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-03",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "18:00",
+      ),
+    )
+    val summary = com.example.model.computeMonthlyAttendanceSummary(
+      records = records,
+      monthKey = "2026-12",
+    )
+
+    val groups = com.example.model.buildAttendanceMemberDetailGroups(
+      activeProjects = listOf(proj1, proj2),
+      workerProfiles = profiles,
+      teamSummary = summary,
+      monthKey = "2026-12",
+      asOfDateKey = "2026-12-05",
+    )
+
+    assertEquals(4, groups.size)
+    assertEquals(com.example.model.AttendanceDetailGroupKind.PROJECT, groups[0].kind)
+    assertEquals(listOf("platinum@acme.com", "gold@acme.com", "sup@acme.com", "tec1@acme.com").sorted(), groups[0].members.map { it.email }.sorted())
+    assertEquals(false, groups[0].members.any { it.email == "guest@acme.com" || it.email == "corp@acme.com" || it.email == "bod@acme.com" })
+
+    assertEquals(com.example.model.AttendanceDetailGroupKind.PROJECT, groups[1].kind)
+    assertEquals(listOf("platinum@acme.com", "tec1@acme.com").sorted(), groups[1].members.map { it.email }.sorted())
+
+    assertEquals(com.example.model.AttendanceDetailGroupKind.CORPORATE, groups[2].kind)
+    assertEquals(listOf("corp@acme.com"), groups[2].members.map { it.email })
+
+    assertEquals(com.example.model.AttendanceDetailGroupKind.BODEGUERO, groups[3].kind)
+    assertEquals(listOf("bod@acme.com"), groups[3].members.map { it.email })
+  }
+
+  @Test
+  fun requirement10_userCodeExcelColumn42hColacionAndSoloRestrictedAttendance_workAsExpected() {
+    // 1. 1h daily colación deduction for gross spans > 5h (300m): 08:00-18:00 (4d) + 08:00-15:00 (1d) = 42h
+    assertEquals(540, com.example.model.netMinutesFromGrossSpan(600))
+    assertEquals(360, com.example.model.netMinutesFromGrossSpan(420))
+    assertEquals(300, com.example.model.netMinutesFromGrossSpan(300))
+
+    val policy42 = com.example.model.OvertimePolicy.defaultSchedulePolicy().copy(friWindow = "08:00-15:00", friMinutes = 360)
+    assertEquals(42 * 60, policy42.configuredWeeklyScheduleMinutes)
+    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–15:00 (42h 00m · 1h colación/día)", policy42.summaryScheduleLabel())
+
+    // 2. OFICINA fixed code & selectable types exclude CASA for all users
+    assertEquals("005", com.example.model.AttendanceWorkType.OFICINA.fixedCode)
+    assertEquals(false, com.example.model.AttendanceWorkType.todaySelectableFixedTypes.contains(com.example.model.AttendanceWorkType.CASA))
+    assertEquals(false, com.example.model.AttendanceWorkType.pastSelectableTypes.contains(com.example.model.AttendanceWorkType.CASA))
+    assertEquals(
+      listOf(
+        com.example.model.AttendanceWorkType.OFICINA,
+        com.example.model.AttendanceWorkType.VIAJE,
+        com.example.model.AttendanceWorkType.CURSO,
+        com.example.model.AttendanceWorkType.CONGRESO,
+      ),
+      com.example.model.AttendanceWorkType.selectableTypesFor(isCorporateSolo = true, isBodegueroSolo = false),
+    )
+    assertEquals(
+      listOf(
+        com.example.model.AttendanceWorkType.BODEGA,
+        com.example.model.AttendanceWorkType.VIAJE,
+        com.example.model.AttendanceWorkType.CURSO,
+        com.example.model.AttendanceWorkType.CONGRESO,
+      ),
+      com.example.model.AttendanceWorkType.selectableTypesFor(isCorporateSolo = false, isBodegueroSolo = true),
+    )
+
+    // 3. Solo flags for Corporativo and pure Bodeguero
+    val corpCaps = com.example.model.EffectiveUserCapabilities(effectiveAdminTier = com.example.model.AdminTier.CORPORATE)
+    assertEquals(true, corpCaps.isCorporateSolo)
+    assertEquals(false, corpCaps.isBodegueroSolo)
+    assertEquals(true, corpCaps.isSoloRestrictedAttendance)
+
+    val bodCaps = com.example.model.EffectiveUserCapabilities(isBodegueroEffective = true)
+    assertEquals(false, bodCaps.isCorporateSolo)
+    assertEquals(true, bodCaps.isBodegueroSolo)
+    assertEquals(true, bodCaps.isSoloRestrictedAttendance)
+
+    // 4. Standalone attendance routing & Excel Código Usuario column
+    val oficinaRec = com.example.model.AttendanceRecord(
+      id = "r_of",
+      userId = "u_of",
+      userEmail = "sofia@acme.com",
+      userName = "Sofia Corp",
+      projectId = com.example.model.STANDALONE_OFICINA_PROJECT_ID,
+      projectName = "Oficina",
+      projectCode = "005",
+      workType = com.example.model.AttendanceWorkType.OFICINA.name,
+      modality = com.example.model.AttendanceModality.STANDBY.name, // Clamped to NORMAL
+      dateKey = "2026-12-03",
+      displayDate = "03/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "18:00",
+    )
+    assertEquals(com.example.model.AttendanceModality.NORMAL, oficinaRec.resolvedModality)
+    assertEquals(com.example.model.STANDALONE_OFICINA_PROJECT_ID, com.example.model.policyProjectKeyForRecord(oficinaRec))
+
+    val sofiaProfile = com.example.model.WorkerProfile(
+      id = "wp_sofia",
+      email = "sofia@acme.com",
+      displayName = "Sofia Corp",
+      userCode = "WTG-108",
+      role = com.example.model.CollaboratorRole.ADMIN.name,
+      adminTier = com.example.model.AdminTier.CORPORATE.name,
+    )
+    val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = listOf(oficinaRec),
+      defaultPolicy = policy42,
+      workerProfiles = listOf(sofiaProfile),
+      asOfDateKey = "2026-12-03",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val decXml = entries["xl/worksheets/sheet1.xml"] ?: ""
+    val headerIdxCode = decXml.indexOf("Código Usuario")
+    val headerIdxTech = decXml.indexOf("Técnico")
+    assertEquals(true, headerIdxCode in 0 until headerIdxTech)
+    assertEquals(true, decXml.contains("WTG-108"))
+    assertEquals(true, decXml.contains("005"))
+    assertEquals(true, decXml.contains("Oficina"))
+
+    val sofiaSheetXml = entries["xl/worksheets/sheet2.xml"] ?: ""
+    assertEquals(true, sofiaSheetXml.contains("Cód. WTG-108"))
+  }
+
+  @Test
+  fun resolveConciseCargoLabel_mapsPlatinumAndGoldToAdministrativoAndPreservesOtherRoles() {
+    val project = com.example.model.Project(
+      id = "p1",
+      name = "Parque",
+      ownerEmail = "plat@acme.com",
+      adminEmails = listOf("plat@acme.com", "gold@acme.com", "corp@acme.com"),
+      adminTiers = mapOf(
+        "plat@acme.com" to com.example.model.AdminTier.PLATINUM.name,
+        "gold@acme.com" to com.example.model.AdminTier.NORMAL.name,
+        "corp@acme.com" to com.example.model.AdminTier.CORPORATE.name,
+      ),
+    )
+    assertEquals(
+      "Administrativo",
+      com.example.model.resolveConciseCargoLabel("plat@acme.com", listOf(project to com.example.model.CollaboratorRole.OWNER)),
+    )
+    assertEquals(
+      "Administrativo",
+      com.example.model.resolveConciseCargoLabel("gold@acme.com", listOf(project to com.example.model.CollaboratorRole.ADMIN)),
+    )
+    assertEquals(
+      "Corporativo",
+      com.example.model.resolveConciseCargoLabel("corp@acme.com", listOf(project to com.example.model.CollaboratorRole.ADMIN)),
+    )
+    assertEquals(
+      "Supervisor",
+      com.example.model.resolveConciseCargoLabel("sup@acme.com", listOf(project to com.example.model.CollaboratorRole.SUPERVISOR)),
+    )
+    assertEquals(
+      "Técnico",
+      com.example.model.resolveConciseCargoLabel("tec@acme.com", listOf(project to com.example.model.CollaboratorRole.EDITOR)),
+    )
+    assertEquals(
+      "Bodeguero",
+      com.example.model.resolveConciseCargoLabel("bod@acme.com", listOf(project to com.example.model.CollaboratorRole.BODEGUERO)),
+    )
+    assertEquals(
+      "Invitado",
+      com.example.model.resolveConciseCargoLabel("guest@acme.com", listOf(project to com.example.model.CollaboratorRole.VIEWER)),
+    )
+  }
+
+  @Test
+  fun workspaceCodeCatalog_resolvesOverridesAndCustomActivitiesAndPlatinumOnlyCapability() {
+    val catalog = com.example.model.WorkspaceCodeCatalog(
+      activityCodes = mapOf(
+        "OFICINA" to com.example.model.ActivityCodeOverride(code = "OFC-99", label = "Oficina Central"),
+        "VIAJE" to com.example.model.ActivityCodeOverride(code = "TRV-10", label = "Traslado Aéreo"),
+      ),
+      customActivities = listOf(
+        com.example.model.CustomAttendanceActivity(id = "act_feriado", code = "FER-01", label = "Feriado Legal"),
+      ),
+    )
+
+    assertEquals("OFC-99", catalog.codeFor(com.example.model.AttendanceWorkType.OFICINA))
+    assertEquals("Oficina Central", catalog.labelFor(com.example.model.AttendanceWorkType.OFICINA))
+    assertEquals("OFC-99 · Oficina Central", catalog.pillLabelFor(com.example.model.AttendanceWorkType.OFICINA))
+    assertEquals("FER-01", catalog.codeFor(com.example.model.AttendanceWorkType.CUSTOM, "act_feriado"))
+    assertEquals("Feriado Legal", catalog.labelFor(com.example.model.AttendanceWorkType.CUSTOM, "act_feriado"))
+    assertEquals("FER-01 · Feriado Legal", catalog.pillLabelFor(com.example.model.AttendanceWorkType.CUSTOM, "act_feriado"))
+
+    val standalone = com.example.model.createStandaloneAttendanceProject(
+      isCorporate = true,
+      ownerId = "u_corp",
+      ownerEmail = "corp@acme.com",
+      codeCatalog = catalog,
+    )
+    assertEquals("OFC-99", standalone.code)
+    assertEquals("Oficina Central", standalone.name)
+
+    val customRec = com.example.model.AttendanceRecord(
+      id = "r_custom",
+      projectId = com.example.model.STANDALONE_OFICINA_PROJECT_ID,
+      projectName = "Feriado Legal",
+      projectCode = "FER-01",
+      userEmail = "ana@acme.com",
+      userName = "Ana",
+      workType = com.example.model.AttendanceWorkType.CUSTOM.name,
+      customActivityId = "act_feriado",
+      modality = com.example.model.AttendanceModality.NORMAL.name,
+      dateKey = "2026-12-05",
+      displayDate = "05/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "18:00",
+    )
+    val officeRec = com.example.model.AttendanceRecord(
+      id = "r_ofc",
+      projectId = com.example.model.STANDALONE_OFICINA_PROJECT_ID,
+      projectName = "Oficina",
+      projectCode = "005",
+      userEmail = "ana@acme.com",
+      userName = "Ana",
+      workType = com.example.model.AttendanceWorkType.OFICINA.name,
+      modality = com.example.model.AttendanceModality.NORMAL.name,
+      dateKey = "2026-12-04",
+      displayDate = "04/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "18:00",
+    )
+    val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = listOf(officeRec, customRec),
+      workerProfiles = listOf(com.example.model.WorkerProfile(email = "ana@acme.com", displayName = "Ana", userCode = "TEC-01")),
+      codeCatalog = catalog,
+      asOfDateKey = "2026-12-05",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val sheetXml = entries["xl/worksheets/sheet1.xml"] ?: ""
+    assertEquals(true, sheetXml.contains("OFC-99"))
+    assertEquals(true, sheetXml.contains("Oficina Central"))
+    assertEquals(true, sheetXml.contains("FER-01"))
+    assertEquals(true, sheetXml.contains("Feriado Legal"))
+
+    assertEquals(
+      true,
+      com.example.model.EffectiveUserCapabilities(
+        realAdminTier = com.example.model.AdminTier.PLATINUM,
+        effectiveAdminTier = com.example.model.AdminTier.PLATINUM,
+      ).isPlatinumEffective,
+    )
+    assertEquals(
+      false,
+      com.example.model.EffectiveUserCapabilities(
+        realAdminTier = com.example.model.AdminTier.PLATINUM,
+        effectiveAdminTier = com.example.model.AdminTier.NORMAL,
+        activePreview = com.example.model.RolePreviewOption.ADMIN_NORMAL,
+      ).isPlatinumEffective,
+    )
+    assertEquals(
+      false,
+      com.example.model.EffectiveUserCapabilities(
+        realAdminTier = com.example.model.AdminTier.NORMAL,
+        effectiveAdminTier = com.example.model.AdminTier.NORMAL,
+      ).isPlatinumEffective,
+    )
+    assertEquals(
+      false,
+      com.example.model.EffectiveUserCapabilities(
+        realAdminTier = com.example.model.AdminTier.CORPORATE,
+        effectiveAdminTier = com.example.model.AdminTier.CORPORATE,
+      ).isPlatinumEffective,
+    )
+    assertEquals(
+      false,
+      com.example.model.EffectiveUserCapabilities(
+        effectiveAdminTier = null,
+        isAnySupervisorEffective = true,
+      ).isPlatinumEffective,
+    )
+    assertEquals(
+      false,
+      com.example.model.EffectiveUserCapabilities(
+        effectiveAdminTier = null,
+        isBodegueroEffective = true,
+      ).isPlatinumEffective,
+    )
+  }
+
+  @Test
+  fun displacedProject_autoFillAndExcelFormatAndDedupAndZeroExclusionAndBackup() {
+    val displacedProj = com.example.model.Project(
+      id = "p_disp",
+      name = "Parque Atacama",
+      code = "AT-90",
+      displaced = true,
+      memberEmails = listOf("carlos@acme.com", "ghost@acme.com"),
+    )
+    val nonDisplacedProj = com.example.model.Project(
+      id = "p_local",
+      name = "Parque Local",
+      code = "LC-10",
+      displaced = false,
+      memberEmails = listOf("lucia@acme.com"),
+    )
+
+    // Displaced user (dominant PROYECTO is AT-90)
+    val carlosOldEmailRec = com.example.model.AttendanceRecord(
+      id = "r_c1",
+      projectId = "p_disp",
+      projectName = "Parque Atacama",
+      projectCode = "AT-90",
+      userEmail = "carlos.viejo@acme.com",
+      userName = "Carlos Perez",
+      workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+      modality = com.example.model.AttendanceModality.STANDBY.name,
+      dateKey = "2026-12-01",
+      displayDate = "01/12/2026",
+      monthKey = "2026-12",
+      entryTime = "09:00",
+      exitTime = "18:00",
+      lunchTime = "",
+    )
+    val carlosNewEmailRec = com.example.model.AttendanceRecord(
+      id = "r_c2",
+      projectId = "p_disp",
+      projectName = "Parque Atacama",
+      projectCode = "AT-90",
+      userEmail = "carlos@acme.com",
+      userName = "Carlos Perez",
+      workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+      modality = com.example.model.AttendanceModality.NORMAL.name,
+      dateKey = "2026-12-03",
+      displayDate = "03/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:30",
+      exitTime = "",
+      lunchTime = "13:00",
+      markedByEmail = "sup@acme.com",
+      markedByName = "Supervisor",
+      markedAtMillis = 1796295600000L, // 2026-12-03T11:00:00Z
+    )
+    // Non-displaced user (Lucia) + explicit CASA day
+    val luciaRec = com.example.model.AttendanceRecord(
+      id = "r_l1",
+      projectId = "p_local",
+      projectName = "Parque Local",
+      projectCode = "LC-10",
+      userEmail = "lucia@acme.com",
+      userName = "Lucia Gomez",
+      workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+      modality = com.example.model.AttendanceModality.NORMAL.name,
+      dateKey = "2026-12-02",
+      displayDate = "02/12/2026",
+      monthKey = "2026-12",
+      entryTime = "09:00",
+      exitTime = "17:00",
+    )
+
+    val profiles = listOf(
+      com.example.model.WorkerProfile(
+        id = "wp_carlos",
+        email = "carlos@acme.com",
+        displayName = "Carlos Perez",
+        userCode = "USR-44",
+      ),
+      com.example.model.WorkerProfile(
+        id = "wp_lucia",
+        email = "lucia@acme.com",
+        displayName = "Lucia Gomez",
+        userCode = "USR-55",
+      ),
+      com.example.model.WorkerProfile(
+        id = "wp_ghost",
+        email = "ghost@acme.com",
+        displayName = "Fantasma Sin Marca",
+        userCode = "USR-99",
+      ),
+    )
+
+    // 1. Displaced auto-fill helper & stats
+    val projMap = listOf(displacedProj, nonDisplacedProj).associateBy { it.id }
+    assertEquals(displacedProj, com.example.model.resolveDominantDisplacedProject(listOf(carlosOldEmailRec, carlosNewEmailRec), projMap))
+    assertEquals(null, com.example.model.resolveDominantDisplacedProject(listOf(luciaRec), projMap))
+
+    val autoCarlos = com.example.model.buildMonthRecordsWithAutoCasa(
+      monthKey = "2026-12",
+      userRecordsInMonth = listOf(carlosOldEmailRec, carlosNewEmailRec),
+      memberEmailOrKey = "carlos@acme.com",
+      memberDisplayName = "Carlos Perez",
+      asOfDateKey = "2026-12-03",
+      displacedProject = displacedProj,
+    )
+    assertEquals(3, autoCarlos.size)
+    val dec2Carlos = autoCarlos.first { it.dateKey == "2026-12-02" }
+    assertEquals(true, dec2Carlos.id.startsWith("auto_"))
+    assertEquals(com.example.model.AttendanceWorkType.PROYECTO.name, dec2Carlos.workType)
+    assertEquals("AT-90", dec2Carlos.projectCode)
+    assertEquals("Parque Atacama", dec2Carlos.projectName)
+    assertEquals("", dec2Carlos.entryTime)
+    assertEquals("", dec2Carlos.exitTime)
+
+    val statsCarlos = com.example.model.computeUserMonthlyProfileStats(
+      allRecords = listOf(carlosOldEmailRec, carlosNewEmailRec),
+      monthKey = "2026-12",
+      targetUserEmail = "carlos@acme.com",
+      targetDisplayName = "Carlos Perez",
+      asOfDateKey = "2026-12-03",
+      projects = listOf(displacedProj, nonDisplacedProj),
+    )
+    assertEquals(3, statsCarlos.projectDaysCount) // All 3 cutoff days count as Proyecto; dec 02 contributes 0h
+    assertEquals(0, statsCarlos.casaDaysCount)
+
+    // 2. Date & time formatters
+    assertEquals("05-12-2026", com.example.model.formatExcelDateDash("05/12/2026", "2026-12-05"))
+    assertEquals("9:00", com.example.model.formatExcelTimeNoLeadingZero("09:00"))
+    assertEquals("0:00", com.example.model.formatExcelTimeNoLeadingZero(""))
+    assertEquals("0:00", com.example.model.formatExcelTimeNoLeadingZero("00:00"))
+    assertEquals("18:00", com.example.model.formatExcelTimeNoLeadingZero("18:00"))
+
+    // 3. Excel workbook: dedup renamed Carlos, exclude Ghost (0 marks), '-' dates, 9:00 / 0:00, blank lunch, strict Normal/Standby
+    val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = listOf(carlosOldEmailRec, carlosNewEmailRec, luciaRec),
+      projects = listOf(displacedProj, nonDisplacedProj),
+      workerProfiles = profiles,
+      asOfDateKey = "2026-12-03",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val workbookXml = entries["xl/workbook.xml"] ?: ""
+    val monthlyXml = entries["xl/worksheets/sheet1.xml"] ?: ""
+    val allXml = entries.values.joinToString("\n")
+
+    // Ghost (0 marks) must NOT appear anywhere in workbook
+    assertEquals(false, allXml.contains("Fantasma Sin Marca"))
+    assertEquals(false, allXml.contains("USR-99"))
+    assertEquals(false, allXml.contains("ghost@acme.com"))
+
+    // Renamed Carlos appears ONCE in Resumen Mensual (only 2 Ficha sheets total: Carlos + Lucia) and has USR-44
+    assertEquals(2, Regex("""sheet name="Ficha - """).findAll(workbookXml).count())
+    assertEquals(true, monthlyXml.contains("USR-44"))
+    assertEquals(false, monthlyXml.contains("carlos.viejo@acme.com"))
+
+    // Dates use '-' (never dd/MM/yyyy)
+    assertEquals(true, monthlyXml.contains("01-12-2026"))
+    assertEquals(true, monthlyXml.contains("02-12-2026"))
+    assertEquals(true, monthlyXml.contains("03-12-2026"))
+    assertEquals(false, monthlyXml.contains("/12/2026"))
+
+    // Times strip leading zero & always numeric (9:00, 8:30, 0:00)
+    assertEquals(true, monthlyXml.contains(">9:00<"))
+    assertEquals(true, monthlyXml.contains(">8:30<"))
+    assertEquals(true, monthlyXml.contains(">0:00<"))
+    assertEquals(false, monthlyXml.contains(">09:00<"))
+    assertEquals(false, monthlyXml.contains(">00:00<"))
+    // Unmarked lunch column (G) must be blank, never '-' or '—'
+    assertEquals(true, Regex("""<c r="G\d+"[^>]*><is><t></t>""").containsMatchIn(monthlyXml))
+    assertEquals(false, Regex("""<c r="G\d+"[^>]*><is><t>[—-]</t>""").containsMatchIn(monthlyXml))
+
+    // Modality strictly Normal or Standby (Casa / displaced auto day -> Normal, never "Casa" in Modality)
+    assertEquals(true, monthlyXml.contains(">Normal<"))
+    assertEquals(true, monthlyXml.contains(">Standby<"))
+    assertEquals(false, Regex("""<c r="I\d+"[^>]*><is><t>Casa</t>""").containsMatchIn(monthlyXml))
+
+    // 4. BackupCodec preserves displaced flag across Firestore snapshot map
+    val entry = com.example.data.ProjectBackupEntry(
+      originalProjectId = "p_disp",
+      name = "Parque Atacama",
+      code = "AT-90",
+      displaced = true,
+    )
+    val snapMap = com.example.data.BackupCodec.projectEntryToSnapshotProjectMap(entry)
+    assertEquals(true, snapMap["displaced"])
+    val (fromSnap, _) = com.example.data.BackupCodec.snapshotDocToProjectEntry("p_disp", snapMap, emptyList())
+    assertEquals(true, fromSnap.displaced)
+  }
+
+  @Test
+  fun telegramAttendanceHtmlPredefinedCrewLateCommentAndDailyDispatchTriggerWorkCorrectly() {
+    assertEquals(
+      "&lt;Ana &amp; Bob&gt;",
+      com.example.model.escapeTelegramHtml("<Ana & Bob>"),
+    )
+
+    val html = com.example.model.buildAttendanceTelegramHtmlMessage(
+      isEntry = true,
+      projectName = "Parque <Norte> & Sur",
+      displayDate = "06/12/2026",
+      timeHhMm = "08:25",
+      members = listOf(
+        com.example.model.CrewMember(email = "ana@acme.com", displayName = "Ana <Líder>"),
+      ),
+      projectCode = "PN-01",
+      latitude = -33.44889,
+      longitude = -70.669265,
+      modality = com.example.model.AttendanceModality.NORMAL,
+      note = "Tráfico en ruta <km 12>",
+      approvedByName = "Luis & Supervisor",
+    )
+    assertEquals(true, html.startsWith("<b>INGRESO A PARQUE</b>"))
+    assertEquals(true, html.contains("Código: PN-01"))
+    assertEquals(true, html.contains("Proyecto: Parque &lt;Norte&gt; &amp; Sur"))
+    assertEquals(true, html.contains("Comentario: Tráfico en ruta &lt;km 12&gt;"))
+    assertEquals(true, html.contains("Autorizado por: Luis &amp; Supervisor"))
+    assertEquals(true, html.contains("• Ana &lt;Líder&gt;"))
+    assertEquals(true, html.contains("https://maps.google.com/?q=-33.448890,-70.669265"))
+
+    val project = com.example.model.Project(
+      id = "p_1",
+      name = "Parque Norte",
+      memberEmails = listOf("a@acme.com", "b@acme.com"),
+      memberProfiles = listOf(com.example.model.MemberProfile(email = "a@acme.com", displayName = "Ana")),
+      crewRoster = listOf(com.example.model.CrewMember(email = "c@acme.com", displayName = "Carlos")),
+    )
+    val workerProfiles = listOf(
+      com.example.model.WorkerProfile(email = "b@acme.com", displayName = "Beto Ficha"),
+      com.example.model.WorkerProfile(email = "d@acme.com", displayName = "Diego Ficha"),
+    )
+    val crew = com.example.model.predefinedProjectCrewMembers(
+      project = project,
+      extraMembers = listOf(com.example.model.CrewMember(email = "d@acme.com", displayName = "Diego Ficha")),
+      workerProfiles = workerProfiles,
+    )
+    assertEquals(listOf("a@acme.com", "b@acme.com", "c@acme.com", "d@acme.com"), crew.map { it.normalizedEmail })
+    assertEquals("Beto Ficha", crew.first { it.normalizedEmail == "b@acme.com" }.displayName)
+
+    val policy = com.example.model.OvertimePolicy(monWindow = "08:00-18:00", friWindow = "08:30-13:30")
+    assertEquals(480, com.example.model.scheduledStartMinutesForDate(policy, "2026-12-07"))
+    assertEquals(510, com.example.model.scheduledStartMinutesForDate(policy, "2026-12-11"))
+    assertEquals(false, com.example.model.isAttendanceLateOver10Min("08:10", policy, "2026-12-07"))
+    assertEquals(true, com.example.model.isAttendanceLateOver10Min("08:11", policy, "2026-12-07"))
+    assertEquals(false, com.example.model.isAttendanceLateOver10Min("08:40", policy, "2026-12-11"))
+    assertEquals(true, com.example.model.isAttendanceLateOver10Min("08:41", policy, "2026-12-11"))
+
+    assertEquals(false, com.example.model.shouldTriggerDailyTelegramDispatch(21, "2026-12-06", ""))
+    assertEquals(true, com.example.model.shouldTriggerDailyTelegramDispatch(22, "2026-12-06", ""))
+    assertEquals(true, com.example.model.shouldTriggerDailyTelegramDispatch(23, "2026-12-06", "2026-12-05"))
+    assertEquals(false, com.example.model.shouldTriggerDailyTelegramDispatch(22, "2026-12-06", "2026-12-06"))
+
+    // Placeholders from .env.example (MY_TELEGRAM_*) are treated as unconfigured (never hardcoded!)
+    assertEquals(false, com.example.telegram.TelegramBotClient.isConfigured())
+  }
+
+  @Test
+  fun requirement11_manualTimeFlagCrewDedupAndDateWindowsBoundAutoCasaAndDisplaced() {
+    val tgManual = com.example.model.buildAttendanceTelegramHtmlMessage(
+      isEntry = true,
+      projectName = "Parque Sur",
+      displayDate = "06/12/2026",
+      timeHhMm = "08:05",
+      members = listOf(com.example.model.CrewMember(email = "ana@acme.com", displayName = "Ana")),
+      projectCode = "PS-02",
+      modality = com.example.model.AttendanceModality.NORMAL,
+      isManualTime = true,
+    )
+    assertEquals(true, tgManual.contains("Registro: Hora manual"))
+
+    val tgAuto = com.example.model.buildAttendanceTelegramHtmlMessage(
+      isEntry = true,
+      projectName = "Parque Sur",
+      displayDate = "06/12/2026",
+      timeHhMm = "08:00",
+      members = listOf(com.example.model.CrewMember(email = "ana@acme.com", displayName = "Ana")),
+      projectCode = "PS-02",
+      modality = com.example.model.AttendanceModality.NORMAL,
+      isManualTime = false,
+    )
+    assertEquals(false, tgAuto.contains("Registro: Hora manual"))
+
+    val deduped = com.example.model.deduplicateCrewMembersByEmailAndName(
+      listOf(
+        com.example.model.CrewMember(email = "josé pérez", displayName = "José Pérez"),
+        com.example.model.CrewMember(email = "jose.perez@acme.com", displayName = "Jose Perez"),
+        com.example.model.CrewMember(email = "luis", displayName = "Luis Rojas"),
+        com.example.model.CrewMember(email = "LUIS ROJAS", displayName = "Luis Rojas"),
+      )
+    )
+    assertEquals(2, deduped.size)
+    assertEquals(true, deduped.any { it.normalizedEmail == "jose.perez@acme.com" })
+
+    val boundedProj = com.example.model.Project(
+      id = "p_bound",
+      name = "Parque Acotado",
+      code = "PA-01",
+      displaced = true,
+      startDate = "2026-12-03",
+      endDate = "2026-12-07",
+      memberEmails = listOf("ana@acme.com"),
+    )
+    val anaProfile = com.example.model.WorkerProfile(
+      email = "ana@acme.com",
+      displayName = "Ana",
+      userCode = "TEC-11",
+      contractEndDate = "2026-12-06",
+      projectAssignments = listOf(
+        com.example.model.WorkerProjectAssignment(
+          projectId = "p_bound",
+          startDate = "2026-12-04",
+          endDate = "2026-12-08",
+        )
+      ),
+    )
+    val anaRec = com.example.model.AttendanceRecord(
+      id = "r_ana_4",
+      projectId = "p_bound",
+      projectName = "Parque Acotado",
+      projectCode = "PA-01",
+      userEmail = "ana@acme.com",
+      userName = "Ana",
+      workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+      modality = com.example.model.AttendanceModality.NORMAL.name,
+      dateKey = "2026-12-04",
+      displayDate = "04/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "17:00",
+      manualTime = true,
+    )
+
+    val win = com.example.model.resolveActiveAttendanceDateWindow(
+      memberEmailOrKey = "ana@acme.com",
+      userRecords = listOf(anaRec),
+      workerProfile = anaProfile,
+      projects = listOf(boundedProj),
+    )
+    assertEquals("2026-12-04", win.minStartDate)
+    assertEquals("2026-12-06", win.maxEndDate)
+    assertEquals(false, win.containsDate("2026-12-03"))
+    assertEquals(true, win.containsDate("2026-12-05"))
+    assertEquals(false, win.containsDate("2026-12-07"))
+
+    val filled = com.example.model.buildMonthRecordsWithAutoCasa(
+      monthKey = "2026-12",
+      userRecordsInMonth = listOf(anaRec),
+      memberEmailOrKey = "ana@acme.com",
+      memberDisplayName = "Ana",
+      asOfDateKey = "2026-12-10",
+      displacedProject = boundedProj,
+      workerProfile = anaProfile,
+      projects = listOf(boundedProj),
+    )
+    assertEquals(listOf("2026-12-04", "2026-12-05", "2026-12-06"), filled.map { it.dateKey })
+
+    val stats = com.example.model.computeUserMonthlyProfileStats(
+      allRecords = listOf(anaRec),
+      monthKey = "2026-12",
+      targetUserEmail = "ana@acme.com",
+      targetDisplayName = "Ana",
+      asOfDateKey = "2026-12-10",
+      projects = listOf(boundedProj),
+      workerProfiles = listOf(anaProfile),
+    )
+    assertEquals(3, stats.projectDaysCount)
+    assertEquals(0, stats.casaDaysCount)
+
+    val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = listOf(anaRec),
+      projects = listOf(boundedProj),
+      workerProfiles = listOf(anaProfile),
+      asOfDateKey = "2026-12-10",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val sheetXml = entries["xl/worksheets/sheet1.xml"] ?: ""
+    assertEquals(true, sheetXml.contains("04-12-2026"))
+    assertEquals(true, sheetXml.contains("06-12-2026"))
+    assertEquals(false, sheetXml.contains("03-12-2026"))
+    assertEquals(false, sheetXml.contains("07-12-2026"))
+  }
+
+  @Test
+  fun overtime_respectsConfiguredExitAndPreShiftArrivalAndRemindersFireAtConfiguredIntervals() {
+    val policy = com.example.model.OvertimePolicy(
+      useDailySchedule = true,
+      weeklyStandardHours = 42,
+      monWindow = "08:00-18:00",
+      tueWindow = "08:00-18:00",
+      wedWindow = "08:00-18:00",
+      thuWindow = "08:00-18:00",
+      friWindow = "08:00-15:00",
+    )
+
+    val dec2 = com.example.model.AttendanceRecord(
+      id = "r_dec2",
+      projectId = "p1",
+      userId = "u1",
+      userEmail = "benja@acme.com",
+      dateKey = "2026-12-02",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "18:00",
+    )
+    val dec3 = com.example.model.AttendanceRecord(
+      id = "r_dec3",
+      projectId = "p1",
+      userId = "u1",
+      userEmail = "benja@acme.com",
+      dateKey = "2026-12-03",
+      monthKey = "2026-12",
+      entryTime = "07:58",
+      exitTime = "14:55",
+    )
+    val dec4Extra = com.example.model.AttendanceRecord(
+      id = "r_dec4",
+      projectId = "p1",
+      userId = "u1",
+      userEmail = "benja@acme.com",
+      dateKey = "2026-12-04",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "16:00",
+    )
+
+    val overtimeMap = com.example.model.computeRecordOvertimeMap(
+      allRecords = listOf(dec2, dec3, dec4Extra),
+      policy = policy,
+    )
+    val bdDec2 = overtimeMap[dec2.uniqueRecordKey]!!
+    assertEquals(600, bdDec2.normalMinutes)
+    assertEquals(0, bdDec2.overtime50Minutes)
+
+    val bdDec3 = overtimeMap[dec3.uniqueRecordKey]!!
+    assertEquals(417, bdDec3.normalMinutes)
+    assertEquals(0, bdDec3.overtime50Minutes)
+
+    val bdDec4 = overtimeMap[dec4Extra.uniqueRecordKey]!!
+    assertEquals(420, bdDec4.normalMinutes)
+    assertEquals(60, bdDec4.overtime50Minutes)
+
+    val cfg = com.example.model.AttendanceReminderConfig()
+    val window = 8 * 60 to 18 * 60
+
+    val beforeEntry = com.example.model.evaluateAttendanceRemindersForDay(
+      dateKey = "2026-12-07",
+      nowMinuteOfDay = 7 * 60 + 50,
+      scheduledWindow = window,
+      hasEntryMarked = false,
+      hasExitMarked = false,
+      config = cfg,
+      firedOccurrenceKeys = emptySet(),
+      projectLabel = "Chiloé",
+    )
+    assertEquals(1, beforeEntry.dueNotifications.size)
+    assertEquals(com.example.model.AttendanceReminderKind.ENTRY_BEFORE, beforeEntry.dueNotifications.first().kind)
+    assertEquals(8 * 60 + 5, beforeEntry.nextTriggerMinuteToday)
+
+    val afterEntryMissed = com.example.model.evaluateAttendanceRemindersForDay(
+      dateKey = "2026-12-07",
+      nowMinuteOfDay = 8 * 60 + 5,
+      scheduledWindow = window,
+      hasEntryMarked = false,
+      hasExitMarked = false,
+      config = cfg,
+      firedOccurrenceKeys = setOf("2026-12-07_entry_before"),
+      projectLabel = "Chiloé",
+    )
+    assertEquals(1, afterEntryMissed.dueNotifications.size)
+    assertEquals(com.example.model.AttendanceReminderKind.ENTRY_AFTER, afterEntryMissed.dueNotifications.first().kind)
+
+    val afterEntryAlreadyMarked = com.example.model.evaluateAttendanceRemindersForDay(
+      dateKey = "2026-12-07",
+      nowMinuteOfDay = 8 * 60 + 5,
+      scheduledWindow = window,
+      hasEntryMarked = true,
+      hasExitMarked = false,
+      config = cfg,
+      firedOccurrenceKeys = emptySet(),
+      projectLabel = "Chiloé",
+    )
+    assertEquals(0, afterEntryAlreadyMarked.dueNotifications.size)
+    assertEquals(17 * 60 + 50, afterEntryAlreadyMarked.nextTriggerMinuteToday)
+
+    val repeatAfterExit20 = com.example.model.evaluateAttendanceRemindersForDay(
+      dateKey = "2026-12-07",
+      nowMinuteOfDay = 18 * 60 + 20,
+      scheduledWindow = window,
+      hasEntryMarked = true,
+      hasExitMarked = false,
+      config = cfg,
+      firedOccurrenceKeys = setOf("2026-12-07_exit_before"),
+      projectLabel = "Chiloé",
+    )
+    assertEquals(1, repeatAfterExit20.dueNotifications.size)
+    assertEquals("2026-12-07_exit_after_1", repeatAfterExit20.dueNotifications.first().occurrenceKey)
+    assertEquals(18 * 60 + 40, repeatAfterExit20.nextTriggerMinuteToday)
+
+    val repeatAfterExit40 = com.example.model.evaluateAttendanceRemindersForDay(
+      dateKey = "2026-12-07",
+      nowMinuteOfDay = 18 * 60 + 40,
+      scheduledWindow = window,
+      hasEntryMarked = true,
+      hasExitMarked = false,
+      config = cfg,
+      firedOccurrenceKeys = setOf("2026-12-07_exit_before", "2026-12-07_exit_after_1"),
+      projectLabel = "Chiloé",
+    )
+    assertEquals(1, repeatAfterExit40.dueNotifications.size)
+    assertEquals("2026-12-07_exit_after_2", repeatAfterExit40.dueNotifications.first().occurrenceKey)
+    assertEquals(19 * 60, repeatAfterExit40.nextTriggerMinuteToday)
+
+    val disabledEval = com.example.model.evaluateAttendanceRemindersForDay(
+      dateKey = "2026-12-07",
+      nowMinuteOfDay = 18 * 60 + 40,
+      scheduledWindow = window,
+      hasEntryMarked = false,
+      hasExitMarked = false,
+      config = cfg.copy(enabled = false),
+      firedOccurrenceKeys = emptySet(),
+      projectLabel = "Chiloé",
+    )
+    assertEquals(0, disabledEval.dueNotifications.size)
+    assertEquals(null, disabledEval.nextTriggerMinuteToday)
+  }
+}

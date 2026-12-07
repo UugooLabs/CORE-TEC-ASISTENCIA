@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Avance WTG</string>
+    <string name="auth_headline">Control diario en campo</string>
+    <string name="auth_subheadline">Registra el avance por proyecto en certificación de polipasto, limpieza de turbinas y reparación de palas.</string>
+    <string name="auth_sign_in_google">Continuar con Google</string>
+    <string name="auth_sign_out">Cerrar sesión</string>
+    <string name="overview_title">Resumen de Proyectos</string>
+    <string name="overview_new_project">Nuevo Proyecto</string>
+    <string name="overview_empty_title">Sin proyectos registrados</string>
+    <string name="overview_empty_subtitle">Crea un proyecto separado para Polipasto, Reparación de Palas o Limpieza para visualizar su porcentaje de avance diario.</string>
+    <string name="filter_all">Todos</string>
+    <string name="filter_hoist">Polipasto</string>
+    <string name="filter_repair">Reparación</string>
+    <string name="filter_cleaning">Limpieza</string>
+    <string name="action_cancel">Cancelar</string>
+    <string name="action_save">Guardar</string>
+    <string name="action_create">Crear</string>
+    <string name="action_delete">Eliminar</string>
+    <string name="action_rename">Renombrar</string>
+    <string name="action_add">Agregar</string>
+    <string name="action_retry">Reintentar</string>
+</resources>

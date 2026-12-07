@@ -1,0 +1,2054 @@
+const {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds,
+} = require("@firebase/rules-unit-testing");
+const { test, before, after, beforeEach } = require("node:test");
+const fs = require("node:fs");
+
+let testEnv;
+const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
+const ALICE_UID = "alice_wtg_123";
+const ALICE_EMAIL = "alice@example.com";
+const BOB_UID = "bob_wtg_456";
+const BOB_EMAIL = "bob@example.com";
+const CAROL_UID = "carol_wtg_789";
+const CAROL_EMAIL = "carol@example.com";
+const DAVE_UID = "dave_wtg_999";
+const DAVE_EMAIL = "dave@example.com";
+
+const SUP_UID = "sup_wtg_555";
+const SUP_EMAIL = "sup@example.com";
+
+const [emulatorHost, emulatorPortStr] = (
+  process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085"
+).split(":");
+const emulatorPort = parseInt(emulatorPortStr, 10);
+
+before(async () => {
+  const rules = fs.readFileSync("./firestore.rules", "utf8");
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: {
+      rules,
+      host: emulatorHost,
+      port: emulatorPort,
+    },
+  });
+});
+
+after(async () => {
+  if (testEnv) {
+    await testEnv.cleanup();
+  }
+});
+
+beforeEach(async () => {
+  if (testEnv) {
+    await testEnv.clearFirestore();
+  }
+});
+
+function validSharedProjectPayload(
+  ownerUid,
+  ownerEmail,
+  memberEmails = [ownerEmail],
+  editorEmails = [ownerEmail],
+  adminEmails = [ownerEmail],
+  ts = new Date(Date.now() - 1000),
+  supervisorEmails = [],
+  adminTiers = { [ownerEmail]: "PLATINUM" },
+  bodegueroEmails = []
+) {
+  return {
+    ownerId: ownerUid,
+    ownerEmail,
+    name: "San Pedro II - Reparación",
+    siteName: "Sector Sur",
+    code: "PRJ-042",
+    projectType: "REPARACION",
+    totalTasks: 0,
+    completedTasks: 0,
+    partialTasks: 0,
+    totalSteps: 0,
+    completedSteps: 0,
+    progressPercent: 0.0,
+    memberEmails,
+    editorEmails,
+    bodegueroEmails,
+    supervisorEmails,
+    adminEmails,
+    adminTiers,
+    memberProfiles: [
+      { email: ownerEmail, displayName: "Alice", photoUrl: "", role: "OWNER" },
+    ],
+    deleted: false,
+    deletedAtMillis: 0,
+    deletedByEmail: "",
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+function validSharedTaskPayload(
+  ownerUid,
+  projectId,
+  memberEmails,
+  editorEmails,
+  adminEmails,
+  ts = new Date(Date.now() - 1000)
+) {
+  return {
+    ownerId: ownerUid,
+    projectId,
+    memberEmails,
+    editorEmails,
+    adminEmails,
+    title: "WTG 01 · Pala A",
+    subtitle: "",
+    sortOrder: 0,
+    progressPercent: 0,
+    stages: [
+      { stageId: "s1", name: "Lijado", completed: false },
+      { stageId: "s2", name: "Gelcoat", completed: false },
+    ],
+    firstPartDate: "",
+    secondPartDate: "",
+    hoistResult: "",
+    observation: "",
+    deleted: false,
+    deletedAtMillis: 0,
+    deletedByEmail: "",
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+test("Unauthenticated user cannot read or write shared projects or backups", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauthDb.collection("projects").where("memberEmails", "array-contains", ALICE_EMAIL).get());
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("backups").get());
+});
+
+test("4-tier roles: only Platinum creates/deletes projects/tasks/stages; Gold & Editor mark progress/obs without adding/removing stages; Viewer is read-only", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const created = new Date(Date.now() - 10000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL, DAVE_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL];
+  const admins = [ALICE_EMAIL, DAVE_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [DAVE_EMAIL]: "NORMAL" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_1").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, created, [], adminTiers)
+    )
+  );
+
+  // Filtered query succeeds for viewer Carol; unfiltered query fails
+  await assertSucceeds(
+    carolDb.collection("projects").where("memberEmails", "array-contains", CAROL_EMAIL).get()
+  );
+  await assertFails(carolDb.collection("projects").get());
+
+  // Non-Platinum (Editor Bob and Gold Admin Dave) CANNOT create tasks
+  await assertFails(
+    bobDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").set(
+      validSharedTaskPayload(ALICE_UID, "proj_1", members, editors, admins, created)
+    )
+  );
+  await assertFails(
+    daveDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").set(
+      validSharedTaskPayload(ALICE_UID, "proj_1", members, editors, admins, created)
+    )
+  );
+
+  // Platinum Alice CAN create task
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").set(
+      validSharedTaskPayload(ALICE_UID, "proj_1", members, editors, admins, created)
+    )
+  );
+
+  // Editor Bob and Gold Admin Dave CAN toggle progress on existing stages without changing stage count
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").update({
+      stages: [
+        { stageId: "s1", name: "Lijado", completed: true, completedDate: "04/12/2026" },
+        { stageId: "s2", name: "Gelcoat", completed: false, completedDate: "" },
+      ],
+      progressPercent: 50,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertSucceeds(
+    daveDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").update({
+      observation: "Revisado por Admin Gold",
+      updatedAt: new Date(Date.now() - 950),
+    })
+  );
+
+  // Editor Bob and Gold Admin Dave CANNOT add or remove stages or soft-delete the task
+  await assertFails(
+    bobDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").update({
+      stages: [
+        { stageId: "s1", name: "Lijado", completed: true, completedDate: "04/12/2026" },
+        { stageId: "s2", name: "Gelcoat", completed: false, completedDate: "" },
+        { stageId: "s3", name: "Sellado", completed: false },
+      ],
+      progressPercent: 33,
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+  await assertFails(
+    daveDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").update({
+      stages: [{ stageId: "s1", name: "Lijado", completed: true }],
+      progressPercent: 100,
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+  await assertFails(
+    daveDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").update({
+      deleted: true,
+      deletedAtMillis: Date.now(),
+      deletedByEmail: DAVE_EMAIL,
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+
+  // Platinum Alice CAN add & remove stages and soft-delete the task
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").update({
+      stages: [{ stageId: "s1", name: "Lijado", completed: true }],
+      progressPercent: 100,
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+
+  // Viewer Carol CANNOT create or edit tasks
+  await assertFails(
+    carolDb.collection("projects").doc("proj_1").collection("tasks").doc("task_2").set(
+      validSharedTaskPayload(ALICE_UID, "proj_1", members, editors, admins, created)
+    )
+  );
+  await assertFails(
+    carolDb.collection("projects").doc("proj_1").collection("tasks").doc("task_1").update({
+      observation: "No autorizado",
+      updatedAt: new Date(Date.now() - 700),
+    })
+  );
+
+  // Gold Admin Dave CAN rename project/code, but CANNOT soft-delete project; Platinum Alice CAN soft-delete project
+  await assertSucceeds(
+    daveDb.collection("projects").doc("proj_1").update({
+      code: "PRJ-099",
+      updatedAt: new Date(Date.now() - 650),
+    })
+  );
+  await assertFails(
+    daveDb.collection("projects").doc("proj_1").update({
+      deleted: true,
+      deletedAtMillis: Date.now(),
+      deletedByEmail: DAVE_EMAIL,
+      updatedAt: new Date(Date.now() - 600),
+    })
+  );
+  await assertFails(
+    bobDb.collection("projects").doc("proj_1").update({
+      deleted: true,
+      updatedAt: new Date(Date.now() - 600),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_1").update({
+      deleted: true,
+      deletedAtMillis: Date.now(),
+      deletedByEmail: ALICE_EMAIL,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
+test("Project member can check non-existent doc, mark group attendance for teammates, and manage preset crews", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL];
+  const admins = [ALICE_EMAIL];
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_att").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts)
+    )
+  );
+
+  // Carol marks attendance for Bob (group check-in)
+  const bobAttRef = carolDb.collection("projects").doc("proj_att").collection("attendance").doc("bob_at_example_com_2026-12-03");
+  await assertSucceeds(bobAttRef.get());
+  await assertSucceeds(
+    bobAttRef.set({
+      ownerId: ALICE_UID,
+      userId: "member_bob_at_example_com",
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      markedByEmail: CAROL_EMAIL,
+      markedByName: "Carol",
+      markedAtMillis: Date.now(),
+      projectId: "proj_att",
+      projectName: "San Pedro II - Reparación",
+      workType: "BODEGA",
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      dateKey: "2026-12-03",
+      displayDate: "03/12/2026",
+      monthKey: "2026-12",
+      entryTime: "07:30",
+      exitTime: "",
+      entryLat: -42.478912,
+      entryLon: -73.764123,
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Bob can later mark his own exit, 1h lunch break, GPS coordinates, NORMAL modality, and holiday flag on BODEGA
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_att").collection("attendance").doc("bob_at_example_com_2026-12-03").update({
+      lunchTime: "13:00",
+      exitTime: "16:30",
+      modality: "NORMAL",
+      entryLat: -42.4791,
+      exitLat: -42.4791,
+      exitLon: -73.7652,
+      holiday: true,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // STANDBY is rejected on BODEGA, allowed ONLY on PROYECTO
+  await assertFails(
+    bobDb.collection("projects").doc("proj_att").collection("attendance").doc("bob_at_example_com_2026-12-03").update({
+      modality: "STANDBY",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  const bobProjAttRef = bobDb.collection("projects").doc("proj_att").collection("attendance").doc("bob_at_example_com_2026-12-05");
+  await assertSucceeds(
+    bobProjAttRef.set({
+      ownerId: ALICE_UID,
+      userId: BOB_UID,
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      markedByEmail: BOB_EMAIL,
+      projectId: "proj_att",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      workType: "PROYECTO",
+      modality: "STANDBY",
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      dateKey: "2026-12-05",
+      displayDate: "05/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      exitTime: "17:00",
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Carol can record VIAJE (003) with NORMAL modality
+  const viajeRef = carolDb.collection("projects").doc("proj_att").collection("attendance").doc("carol_at_example_com_2026-12-04");
+  await assertSucceeds(
+    viajeRef.set({
+      ownerId: ALICE_UID,
+      userId: "member_carol_at_example_com",
+      userEmail: CAROL_EMAIL,
+      userName: "Carol",
+      markedByEmail: CAROL_EMAIL,
+      projectId: "proj_att",
+      projectName: "Viaje",
+      projectCode: "003",
+      workType: "VIAJE",
+      modality: "NORMAL",
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      dateKey: "2026-12-04",
+      displayDate: "04/12/2026",
+      monthKey: "2026-12",
+      entryTime: "07:00",
+      lunchTime: "12:30",
+      exitTime: "18:00",
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Reject invalid modality, malformed lunchTime, or unsupported workType
+  await assertFails(
+    viajeRef.update({
+      modality: "INVALIDA",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    viajeRef.update({
+      lunchTime: "99:99",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    viajeRef.update({
+      workType: "DESCONOCIDO",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Member can create preset crew
+  await assertSucceeds(
+    carolDb.collection("projects").doc("proj_att").collection("crews").doc("crew_1").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_att",
+      name: "Cuadrilla Norte",
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      members: [
+        { email: ALICE_EMAIL, displayName: "Alice" },
+        { email: BOB_EMAIL, displayName: "Bob" },
+      ],
+      createdByEmail: CAROL_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Project member can migrate/delete a legacy name-only attendance record (no '@' in userEmail)
+  const legacyRef = carolDb.collection("projects").doc("proj_att").collection("attendance").doc("juan_perez_2026-12-02");
+  await assertSucceeds(
+    legacyRef.set({
+      ownerId: ALICE_UID,
+      userId: "member_juan_perez",
+      userEmail: "juan perez",
+      userName: "Juan Perez",
+      markedByEmail: CAROL_EMAIL,
+      projectId: "proj_att",
+      projectName: "San Pedro II - Reparación",
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      dateKey: "2026-12-02",
+      displayDate: "02/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      exitTime: "16:00",
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(legacyRef.delete());
+
+  // Project member (even Viewer Carol) can update shared crewRoster so everyone sees added teammates
+  await assertSucceeds(
+    carolDb.collection("projects").doc("proj_att").update({
+      crewRoster: [{ email: "carlos", displayName: "Carlos" }],
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Editor (Técnico) Bob can update per-project overtimePolicy with clock windows and Sat/Sun 50%; Viewer (Invitado) Carol cannot
+  const policyPayload = {
+    useDailySchedule: true,
+    weeklyStandardHours: 45,
+    monMinutes: 600,
+    tueMinutes: 600,
+    wedMinutes: 600,
+    thuMinutes: 600,
+    friMinutes: 300,
+    satMinutes: 0,
+    sunMinutes: 0,
+    monWindow: "08:00-18:00",
+    tueWindow: "08:00-18:00",
+    wedWindow: "08:00-18:00",
+    thuWindow: "08:00-18:00",
+    friWindow: "08:00-13:00",
+    saturday50: true,
+    sunday50: true,
+    saturday100: false,
+    sunday100: false,
+    holiday100: true,
+  };
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_att").update({
+      overtimePolicy: policyPayload,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    carolDb.collection("projects").doc("proj_att").update({
+      overtimePolicy: { ...policyPayload, weeklyStandardHours: 40 },
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+});
+
+test("WorkerProfiles: only Administrativo can create/edit/delete fichas; Técnico & Invitado only read their own ficha", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL];
+  const admins = [ALICE_EMAIL];
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_wp").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts)
+    )
+  );
+
+  const bobFicha = {
+    ownerId: ALICE_UID,
+    sourceProjectId: "proj_wp",
+    adminEmails: admins,
+    email: BOB_EMAIL,
+    displayName: "Bob Técnico",
+    photoUrl: "https://example.com/bob.jpg",
+    role: "EDITOR",
+    irataLevel: "IRATA L2",
+    irataRenewalDate: "15/08/2027",
+    gwoCert: "GWO BST & ART",
+    gwoRenewalDate: "20/11/2027",
+    driverLicense: "Clase B",
+    notes: "Técnico en terreno",
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  // Técnico Bob cannot create a WorkerProfile even on a project he belongs to
+  await assertFails(
+    bobDb.collection("workerProfiles").doc("wp_bob").set({
+      ...bobFicha,
+      ownerId: BOB_UID,
+      adminEmails: [BOB_EMAIL],
+    })
+  );
+
+  // Invitado Carol cannot create a WorkerProfile
+  await assertFails(
+    carolDb.collection("workerProfiles").doc("wp_carol").set({
+      ...bobFicha,
+      ownerId: CAROL_UID,
+      adminEmails: [CAROL_EMAIL],
+      email: CAROL_EMAIL,
+    })
+  );
+
+  // Administrativo Alice CAN create Bob's and Carol's fichas
+  await assertSucceeds(
+    aliceDb.collection("workerProfiles").doc("wp_bob").set(bobFicha)
+  );
+  await assertSucceeds(
+    aliceDb.collection("workerProfiles").doc("wp_carol").set({
+      ...bobFicha,
+      email: CAROL_EMAIL,
+      displayName: "Carol Invitada",
+      role: "VIEWER",
+    })
+  );
+
+  // Administrativo Alice can query admin-managed fichas and update Bob's ficha (e.g. compressed photo data URI & IRATA date)
+  await assertSucceeds(
+    aliceDb.collection("workerProfiles").where("adminEmails", "array-contains", ALICE_EMAIL).get()
+  );
+  await assertSucceeds(
+    aliceDb.collection("workerProfiles").doc("wp_bob").update({
+      irataLevel: "IRATA L3",
+      photoUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Técnico Bob can read/list ONLY his own ficha and update ONLY his own photoUrl, CANNOT edit certifications or Carol's ficha
+  await assertSucceeds(bobDb.collection("workerProfiles").doc("wp_bob").get());
+  await assertSucceeds(bobDb.collection("workerProfiles").where("email", "==", BOB_EMAIL).get());
+  await assertFails(bobDb.collection("workerProfiles").doc("wp_carol").get());
+  await assertFails(bobDb.collection("workerProfiles").where("email", "==", CAROL_EMAIL).get());
+  await assertSucceeds(
+    bobDb.collection("workerProfiles").doc("wp_bob").update({
+      photoUrl: "https://example.com/bob_custom.jpg",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    bobDb.collection("workerProfiles").doc("wp_bob").update({
+      irataLevel: "IRATA L1",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    carolDb.collection("workerProfiles").doc("wp_bob").update({
+      photoUrl: "https://example.com/hijack.jpg",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(bobDb.collection("workerProfiles").doc("wp_bob").delete());
+
+  // Invitado Carol can read ONLY her own ficha
+  await assertSucceeds(carolDb.collection("workerProfiles").where("email", "==", CAROL_EMAIL).get());
+  await assertFails(carolDb.collection("workerProfiles").doc("wp_bob").get());
+
+  // Non-admin member without pre-existing ficha can create their own non-admin photo ficha, NOT an ADMIN ficha
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_wp").update({
+      memberEmails: [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL, DAVE_EMAIL],
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    daveDb.collection("workerProfiles").doc("wp_dave_bad").set({
+      ...bobFicha,
+      ownerId: DAVE_UID,
+      email: DAVE_EMAIL,
+      displayName: "Dave Escalado",
+      role: "ADMIN",
+      adminTier: "PLATINUM",
+    })
+  );
+  await assertSucceeds(
+    daveDb.collection("workerProfiles").doc("wp_dave_ok").set({
+      ownerId: DAVE_UID,
+      sourceProjectId: "proj_wp",
+      adminEmails: admins,
+      email: DAVE_EMAIL,
+      displayName: "Dave Invitado",
+      photoUrl: "https://example.com/dave.jpg",
+      role: "VIEWER",
+      adminTier: "NORMAL",
+      irataLevel: "",
+      irataRenewalDate: "",
+      gwoCert: "",
+      gwoRenewalDate: "",
+      driverLicense: "",
+      notes: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Administrativo Alice CAN delete a ficha
+  await assertSucceeds(aliceDb.collection("workerProfiles").doc("wp_carol").delete());
+});
+
+test("Supervisor and ApprovalRequests inbox: Supervisor approves ENTRY/MANUAL/PAST_DATE; only Admin edits/deletes marked attendance", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const supDb = testEnv.authenticatedContext(SUP_UID, { email: SUP_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, SUP_EMAIL, BOB_EMAIL];
+  const editors = [ALICE_EMAIL, SUP_EMAIL, BOB_EMAIL];
+  const supervisors = [SUP_EMAIL];
+  const admins = [ALICE_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_inbox").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, supervisors, adminTiers)
+    )
+  );
+
+  const baseApproval = (requestType, targetRecordId = "", exitTime = "") => ({
+    ownerId: ALICE_UID,
+    projectId: "proj_inbox",
+    projectName: "San Pedro II - Reparación",
+    projectCode: "PRJ-042",
+    memberEmails: members,
+    editorEmails: editors,
+    supervisorEmails: supervisors,
+    adminEmails: admins,
+    requestType,
+    status: "PENDING",
+    requesterEmail: BOB_EMAIL,
+    requesterName: "Bob",
+    requesterRole: "EDITOR",
+    targetRecordId,
+    targetUserEmail: BOB_EMAIL,
+    targetUserName: "Bob",
+    workType: "PROYECTO",
+    modality: "NORMAL",
+    dateKey: "2026-12-01",
+    displayDate: "01/12/2026",
+    monthKey: "2026-12",
+    entryTime: "08:00",
+    lunchTime: "",
+    exitTime,
+    originalSummary: "",
+    holiday: false,
+    note: "Registro manual",
+    resolvedByEmail: "",
+    resolvedByName: "",
+    resolvedByRole: "",
+    resolutionNote: "",
+    requestedAtMillis: Date.now(),
+    resolvedAtMillis: 0,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  // Bob submits MANUAL_ENTRY & PAST_DATE & EDIT_ATTENDANCE & DELETE_ATTENDANCE
+  const reqManualRef = bobDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_manual");
+  const reqEditRef = bobDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_edit");
+  const reqDeleteRef = bobDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_delete");
+
+  await assertSucceeds(reqManualRef.set(baseApproval("MANUAL_ENTRY")));
+  await assertSucceeds(reqEditRef.set(baseApproval("EDIT_ATTENDANCE", "bob_at_example_com_2026-12-01", "17:30")));
+  await assertSucceeds(reqDeleteRef.set(baseApproval("DELETE_ATTENDANCE", "bob_at_example_com_2026-12-01", "17:30")));
+
+  // Bob CANNOT approve his own request
+  await assertFails(
+    reqManualRef.update({
+      status: "APPROVED",
+      resolvedByEmail: BOB_EMAIL,
+      resolvedByName: "Bob",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Supervisor CAN approve Bob's MANUAL_ENTRY and create the approved attendance record preserving requester markedByEmail
+  await assertSucceeds(
+    supDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_manual").update({
+      status: "APPROVED",
+      resolvedByEmail: SUP_EMAIL,
+      resolvedByName: "Supervisor",
+      resolvedByRole: "SUPERVISOR",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  const attDocRef = aliceDb.collection("projects").doc("proj_inbox").collection("attendance").doc("bob_at_example_com_2026-12-01");
+  await assertSucceeds(
+    supDb.collection("projects").doc("proj_inbox").collection("attendance").doc("bob_at_example_com_2026-12-01").set({
+      ownerId: ALICE_UID,
+      userId: "member_bob_at_example_com",
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      markedByEmail: BOB_EMAIL,
+      markedByName: "Bob",
+      markedAtMillis: Date.now(),
+      projectId: "proj_inbox",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      memberEmails: members,
+      editorEmails: editors,
+      supervisorEmails: supervisors,
+      adminEmails: admins,
+      dateKey: "2026-12-01",
+      displayDate: "01/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "17:00",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Supervisor CANNOT approve or reject EDIT_ATTENDANCE or DELETE_ATTENDANCE (Admin only)
+  await assertFails(
+    supDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_edit").update({
+      status: "APPROVED",
+      resolvedByEmail: SUP_EMAIL,
+      resolvedByName: "Supervisor",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    supDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_delete").update({
+      status: "REJECTED",
+      resolvedByEmail: SUP_EMAIL,
+      resolvedByName: "Supervisor",
+      resolutionNote: "No",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Neither Technician Bob nor Supervisor can directly edit a closed attendance record or delete an email-backed record
+  await assertFails(
+    bobDb.collection("projects").doc("proj_inbox").collection("attendance").doc("bob_at_example_com_2026-12-01").update({
+      entryTime: "07:00",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    supDb.collection("projects").doc("proj_inbox").collection("attendance").doc("bob_at_example_com_2026-12-01").update({
+      exitTime: "18:00",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    bobDb.collection("projects").doc("proj_inbox").collection("attendance").doc("bob_at_example_com_2026-12-01").delete()
+  );
+  await assertFails(
+    supDb.collection("projects").doc("proj_inbox").collection("attendance").doc("bob_at_example_com_2026-12-01").delete()
+  );
+
+  // Administrativo Alice CAN approve EDIT_ATTENDANCE and edit/delete the attendance record
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_edit").update({
+      status: "APPROVED",
+      resolvedByEmail: ALICE_EMAIL,
+      resolvedByName: "Alice",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertSucceeds(
+    attDocRef.update({
+      exitTime: "17:30",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertSucceeds(attDocRef.delete());
+});
+
+test("Bodeguero role and Corporate Admin restrictions: Bodeguero edits tasks safely; Corporate cannot approve/reject or mutate closed attendance; Standby blocked outside PROYECTO", async () => {
+  const CORP_UID = "corp_wtg_321";
+  const CORP_EMAIL = "corp@example.com";
+  const BOD_UID = "bod_wtg_654";
+  const BOD_EMAIL = "bodeguero@example.com";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const bodDb = testEnv.authenticatedContext(BOD_UID, { email: BOD_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, CORP_EMAIL, BOD_EMAIL];
+  const editors = [ALICE_EMAIL, CORP_EMAIL, BOD_EMAIL];
+  const bodegueros = [BOD_EMAIL];
+  const admins = [ALICE_EMAIL, CORP_EMAIL];
+  const adminTiers = {
+    [ALICE_EMAIL]: "PLATINUM",
+    [CORP_EMAIL]: "CORPORATE",
+  };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_corp_bod").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers, bodegueros)
+    )
+  );
+
+  // Platinum Alice creates task; Bodeguero cannot create/delete tasks or stages, only marks existing stages
+  await assertFails(
+    bodDb.collection("projects").doc("proj_corp_bod").collection("tasks").doc("task_b1").set({
+      ...validSharedTaskPayload(ALICE_UID, "proj_corp_bod", members, editors, admins, ts),
+      bodegueroEmails: bodegueros,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_corp_bod").collection("tasks").doc("task_b1").set({
+      ...validSharedTaskPayload(ALICE_UID, "proj_corp_bod", members, editors, admins, ts),
+      bodegueroEmails: bodegueros,
+    })
+  );
+  await assertSucceeds(
+    bodDb.collection("projects").doc("proj_corp_bod").collection("tasks").doc("task_b1").update({
+      stages: [
+        { stageId: "s1", name: "Lijado", completed: true },
+        { stageId: "s2", name: "Gelcoat", completed: false },
+      ],
+      progressPercent: 50,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    bodDb.collection("projects").doc("proj_corp_bod").collection("tasks").doc("task_b1").update({
+      deleted: true,
+      deletedAtMillis: Date.now(),
+      deletedByEmail: BOD_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Approval request with STANDBY on BODEGA is rejected; NORMAL on BODEGA succeeds
+  const badStandbyReq = bodDb.collection("projects").doc("proj_corp_bod").collection("approvalRequests").doc("req_bad_sb");
+  const reqCorpOwn = corpDb.collection("projects").doc("proj_corp_bod").collection("approvalRequests").doc("req_corp_own");
+  const baseReq = (requesterEmail, workType, modality) => ({
+    ownerId: ALICE_UID,
+    projectId: "proj_corp_bod",
+    projectName: "San Pedro II - Reparación",
+    projectCode: "PRJ-042",
+    memberEmails: members,
+    editorEmails: editors,
+    bodegueroEmails: bodegueros,
+    supervisorEmails: [],
+    adminEmails: admins,
+    requestType: "PAST_DATE",
+    status: "PENDING",
+    requesterEmail,
+    requesterName: "Solicitante",
+    requesterRole: requesterEmail === CORP_EMAIL ? "ADMIN" : "BODEGUERO",
+    targetRecordId: "",
+    targetUserEmail: requesterEmail,
+    targetUserName: "Solicitante",
+    workType,
+    modality,
+    dateKey: "2026-12-02",
+    displayDate: "02/12/2026",
+    monthKey: "2026-12",
+    entryTime: "08:00",
+    lunchTime: "",
+    exitTime: "17:00",
+    originalSummary: "",
+    holiday: false,
+    note: "",
+    resolvedByEmail: "",
+    resolvedByName: "",
+    resolvedByRole: "",
+    resolutionNote: "",
+    requestedAtMillis: Date.now(),
+    resolvedAtMillis: 0,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  await assertFails(badStandbyReq.set(baseReq(BOD_EMAIL, "BODEGA", "STANDBY")));
+  await assertSucceeds(reqCorpOwn.set(baseReq(CORP_EMAIL, "BODEGA", "NORMAL")));
+
+  // Corporate Admin CANNOT approve or reject requests (even with valid resolvedByRole)
+  await assertFails(
+    corpDb.collection("projects").doc("proj_corp_bod").collection("approvalRequests").doc("req_corp_own").update({
+      status: "APPROVED",
+      resolvedByEmail: CORP_EMAIL,
+      resolvedByName: "Corp",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    corpDb.collection("projects").doc("proj_corp_bod").collection("approvalRequests").doc("req_corp_own").update({
+      status: "REJECTED",
+      resolvedByEmail: CORP_EMAIL,
+      resolvedByName: "Corp",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "Rechazado",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Platinum Admin Alice CAN reject Corporate Admin's request with reason
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_corp_bod").collection("approvalRequests").doc("req_corp_own").update({
+      status: "REJECTED",
+      resolvedByEmail: ALICE_EMAIL,
+      resolvedByName: "Alice",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "Falta respaldo de ingreso",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Closed attendance record cannot be edited or deleted directly by Corporate Admin
+  const attRef = aliceDb.collection("projects").doc("proj_corp_bod").collection("attendance").doc("corp_at_example_com_2026-12-01");
+  await assertSucceeds(
+    attRef.set({
+      ownerId: ALICE_UID,
+      userId: CORP_UID,
+      userEmail: CORP_EMAIL,
+      userName: "Corp",
+      markedByEmail: ALICE_EMAIL,
+      markedByName: "Alice",
+      markedAtMillis: Date.now(),
+      projectId: "proj_corp_bod",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      memberEmails: members,
+      editorEmails: editors,
+      bodegueroEmails: bodegueros,
+      supervisorEmails: [],
+      adminEmails: admins,
+      dateKey: "2026-12-01",
+      displayDate: "01/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "17:00",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    corpDb.collection("projects").doc("proj_corp_bod").collection("attendance").doc("corp_at_example_com_2026-12-01").update({
+      exitTime: "19:00",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    corpDb.collection("projects").doc("proj_corp_bod").collection("attendance").doc("corp_at_example_com_2026-12-01").delete()
+  );
+
+  // Action 3: Admin (Alice) CAN sync team email lists (memberEmails/editorEmails/bodegueroEmails/supervisorEmails/adminEmails) across tasks, attendance, and approvalRequests
+  const expandedMembers = [...members, DAVE_EMAIL];
+  const expandedBodegueros = [...bodegueros, DAVE_EMAIL];
+  const teamSyncPayload = {
+    memberEmails: expandedMembers,
+    editorEmails: [...editors, DAVE_EMAIL],
+    bodegueroEmails: expandedBodegueros,
+    supervisorEmails: [],
+    adminEmails: admins,
+    updatedAt: new Date(Date.now() - 1000),
+  };
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_corp_bod").collection("tasks").doc("task_b1").update(teamSyncPayload)
+  );
+  await assertSucceeds(
+    attRef.update(teamSyncPayload)
+  );
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_corp_bod").collection("approvalRequests").doc("req_corp_own").update(teamSyncPayload)
+  );
+});
+
+test("User can create and read their own 24h backups but not others", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const now = new Date(Date.now() - 1000);
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("backups").doc("bkp_1").set({
+      userId: ALICE_UID,
+      triggerType: "AUTO_24H",
+      createdAtMillis: Date.now(),
+      projectCount: 1,
+      taskCount: 3,
+      label: "Respaldo automático",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("backups").get()
+  );
+});
+
+test("Shared project report contacts, Gold Admin shared fichas visibility, and unassigned user isolation", async () => {
+  const GOLD_UID = "gold_admin_uid";
+  const GOLD_EMAIL = "goldadmin@example.com";
+  const NEW_UID = "new_user_uid";
+  const NEW_EMAIL = "nuevo@example.com";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const goldDb = testEnv.authenticatedContext(GOLD_UID, { email: GOLD_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const newDb = testEnv.authenticatedContext(NEW_UID, { email: NEW_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, GOLD_EMAIL, BOB_EMAIL];
+  const editors = [ALICE_EMAIL, GOLD_EMAIL, BOB_EMAIL];
+  const admins = [ALICE_EMAIL, GOLD_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [GOLD_EMAIL]: "NORMAL" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_shared_gold").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers)
+    )
+  );
+
+  // Project report contacts can be updated by editor/admin and read by all project members
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_shared_gold").update({
+      reportManagerName: "Exequiel González",
+      reportRecipientEmail: "exequiel@aes.com",
+      reportCcEmails: "sup@core-tec.cl, jefe@core-tec.cl",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  const projSnap = await assertSucceeds(goldDb.collection("projects").doc("proj_shared_gold").get());
+  if (projSnap.data().reportManagerName !== "Exequiel González") {
+    throw new Error("Expected reportManagerName to be shared on project");
+  }
+
+  // Oversized reportManagerName (>80) fails validation
+  await assertFails(
+    aliceDb.collection("projects").doc("proj_shared_gold").update({
+      reportManagerName: "x".repeat(81),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Platinum creates workerProfiles with both Platinum and Gold in adminEmails -> Gold can list & edit
+  await assertSucceeds(
+    aliceDb.collection("workerProfiles").doc("wp_new_user").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_shared_gold",
+      adminEmails: admins,
+      email: NEW_EMAIL,
+      displayName: "Técnico Nuevo",
+      photoUrl: "",
+      role: "SUPERVISOR",
+      adminTier: "NORMAL",
+      irataLevel: "L2",
+      irataRenewalDate: "",
+      gwoCert: "",
+      gwoRenewalDate: "",
+      driverLicense: "",
+      notes: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  const goldFichasSnap = await assertSucceeds(
+    goldDb.collection("workerProfiles").where("adminEmails", "array-contains", GOLD_EMAIL).get()
+  );
+  if (goldFichasSnap.empty) throw new Error("Expected Gold Admin to list workerProfiles");
+
+  await assertSucceeds(
+    goldDb.collection("workerProfiles").doc("wp_new_user").update({
+      notes: "Actualizado por Admin Gold",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Pre-assigned user sees ONLY their own ficha when not invited elsewhere and CAN sync their own Google photoUrl; completely unassigned stranger sees 0 projects & 0 fichas
+  const ownFicha = await assertSucceeds(
+    newDb.collection("workerProfiles").where("email", "==", NEW_EMAIL).get()
+  );
+  if (ownFicha.empty) throw new Error("Expected pre-assigned user to read own ficha");
+
+  await assertSucceeds(
+    newDb.collection("workerProfiles").doc("wp_new_user").update({
+      photoUrl: "https://lh3.googleusercontent.com/a/example-photo",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // User cannot escalate their own role on workerProfiles
+  await assertFails(
+    newDb.collection("workerProfiles").doc("wp_new_user").update({
+      role: "ADMIN",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  const strangerDb = testEnv.authenticatedContext("stranger_uid", { email: "stranger@example.com", email_verified: true }).firestore();
+  const strangerProjs = await assertSucceeds(
+    strangerDb.collection("projects").where("memberEmails", "array-contains", "stranger@example.com").get()
+  );
+  if (!strangerProjs.empty) throw new Error("Expected unassigned stranger to have 0 projects");
+});
+
+test("userCode on workerProfiles, workspaceConfig/schedules, and standalone Oficina/Bodega attendance & approvals enforce rules", async () => {
+  const CORP_UID = "corp_solo_uid";
+  const CORP_EMAIL = "corpsolo@example.com";
+  const BOD_UID = "bod_solo_uid";
+  const BOD_EMAIL = "bodsolo@example.com";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const bodDb = testEnv.authenticatedContext(BOD_UID, { email: BOD_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, CORP_EMAIL];
+  const editors = [ALICE_EMAIL];
+  const admins = [ALICE_EMAIL, CORP_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [CORP_EMAIL]: "CORPORATE" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_sched_src").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers)
+    )
+  );
+
+  // 1. userCode on workerProfiles (valid <= 30 chars, invalid > 30 chars)
+  await assertSucceeds(
+    aliceDb.collection("workerProfiles").doc("wp_corp_solo").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_sched_src",
+      adminEmails: [ALICE_EMAIL],
+      email: CORP_EMAIL,
+      displayName: "Sofía Corporativa",
+      photoUrl: "",
+      role: "ADMIN",
+      adminTier: "CORPORATE",
+      userCode: "WTG-101",
+      irataLevel: "",
+      irataRenewalDate: "",
+      gwoCert: "",
+      gwoRenewalDate: "",
+      driverLicense: "",
+      notes: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("workerProfiles").doc("wp_corp_solo").update({
+      userCode: "X".repeat(31),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // 2. Shared /workspaceConfig/schedules: Admin Platinum/Gold succeeds, Corporate & Bodeguero fail
+  const basePolicy = {
+    useDailySchedule: true,
+    weeklyStandardHours: 42,
+    monMinutes: 540,
+    tueMinutes: 540,
+    wedMinutes: 540,
+    thuMinutes: 540,
+    friMinutes: 360,
+    satMinutes: 0,
+    sunMinutes: 0,
+    monWindow: "08:00-18:00",
+    tueWindow: "08:00-18:00",
+    wedWindow: "08:00-18:00",
+    thuWindow: "08:00-18:00",
+    friWindow: "08:00-15:00",
+    saturday50: true,
+    sunday50: true,
+    saturday100: false,
+    sunday100: false,
+    holiday100: true,
+  };
+  await assertFails(
+    corpDb.collection("workspaceConfig").doc("schedules").set({
+      ownerId: CORP_UID,
+      sourceProjectId: "proj_sched_src",
+      oficinaPolicy: basePolicy,
+      bodegaPolicy: basePolicy,
+      updatedByEmail: CORP_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("schedules").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_sched_src",
+      oficinaPolicy: basePolicy,
+      bodegaPolicy: basePolicy,
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(corpDb.collection("workspaceConfig").doc("schedules").get());
+
+  // 3. Standalone attendance (/standaloneAttendance) for Corporativo & Bodeguero
+  await assertSucceeds(
+    corpDb.collection("standaloneAttendance").doc("sa_corp_1").set({
+      ownerId: CORP_UID,
+      userId: CORP_UID,
+      userEmail: CORP_EMAIL,
+      userName: "Sofía",
+      markedByEmail: CORP_EMAIL,
+      markedByName: "Sofía",
+      markedAtMillis: Date.now(),
+      projectId: "standalone_oficina",
+      projectName: "Oficina",
+      projectCode: "005",
+      workType: "OFICINA",
+      modality: "NORMAL",
+      memberEmails: [CORP_EMAIL, ALICE_EMAIL],
+      editorEmails: [CORP_EMAIL, ALICE_EMAIL],
+      bodegueroEmails: [],
+      supervisorEmails: [],
+      adminEmails: [ALICE_EMAIL, CORP_EMAIL],
+      adminTiers: { [ALICE_EMAIL]: "PLATINUM", [CORP_EMAIL]: "CORPORATE" },
+      dateKey: "2026-12-05",
+      displayDate: "05/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Standby on standalone attendance is rejected
+  await assertFails(
+    bodDb.collection("standaloneAttendance").doc("sa_bod_bad").set({
+      ownerId: BOD_UID,
+      userId: BOD_UID,
+      userEmail: BOD_EMAIL,
+      userName: "Luis",
+      projectId: "standalone_bodega",
+      projectName: "Bodega",
+      projectCode: "002",
+      workType: "BODEGA",
+      modality: "STANDBY",
+      memberEmails: [BOD_EMAIL, ALICE_EMAIL],
+      editorEmails: [BOD_EMAIL, ALICE_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      adminTiers: { [ALICE_EMAIL]: "PLATINUM" },
+      dateKey: "2026-12-05",
+      displayDate: "05/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Self exit clock-out succeeds while exitTime was ''
+  await assertSucceeds(
+    corpDb.collection("standaloneAttendance").doc("sa_corp_1").update({
+      exitTime: "18:00",
+      markedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Corporate CANNOT directly edit or delete their closed standalone attendance record
+  await assertFails(
+    corpDb.collection("standaloneAttendance").doc("sa_corp_1").update({
+      exitTime: "19:00",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(corpDb.collection("standaloneAttendance").doc("sa_corp_1").delete());
+
+  // Platinum Admin CAN update closed standalone attendance
+  await assertSucceeds(
+    aliceDb.collection("standaloneAttendance").doc("sa_corp_1").update({
+      exitTime: "17:30",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // 4. Standalone approval requests (/standaloneApprovals)
+  await assertSucceeds(
+    bodDb.collection("standaloneApprovals").doc("sreq_bod_1").set({
+      ownerId: BOD_UID,
+      projectId: "standalone_bodega",
+      projectName: "Bodega",
+      projectCode: "002",
+      memberEmails: [BOD_EMAIL, ALICE_EMAIL],
+      editorEmails: [BOD_EMAIL, ALICE_EMAIL],
+      bodegueroEmails: [BOD_EMAIL],
+      supervisorEmails: [],
+      adminEmails: [ALICE_EMAIL, CORP_EMAIL],
+      adminTiers: { [ALICE_EMAIL]: "PLATINUM", [CORP_EMAIL]: "CORPORATE" },
+      requestType: "PAST_DATE",
+      status: "PENDING",
+      requesterEmail: BOD_EMAIL,
+      requesterName: "Luis Bodega",
+      requesterRole: "BODEGUERO",
+      targetRecordId: "",
+      targetUserEmail: BOD_EMAIL,
+      targetUserName: "Luis Bodega",
+      workType: "BODEGA",
+      modality: "NORMAL",
+      dateKey: "2026-12-04",
+      displayDate: "04/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "15:00",
+      originalSummary: "",
+      holiday: false,
+      note: "",
+      resolvedByEmail: "",
+      resolvedByName: "",
+      resolvedByRole: "",
+      resolutionNote: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Corporate Admin CANNOT approve standalone requests; Platinum Admin CAN
+  await assertFails(
+    corpDb.collection("standaloneApprovals").doc("sreq_bod_1").update({
+      status: "APPROVED",
+      resolvedByEmail: CORP_EMAIL,
+      resolvedByName: "Sofía",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("standaloneApprovals").doc("sreq_bod_1").update({
+      status: "APPROVED",
+      resolvedByEmail: ALICE_EMAIL,
+      resolvedByName: "Alice",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
+test("Email migration: owner and approver admins can transfer collaborator/owner emails across projects, attendance, approvals, crews, standalone records, and workerProfiles", async () => {
+  const NEW_ALICE_EMAIL = "alice.new@example.com";
+  const NEW_BOB_EMAIL = "bob.new@example.com";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const newAliceDb = testEnv.authenticatedContext("alice_new_uid", { email: NEW_ALICE_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_mig").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, [ALICE_EMAIL, BOB_EMAIL], [ALICE_EMAIL, BOB_EMAIL], [ALICE_EMAIL], ts)
+    )
+  );
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_mig").collection("crews").doc("crew_1").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_mig",
+      name: "Cuadrilla Sur",
+      memberEmails: [ALICE_EMAIL, BOB_EMAIL],
+      editorEmails: [ALICE_EMAIL, BOB_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      members: [{ email: BOB_EMAIL, displayName: "Bob" }],
+      createdByEmail: BOB_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_mig").collection("approvalRequests").doc("req_mig_1").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_mig",
+      projectName: "Parque Norte",
+      memberEmails: [ALICE_EMAIL, BOB_EMAIL],
+      editorEmails: [ALICE_EMAIL, BOB_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: BOB_EMAIL,
+      requesterName: "Bob",
+      requesterRole: "EDITOR",
+      targetRecordId: "",
+      targetUserEmail: BOB_EMAIL,
+      targetUserName: "Bob",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      dateKey: "2026-12-04",
+      displayDate: "04/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Non-admin Bob CANNOT migrate approvalRequests emails
+  await assertFails(
+    bobDb.collection("projects").doc("proj_mig").collection("approvalRequests").doc("req_mig_1").update({
+      requesterEmail: NEW_BOB_EMAIL,
+      targetUserEmail: NEW_BOB_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Non-admin Bob CANNOT change project ownerEmail
+  await assertFails(
+    bobDb.collection("projects").doc("proj_mig").update({
+      ownerEmail: NEW_BOB_EMAIL,
+      memberEmails: [NEW_BOB_EMAIL, BOB_EMAIL],
+      editorEmails: [NEW_BOB_EMAIL, BOB_EMAIL],
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Owner Alice CAN migrate both ownerEmail (Alice -> newAlice) and Bob -> newBob
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_mig").update({
+      ownerEmail: NEW_ALICE_EMAIL,
+      memberEmails: [NEW_ALICE_EMAIL, NEW_BOB_EMAIL],
+      editorEmails: [NEW_ALICE_EMAIL, NEW_BOB_EMAIL],
+      adminEmails: [NEW_ALICE_EMAIL],
+      adminTiers: { [NEW_ALICE_EMAIL]: "PLATINUM" },
+      memberProfiles: [
+        { email: NEW_ALICE_EMAIL, displayName: "Alice", photoUrl: "", role: "OWNER" },
+        { email: NEW_BOB_EMAIL, displayName: "Bob", photoUrl: "", role: "EDITOR" },
+      ],
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Admin can update crew createdByEmail/members & approvalRequest emails
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_mig").collection("crews").doc("crew_1").update({
+      createdByEmail: NEW_BOB_EMAIL,
+      members: [{ email: NEW_BOB_EMAIL, displayName: "Bob" }],
+      memberEmails: [NEW_ALICE_EMAIL, NEW_BOB_EMAIL],
+      editorEmails: [NEW_ALICE_EMAIL, NEW_BOB_EMAIL],
+      adminEmails: [NEW_ALICE_EMAIL],
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_mig").collection("approvalRequests").doc("req_mig_1").update({
+      requesterEmail: NEW_BOB_EMAIL,
+      targetUserEmail: NEW_BOB_EMAIL,
+      memberEmails: [NEW_ALICE_EMAIL, NEW_BOB_EMAIL],
+      editorEmails: [NEW_ALICE_EMAIL, NEW_BOB_EMAIL],
+      adminEmails: [NEW_ALICE_EMAIL],
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+
+  // Owner Alice can create migrated workerProfile with NEW_ALICE_EMAIL in adminEmails
+  await assertSucceeds(
+    aliceDb.collection("workerProfiles").doc("wp_alice_new").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_mig",
+      adminEmails: [NEW_ALICE_EMAIL],
+      email: NEW_ALICE_EMAIL,
+      displayName: "Alice",
+      photoUrl: "",
+      role: "ADMIN",
+      adminTier: "PLATINUM",
+      irataLevel: "",
+      irataRenewalDate: "",
+      gwoCert: "",
+      gwoRenewalDate: "",
+      driverLicense: "",
+      notes: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // New Alice Google account immediately has admin read/list access after migration
+  const migratedProj = await assertSucceeds(newAliceDb.collection("projects").doc("proj_mig").get());
+  if (migratedProj.data().ownerEmail !== NEW_ALICE_EMAIL) {
+    throw new Error("Expected migrated ownerEmail on new account");
+  }
+});
+
+test("workspaceConfig/codes & CUSTOM attendance workType enforce rules", async () => {
+  const CORP_UID = "corp_codes_uid";
+  const CORP_EMAIL = "corpcodes@example.com";
+  const GOLD_UID = "gold_codes_uid";
+  const GOLD_EMAIL = "goldcodes@example.com";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const goldDb = testEnv.authenticatedContext(GOLD_UID, { email: GOLD_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, GOLD_EMAIL, CORP_EMAIL];
+  const editors = [ALICE_EMAIL, GOLD_EMAIL];
+  const admins = [ALICE_EMAIL, GOLD_EMAIL, CORP_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [GOLD_EMAIL]: "NORMAL", [CORP_EMAIL]: "CORPORATE" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_codes").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers)
+    )
+  );
+
+  // Corporate cannot write workspaceConfig/codes
+  await assertFails(
+    corpDb.collection("workspaceConfig").doc("codes").set({
+      ownerId: CORP_UID,
+      sourceProjectId: "proj_codes",
+      activityCodes: { OFICINA: { code: "099", label: "Sede" } },
+      customActivities: [],
+      updatedByEmail: CORP_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Platinum writes workspaceConfig/codes and Gold can update it
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("codes").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_codes",
+      activityCodes: {
+        OFICINA: { code: "005", label: "Oficina" },
+        BODEGA: { code: "002", label: "Bodega" },
+        VIAJE: { code: "003", label: "Viaje" },
+        CURSO: { code: "004", label: "Curso" },
+        CONGRESO: { code: "006", label: "Congreso" },
+        CASA: { code: "001", label: "En casa" },
+      },
+      customActivities: [
+        { id: "act_auditoria", code: "007", label: "Auditoría" },
+      ],
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  await assertSucceeds(
+    goldDb.collection("workspaceConfig").doc("codes").update({
+      sourceProjectId: "proj_codes",
+      activityCodes: {
+        OFICINA: { code: "015", label: "Oficina Central" },
+      },
+      customActivities: [
+        { id: "act_auditoria", code: "007", label: "Auditoría Externa" },
+      ],
+      updatedByEmail: GOLD_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  await assertSucceeds(corpDb.collection("workspaceConfig").doc("codes").get());
+
+  // Standalone CUSTOM attendance record succeeds
+  await assertSucceeds(
+    corpDb.collection("standaloneAttendance").doc("sa_corp_custom").set({
+      ownerId: CORP_UID,
+      userId: CORP_UID,
+      userEmail: CORP_EMAIL,
+      userName: "Corp",
+      markedByEmail: CORP_EMAIL,
+      markedByName: "Corp",
+      markedAtMillis: Date.now(),
+      projectId: "standalone_oficina",
+      projectName: "Auditoría Externa",
+      projectCode: "007",
+      customActivityId: "act_auditoria",
+      workType: "CUSTOM",
+      modality: "NORMAL",
+      memberEmails: [CORP_EMAIL, ALICE_EMAIL],
+      editorEmails: [CORP_EMAIL, ALICE_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      adminTiers: { [ALICE_EMAIL]: "PLATINUM" },
+      dateKey: "2026-12-05",
+      displayDate: "05/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+});
+
+test("Displaced project boolean flag is allowed on project create/update and rejects non-bool values", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+  const members = [ALICE_EMAIL, DAVE_EMAIL];
+  const admins = [ALICE_EMAIL, DAVE_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [DAVE_EMAIL]: "NORMAL" };
+
+  await assertFails(
+    aliceDb.collection("projects").doc("proj_disp_bad").set({
+      ...validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, members, admins, ts, [], adminTiers),
+      displaced: "si",
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_disp_ok").set({
+      ...validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, members, admins, ts, [], adminTiers),
+      displaced: true,
+    })
+  );
+
+  await assertSucceeds(
+    daveDb.collection("projects").doc("proj_disp_ok").update({
+      displaced: false,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+});
+
+test("workspaceConfig/telegramDaily allows Platinum/Gold admins and rejects Corporate/Editors or bad formats", async () => {
+  const CORP_UID = "corp_tg_uid";
+  const CORP_EMAIL = "corptg@example.com";
+  const GOLD_UID = "gold_tg_uid";
+  const GOLD_EMAIL = "goldtg@example.com";
+  const TECH_UID = "tech_tg_uid";
+  const TECH_EMAIL = "techtg@example.com";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const goldDb = testEnv.authenticatedContext(GOLD_UID, { email: GOLD_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const techDb = testEnv.authenticatedContext(TECH_UID, { email: TECH_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, GOLD_EMAIL, CORP_EMAIL, TECH_EMAIL];
+  const editors = [ALICE_EMAIL, GOLD_EMAIL, TECH_EMAIL];
+  const admins = [ALICE_EMAIL, GOLD_EMAIL, CORP_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [GOLD_EMAIL]: "NORMAL", [CORP_EMAIL]: "CORPORATE" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_tg").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers)
+    )
+  );
+
+  // Corporate and Technician cannot create telegramDaily
+  await assertFails(
+    corpDb.collection("workspaceConfig").doc("telegramDaily").set({
+      ownerId: CORP_UID,
+      sourceProjectId: "proj_tg",
+      lastSentDateKey: "2026-12-06",
+      sentAtMillis: Date.now(),
+      sentByEmail: CORP_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    techDb.collection("workspaceConfig").doc("telegramDaily").set({
+      ownerId: TECH_UID,
+      sourceProjectId: "proj_tg",
+      lastSentDateKey: "2026-12-06",
+      sentAtMillis: Date.now(),
+      sentByEmail: TECH_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Invalid dateKey format rejected even for Platinum Admin
+  await assertFails(
+    aliceDb.collection("workspaceConfig").doc("telegramDaily").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_tg",
+      lastSentDateKey: "06/12/2026",
+      sentAtMillis: Date.now(),
+      sentByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Platinum creates telegramDaily
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("telegramDaily").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_tg",
+      lastSentDateKey: "2026-12-06",
+      sentAtMillis: Date.now(),
+      sentByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Gold Admin can update telegramDaily
+  await assertSucceeds(
+    goldDb.collection("workspaceConfig").doc("telegramDaily").update({
+      sourceProjectId: "proj_tg",
+      lastSentDateKey: "2026-12-07",
+      sentAtMillis: Date.now(),
+      sentByEmail: GOLD_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Corporate cannot update telegramDaily
+  await assertFails(
+    corpDb.collection("workspaceConfig").doc("telegramDaily").update({
+      sourceProjectId: "proj_tg",
+      lastSentDateKey: "2026-12-08",
+      sentAtMillis: Date.now(),
+      sentByEmail: CORP_EMAIL,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
+test("Project startDate/endDate, workerProfiles viewerEmails & contract/assignment bounds, and manualTime enforce Firestore rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const strangerDb = testEnv.authenticatedContext("stranger_2", { email: "stranger2@example.com", email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL];
+  const admins = [ALICE_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM" };
+
+  // Project startDate/endDate validation
+  await assertFails(
+    aliceDb.collection("projects").doc("proj_dates_bad").set({
+      ...validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers),
+      startDate: "02/12/2026",
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_dates_ok").set({
+      ...validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers),
+      startDate: "2026-12-02",
+      endDate: "2026-12-20",
+    })
+  );
+
+  // WorkerProfile viewerEmails sharing + contractEndDate + projectAssignments schema
+  const validWp = {
+    ownerId: ALICE_UID,
+    sourceProjectId: "proj_dates_ok",
+    adminEmails: [ALICE_EMAIL],
+    viewerEmails: [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL],
+    email: BOB_EMAIL,
+    displayName: "Bob Técnico",
+    photoUrl: "",
+    role: "EDITOR",
+    adminTier: "NORMAL",
+    irataLevel: "L2",
+    irataRenewalDate: "",
+    gwoCert: "",
+    gwoRenewalDate: "",
+    driverLicense: "",
+    contractEndDate: "2026-12-18",
+    projectAssignments: [
+      { projectId: "proj_dates_ok", startDate: "2026-12-03", endDate: "2026-12-15" },
+    ],
+    notes: "",
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  await assertSucceeds(aliceDb.collection("workerProfiles").doc("wp_shared_bob").set(validWp));
+
+  // Teammate Carol in viewerEmails CAN get & list Bob's profile; unrelated stranger CANNOT
+  await assertSucceeds(carolDb.collection("workerProfiles").doc("wp_shared_bob").get());
+  await assertSucceeds(carolDb.collection("workerProfiles").where("viewerEmails", "array-contains", CAROL_EMAIL).get());
+  await assertFails(strangerDb.collection("workerProfiles").doc("wp_shared_bob").get());
+
+  // Reject viewerEmails > 100
+  const over100 = Array.from({ length: 101 }, (_, i) => `u${i}@example.com`);
+  await assertFails(
+    aliceDb.collection("workerProfiles").doc("wp_shared_bob").update({
+      viewerEmails: over100,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Reject malformed contractEndDate or extra key in projectAssignments
+  await assertFails(
+    aliceDb.collection("workerProfiles").doc("wp_shared_bob").update({
+      contractEndDate: "18/12/2026",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("workerProfiles").doc("wp_shared_bob").update({
+      projectAssignments: [
+        { projectId: "proj_dates_ok", startDate: "2026-12-03", endDate: "2026-12-15", extraKey: "bad" },
+      ],
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // manualTime bool validation on attendance, standaloneAttendance, approvalRequests, standaloneApprovals
+  const attRef = bobDb.collection("projects").doc("proj_dates_ok").collection("attendance").doc("bob_manual");
+  await assertFails(
+    attRef.set({
+      ownerId: ALICE_UID,
+      userId: BOB_UID,
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      markedByEmail: BOB_EMAIL,
+      projectId: "proj_dates_ok",
+      projectName: "San Pedro II - Reparación",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      manualTime: "true",
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      dateKey: "2026-12-05",
+      displayDate: "05/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:15",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    attRef.set({
+      ownerId: ALICE_UID,
+      userId: BOB_UID,
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      markedByEmail: BOB_EMAIL,
+      projectId: "proj_dates_ok",
+      projectName: "San Pedro II - Reparación",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      manualTime: true,
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      dateKey: "2026-12-05",
+      displayDate: "05/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:15",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  await assertFails(
+    bobDb.collection("standaloneAttendance").doc("sa_manual_bad").set({
+      ownerId: BOB_UID,
+      userId: BOB_UID,
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      projectId: "standalone_bodega",
+      projectName: "Bodega",
+      workType: "BODEGA",
+      modality: "NORMAL",
+      manualTime: 1,
+      memberEmails: [BOB_EMAIL, ALICE_EMAIL],
+      editorEmails: [BOB_EMAIL, ALICE_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      dateKey: "2026-12-05",
+      displayDate: "05/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:15",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("standaloneAttendance").doc("sa_manual_ok").set({
+      ownerId: BOB_UID,
+      userId: BOB_UID,
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      projectId: "standalone_bodega",
+      projectName: "Bodega",
+      workType: "BODEGA",
+      modality: "NORMAL",
+      manualTime: true,
+      memberEmails: [BOB_EMAIL, ALICE_EMAIL],
+      editorEmails: [BOB_EMAIL, ALICE_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      dateKey: "2026-12-05",
+      displayDate: "05/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:15",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  const baseReq = {
+    ownerId: ALICE_UID,
+    projectId: "proj_dates_ok",
+    projectName: "San Pedro II - Reparación",
+    memberEmails: members,
+    editorEmails: editors,
+    adminEmails: admins,
+    requestType: "MANUAL_ENTRY",
+    status: "PENDING",
+    requesterEmail: BOB_EMAIL,
+    requesterName: "Bob",
+    requesterRole: "EDITOR",
+    targetRecordId: "",
+    targetUserEmail: BOB_EMAIL,
+    targetUserName: "Bob",
+    workType: "PROYECTO",
+    modality: "NORMAL",
+    dateKey: "2026-12-05",
+    displayDate: "05/12/2026",
+    monthKey: "2026-12",
+    entryTime: "08:15",
+    lunchTime: "",
+    exitTime: "",
+    holiday: false,
+    note: "",
+    requestedAtMillis: Date.now(),
+    resolvedAtMillis: 0,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  await assertFails(
+    bobDb.collection("projects").doc("proj_dates_ok").collection("approvalRequests").doc("req_manual_bad").set({
+      ...baseReq,
+      manualTime: "yes",
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_dates_ok").collection("approvalRequests").doc("req_manual_ok").set({
+      ...baseReq,
+      manualTime: true,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("standaloneApprovals").doc("sreq_manual_ok").set({
+      ...baseReq,
+      ownerId: BOB_UID,
+      projectId: "standalone_bodega",
+      projectName: "Bodega",
+      workType: "BODEGA",
+      memberEmails: [BOB_EMAIL, ALICE_EMAIL],
+      editorEmails: [BOB_EMAIL, ALICE_EMAIL],
+      manualTime: true,
+    })
+  );
+});

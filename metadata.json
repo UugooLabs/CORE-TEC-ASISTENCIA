@@ -1,0 +1,6 @@
+{
+  "name": "Avance WTG",
+  "description": "Control de avance diario por proyecto para turbinas eólicas: certificación de polipasto, limpieza y reparación de palas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

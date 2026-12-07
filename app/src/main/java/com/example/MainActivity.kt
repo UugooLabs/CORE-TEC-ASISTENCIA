@@ -1,0 +1,473 @@
+package com.example
+
+import android.Manifest
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.EventAvailable
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.WindPower
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.auth.AuthScreen
+import com.example.data.AppPreferencesStore
+import com.example.data.TurbineWorkRepository
+import com.example.model.ApprovalStatus
+import com.example.model.approvalNotificationKey
+import com.example.notifications.AttendanceNotificationHelper
+import com.example.telegram.TelegramDailyDispatcher
+import com.example.ui.AttendanceScreen
+import com.example.ui.OverviewScreen
+import com.example.ui.PendingAssignmentScreen
+import com.example.ui.ProfileScreen
+import com.example.ui.ProjectDetailScreen
+import com.example.ui.ProjectDetailViewModel
+import com.example.ui.ProjectsViewModel
+import com.example.ui.TrashScreen
+import com.example.ui.theme.AvanceWtgTheme
+import com.example.ui.theme.ThemeMode
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
+import java.util.Locale
+
+const val ROUTE_OVERVIEW = "overview"
+const val ROUTE_ATTENDANCE = "attendance"
+const val ROUTE_PROFILE = "profile"
+const val ROUTE_TRASH = "trash"
+const val ROUTE_PROJECT_DETAIL = "project/{projectId}"
+
+class MainActivity : ComponentActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
+    setContent {
+      val context = LocalContext.current
+      val preferencesStore = remember(context) { AppPreferencesStore(context) }
+      val themeMode by preferencesStore.themeMode.collectAsStateWithLifecycle(initialValue = ThemeMode.SYSTEM)
+      AvanceWtgTheme(themeMode = themeMode) {
+        AppNavigation(preferencesStore = preferencesStore)
+      }
+    }
+  }
+}
+
+@Composable
+fun AppNavigation(preferencesStore: AppPreferencesStore) {
+  var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+
+  DisposableEffect(Unit) {
+    val listener = FirebaseAuth.AuthStateListener { auth ->
+      currentUser = auth.currentUser
+    }
+    Firebase.auth.addAuthStateListener(listener)
+    onDispose {
+      Firebase.auth.removeAuthStateListener(listener)
+    }
+  }
+
+  val user = currentUser
+  if (user == null) {
+    AuthScreen(
+      onAuthSuccess = {
+        currentUser = Firebase.auth.currentUser
+      },
+    )
+  } else {
+    val uid = user.uid
+    val emailLower = user.email?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val displayName = user.displayName.orEmpty()
+    val photoUrl = user.photoUrl?.toString().orEmpty()
+    key(uid) {
+      AuthenticatedAppNav(
+        preferencesStore = preferencesStore,
+        currentUserId = uid,
+        currentUserEmail = emailLower,
+        userDisplayName = displayName,
+        userPhotoUrl = photoUrl,
+      )
+    }
+  }
+}
+
+@Composable
+private fun AuthenticatedAppNav(
+  preferencesStore: AppPreferencesStore,
+  currentUserId: String,
+  currentUserEmail: String,
+  userDisplayName: String,
+  userPhotoUrl: String,
+) {
+  val navController = rememberNavController()
+  val navBackStackEntry by navController.currentBackStackEntryAsState()
+  val currentRoute = navBackStackEntry?.destination?.route
+
+  val projectsViewModel: ProjectsViewModel = viewModel(
+    key = currentUserId,
+    factory = viewModelFactory {
+      initializer {
+        val app = checkNotNull(this[APPLICATION_KEY]) {
+          "APPLICATION_KEY missing from CreationExtras"
+        }
+        val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
+        ProjectsViewModel(
+          repository = TurbineWorkRepository(db),
+          preferencesStore = preferencesStore,
+          currentUserId = currentUserId,
+          currentUserEmail = currentUserEmail,
+          currentUserDisplayName = userDisplayName,
+        )
+      }
+    },
+  )
+
+  val context = LocalContext.current
+  val capabilities by projectsViewModel.effectiveCapabilities.collectAsStateWithLifecycle()
+  val allApprovalRequests by projectsViewModel.allApprovalRequestsState.collectAsStateWithLifecycle()
+  val notifiedApprovalKeys by projectsViewModel.notifiedApprovalKeys.collectAsStateWithLifecycle()
+  val allAttendanceForReminders by projectsViewModel.allAttendanceState.collectAsStateWithLifecycle()
+  val policiesForReminders by projectsViewModel.overtimePolicyByProject.collectAsStateWithLifecycle()
+  val selectedAttProjForReminders by projectsViewModel.selectedAttendanceProjectId.collectAsStateWithLifecycle()
+  val reminderConfig by projectsViewModel.attendanceReminderConfig.collectAsStateWithLifecycle()
+  val showBottomBar = currentRoute in setOf(ROUTE_OVERVIEW, ROUTE_ATTENDANCE, ROUTE_PROFILE)
+
+  val notificationPermissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) { _ -> }
+
+  LaunchedEffect(currentUserId) {
+    AttendanceNotificationHelper.ensureChannel(context)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      !AttendanceNotificationHelper.hasNotificationPermission(context)
+    ) {
+      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+  }
+
+  LaunchedEffect(capabilities.canApproveAllAttendanceRequests) {
+    if (capabilities.canApproveAllAttendanceRequests) {
+      TelegramDailyDispatcher.scheduleNext22hJob(context)
+    }
+  }
+
+  LaunchedEffect(
+    capabilities,
+    allAttendanceForReminders,
+    policiesForReminders,
+    selectedAttProjForReminders,
+    reminderConfig,
+  ) {
+    projectsViewModel.syncAttendanceReminders(context)
+  }
+
+  LaunchedEffect(allApprovalRequests, notifiedApprovalKeys, currentUserEmail) {
+    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    if (cleanEmail.isBlank()) return@LaunchedEffect
+    val pendingToNotify = allApprovalRequests.filter { req ->
+      req.requesterEmail.equals(cleanEmail, ignoreCase = true) &&
+        req.resolvedStatus != ApprovalStatus.PENDING &&
+        approvalNotificationKey(req) !in notifiedApprovalKeys
+    }
+    if (pendingToNotify.isNotEmpty()) {
+      if (AttendanceNotificationHelper.hasNotificationPermission(context)) {
+        AttendanceNotificationHelper.notifyApprovalResolutions(context, pendingToNotify)
+        projectsViewModel.markApprovalNotificationsDispatched(pendingToNotify.map(::approvalNotificationKey))
+      }
+    }
+  }
+
+  if (capabilities.isWorkspaceLoading) {
+    Surface(
+      color = MaterialTheme.colorScheme.background,
+      modifier = Modifier.fillMaxSize(),
+    ) {
+      Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+      ) {
+        CircularProgressIndicator()
+      }
+    }
+    return
+  }
+
+  if (!capabilities.hasWorkspaceAccess) {
+    PendingAssignmentScreen(
+      viewModel = projectsViewModel,
+      userEmail = currentUserEmail,
+      userDisplayName = userDisplayName,
+    )
+    return
+  }
+
+  LaunchedEffect(capabilities.canSeeProjectsTab, currentRoute) {
+    if (!capabilities.canSeeProjectsTab &&
+      currentRoute in setOf(ROUTE_OVERVIEW, ROUTE_TRASH, ROUTE_PROJECT_DETAIL)
+    ) {
+      navController.navigate(ROUTE_ATTENDANCE) {
+        popUpTo(ROUTE_OVERVIEW) { inclusive = true }
+        launchSingleTop = true
+      }
+    }
+  }
+
+  val navigateTopTab: (String) -> Unit = { route ->
+    navController.navigate(route) {
+      if (capabilities.canSeeProjectsTab) {
+        popUpTo(navController.graph.findStartDestination().id) {
+          saveState = true
+        }
+      } else {
+        popUpTo(ROUTE_ATTENDANCE) {
+          saveState = true
+        }
+      }
+      launchSingleTop = true
+      restoreState = true
+    }
+  }
+
+  Scaffold(
+    contentWindowInsets = WindowInsets.safeDrawing,
+    bottomBar = {
+      if (showBottomBar) {
+        NavigationBar(
+          containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+          if (capabilities.canSeeProjectsTab) {
+            NavigationBarItem(
+              selected = currentRoute == ROUTE_OVERVIEW,
+              onClick = { navigateTopTab(ROUTE_OVERVIEW) },
+              icon = { Icon(Icons.Rounded.WindPower, contentDescription = "Proyectos") },
+              label = { Text("Proyectos") },
+              modifier = Modifier.testTag("nav_overview"),
+            )
+          }
+          NavigationBarItem(
+            selected = currentRoute == ROUTE_ATTENDANCE,
+            onClick = { navigateTopTab(ROUTE_ATTENDANCE) },
+            icon = { Icon(Icons.Rounded.EventAvailable, contentDescription = "Asistencia") },
+            label = { Text("Asistencia") },
+            modifier = Modifier.testTag("nav_attendance"),
+          )
+          NavigationBarItem(
+            selected = currentRoute == ROUTE_PROFILE,
+            onClick = { navigateTopTab(ROUTE_PROFILE) },
+            icon = { Icon(Icons.Rounded.Person, contentDescription = "Perfil") },
+            label = { Text("Perfil") },
+            modifier = Modifier.testTag("nav_profile"),
+          )
+        }
+      }
+    },
+  ) { innerPadding ->
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(innerPadding)
+        .consumeWindowInsets(innerPadding),
+    ) {
+      val activePreview = capabilities.activePreview
+      if (capabilities.isPreviewActive && activePreview != null) {
+        Surface(
+          color = MaterialTheme.colorScheme.tertiaryContainer,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("role_preview_banner"),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Row(
+              modifier = Modifier.weight(1f),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.SwapHoriz,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                text = "Probando: ${activePreview.label}",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              TextButton(
+                onClick = { projectsViewModel.cycleRolePreview() },
+                modifier = Modifier.testTag("cycle_role_preview_button"),
+              ) {
+                Text("Rotar")
+              }
+              TextButton(
+                onClick = { projectsViewModel.setRolePreview(null) },
+                modifier = Modifier.testTag("exit_role_preview_button"),
+              ) {
+                Icon(Icons.Rounded.Close, contentDescription = "Salir de vista previa", modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(2.dp))
+                Text("Salir")
+              }
+            }
+          }
+        }
+      }
+
+      NavHost(
+        navController = navController,
+        startDestination = if (capabilities.canSeeProjectsTab) ROUTE_OVERVIEW else ROUTE_ATTENDANCE,
+        modifier = Modifier.weight(1f),
+      ) {
+      composable(ROUTE_OVERVIEW) {
+        OverviewScreen(
+          viewModel = projectsViewModel,
+          currentUserId = currentUserId,
+          currentUserEmail = currentUserEmail,
+          onOpenProject = { projectId ->
+            navController.navigate("project/$projectId")
+          },
+          onOpenTrash = {
+            navController.navigate(ROUTE_TRASH)
+          },
+        )
+      }
+      composable(ROUTE_ATTENDANCE) {
+        AttendanceScreen(
+          viewModel = projectsViewModel,
+          currentUserId = currentUserId,
+          currentUserEmail = currentUserEmail,
+        )
+      }
+      composable(ROUTE_PROFILE) {
+        ProfileScreen(
+          viewModel = projectsViewModel,
+          userDisplayName = userDisplayName,
+          userEmail = currentUserEmail,
+          userPhotoUrl = userPhotoUrl,
+          userId = currentUserId,
+        )
+      }
+      composable(ROUTE_TRASH) {
+        TrashScreen(
+          viewModel = projectsViewModel,
+          currentUserId = currentUserId,
+          currentUserEmail = currentUserEmail,
+          onNavigateBack = { navController.popBackStack() },
+        )
+      }
+      composable(
+        route = ROUTE_PROJECT_DETAIL,
+        arguments = listOf(navArgument("projectId") { type = NavType.StringType }),
+      ) { backStackEntry ->
+        val projectId = backStackEntry.arguments?.getString("projectId") ?: return@composable
+        val detailViewModel: ProjectDetailViewModel = viewModel(
+          key = "${currentUserId}_$projectId",
+          factory = viewModelFactory {
+            initializer {
+              val app = checkNotNull(this[APPLICATION_KEY]) {
+                "APPLICATION_KEY missing from CreationExtras"
+              }
+              val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
+              ProjectDetailViewModel(
+                repository = TurbineWorkRepository(db),
+                preferencesStore = preferencesStore,
+                currentUserId = currentUserId,
+                currentUserEmail = currentUserEmail,
+                projectId = projectId,
+              )
+            }
+          },
+        )
+        ProjectDetailScreen(
+          viewModel = detailViewModel,
+          currentUserId = currentUserId,
+          currentUserEmail = currentUserEmail,
+          onNavigateBack = { navController.popBackStack() },
+          onOpenProjectAttendance = { projId ->
+            projectsViewModel.selectAttendanceProject(projId)
+            navController.navigate(ROUTE_ATTENDANCE) {
+              if (capabilities.canSeeProjectsTab) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                  saveState = true
+                }
+              } else {
+                popUpTo(ROUTE_ATTENDANCE) {
+                  saveState = true
+                }
+              }
+              launchSingleTop = true
+            }
+          },
+          effectiveRoleOverride = capabilities.activePreview?.simulatedRole,
+          isPlatinumOverride = capabilities.isPlatinumEffective,
+        )
+      }
+    }
+    }
+  }
+}

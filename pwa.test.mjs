@@ -1,0 +1,1312 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  clampModalityForWorkType,
+  computeEffectiveCapabilities,
+  computeRecordOvertimeMap,
+  buildAttendanceWhatsAppMessage,
+  evaluateAttendanceRemindersForDay,
+  normalizePolicy,
+  normalizeReminderConfig,
+} from './public/js/models.js';
+import {
+  buildFirestoreSnapshotPayload,
+  buildPortableBackupBundle,
+  parseFirestoreSnapshot,
+  parsePortableBackupJson,
+  summarizeBackupBundle,
+} from './public/js/backup.js';
+import { buildWorkbookUint8Array } from './public/js/xlsx-exporter.js';
+import {
+  buildHoistEmailReport,
+  buildProjectEmailReport,
+  defaultCleaningNextSelection,
+  defaultRepairNextSelection,
+  formatNextWorkPhrase,
+  parseEmailList,
+  resolveLatestHoistWorkDate,
+  resolveLatestProjectWorkDate,
+  resolveLegacyCompletedStages,
+  resolvePendingNextCandidates,
+  stageSelectionKey,
+  suggestNextHoistWorkDate,
+} from './public/js/hoist-report.js';
+
+test('Standby is allowed only for PROYECTO and clamped otherwise', () => {
+  assert.equal(clampModalityForWorkType('PROYECTO', 'STANDBY'), 'STANDBY');
+  assert.equal(clampModalityForWorkType('BODEGA', 'STANDBY'), 'NORMAL');
+  assert.equal(clampModalityForWorkType('VIAJE', 'STANDBY'), 'NORMAL');
+  assert.equal(clampModalityForWorkType('CASA', 'STANDBY'), 'NORMAL');
+});
+
+test('Corporate admin cannot see Projects or approve attendance requests', () => {
+  const projects = [
+    {
+      id: 'p1',
+      ownerId: 'owner_uid',
+      ownerEmail: 'owner@acme.com',
+      adminEmails: ['owner@acme.com', 'corp@acme.com'],
+      adminTiers: { 'owner@acme.com': 'PLATINUM', 'corp@acme.com': 'CORPORATE' },
+      memberEmails: ['owner@acme.com', 'corp@acme.com'],
+      deleted: false,
+    },
+  ];
+  const corpCaps = computeEffectiveCapabilities(projects, [], 'corp@acme.com', 'corp_uid', null);
+  assert.equal(corpCaps.effectiveAdminTier, 'CORPORATE');
+  assert.equal(corpCaps.canSeeProjectsTab, false);
+  assert.equal(corpCaps.canApproveAllAttendanceRequests, false);
+  assert.equal(corpCaps.canApproveSupervisorInbox, false);
+
+  const platCaps = computeEffectiveCapabilities(projects, [], 'owner@acme.com', 'owner_uid', null);
+  assert.equal(platCaps.isRealPlatinum, true);
+  assert.equal(platCaps.canRotateRoles, true);
+  assert.equal(platCaps.canSeeProjectsTab, true);
+  assert.equal(platCaps.canApproveAllAttendanceRequests, true);
+});
+
+test('Excel exporter creates valid PK zip containing Aprobaciones Supervisor sheet', () => {
+  const bytes = buildWorkbookUint8Array({
+    records: [
+      {
+        id: 'r1',
+        projectId: 'p1',
+        projectName: 'Parque Norte',
+        projectCode: 'P-01',
+        userId: 'u1',
+        userEmail: 'tec@acme.com',
+        userName: 'Carlos',
+        workType: 'PROYECTO',
+        modality: 'STANDBY',
+        dateKey: '2026-12-02',
+        displayDate: '02/12/2026',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        lunchTime: '12:00',
+        exitTime: '18:00',
+        holiday: false,
+      },
+    ],
+    projects: [{ id: 'p1', name: 'Parque Norte', code: 'P-01', deleted: false, memberProfiles: [] }],
+    approvalRequests: [
+      {
+        id: 'req1',
+        projectId: 'p1',
+        projectName: 'Parque Norte',
+        projectCode: 'P-01',
+        requestType: 'PAST_DATE',
+        status: 'REJECTED',
+        requesterEmail: 'tec@acme.com',
+        requesterName: 'Carlos',
+        requesterRole: 'EDITOR',
+        targetUserEmail: 'tec@acme.com',
+        targetUserName: 'Carlos',
+        workType: 'BODEGA',
+        modality: 'STANDBY',
+        dateKey: '2026-12-01',
+        displayDate: '01/12/2026',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        lunchTime: '',
+        exitTime: '17:00',
+        resolvedByEmail: 'sup@acme.com',
+        resolvedByName: 'Luis Sup',
+        resolvedByRole: 'SUPERVISOR',
+        resolutionNote: 'Horario no coincide',
+        resolvedAtMillis: 1764800000000,
+      },
+    ],
+    asOfDateKey: '2026-12-04',
+  });
+
+  // PK ZIP magic header
+  assert.equal(bytes[0], 0x50);
+  assert.equal(bytes[1], 0x4b);
+  const text = Buffer.from(bytes).toString('utf8');
+  assert.ok(text.includes('Aprobaciones Supervisor'));
+  assert.ok(text.includes('Luis Sup'));
+  assert.ok(text.includes('Horario no coincide'));
+  assert.ok(text.includes('xl/workbook.xml'));
+});
+
+test('WhatsApp message includes Google Maps link and clamped modality', () => {
+  const msg = buildAttendanceWhatsAppMessage({
+    isEntry: true,
+    projectName: 'Parque Norte',
+    displayDate: '04/12/2026',
+    timeHhMm: '08:00',
+    members: [{ email: 'a@b.com', displayName: 'Ana' }],
+    workType: 'BODEGA',
+    modality: 'STANDBY',
+    latitude: -34.603722,
+    longitude: -58.381592,
+  });
+  assert.ok(msg.includes('Código: 002'));
+  assert.ok(msg.includes('Modalidad: Normal'));
+  assert.ok(msg.includes('https://maps.google.com/?q=-34.603722,-58.381592'));
+});
+
+test('Portable backup bundle round-trips tasks, attendance, crews, worker profiles and clamps Standby', () => {
+  const bundle = buildPortableBackupBundle({
+    projects: [
+      {
+        id: 'proj_1234',
+        name: 'Parque Chiloé',
+        code: 'PCH-01',
+        siteName: 'Chiloé',
+        projectType: 'POLIPASTO',
+        overtimePolicy: { useDailySchedule: true, weeklyStandardHours: 45, holiday100: true },
+        crewRoster: [{ email: 'ana@acme.com', displayName: 'Ana' }],
+      },
+      { id: 'proj_deleted', name: 'Eliminado', deleted: true },
+    ],
+    tasksByProject: {
+      proj_1234: [
+        { id: 't1', title: 'WTG 01', progressPercent: 100, firstPartDate: '01/12/2026', secondPartDate: '02/12/2026', hoistResult: 'CERTIFICADO' },
+      ],
+    },
+    attendanceByProject: {
+      proj_1234: [
+        {
+          id: 'att1',
+          userEmail: 'ana@acme.com',
+          userName: 'Ana',
+          workType: 'BODEGA',
+          modality: 'STANDBY', // Must be clamped to NORMAL!
+          dateKey: '2026-12-03',
+          displayDate: '03/12/2026',
+          monthKey: '2026-12',
+          entryTime: '08:00',
+          lunchTime: '13:00',
+          exitTime: '17:00',
+        },
+      ],
+    },
+    crewsByProject: {
+      proj_1234: [{ id: 'crew1', name: 'Cuadrilla A', members: [{ email: 'ana@acme.com', displayName: 'Ana' }] }],
+    },
+    workerProfiles: [
+      { email: 'ana@acme.com', displayName: 'Ana', role: 'SUPERVISOR', adminTier: 'NORMAL', irataLevel: 'L2' },
+    ],
+    exportedByEmail: 'admin@acme.com',
+  });
+
+  const json = JSON.stringify(bundle);
+  const parsed = parsePortableBackupJson(json);
+  const summary = summarizeBackupBundle(parsed);
+
+  assert.equal(summary.projectCount, 1);
+  assert.equal(summary.taskCount, 1);
+  assert.equal(summary.attendanceCount, 1);
+  assert.equal(summary.crewCount, 1);
+  assert.equal(summary.workerProfileCount, 1);
+  assert.equal(parsed.projects[0].attendance[0].modality, 'NORMAL');
+  assert.equal(parsed.projects[0].overtimePolicy.useDailySchedule, true);
+
+  const snapPayload = buildFirestoreSnapshotPayload(parsed.projects[0], parsed.workerProfiles);
+  const restored = parseFirestoreSnapshot(snapPayload.originalProjectId, snapPayload.projectData, snapPayload.tasksData);
+  assert.equal(restored.projects[0].name, 'Parque Chiloé');
+  assert.equal(restored.projects[0].attendance[0].lunchTime, '13:00');
+  assert.equal(restored.workerProfiles[0].irataLevel, 'L2');
+});
+
+test('Hoist report generator detects latest work date, Friday->Monday shift, filters completed turbines and appends observations', () => {
+  const tasks = [
+    { id: 't32', title: 'WTG A32', sortOrder: 1, firstPartDate: '18/11/2026', secondPartDate: '19/11/2026', hoistResult: 'CERTIFICADO', progressPercent: 100 },
+    { id: 't31', title: 'WTG A31', sortOrder: 2, firstPartDate: '19/11/2026', secondPartDate: '19/11/2026', hoistResult: 'CERTIFICADO', progressPercent: 100 },
+    { id: 't25', title: 'WTG A25', sortOrder: 3, firstPartDate: '19/11/2026', secondPartDate: '', progressPercent: 50, observation: 'Peso patrón queda en plataforma de WTG A25 en zona segura.' },
+    { id: 't27', title: 'WTG A27', sortOrder: 4, progressPercent: 0 },
+    { id: 't23', title: 'WTG A23', sortOrder: 5, progressPercent: 0 },
+  ];
+  assert.equal(resolveLatestHoistWorkDate(tasks, '25/11/2026'), '19/11/2026');
+  assert.equal(suggestNextHoistWorkDate('19/11/2026'), '20/11/2026');
+  assert.equal(suggestNextHoistWorkDate('20/11/2026'), '23/11/2026');
+  assert.equal(formatNextWorkPhrase('20/11/2026', '23/11/2026'), 'el lunes 23/11/26');
+
+  const pending = resolvePendingNextCandidates(tasks);
+  assert.deepEqual(pending.map((t) => t.id), ['t25', 't27', 't23']);
+
+  const report = buildHoistEmailReport({
+    managerName: 'Exequiel',
+    year: 2026,
+    progressPercentText: '16.7%',
+    workDateDdMmYyyy: '19/11/2026',
+    tasks,
+    nextDateDdMmYyyy: '20/11/2026',
+    selectedNextTaskIds: ['t25', 't27', 't23'],
+    extraManualObservations: 'Acceso revisado.',
+  });
+
+  assert.equal(report.subject, 'Reporte diario de Avance - Certificación Anual de Polipastos 2026');
+  assert.ok(!report.subject.startsWith('RE:'));
+  assert.ok(report.body.includes('Buenas tardes Exequiel:'));
+  assert.ok(report.body.includes('Trabajos realizados el día jueves 19/11/26'));
+  assert.ok(report.body.includes('• Se finaliza certificación de polipasto en WTG A32.'));
+  assert.ok(report.body.includes('• Se realiza certificación de polipasto en WTG A31.'));
+  assert.ok(report.body.includes('• Se inicia certificación de polipasto en WTG A25 (avance al 50%).'));
+  assert.ok(report.body.includes('Trabajos a realizar mañana viernes 20/11/26.'));
+  assert.ok(report.body.includes('• Término de certificación de polipasto en WTG A25.'));
+  assert.ok(report.body.includes('• Trabajos de certificación de polipasto en WTG A27 y WTG A23.'));
+  assert.ok(report.body.includes('• Peso patrón queda en plataforma de WTG A25 en zona segura.'));
+  assert.ok(report.body.includes('• Acceso revisado.'));
+  assert.ok(report.htmlBody.includes('<u><b>Trabajos realizados el día jueves 19/11/26</b></u>'));
+  assert.ok(report.htmlBody.includes('<ul '));
+  assert.ok(report.htmlBody.includes('Avance total 16.7%.</span>'));
+  assert.deepEqual(
+    parseEmailList('exequiel.gonzalez@aes.com; wberger@core-tec.cl, a@gmail.com'),
+    ['exequiel.gonzalez@aes.com', 'wberger@core-tec.cl', 'a@gmail.com']
+  );
+});
+
+test('Cleaning report formats completed parts, saved procedures, and prioritizes missing parts on partial turbines', () => {
+  const tasks = [
+    {
+      id: 'c1',
+      title: 'WTG 16',
+      sortOrder: 1,
+      stages: [
+        { stageId: 's1', name: 'Nacelle', completed: true, completedDate: '03/12/2026' },
+        { stageId: 's2', name: 'Torre', completed: true, completedDate: '03/12/2026' },
+      ],
+    },
+    {
+      id: 'c2',
+      title: 'WTG 17',
+      sortOrder: 2,
+      observation: 'Hidrolavadora queda guardada en bodega.',
+      stages: [
+        { stageId: 's1', name: 'Nacelle', completed: true, completedDate: '03/12/2026' },
+        { stageId: 's2', name: 'Buje', completed: false, completedDate: '' },
+        { stageId: 's3', name: 'Palas', completed: false, completedDate: '' },
+      ],
+    },
+    {
+      id: 'c3',
+      title: 'WTG 18',
+      sortOrder: 3,
+      stages: [
+        { stageId: 's1', name: 'Nacelle', completed: false, completedDate: '' },
+        { stageId: 's2', name: 'Palas', completed: false, completedDate: '' },
+      ],
+    },
+  ];
+
+  assert.equal(resolveLatestProjectWorkDate('LIMPIEZA', tasks, '04/12/2026'), '03/12/2026');
+  const defNext = defaultCleaningNextSelection(tasks);
+  assert.deepEqual(defNext, [stageSelectionKey('c2', 's2'), stageSelectionKey('c2', 's3')]);
+
+  const report = buildProjectEmailReport({
+    projectType: 'LIMPIEZA',
+    projectName: 'Limpieza PEMR',
+    siteName: 'PEMR',
+    managerName: 'Pablo',
+    year: 2026,
+    progressPercentText: '44.4%',
+    workDateDdMmYyyy: '03/12/2026',
+    tasks,
+    nextDateDdMmYyyy: '04/12/2026',
+    selectedNextStageKeys: [...defNext, stageSelectionKey('c3', 's1'), stageSelectionKey('c3', 's2')],
+    selectedTodayProcedures: ['Se realiza inducción de parque.', 'Izaje de materiales'],
+    selectedNextProcedures: ['Traslado de hidrolavadora'],
+  });
+
+  assert.equal(report.subject, 'Reporte Diario Limpieza de turbinas PEMR 2026.');
+  assert.ok(report.body.includes('Avance al 44.4%.'));
+  assert.ok(report.body.includes('• Se realiza inducción de parque.'));
+  assert.ok(report.body.includes('• Se realiza limpieza completa en WTG 16.'));
+  assert.ok(report.body.includes('• Limpieza en WTG 17: Nacelle.'));
+  assert.ok(report.body.includes('• Traslado de hidrolavadora.'));
+  assert.ok(report.body.includes('• Continuar y finalizar limpieza en WTG 17 (pendiente: Buje y Palas).'));
+  assert.ok(report.body.includes('• Comienzo de limpieza en WTG 18.'));
+  assert.ok(report.body.includes('• WTG 17: Hidrolavadora queda guardada en bodega.'));
+  assert.ok(report.htmlBody.includes('Avance al 44.4%.</span>'));
+});
+
+test('Repair report tracks last-day stages, suggests next blade stage, and detects legacy completed stages', () => {
+  const tasks = [
+    {
+      id: 'r1',
+      title: 'WTG-A01',
+      subtitle: 'Pala B',
+      sortOrder: 1,
+      stages: [
+        { stageId: 'st0', name: 'Inspección inicial', completed: true, completedDate: '' },
+        { stageId: 'st1', name: 'Preparación de shell a implantar', completed: true, completedDate: '03/12/2026' },
+        { stageId: 'st2', name: 'ajuste del implante (shell) en pala a reparar', completed: false, completedDate: '' },
+      ],
+    },
+  ];
+
+  const legacy = resolveLegacyCompletedStages(tasks);
+  assert.equal(legacy.length, 1);
+  assert.equal(legacy[0].stage.stageId, 'st0');
+
+  const defNext = defaultRepairNextSelection(tasks);
+  assert.deepEqual(defNext, [stageSelectionKey('r1', 'st2')]);
+
+  const report = buildProjectEmailReport({
+    projectType: 'REPARACION',
+    projectName: 'Reparación',
+    siteName: 'Parque Sur',
+    managerName: 'Sergio',
+    year: 2026,
+    progressPercentText: '66.7%',
+    workDateDdMmYyyy: '03/12/2026',
+    tasks,
+    nextDateDdMmYyyy: '04/12/2026',
+    selectedNextStageKeys: defNext,
+  });
+
+  assert.equal(report.subject, 'Reporte diario de Avance - Reparación de Palas Parque Sur 2026');
+  assert.ok(report.body.includes('WTG-A01 (Pala B). Avance aproximado 66.7%.'));
+  assert.ok(report.body.includes('• Preparación de shell a implantar.'));
+  assert.ok(report.body.includes('• Continuar con ajuste del implante (shell) en pala a reparar.'));
+  assert.ok(report.htmlBody.includes('Avance aproximado 66.7%.</span>'));
+});
+
+test('Administrador Gold labels replace Normal, unassigned users are locked, and pre-assigned WorkerProfile grants role/tier immediately', async () => {
+  const { ADMIN_TIERS, ROLE_PREVIEW_OPTIONS } = await import('./public/js/models.js');
+  assert.equal(ADMIN_TIERS.NORMAL.label, 'Administrativo Gold');
+  assert.equal(ADMIN_TIERS.NORMAL.shortLabel, 'Gold');
+  const goldOpt = ROLE_PREVIEW_OPTIONS.find((o) => o.id === 'ADMIN_NORMAL');
+  assert.equal(goldOpt.label, 'Administrativo Gold');
+  assert.equal(goldOpt.shortLabel, 'Admin Gold');
+
+  // Unassigned user with 0 projects, 0 fichas, 0 backups cannot access tabs
+  const lockedCaps = computeEffectiveCapabilities([], [], 'nuevo@acme.com', 'u_new', null, {
+    projectsLoaded: true,
+    workerProfilesLoaded: true,
+    backups: [],
+  });
+  assert.equal(lockedCaps.hasWorkspaceAccess, false);
+  assert.equal(lockedCaps.canSeeProjectsTab, false);
+
+  // User with a pre-created GOLD Admin WorkerProfile receives access and Gold tier immediately
+  const preAssignedCaps = computeEffectiveCapabilities(
+    [],
+    [{ email: 'gold@acme.com', displayName: 'Gold User', role: 'ADMIN', adminTier: 'NORMAL' }],
+    'gold@acme.com',
+    'u_gold',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true, backups: [] }
+  );
+  assert.equal(preAssignedCaps.hasWorkspaceAccess, true);
+  assert.equal(preAssignedCaps.effectiveAdminTier, 'NORMAL');
+  assert.equal(preAssignedCaps.canSeeProjectsTab, true);
+  assert.equal(preAssignedCaps.canApproveAllAttendanceRequests, true);
+});
+
+test('Backup bundle preserves shared report contact defaults (manager, recipient, cc)', () => {
+  const bundle = buildPortableBackupBundle({
+    projects: [
+      {
+        id: 'p_rep',
+        name: 'Parque Reporte',
+        code: 'PR-10',
+        projectType: 'LIMPIEZA',
+        reportManagerName: 'Sergio',
+        reportRecipientEmail: 'sergio@cliente.cl',
+        reportCcEmails: 'supervisor@core-tec.cl, jefe@core-tec.cl',
+      },
+    ],
+  });
+  const parsed = parsePortableBackupJson(JSON.stringify(bundle));
+  assert.equal(parsed.projects[0].reportManagerName, 'Sergio');
+  assert.equal(parsed.projects[0].reportRecipientEmail, 'sergio@cliente.cl');
+  assert.equal(parsed.projects[0].reportCcEmails, 'supervisor@core-tec.cl, jefe@core-tec.cl');
+
+  const snap = buildFirestoreSnapshotPayload(parsed.projects[0], []);
+  const restored = parseFirestoreSnapshot(snap.originalProjectId, snap.projectData, snap.tasksData);
+  assert.equal(restored.projects[0].reportManagerName, 'Sergio');
+  assert.equal(restored.projects[0].reportRecipientEmail, 'sergio@cliente.cl');
+  assert.equal(restored.projects[0].reportCcEmails, 'supervisor@core-tec.cl, jefe@core-tec.cl');
+});
+
+test('Standalone WorkerProfile updates UI capabilities with 0 projects AND when user already belongs to a project as editor', () => {
+  // Case 1: Corporate user with 0 projects -> unlocked via ficha, Projects tab hidden, cannot manage other fichas
+  const corpStandalone = computeEffectiveCapabilities(
+    [],
+    [{ email: 'corp@acme.com', displayName: 'Corp', role: 'ADMIN', adminTier: 'CORPORATE' }],
+    'corp@acme.com',
+    'u_corp',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true, backups: [] }
+  );
+  assert.equal(corpStandalone.hasWorkspaceAccess, true);
+  assert.equal(corpStandalone.effectiveAdminTier, 'CORPORATE');
+  assert.equal(corpStandalone.canSeeProjectsTab, false);
+  assert.equal(corpStandalone.canManageWorkerProfiles, false);
+
+  // Case 2: User already in a project as EDITOR whose ficha was updated to SUPERVISOR or CORPORATE without re-adding to project
+  const projects = [
+    {
+      id: 'p1',
+      ownerId: 'owner_uid',
+      ownerEmail: 'owner@acme.com',
+      memberEmails: ['owner@acme.com', 'tech@acme.com'],
+      editorEmails: ['owner@acme.com', 'tech@acme.com'],
+      adminEmails: ['owner@acme.com'],
+      supervisorEmails: [],
+      deleted: false,
+    },
+  ];
+  const elevatedSup = computeEffectiveCapabilities(
+    projects,
+    [{ email: 'tech@acme.com', displayName: 'Tech', role: 'SUPERVISOR', adminTier: 'NORMAL' }],
+    'tech@acme.com',
+    'u_tech',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true, backups: [] }
+  );
+  assert.equal(elevatedSup.isAnySupervisorEffective, true);
+  assert.equal(elevatedSup.canApproveSupervisorInbox, true);
+
+  const elevatedGold = computeEffectiveCapabilities(
+    projects,
+    [{ email: 'tech@acme.com', displayName: 'Tech', role: 'ADMIN', adminTier: 'NORMAL' }],
+    'tech@acme.com',
+    'u_tech',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true, backups: [] }
+  );
+  assert.equal(elevatedGold.effectiveAdminTier, 'NORMAL');
+  assert.equal(elevatedGold.isAnyAdminEffective, true);
+  assert.equal(elevatedGold.canManageWorkerProfiles, true);
+});
+
+test('normalizeStagesForSave stamps completion date when completed and clears it when unchecked', async () => {
+  const { normalizeStagesForSave } = await import('./public/js/models.js');
+  const out = normalizeStagesForSave(
+    [
+      { stageId: 'r1', name: 'Masilla y perfilado', completed: true, completedDate: '' },
+      { stageId: 'l1', name: 'Pala A', completed: true, completedDate: '01/12/2026' },
+      { stageId: 'l2', name: 'Hub', completed: false, completedDate: '03/12/2026' },
+    ],
+    '05/12/2026'
+  );
+  assert.equal(out[0].completedDate, '05/12/2026');
+  assert.equal(out[1].completedDate, '01/12/2026');
+  assert.equal(out[2].completedDate, '');
+});
+
+test('filterMyAndMarkedAttendanceRecords keeps own records plus crew records marked by current user', async () => {
+  const { filterMyAndMarkedAttendanceRecords } = await import('./public/js/models.js');
+  const recs = [
+    { id: 'r_other', userEmail: 'otro@acme.com', userName: 'Otro', markedByEmail: 'jefe@acme.com', dateKey: '2026-12-05', monthKey: '2026-12', entryTime: '08:00' },
+    { id: 'r_marked', userEmail: 'colega@acme.com', userName: 'Colega', markedByEmail: 'yo@acme.com', dateKey: '2026-12-05', monthKey: '2026-12', entryTime: '08:00' },
+    { id: 'r_own', userEmail: 'yo@acme.com', userName: 'Yo', markedByEmail: 'sup@acme.com', dateKey: '2026-12-05', monthKey: '2026-12', entryTime: '08:00' },
+    { id: 'r_old', userEmail: 'yo@acme.com', userName: 'Yo', markedByEmail: 'yo@acme.com', dateKey: '2026-11-28', monthKey: '2026-11', entryTime: '08:00' },
+  ];
+  const out = filterMyAndMarkedAttendanceRecords(recs, '2026-12', 'yo@acme.com', 'u_yo');
+  assert.deepEqual(out.map((r) => r.id), ['r_own', 'r_marked']);
+});
+
+test('buildAttendanceMemberDetailGroups separates projects (excluding Invitado), Corporativo, and Bodeguero', async () => {
+  const { buildAttendanceMemberDetailGroups } = await import('./public/js/models.js');
+  const projects = [
+    {
+      id: 'p1',
+      name: 'Parque Norte',
+      code: '101',
+      ownerEmail: 'platinum@acme.com',
+      adminEmails: ['platinum@acme.com', 'gold@acme.com', 'corp@acme.com'],
+      adminTiers: {
+        'platinum@acme.com': 'PLATINUM',
+        'gold@acme.com': 'NORMAL',
+        'corp@acme.com': 'CORPORATE',
+      },
+      supervisorEmails: ['sup@acme.com'],
+      bodegueroEmails: ['bod@acme.com'],
+      editorEmails: ['tec1@acme.com'],
+      memberEmails: ['platinum@acme.com', 'gold@acme.com', 'corp@acme.com', 'sup@acme.com', 'bod@acme.com', 'tec1@acme.com', 'guest@acme.com'],
+      deleted: false,
+    },
+    {
+      id: 'p2',
+      name: 'Parque Sur',
+      code: '102',
+      ownerEmail: 'platinum@acme.com',
+      adminEmails: ['platinum@acme.com'],
+      editorEmails: ['tec1@acme.com'],
+      memberEmails: ['platinum@acme.com', 'tec1@acme.com'],
+      deleted: false,
+    },
+  ];
+  const workerProfiles = [
+    { email: 'corp@acme.com', displayName: 'Sofia Corp', role: 'ADMIN', adminTier: 'CORPORATE' },
+    { email: 'bod@acme.com', displayName: 'Luis Bodega', role: 'BODEGUERO' },
+    { email: 'guest@acme.com', displayName: 'Invitado', role: 'VIEWER' },
+  ];
+  const allRecords = [
+    {
+      id: 'r1',
+      userEmail: 'tec1@acme.com',
+      userName: 'Pedro Tec',
+      projectId: 'p1',
+      projectName: 'Parque Norte',
+      dateKey: '2026-12-03',
+      monthKey: '2026-12',
+      entryTime: '08:00',
+      exitTime: '18:00',
+    },
+  ];
+  const { groups } = buildAttendanceMemberDetailGroups({
+    projects,
+    workerProfiles,
+    allRecords,
+    monthKey: '2026-12',
+    asOfDateKey: '2026-12-05',
+  });
+  assert.equal(groups.length, 4);
+  assert.equal(groups[0].kind, 'PROJECT');
+  assert.deepEqual(groups[0].members.map((m) => m.email).sort(), ['gold@acme.com', 'platinum@acme.com', 'sup@acme.com', 'tec1@acme.com']);
+  assert.equal(groups[1].kind, 'PROJECT');
+  assert.deepEqual(groups[1].members.map((m) => m.email).sort(), ['platinum@acme.com', 'tec1@acme.com']);
+  assert.equal(groups[2].kind, 'CORPORATE');
+  assert.deepEqual(groups[2].members.map((m) => m.email), ['corp@acme.com']);
+  assert.equal(groups[3].kind, 'BODEGUERO');
+  assert.deepEqual(groups[3].members.map((m) => m.email), ['bod@acme.com']);
+});
+
+test('Requirement #10: 42h colación math, OFICINA 005, no CASA in manual pickers, solo flags, Código Usuario in Excel & backup', async () => {
+  const {
+    WORK_TYPES,
+    PAST_WORK_TYPES,
+    TODAY_FIXED_WORK_TYPES,
+    selectableWorkTypesFor,
+    netMinutesFromGrossSpan,
+    configuredWeeklyScheduleMinutes,
+    defaultOvertimePolicy,
+    STANDALONE_OFICINA_PROJECT_ID,
+  } = await import('./public/js/models.js');
+
+  assert.equal(WORK_TYPES.OFICINA.fixedCode, '005');
+  assert.equal(PAST_WORK_TYPES.includes('CASA'), false);
+  assert.equal(TODAY_FIXED_WORK_TYPES.includes('CASA'), false);
+  assert.deepEqual(selectableWorkTypesFor(true, false), ['OFICINA', 'VIAJE', 'CURSO', 'CONGRESO']);
+  assert.deepEqual(selectableWorkTypesFor(false, true), ['BODEGA', 'VIAJE', 'CURSO', 'CONGRESO']);
+
+  // Mon-Thu 08:00-18:00 (9h net each) + Fri 08:00-15:00 (6h net) = 42h (1h colación/día)
+  assert.equal(netMinutesFromGrossSpan(600), 540);
+  assert.equal(netMinutesFromGrossSpan(420), 360);
+  const policy42 = { ...defaultOvertimePolicy(), friWindow: '08:00-15:00', friMinutes: 360 };
+  assert.equal(configuredWeeklyScheduleMinutes(policy42), 42 * 60);
+
+  // Solo flags for Corporativo and Bodeguero
+  const corpCaps = computeEffectiveCapabilities(
+    [],
+    [{ email: 'sofia@acme.com', displayName: 'Sofia', role: 'ADMIN', adminTier: 'CORPORATE', userCode: 'WTG-007' }],
+    'sofia@acme.com',
+    'u_sofia',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true }
+  );
+  assert.equal(corpCaps.isCorporateSolo, true);
+  assert.equal(corpCaps.isBodegueroSolo, false);
+  assert.equal(corpCaps.isSoloRestrictedAttendance, true);
+
+  const bodCaps = computeEffectiveCapabilities(
+    [],
+    [{ email: 'luis@acme.com', displayName: 'Luis', role: 'BODEGUERO', userCode: 'BOD-012' }],
+    'luis@acme.com',
+    'u_luis',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true }
+  );
+  assert.equal(bodCaps.isCorporateSolo, false);
+  assert.equal(bodCaps.isBodegueroSolo, true);
+  assert.equal(bodCaps.isSoloRestrictedAttendance, true);
+
+  // Excel Código Usuario left of Técnico & Cód. in profile sheet
+  const bytes = buildWorkbookUint8Array({
+    records: [
+      {
+        id: 'r_of',
+        projectId: STANDALONE_OFICINA_PROJECT_ID,
+        projectName: 'Oficina',
+        projectCode: '005',
+        userEmail: 'sofia@acme.com',
+        userName: 'Sofia',
+        workType: 'OFICINA',
+        modality: 'STANDBY',
+        dateKey: '2026-12-03',
+        displayDate: '03/12/2026',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        exitTime: '18:00',
+      },
+    ],
+    projects: [],
+    workerProfiles: [{ email: 'sofia@acme.com', displayName: 'Sofia', role: 'ADMIN', adminTier: 'CORPORATE', userCode: 'WTG-007' }],
+    asOfDateKey: '2026-12-03',
+  });
+  const xmlText = Buffer.from(bytes).toString('utf8');
+  assert.ok(xmlText.indexOf('Código Usuario') > 0 && xmlText.indexOf('Código Usuario') < xmlText.indexOf('Técnico'));
+  assert.ok(xmlText.includes('WTG-007'));
+  assert.ok(xmlText.includes('Cód. WTG-007'));
+  assert.ok(xmlText.includes('Oficina'));
+
+  // Backup preserves userCode
+  const bundle = buildPortableBackupBundle({
+    projects: [{ id: 'p1', name: 'P1', code: '01' }],
+    workerProfiles: [{ email: 'sofia@acme.com', displayName: 'Sofia', role: 'ADMIN', adminTier: 'CORPORATE', userCode: 'WTG-007' }],
+    exportedByEmail: 'admin@acme.com',
+  });
+  const parsed = parsePortableBackupJson(JSON.stringify(bundle));
+  assert.equal(parsed.workerProfiles[0].userCode, 'WTG-007');
+  const snap = buildFirestoreSnapshotPayload(parsed.projects[0], parsed.workerProfiles);
+  const restored = parseFirestoreSnapshot(snap.originalProjectId, snap.projectData, snap.tasksData);
+  assert.equal(restored.workerProfiles[0].userCode, 'WTG-007');
+});
+
+test('resolveConciseCargoLabel maps Platinum/Gold to Administrativo and preserves concise role labels', async () => {
+  const { resolveConciseCargoLabel } = await import('./public/js/models.js');
+  const projectPlatGold = {
+    id: 'p1',
+    ownerEmail: 'plat@acme.com',
+    adminEmails: ['plat@acme.com', 'gold@acme.com', 'corp@acme.com'],
+    adminTiers: {
+      'plat@acme.com': 'PLATINUM',
+      'gold@acme.com': 'NORMAL',
+      'corp@acme.com': 'CORPORATE',
+    },
+  };
+  assert.equal(
+    resolveConciseCargoLabel('plat@acme.com', [{ project: projectPlatGold, role: 'OWNER' }], []),
+    'Administrativo'
+  );
+  assert.equal(
+    resolveConciseCargoLabel('gold@acme.com', [{ project: projectPlatGold, role: 'ADMIN' }], []),
+    'Administrativo'
+  );
+  assert.equal(
+    resolveConciseCargoLabel('corp@acme.com', [{ project: projectPlatGold, role: 'ADMIN' }], []),
+    'Corporativo'
+  );
+  assert.equal(
+    resolveConciseCargoLabel('sup@acme.com', [{ project: projectPlatGold, role: 'SUPERVISOR' }], []),
+    'Supervisor'
+  );
+  assert.equal(
+    resolveConciseCargoLabel('tec@acme.com', [{ project: projectPlatGold, role: 'EDITOR' }], []),
+    'Técnico'
+  );
+  assert.equal(
+    resolveConciseCargoLabel('bod@acme.com', [{ project: projectPlatGold, role: 'BODEGUERO' }], []),
+    'Bodeguero'
+  );
+  assert.equal(
+    resolveConciseCargoLabel('guest@acme.com', [{ project: projectPlatGold, role: 'VIEWER' }], []),
+    'Invitado'
+  );
+});
+
+test('WorkspaceCodeCatalog, CUSTOM activities, Excel/WhatsApp/Backup & isPlatinumEffective behave consistently', async () => {
+  const {
+    normalizeCodeCatalog,
+    codeForWorkType,
+    labelForWorkType,
+    pillLabelForWorkType,
+    createStandaloneAttendanceProject,
+    STANDALONE_OFICINA_PROJECT_ID,
+  } = await import('./public/js/models.js');
+
+  const catalog = normalizeCodeCatalog({
+    activityCodes: {
+      OFICINA: { code: 'OFC-99', label: 'Oficina Central' },
+      VIAJE: { code: 'TRV-10', label: 'Traslado Aéreo' },
+    },
+    customActivities: [
+      { id: 'act_feriado', code: 'FER-01', label: 'Feriado Legal' },
+    ],
+  });
+
+  assert.equal(codeForWorkType(catalog, 'OFICINA'), 'OFC-99');
+  assert.equal(labelForWorkType(catalog, 'OFICINA'), 'Oficina Central');
+  assert.equal(pillLabelForWorkType(catalog, 'OFICINA'), 'OFC-99 · Oficina Central');
+  assert.equal(codeForWorkType(catalog, 'CUSTOM', 'act_feriado'), 'FER-01');
+  assert.equal(labelForWorkType(catalog, 'CUSTOM', 'act_feriado'), 'Feriado Legal');
+  assert.equal(pillLabelForWorkType(catalog, 'CUSTOM', 'act_feriado'), 'FER-01 · Feriado Legal');
+
+  const standalone = createStandaloneAttendanceProject({
+    isCorporate: true,
+    ownerId: 'u_corp',
+    ownerEmail: 'corp@acme.com',
+    codeCatalog: catalog,
+  });
+  assert.equal(standalone.id, STANDALONE_OFICINA_PROJECT_ID);
+  assert.equal(standalone.code, 'OFC-99');
+  assert.equal(standalone.name, 'Oficina Central');
+
+  const wa = buildAttendanceWhatsAppMessage({
+    projectName: 'Feriado Legal',
+    projectCode: 'FER-01',
+    workType: 'CUSTOM',
+    customActivityId: 'act_feriado',
+    codeCatalog: catalog,
+    isEntry: true,
+    displayDate: '05/12/2026',
+    timeHhMm: '09:00',
+    members: [{ displayName: 'Ana', email: 'ana@acme.com' }],
+  });
+  assert.ok(wa.includes('Feriado Legal'));
+  assert.ok(wa.includes('FER-01'));
+
+  const customsRecord = {
+    id: 'r_custom',
+    projectId: '__OFICINA__',
+    projectName: 'Feriado Legal',
+    projectCode: 'FER-01',
+    userEmail: 'ana@acme.com',
+    userName: 'Ana',
+    workType: 'CUSTOM',
+    customActivityId: 'act_feriado',
+    modality: 'NORMAL',
+    dateKey: '2026-12-05',
+    displayDate: '05/12/2026',
+    monthKey: '2026-12',
+    entryTime: '08:00',
+    exitTime: '18:00',
+  };
+  const customOfficeRec = {
+    id: 'r_ofc',
+    projectId: STANDALONE_OFICINA_PROJECT_ID,
+    projectName: 'Oficina',
+    projectCode: '005',
+    userEmail: 'ana@acme.com',
+    userName: 'Ana',
+    workType: 'OFICINA',
+    modality: 'NORMAL',
+    dateKey: '2026-12-04',
+    displayDate: '04/12/2026',
+    monthKey: '2026-12',
+    entryTime: '08:00',
+    exitTime: '18:00',
+  };
+  const bytes = buildWorkbookUint8Array({
+    records: [customOfficeRec, customsRecord],
+    projects: [],
+    workerProfiles: [{ email: 'ana@acme.com', displayName: 'Ana', userCode: 'TEC-01' }],
+    codeCatalog: catalog,
+    asOfDateKey: '2026-12-05',
+  });
+  const xmlText = Buffer.from(bytes).toString('utf8');
+  assert.ok(xmlText.includes('OFC-99'));
+  assert.ok(xmlText.includes('Oficina Central'));
+  assert.ok(xmlText.includes('FER-01'));
+  assert.ok(xmlText.includes('Feriado Legal'));
+
+  // Backup preserves customActivityId for CUSTOM records
+  const bundle = buildPortableBackupBundle({
+    projects: [{ id: 'p1', name: 'P1', code: '01' }],
+    attendanceByProject: { p1: [customsRecord] },
+    exportedByEmail: 'plat@acme.com',
+  });
+  const parsed = parsePortableBackupJson(JSON.stringify(bundle));
+  assert.equal(parsed.projects[0].attendance[0].workType, 'CUSTOM');
+  assert.equal(parsed.projects[0].attendance[0].customActivityId, 'act_feriado');
+
+  // isPlatinumEffective is true ONLY when effective admin tier is PLATINUM
+  const baseProj = [
+    {
+      id: 'p1',
+      ownerId: 'u_plat',
+      ownerEmail: 'plat@acme.com',
+      adminEmails: ['plat@acme.com', 'gold@acme.com', 'corp@acme.com'],
+      adminTiers: {
+        'plat@acme.com': 'PLATINUM',
+        'gold@acme.com': 'NORMAL',
+        'corp@acme.com': 'CORPORATE',
+      },
+      supervisorEmails: ['sup@acme.com'],
+      editorEmails: ['tec@acme.com'],
+      bodegueroEmails: ['bod@acme.com'],
+      memberEmails: ['plat@acme.com', 'gold@acme.com', 'corp@acme.com', 'sup@acme.com', 'tec@acme.com', 'bod@acme.com', 'guest@acme.com'],
+      deleted: false,
+    },
+  ];
+  assert.equal(computeEffectiveCapabilities(baseProj, [], 'plat@acme.com', 'u_plat', null).isPlatinumEffective, true);
+  assert.equal(computeEffectiveCapabilities(baseProj, [], 'plat@acme.com', 'u_plat', 'ADMIN_NORMAL').isPlatinumEffective, false);
+  assert.equal(computeEffectiveCapabilities(baseProj, [], 'gold@acme.com', 'u_gold', null).isPlatinumEffective, false);
+  assert.equal(computeEffectiveCapabilities(baseProj, [], 'corp@acme.com', 'u_corp', null).isPlatinumEffective, false);
+  assert.equal(computeEffectiveCapabilities(baseProj, [], 'sup@acme.com', 'u_sup', null).isPlatinumEffective, false);
+  assert.equal(computeEffectiveCapabilities(baseProj, [], 'tec@acme.com', 'u_tec', null).isPlatinumEffective, false);
+  assert.equal(computeEffectiveCapabilities(baseProj, [], 'bod@acme.com', 'u_bod', null).isPlatinumEffective, false);
+  assert.equal(computeEffectiveCapabilities(baseProj, [], 'guest@acme.com', 'u_guest', null).isPlatinumEffective, false);
+});
+
+test('Displaced projects auto-fill, Excel format (- dates, 9:00/0:00, blank lunch, Normal/Standby), dedup & 0-mark exclusion', async () => {
+  const {
+    formatExcelDateDash,
+    formatExcelTimeNoLeadingZero,
+    resolveDominantDisplacedProject,
+    buildMonthRecordsWithAutoCasa,
+    computeUserMonthlyProfileStats,
+  } = await import('./public/js/models.js');
+  const { buildWorkbookUint8Array } = await import('./public/js/xlsx-exporter.js');
+  const { buildPortableBackupBundle, parsePortableBackupJson, buildFirestoreSnapshotPayload, parseFirestoreSnapshot } =
+    await import('./public/js/backup.js');
+
+  const projects = [
+    {
+      id: 'p_disp',
+      name: 'Parque Atacama',
+      code: 'AT-90',
+      displaced: true,
+      memberEmails: ['carlos@acme.com', 'ghost@acme.com'],
+    },
+    {
+      id: 'p_local',
+      name: 'Parque Local',
+      code: 'LC-10',
+      displaced: false,
+      memberEmails: ['lucia@acme.com'],
+    },
+  ];
+  const workerProfiles = [
+    { id: 'wp_carlos', email: 'carlos@acme.com', displayName: 'Carlos Perez', userCode: 'USR-44' },
+    { id: 'wp_lucia', email: 'lucia@acme.com', displayName: 'Lucia Gomez', userCode: 'USR-55' },
+    { id: 'wp_ghost', email: 'ghost@acme.com', displayName: 'Fantasma Sin Marca', userCode: 'USR-99' },
+  ];
+  const records = [
+    {
+      id: 'r_c1',
+      projectId: 'p_disp',
+      projectName: 'Parque Atacama',
+      projectCode: 'AT-90',
+      userEmail: 'carlos.viejo@acme.com',
+      userName: 'Carlos Perez',
+      workType: 'PROYECTO',
+      modality: 'STANDBY',
+      dateKey: '2026-12-01',
+      displayDate: '01/12/2026',
+      monthKey: '2026-12',
+      entryTime: '09:00',
+      exitTime: '18:00',
+      lunchTime: '',
+    },
+    {
+      id: 'r_c2',
+      projectId: 'p_disp',
+      projectName: 'Parque Atacama',
+      projectCode: 'AT-90',
+      userEmail: 'carlos@acme.com',
+      userName: 'Carlos Perez',
+      workType: 'PROYECTO',
+      modality: 'NORMAL',
+      dateKey: '2026-12-03',
+      displayDate: '03/12/2026',
+      monthKey: '2026-12',
+      entryTime: '08:30',
+      exitTime: '',
+      lunchTime: '13:00',
+      markedByEmail: 'sup@acme.com',
+      markedByName: 'Supervisor',
+      markedAtMillis: 1796295600000,
+    },
+    {
+      id: 'r_l1',
+      projectId: 'p_local',
+      projectName: 'Parque Local',
+      projectCode: 'LC-10',
+      userEmail: 'lucia@acme.com',
+      userName: 'Lucia Gomez',
+      workType: 'PROYECTO',
+      modality: 'NORMAL',
+      dateKey: '2026-12-02',
+      displayDate: '02/12/2026',
+      monthKey: '2026-12',
+      entryTime: '09:00',
+      exitTime: '17:00',
+    },
+  ];
+
+  assert.equal(formatExcelDateDash('05/12/2026', '2026-12-05'), '05-12-2026');
+  assert.equal(formatExcelTimeNoLeadingZero('09:00'), '9:00');
+  assert.equal(formatExcelTimeNoLeadingZero(''), '0:00');
+  assert.equal(formatExcelTimeNoLeadingZero('00:00'), '0:00');
+  assert.equal(formatExcelTimeNoLeadingZero('18:00'), '18:00');
+
+  assert.equal(resolveDominantDisplacedProject(records.slice(0, 2), projects)?.id, 'p_disp');
+  assert.equal(resolveDominantDisplacedProject([records[2]], projects), null);
+
+  const autoCarlos = buildMonthRecordsWithAutoCasa(
+    '2026-12',
+    records.slice(0, 2),
+    'carlos@acme.com',
+    'Carlos Perez',
+    '2026-12-03',
+    projects[0],
+  );
+  const dec2Carlos = autoCarlos.find((r) => r.dateKey === '2026-12-02');
+  assert.ok(dec2Carlos);
+  assert.equal(dec2Carlos.workType, 'PROYECTO');
+  assert.equal(dec2Carlos.projectCode, 'AT-90');
+  assert.equal(dec2Carlos.entryTime, '');
+  assert.equal(dec2Carlos.exitTime, '');
+
+  const statsCarlos = computeUserMonthlyProfileStats({
+    allRecords: records.slice(0, 2),
+    monthKey: '2026-12',
+    targetUserEmail: 'carlos@acme.com',
+    targetDisplayName: 'Carlos Perez',
+    asOfDateKey: '2026-12-03',
+    projects,
+  });
+  assert.equal(statsCarlos.projectDaysCount, 3);
+  assert.equal(statsCarlos.casaDaysCount, 0);
+
+  const bytes = buildWorkbookUint8Array({
+    records,
+    projects,
+    workerProfiles,
+    asOfDateKey: '2026-12-03',
+  });
+  const xmlText = Buffer.from(bytes).toString('utf8');
+
+  assert.equal(xmlText.includes('Fantasma Sin Marca'), false);
+  assert.equal(xmlText.includes('USR-99'), false);
+  assert.equal(xmlText.includes('ghost@acme.com'), false);
+  assert.equal(xmlText.includes('carlos.viejo@acme.com'), false);
+  assert.ok(xmlText.includes('USR-44'));
+
+  assert.ok(xmlText.includes('01-12-2026'));
+  assert.ok(xmlText.includes('02-12-2026'));
+  assert.ok(xmlText.includes('03-12-2026'));
+  assert.equal(xmlText.includes('/12/2026'), false);
+
+  assert.ok(xmlText.includes('>9:00<'));
+  assert.ok(xmlText.includes('>8:30<'));
+  assert.ok(xmlText.includes('>0:00<'));
+  assert.equal(xmlText.includes('>09:00<'), false);
+  assert.equal(xmlText.includes('>00:00<'), false);
+  assert.ok(/<c r="G\d+"[^>]*><is><t><\/t>/.test(xmlText));
+  assert.equal(/<c r="G\d+"[^>]*><is><t>[—-]<\/t>/.test(xmlText), false);
+
+  assert.ok(xmlText.includes('>Normal<'));
+  assert.ok(xmlText.includes('>Standby<'));
+  assert.equal(/<c r="I\d+"[^>]*><is><t>Casa<\/t>/.test(xmlText), false);
+
+  // Backup bundle & Firestore snapshot preserve displaced boolean
+  const bundle = buildPortableBackupBundle({
+    projects: [{ ...projects[0], attendance: [records[1]] }],
+    attendanceByProject: { p_disp: [records[1]] },
+    exportedByEmail: 'plat@acme.com',
+  });
+  const parsedBundle = parsePortableBackupJson(JSON.stringify(bundle));
+  assert.equal(parsedBundle.projects[0].displaced, true);
+
+  const { projectData, taskDocs } = buildFirestoreSnapshotPayload(
+    { ...projects[0], tasks: [], attendance: [records[1]], crews: [] },
+    workerProfiles,
+  );
+  assert.equal(projectData.displaced, true);
+  const parsedSnap = parseFirestoreSnapshot('p_disp', projectData, taskDocs);
+  assert.equal(parsedSnap.projects[0].displaced, true);
+});
+
+test('Telegram attendance HTML formatting, predefined crew members, >10 min late check, and >=22h dispatch gate', async () => {
+  const {
+    buildAttendanceTelegramHtmlMessage,
+    escapeTelegramHtml,
+    predefinedProjectCrewMembers,
+    scheduledStartMinutesForDate,
+    isAttendanceLateOver10Min,
+    shouldTriggerDailyTelegramDispatch,
+    defaultOvertimePolicy,
+  } = await import('./public/js/models.js');
+
+  assert.equal(escapeTelegramHtml('<Ana & "Bob">'), '&lt;Ana &amp; "Bob"&gt;');
+
+  const tgHtml = buildAttendanceTelegramHtmlMessage({
+    isEntry: true,
+    projectName: 'Parque <Norte> & Sur',
+    projectCode: 'PN-01',
+    displayDate: '06/12/2026',
+    timeHhMm: '08:25',
+    modality: 'NORMAL',
+    note: 'Tráfico en ruta <km 12>',
+    approvedByName: 'Luis & Supervisor',
+    latitude: -33.44889,
+    longitude: -70.669265,
+    members: [{ email: 'ana@acme.com', displayName: 'Ana <Líder>' }],
+  });
+  assert.ok(tgHtml.startsWith('<b>INGRESO A PARQUE</b>'));
+  assert.ok(tgHtml.includes('Proyecto: Parque &lt;Norte&gt; &amp; Sur'));
+  assert.ok(tgHtml.includes('Comentario: Tráfico en ruta &lt;km 12&gt;'));
+  assert.ok(tgHtml.includes('Autorizado por: Luis &amp; Supervisor'));
+  assert.ok(tgHtml.includes('• Ana &lt;Líder&gt;'));
+  assert.ok(tgHtml.includes('https://maps.google.com/?q=-33.448890,-70.669265'));
+
+  // Predefined project members include memberProfiles/memberEmails/crewRoster + extraFicha only
+  const proj = {
+    id: 'p_1',
+    memberEmails: ['a@acme.com', 'b@acme.com'],
+    memberProfiles: [{ email: 'a@acme.com', displayName: 'Ana' }],
+    crewRoster: [{ email: 'c@acme.com', displayName: 'Carlos' }],
+  };
+  const fichas = [
+    { email: 'b@acme.com', displayName: 'Beto Ficha' },
+    { email: 'd@acme.com', displayName: 'Diego Ficha' },
+  ];
+  const crew = predefinedProjectCrewMembers(proj, [{ email: 'd@acme.com', displayName: 'Diego Ficha' }], fichas);
+  assert.deepEqual(crew.map((m) => m.email), ['a@acme.com', 'b@acme.com', 'c@acme.com', 'd@acme.com']);
+  assert.equal(crew.find((m) => m.email === 'b@acme.com')?.displayName, 'Beto Ficha');
+
+  // Scheduled start & >10 min late threshold (2026-12-07 is Monday -> 08:00)
+  const policy = { ...defaultOvertimePolicy(), monWindow: '08:00-18:00', friWindow: '08:30-13:30' };
+  assert.equal(scheduledStartMinutesForDate(policy, '2026-12-07'), 480);
+  assert.equal(scheduledStartMinutesForDate(policy, '2026-12-11'), 510);
+  assert.equal(isAttendanceLateOver10Min('08:10', policy, '2026-12-07'), false);
+  assert.equal(isAttendanceLateOver10Min('08:11', policy, '2026-12-07'), true);
+  assert.equal(isAttendanceLateOver10Min('08:40', policy, '2026-12-11'), false);
+  assert.equal(isAttendanceLateOver10Min('08:41', policy, '2026-12-11'), true);
+
+  // Daily Telegram dispatch gate (>= 22h, once per dateKey)
+  assert.equal(shouldTriggerDailyTelegramDispatch(21, '2026-12-06', ''), false);
+  assert.equal(shouldTriggerDailyTelegramDispatch(22, '2026-12-06', ''), true);
+  assert.equal(shouldTriggerDailyTelegramDispatch(23, '2026-12-06', '2026-12-05'), true);
+  assert.equal(shouldTriggerDailyTelegramDispatch(22, '2026-12-06', '2026-12-06'), false);
+});
+
+test('Requirement #11: manualTime Telegram flag, crew dedup, project/contract/assignment date windows & backup round-trip', async () => {
+  const {
+    buildAttendanceTelegramHtmlMessage,
+    deduplicateCrewMembersByEmailAndName,
+    resolveActiveAttendanceDateWindow,
+    buildMonthRecordsWithAutoCasa,
+    computeUserMonthlyProfileStats,
+  } = await import('./public/js/models.js');
+  const { buildWorkbookUint8Array } = await import('./public/js/xlsx-exporter.js');
+  const {
+    buildPortableBackupBundle,
+    parsePortableBackupJson,
+    buildFirestoreSnapshotPayload,
+    parseFirestoreSnapshot,
+  } = await import('./public/js/backup.js');
+
+  const tgManual = buildAttendanceTelegramHtmlMessage({
+    isEntry: true,
+    projectName: 'Parque Sur',
+    projectCode: 'PS-02',
+    displayDate: '06/12/2026',
+    timeHhMm: '08:05',
+    modality: 'NORMAL',
+    isManualTime: true,
+    members: [{ email: 'ana@acme.com', displayName: 'Ana' }],
+  });
+  assert.ok(tgManual.includes('Registro: Hora manual'));
+
+  const tgAuto = buildAttendanceTelegramHtmlMessage({
+    isEntry: true,
+    projectName: 'Parque Sur',
+    projectCode: 'PS-02',
+    displayDate: '06/12/2026',
+    timeHhMm: '08:00',
+    modality: 'NORMAL',
+    isManualTime: false,
+    members: [{ email: 'ana@acme.com', displayName: 'Ana' }],
+  });
+  assert.equal(tgAuto.includes('Registro: Hora manual'), false);
+
+  const deduped = deduplicateCrewMembersByEmailAndName([
+    { email: 'josé pérez', displayName: 'José Pérez' },
+    { email: 'jose.perez@acme.com', displayName: 'Jose Perez' },
+    { email: 'luis', displayName: 'Luis Rojas' },
+    { email: 'LUIS ROJAS', displayName: 'Luis Rojas' },
+  ]);
+  assert.equal(deduped.length, 2);
+  assert.ok(deduped.some((m) => m.email === 'jose.perez@acme.com'));
+
+  const boundedProjects = [
+    {
+      id: 'p_bound',
+      name: 'Parque Acotado',
+      code: 'PA-01',
+      displaced: true,
+      startDate: '2026-12-03',
+      endDate: '2026-12-07',
+      memberEmails: ['ana@acme.com'],
+      deleted: false,
+    },
+  ];
+  const boundedProfiles = [
+    {
+      email: 'ana@acme.com',
+      displayName: 'Ana',
+      userCode: 'TEC-11',
+      contractEndDate: '2026-12-06',
+      projectAssignments: [
+        { projectId: 'p_bound', startDate: '2026-12-04', endDate: '2026-12-08' },
+      ],
+    },
+  ];
+  const anaRecs = [
+    {
+      id: 'r_ana_4',
+      projectId: 'p_bound',
+      projectName: 'Parque Acotado',
+      projectCode: 'PA-01',
+      userEmail: 'ana@acme.com',
+      userName: 'Ana',
+      workType: 'PROYECTO',
+      modality: 'NORMAL',
+      dateKey: '2026-12-04',
+      displayDate: '04/12/2026',
+      monthKey: '2026-12',
+      entryTime: '08:00',
+      exitTime: '17:00',
+      manualTime: true,
+    },
+  ];
+
+  const win = resolveActiveAttendanceDateWindow('ana@acme.com', anaRecs, boundedProfiles[0], boundedProjects);
+  assert.equal(win.minStartDate, '2026-12-04');
+  assert.equal(win.maxEndDate, '2026-12-06');
+  assert.equal(win.containsDate('2026-12-03'), false);
+  assert.equal(win.containsDate('2026-12-05'), true);
+  assert.equal(win.containsDate('2026-12-07'), false);
+
+  const filledBounded = buildMonthRecordsWithAutoCasa(
+    '2026-12',
+    anaRecs,
+    'ana@acme.com',
+    'Ana',
+    '2026-12-10',
+    boundedProjects[0],
+    boundedProfiles[0],
+    boundedProjects
+  );
+  // Only days 4, 5, 6 belong to active window [2026-12-04, 2026-12-06]
+  assert.deepEqual(filledBounded.map((r) => r.dateKey), ['2026-12-04', '2026-12-05', '2026-12-06']);
+
+  const boundedStats = computeUserMonthlyProfileStats({
+    allRecords: anaRecs,
+    monthKey: '2026-12',
+    targetUserEmail: 'ana@acme.com',
+    targetDisplayName: 'Ana',
+    asOfDateKey: '2026-12-10',
+    projects: boundedProjects,
+    workerProfiles: boundedProfiles,
+  });
+  assert.equal(boundedStats.projectDaysCount, 3);
+  assert.equal(boundedStats.casaDaysCount, 0);
+
+  const xlsxBytes = buildWorkbookUint8Array({
+    records: anaRecs,
+    projects: boundedProjects,
+    workerProfiles: boundedProfiles,
+    asOfDateKey: '2026-12-10',
+  });
+  const xmlText = Buffer.from(xlsxBytes).toString('utf8');
+  assert.ok(xmlText.includes('04-12-2026'));
+  assert.ok(xmlText.includes('06-12-2026'));
+  assert.equal(xmlText.includes('03-12-2026'), false);
+  assert.equal(xmlText.includes('07-12-2026'), false);
+
+  // Backup round-trips startDate, endDate, contractEndDate, projectAssignments & manualTime
+  const bundle = buildPortableBackupBundle({
+    projects: [{ ...boundedProjects[0], attendance: anaRecs }],
+    attendanceByProject: { p_bound: anaRecs },
+    workerProfiles: boundedProfiles,
+    exportedByEmail: 'plat@acme.com',
+  });
+  const parsed = parsePortableBackupJson(JSON.stringify(bundle));
+  assert.equal(parsed.projects[0].startDate, '2026-12-03');
+  assert.equal(parsed.projects[0].endDate, '2026-12-07');
+  assert.equal(parsed.projects[0].attendance[0].manualTime, true);
+  assert.equal(parsed.workerProfiles[0].contractEndDate, '2026-12-06');
+  assert.deepEqual(parsed.workerProfiles[0].projectAssignments, [
+    { projectId: 'p_bound', startDate: '2026-12-04', endDate: '2026-12-08' },
+  ]);
+
+  const { projectData, taskDocs } = buildFirestoreSnapshotPayload(parsed.projects[0], parsed.workerProfiles);
+  const restored = parseFirestoreSnapshot('p_bound', projectData, taskDocs);
+  assert.equal(restored.projects[0].startDate, '2026-12-03');
+  assert.equal(restored.projects[0].endDate, '2026-12-07');
+  assert.equal(restored.projects[0].attendance[0].manualTime, true);
+  assert.equal(restored.workerProfiles[0].contractEndDate, '2026-12-06');
+  assert.deepEqual(restored.workerProfiles[0].projectAssignments, [
+    { projectId: 'p_bound', startDate: '2026-12-04', endDate: '2026-12-08' },
+  ]);
+});
+
+test('Overtime honors full configured daily schedule without lunch and evaluates entry/exit shift reminders', () => {
+  const policy = normalizePolicy({
+    useDailySchedule: true,
+    weeklyStandardHours: 42,
+    monWindow: '08:00-18:00',
+    tueWindow: '08:00-18:00',
+    wedWindow: '08:00-18:00',
+    thuWindow: '08:00-18:00',
+    friWindow: '08:00-15:00',
+  });
+
+  const otMap = computeRecordOvertimeMap(
+    [
+      {
+        id: 'r_dec2',
+        projectId: 'p1',
+        userId: 'u1',
+        userEmail: 'benja@acme.com',
+        dateKey: '2026-12-02',
+        entryTime: '08:00',
+        exitTime: '18:00',
+      },
+      {
+        id: 'r_dec3',
+        projectId: 'p1',
+        userId: 'u1',
+        userEmail: 'benja@acme.com',
+        dateKey: '2026-12-03',
+        entryTime: '07:58',
+        exitTime: '14:55',
+      },
+      {
+        id: 'r_over',
+        projectId: 'p1',
+        userId: 'u1',
+        userEmail: 'benja@acme.com',
+        dateKey: '2026-12-07',
+        entryTime: '08:00',
+        exitTime: '19:00',
+      },
+    ],
+    policy
+  );
+
+  assert.equal(otMap['p1_r_dec2'].normalMinutes, 600);
+  assert.equal(otMap['p1_r_dec2'].overtime50Minutes, 0);
+  assert.equal(otMap['p1_r_dec3'].normalMinutes, 417);
+  assert.equal(otMap['p1_r_dec3'].overtime50Minutes, 0);
+  assert.equal(otMap['p1_r_over'].normalMinutes, 600);
+  assert.equal(otMap['p1_r_over'].overtime50Minutes, 60);
+
+  const cfg = normalizeReminderConfig();
+  const resBefore = evaluateAttendanceRemindersForDay({
+    dateKey: '2026-12-07',
+    nowMinuteOfDay: 7 * 60 + 50,
+    scheduledWindow: [8 * 60, 18 * 60],
+    hasEntryMarked: false,
+    hasExitMarked: false,
+    config: cfg,
+    firedOccurrenceKeys: [],
+    projectLabel: 'Parque Chiloé',
+  });
+  assert.equal(resBefore.dueNotifications.length, 1);
+  assert.equal(resBefore.dueNotifications[0].kind, 'ENTRY_BEFORE');
+  assert.equal(resBefore.nextTriggerMinuteToday, 8 * 60 + 5);
+
+  const resExitRepeat = evaluateAttendanceRemindersForDay({
+    dateKey: '2026-12-07',
+    nowMinuteOfDay: 18 * 60 + 20,
+    scheduledWindow: [8 * 60, 18 * 60],
+    hasEntryMarked: true,
+    hasExitMarked: false,
+    config: cfg,
+    firedOccurrenceKeys: ['2026-12-07_exit_before'],
+    projectLabel: 'Parque Chiloé',
+  });
+  assert.equal(resExitRepeat.dueNotifications.length, 1);
+  assert.equal(resExitRepeat.dueNotifications[0].occurrenceKey, '2026-12-07_exit_after_1');
+  assert.equal(resExitRepeat.nextTriggerMinuteToday, 18 * 60 + 40);
+});

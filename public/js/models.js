@@ -1,0 +1,2041 @@
+export const PROJECT_TYPES = {
+  POLIPASTO: {
+    id: 'POLIPASTO',
+    title: 'Certificación de Polipasto',
+    shortLabel: 'Polipasto',
+    unitSingular: 'turbina',
+    unitPlural: 'turbinas',
+  },
+  REPARACION: {
+    id: 'REPARACION',
+    title: 'Reparación de Palas',
+    shortLabel: 'Reparación',
+    unitSingular: 'pala',
+    unitPlural: 'palas',
+  },
+  LIMPIEZA: {
+    id: 'LIMPIEZA',
+    title: 'Limpieza de Turbinas',
+    shortLabel: 'Limpieza',
+    unitSingular: 'turbina',
+    unitPlural: 'turbinas',
+  },
+};
+
+export const COLLABORATOR_ROLES = {
+  OWNER: { id: 'OWNER', label: 'Administrativo · Creador', shortLabel: 'Administrativo' },
+  ADMIN: { id: 'ADMIN', label: 'Administrativo', shortLabel: 'Administrativo' },
+  SUPERVISOR: { id: 'SUPERVISOR', label: 'Supervisor', shortLabel: 'Supervisor' },
+  EDITOR: { id: 'EDITOR', label: 'Técnico', shortLabel: 'Técnico' },
+  BODEGUERO: { id: 'BODEGUERO', label: 'Bodeguero', shortLabel: 'Bodeguero' },
+  VIEWER: { id: 'VIEWER', label: 'Invitado', shortLabel: 'Invitado' },
+};
+
+export const ASSIGNABLE_ROLES = ['ADMIN', 'SUPERVISOR', 'EDITOR', 'BODEGUERO', 'VIEWER'];
+
+export const ADMIN_TIERS = {
+  PLATINUM: {
+    id: 'PLATINUM',
+    label: 'Administrativo Platinum',
+    shortLabel: 'Platinum',
+    description: 'Acceso total y rotación entre roles para probar vistas',
+    rank: 3,
+  },
+  CORPORATE: {
+    id: 'CORPORATE',
+    label: 'Administrativo Corporativo',
+    shortLabel: 'Corporativo',
+    description: 'Sin Proyectos y sin aprobar solicitudes; solo confirmaciones propias',
+    rank: 1,
+  },
+  NORMAL: {
+    id: 'NORMAL',
+    label: 'Administrativo Gold',
+    shortLabel: 'Gold',
+    description: 'Acceso total a todas las funciones sin rotación de roles',
+    rank: 2,
+  },
+};
+
+export const ROLE_PREVIEW_OPTIONS = [
+  { id: 'ADMIN_PLATINUM', label: 'Administrativo Platinum', shortLabel: 'Platinum', role: 'ADMIN', tier: 'PLATINUM' },
+  { id: 'ADMIN_CORPORATE', label: 'Administrativo Corporativo', shortLabel: 'Corporativo', role: 'ADMIN', tier: 'CORPORATE' },
+  { id: 'ADMIN_NORMAL', label: 'Administrativo Gold', shortLabel: 'Admin Gold', role: 'ADMIN', tier: 'NORMAL' },
+  { id: 'SUPERVISOR', label: 'Supervisor', shortLabel: 'Supervisor', role: 'SUPERVISOR', tier: null },
+  { id: 'EDITOR', label: 'Técnico', shortLabel: 'Técnico', role: 'EDITOR', tier: null },
+  { id: 'BODEGUERO', label: 'Bodeguero', shortLabel: 'Bodeguero', role: 'BODEGUERO', tier: null },
+  { id: 'VIEWER', label: 'Invitado', shortLabel: 'Invitado', role: 'VIEWER', tier: null },
+];
+
+export const WORK_TYPES = {
+  PROYECTO: { id: 'PROYECTO', label: 'En proyecto', excelLabel: 'Proyecto', fixedCode: '' },
+  OFICINA: { id: 'OFICINA', label: 'Oficina', excelLabel: 'Oficina', fixedCode: '005' },
+  BODEGA: { id: 'BODEGA', label: 'Bodega', excelLabel: 'Bodega', fixedCode: '002' },
+  VIAJE: { id: 'VIAJE', label: 'Viaje', excelLabel: 'Viaje', fixedCode: '003' },
+  CURSO: { id: 'CURSO', label: 'Curso', excelLabel: 'Curso', fixedCode: '004' },
+  CONGRESO: { id: 'CONGRESO', label: 'Congreso', excelLabel: 'Congreso', fixedCode: '006' },
+  CASA: { id: 'CASA', label: 'En casa', excelLabel: 'En casa', fixedCode: '001' },
+  CUSTOM: { id: 'CUSTOM', label: 'Personalizada', excelLabel: 'Personalizada', fixedCode: '' },
+};
+
+export const EDITABLE_BUILT_IN_WORK_TYPES = ['OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA'];
+export const STANDALONE_OFICINA_PROJECT_ID = 'standalone_oficina';
+export const STANDALONE_BODEGA_PROJECT_ID = 'standalone_bodega';
+
+export const TODAY_FIXED_WORK_TYPES = ['OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO'];
+export const PAST_WORK_TYPES = ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO'];
+export const CORPORATE_SOLO_WORK_TYPES = ['OFICINA', 'VIAJE', 'CURSO', 'CONGRESO'];
+export const BODEGUERO_SOLO_WORK_TYPES = ['BODEGA', 'VIAJE', 'CURSO', 'CONGRESO'];
+
+export function defaultWorkspaceCodeCatalog() {
+  return {
+    activityCodes: {},
+    customActivities: [],
+  };
+}
+
+export function normalizeCodeCatalog(raw) {
+  const activityCodes = {};
+  if (raw?.activityCodes && typeof raw.activityCodes === 'object') {
+    for (const key of EDITABLE_BUILT_IN_WORK_TYPES) {
+      const ov = raw.activityCodes[key];
+      if (ov && typeof ov === 'object') {
+        const code = String(ov.code || '').trim().slice(0, 30);
+        const label = String(ov.label || '').trim().slice(0, 60);
+        if (code || label) activityCodes[key] = { code, label };
+      }
+    }
+  }
+  const customActivities = Array.isArray(raw?.customActivities)
+    ? raw.customActivities
+        .filter((item) => item && typeof item === 'object' && String(item.label || '').trim())
+        .slice(0, 30)
+        .map((item, idx) => ({
+          id: String(item.id || `act_${idx + 1}`).trim().slice(0, 64),
+          code: String(item.code || '').trim().slice(0, 30),
+          label: String(item.label || '').trim().slice(0, 60),
+        }))
+    : [];
+  return { activityCodes, customActivities };
+}
+
+export function findCustomActivity(catalog, customActivityId) {
+  const cleanId = String(customActivityId || '').trim();
+  if (!cleanId) return null;
+  const list = Array.isArray(catalog?.customActivities) ? catalog.customActivities : [];
+  return list.find((a) => a.id === cleanId) || null;
+}
+
+export function codeForWorkType(catalog, workType, customActivityId = '') {
+  const wtKey = String(workType || 'PROYECTO').trim().toUpperCase();
+  if (wtKey === 'CUSTOM') {
+    return String(findCustomActivity(catalog, customActivityId)?.code || '').trim();
+  }
+  const meta = WORK_TYPES[wtKey];
+  if (!meta || !meta.fixedCode) return '';
+  const ov = catalog?.activityCodes?.[wtKey]?.code;
+  const cleanOv = String(ov || '').trim();
+  return cleanOv || meta.fixedCode;
+}
+
+export function labelForWorkType(catalog, workType, customActivityId = '') {
+  const wtKey = String(workType || 'PROYECTO').trim().toUpperCase();
+  if (wtKey === 'CUSTOM') {
+    const found = findCustomActivity(catalog, customActivityId);
+    return String(found?.label || '').trim() || 'Personalizada';
+  }
+  const meta = WORK_TYPES[wtKey] || WORK_TYPES.PROYECTO;
+  const ov = catalog?.activityCodes?.[wtKey]?.label;
+  const cleanOv = String(ov || '').trim();
+  return cleanOv || meta.excelLabel || meta.label;
+}
+
+export function pillLabelForWorkType(catalog, workType, customActivityId = '') {
+  const wtKey = String(workType || 'PROYECTO').trim().toUpperCase();
+  if (wtKey === 'PROYECTO') return WORK_TYPES.PROYECTO.label;
+  const c = codeForWorkType(catalog, wtKey, customActivityId);
+  const l = labelForWorkType(catalog, wtKey, customActivityId);
+  return c ? `${c} · ${l}` : l;
+}
+
+export function resolvedCodeForRecord(rec, projectsById, catalog = null) {
+  const wt = String(rec?.workType || 'PROYECTO').toUpperCase();
+  const projObj = projectsById instanceof Map ? projectsById.get(rec?.projectId) : projectsById?.[rec?.projectId];
+  if (wt === 'PROYECTO') {
+    return String(projObj?.code || rec?.projectCode || '').trim();
+  }
+  return String(codeForWorkType(catalog, wt, rec?.customActivityId || '') || rec?.projectCode || projObj?.code || '').trim();
+}
+
+export function resolvedPlaceForRecord(rec, projectsById, catalog = null) {
+  const wt = String(rec?.workType || 'PROYECTO').toUpperCase();
+  const projObj = projectsById instanceof Map ? projectsById.get(rec?.projectId) : projectsById?.[rec?.projectId];
+  if (wt === 'PROYECTO') {
+    return String(projObj?.name || rec?.projectName || 'Proyecto').trim();
+  }
+  if (wt === 'CUSTOM') {
+    return String(findCustomActivity(catalog, rec?.customActivityId || '')?.label || rec?.projectName || 'Personalizada').trim();
+  }
+  return labelForWorkType(catalog, wt);
+}
+
+export function isStandaloneAttendanceProjectId(projectId) {
+  return projectId === STANDALONE_OFICINA_PROJECT_ID || projectId === STANDALONE_BODEGA_PROJECT_ID;
+}
+
+export function selectableWorkTypesFor(isCorporateSolo = false, isBodegueroSolo = false, includeProyecto = true) {
+  if (isCorporateSolo) return [...CORPORATE_SOLO_WORK_TYPES];
+  if (isBodegueroSolo) return [...BODEGUERO_SOLO_WORK_TYPES];
+  return includeProyecto ? [...PAST_WORK_TYPES] : [...TODAY_FIXED_WORK_TYPES];
+}
+
+export function policyProjectKeyForRecord(rec) {
+  const wt = String(rec?.workType || 'PROYECTO').toUpperCase();
+  if (wt === 'BODEGA') return STANDALONE_BODEGA_PROJECT_ID;
+  if (wt === 'OFICINA') return STANDALONE_OFICINA_PROJECT_ID;
+  return rec?.projectId || '';
+}
+
+export function createStandaloneAttendanceProject({
+  isCorporate = true,
+  ownerId = '',
+  ownerEmail = '',
+  adminEmails = [],
+  adminTiers = {},
+  codeCatalog = null,
+} = {}) {
+  const id = isCorporate ? STANDALONE_OFICINA_PROJECT_ID : STANDALONE_BODEGA_PROJECT_ID;
+  const wtKey = isCorporate ? 'OFICINA' : 'BODEGA';
+  const cleanOwnerEmail = normalizeEmail(ownerEmail);
+  const mergedAdmins = [...new Set((adminEmails || []).map(normalizeEmail).filter(Boolean))];
+  const memberEmails = [...new Set([cleanOwnerEmail, ...mergedAdmins].filter(Boolean))].slice(0, 30);
+  const editorEmails = cleanOwnerEmail ? [cleanOwnerEmail, ...mergedAdmins.filter((e) => e !== cleanOwnerEmail)].slice(0, 30) : memberEmails;
+  return {
+    id,
+    ownerId: String(ownerId || '').trim(),
+    ownerEmail: cleanOwnerEmail,
+    name: labelForWorkType(codeCatalog, wtKey),
+    code: codeForWorkType(codeCatalog, wtKey),
+    siteName: isCorporate ? 'Administración Central' : 'Bodega Central',
+    projectType: 'POLIPASTO',
+    memberEmails,
+    editorEmails,
+    adminEmails: mergedAdmins,
+    adminTiers: { ...(adminTiers || {}) },
+    bodegueroEmails: [],
+    supervisorEmails: [],
+    deleted: false,
+  };
+}
+
+export const MODALITIES = {
+  NORMAL: { id: 'NORMAL', label: 'Normal' },
+  STANDBY: { id: 'STANDBY', label: 'Standby' },
+};
+
+export const APPROVAL_TYPES = {
+  ENTRY: { id: 'ENTRY', label: 'Registro de ingreso', requiresAdminOnly: false },
+  MANUAL_ENTRY: { id: 'MANUAL_ENTRY', label: 'Hora de ingreso manual', requiresAdminOnly: false },
+  PAST_DATE: { id: 'PAST_DATE', label: 'Registro de fecha anterior', requiresAdminOnly: false },
+  EDIT_ATTENDANCE: { id: 'EDIT_ATTENDANCE', label: 'Edición de asistencia marcada', requiresAdminOnly: true },
+  DELETE_ATTENDANCE: { id: 'DELETE_ATTENDANCE', label: 'Eliminación de asistencia marcada', requiresAdminOnly: true },
+};
+
+export const APPROVAL_STATUS = {
+  PENDING: { id: 'PENDING', label: 'Pendiente' },
+  APPROVED: { id: 'APPROVED', label: 'Aprobada' },
+  REJECTED: { id: 'REJECTED', label: 'Rechazada' },
+};
+
+export const DEFAULT_CLEANING_PARTS = [
+  'Pala A', 'Pala B', 'Pala C',
+  'Nacelle Lado Superior', 'Nacelle Lado Derecho', 'Nacelle Lado Izquierdo',
+  'Nacelle Lado inferior', 'Nacelle Lado Trasero', 'Hub', 'Torre',
+];
+
+export const DEFAULT_REPAIR_STAGES = [
+  'Inspección y lijado',
+  'Laminado estructural',
+  'Masilla y perfilado',
+  'Pintura / Gelcoat',
+];
+
+export function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+export function clampModalityForWorkType(workType, modality) {
+  if (String(workType || '').toUpperCase() === 'PROYECTO') {
+    return String(modality || '').toUpperCase() === 'STANDBY' ? 'STANDBY' : 'NORMAL';
+  }
+  return 'NORMAL';
+}
+
+export function resolveRoleLabel(role) {
+  return COLLABORATOR_ROLES[role]?.shortLabel || 'Invitado';
+}
+
+export function resolveConciseCargoLabel(email, projectAssignments = [], workerProfiles = []) {
+  const clean = normalizeEmail(email);
+  const ficha = (workerProfiles || []).find((w) => normalizeEmail(w.email) === clean) || null;
+  const adminAssignments = (projectAssignments || []).filter(
+    ({ role }) => role === 'OWNER' || role === 'ADMIN'
+  );
+  if (adminAssignments.length > 0) {
+    const tiers = adminAssignments.map(({ project, role }) => {
+      if (role === 'OWNER' || normalizeEmail(project?.ownerEmail) === clean) return 'PLATINUM';
+      return adminTierForEmail(project, clean) || 'NORMAL';
+    });
+    const hasApproverAdmin = tiers.some((t) => t === 'PLATINUM' || t === 'NORMAL');
+    if (hasApproverAdmin) return 'Administrativo';
+    if (ficha && (ficha.role === 'ADMIN' || ficha.role === 'OWNER') && ficha.adminTier && ficha.adminTier !== 'CORPORATE') {
+      return 'Administrativo';
+    }
+    return 'Corporativo';
+  }
+  if ((projectAssignments || []).some((a) => a.role === 'SUPERVISOR')) return 'Supervisor';
+  if ((projectAssignments || []).some((a) => a.role === 'BODEGUERO')) return 'Bodeguero';
+  if ((projectAssignments || []).some((a) => a.role === 'EDITOR')) return 'Técnico';
+  if (ficha) {
+    if ((ficha.role === 'ADMIN' || ficha.role === 'OWNER') && ficha.adminTier === 'CORPORATE') {
+      return 'Corporativo';
+    }
+    if (ficha.role === 'ADMIN' || ficha.role === 'OWNER') return 'Administrativo';
+    return COLLABORATOR_ROLES[ficha.role]?.shortLabel || 'Invitado';
+  }
+  return 'Invitado';
+}
+
+export function isProjectAdmin(project, emailLower, uid) {
+  if (!project) return false;
+  if (uid && project.ownerId === uid) return true;
+  if (emailLower && normalizeEmail(project.ownerEmail) === emailLower) return true;
+  return Array.isArray(project.adminEmails) && project.adminEmails.some((e) => normalizeEmail(e) === emailLower);
+}
+
+export function isProjectSupervisor(project, emailLower) {
+  return Array.isArray(project?.supervisorEmails) && project.supervisorEmails.some((e) => normalizeEmail(e) === emailLower);
+}
+
+export function isProjectBodeguero(project, emailLower) {
+  return Array.isArray(project?.bodegueroEmails) && project.bodegueroEmails.some((e) => normalizeEmail(e) === emailLower);
+}
+
+export function isProjectEditor(project, emailLower, uid) {
+  return (
+    isProjectAdmin(project, emailLower, uid) ||
+    isProjectSupervisor(project, emailLower) ||
+    isProjectBodeguero(project, emailLower) ||
+    (Array.isArray(project?.editorEmails) && project.editorEmails.some((e) => normalizeEmail(e) === emailLower))
+  );
+}
+
+export function adminTierForEmail(project, emailLower) {
+  const clean = normalizeEmail(emailLower);
+  if (!clean || !project) return null;
+  const tiers = project.adminTiers || {};
+  for (const [k, v] of Object.entries(tiers)) {
+    if (normalizeEmail(k) === clean && v) {
+      return ADMIN_TIERS[String(v).toUpperCase()] ? String(v).toUpperCase() : 'NORMAL';
+    }
+  }
+  if (normalizeEmail(project.ownerEmail) === clean) return 'PLATINUM';
+  if ((project.adminEmails || []).some((e) => normalizeEmail(e) === clean)) return 'NORMAL';
+  return null;
+}
+
+export function roleForProject(project, emailLower, uid) {
+  if (!project) return 'VIEWER';
+  if ((uid && project.ownerId === uid) || normalizeEmail(project.ownerEmail) === emailLower) return 'OWNER';
+  if ((project.adminEmails || []).some((e) => normalizeEmail(e) === emailLower)) return 'ADMIN';
+  if (isProjectSupervisor(project, emailLower)) return 'SUPERVISOR';
+  if (isProjectBodeguero(project, emailLower)) return 'BODEGUERO';
+  if ((project.editorEmails || []).some((e) => normalizeEmail(e) === emailLower)) return 'EDITOR';
+  return 'VIEWER';
+}
+
+export function resolvedAdminEmails(project) {
+  if (!project) return [];
+  const base =
+    Array.isArray(project.adminEmails) && project.adminEmails.length > 0
+      ? project.adminEmails
+      : project.ownerEmail
+      ? [project.ownerEmail]
+      : [];
+  return [...new Set([...base, project.ownerEmail].map(normalizeEmail).filter(Boolean))];
+}
+
+export function computeRealAdminTier(projects, workerProfiles, emailLower, uid) {
+  const active = (projects || []).filter((p) => !p.deleted);
+  const adminProjs = active.filter((p) => isProjectAdmin(p, emailLower, uid));
+  const ficha = emailLower
+    ? (workerProfiles || []).find((w) => normalizeEmail(w.email) === emailLower) || null
+    : null;
+  const fichaTier =
+    ficha && (ficha.role === 'ADMIN' || ficha.role === 'OWNER')
+      ? ADMIN_TIERS[String(ficha.adminTier || '').toUpperCase()]
+        ? String(ficha.adminTier).toUpperCase()
+        : 'NORMAL'
+      : null;
+  if (adminProjs.length === 0) {
+    return fichaTier;
+  }
+  if (adminProjs.some((p) => (uid && p.ownerId === uid) || normalizeEmail(p.ownerEmail) === emailLower)) {
+    return 'PLATINUM';
+  }
+  const projectTiers = adminProjs.map((p) => adminTierForEmail(p, emailLower)).filter(Boolean);
+  if (projectTiers.length > 0) {
+    return projectTiers.sort((a, b) => (ADMIN_TIERS[b]?.rank || 0) - (ADMIN_TIERS[a]?.rank || 0))[0];
+  }
+  return fichaTier || 'NORMAL';
+}
+
+export function computeEffectiveCapabilities(
+  projects,
+  workerProfiles,
+  emailLower,
+  uid,
+  activePreviewId,
+  extra = {}
+) {
+  const {
+    projectsLoaded = true,
+    workerProfilesLoaded = true,
+    backups = [],
+    hasProjectLoadError = false,
+  } = extra || {};
+  const active = (projects || []).filter((p) => !p.deleted);
+  const selfFicha = emailLower
+    ? (workerProfiles || []).find((w) => normalizeEmail(w.email) === emailLower) || null
+    : null;
+  const hasSelfFicha = !!selfFicha;
+  const isWorkspaceLoading = !projectsLoaded || !workerProfilesLoaded;
+  const hasWorkspaceAccess =
+    hasProjectLoadError || (projects || []).length > 0 || (backups || []).length > 0 || hasSelfFicha;
+
+  const realTier = computeRealAdminTier(active, workerProfiles, emailLower, uid);
+  const realIsAdmin =
+    active.some((p) => isProjectAdmin(p, emailLower, uid)) || realTier !== null;
+  const isRealPlatinum = realTier === 'PLATINUM';
+  const activePreview = isRealPlatinum
+    ? ROLE_PREVIEW_OPTIONS.find((o) => o.id === activePreviewId) || null
+    : null;
+  const realIsSupervisor =
+    active.some((p) => isProjectSupervisor(p, emailLower)) || selfFicha?.role === 'SUPERVISOR';
+  const realIsBodeguero =
+    active.some((p) => isProjectBodeguero(p, emailLower)) || selfFicha?.role === 'BODEGUERO';
+
+  const effectiveAdmin = activePreview ? activePreview.role === 'ADMIN' || activePreview.role === 'OWNER' : realIsAdmin;
+  const effectiveSupervisor = activePreview ? activePreview.role === 'SUPERVISOR' : realIsSupervisor;
+  const effectiveBodeguero = activePreview ? activePreview.role === 'BODEGUERO' : realIsBodeguero;
+  const effectiveTier = activePreview ? activePreview.tier : realTier;
+
+  const isCorporateSolo = effectiveTier === 'CORPORATE';
+  const isBodegueroSolo = effectiveBodeguero && !effectiveAdmin && !effectiveSupervisor;
+  const isSoloRestrictedAttendance = isCorporateSolo || isBodegueroSolo;
+
+  const canSeeProjectsTab = hasWorkspaceAccess && effectiveTier !== 'CORPORATE';
+  const canApproveAllAttendanceRequests = effectiveAdmin && effectiveTier !== 'CORPORATE';
+  const canManageWorkerProfiles = canApproveAllAttendanceRequests;
+  const canApproveSupervisorInbox = canApproveAllAttendanceRequests || effectiveSupervisor;
+
+  return {
+    isWorkspaceLoading,
+    hasWorkspaceAccess,
+    selfFicha,
+    isRealPlatinum,
+    realAdminTier: realTier,
+    activePreview,
+    isPreviewActive: isRealPlatinum && !!activePreview,
+    canRotateRoles: isRealPlatinum,
+    isAnyAdminReal: realIsAdmin,
+    isAnyAdminEffective: effectiveAdmin,
+    isAnySupervisorEffective: effectiveSupervisor,
+    isBodegueroEffective: effectiveBodeguero,
+    effectiveAdminTier: effectiveTier,
+    isCorporateSolo,
+    isBodegueroSolo,
+    isSoloRestrictedAttendance,
+    isPlatinumEffective: effectiveTier === 'PLATINUM',
+    canSeeProjectsTab,
+    canApproveAllAttendanceRequests,
+    canManageWorkerProfiles,
+    canApproveSupervisorInbox,
+    statusLabel: activePreview
+      ? `Vista previa: ${activePreview.label}`
+      : realTier
+      ? ADMIN_TIERS[realTier]?.label || ''
+      : effectiveSupervisor
+      ? 'Supervisor'
+      : isBodegueroSolo
+      ? 'Bodeguero'
+      : selfFicha?.role
+      ? COLLABORATOR_ROLES[selfFicha.role]?.shortLabel || ''
+      : '',
+  };
+}
+
+export function effectiveRoleForProject(project, capabilities, emailLower, uid) {
+  if (capabilities?.activePreview) return capabilities.activePreview.role;
+  return roleForProject(project, emailLower, uid);
+}
+
+export function effectiveIsApproverAdmin(project, capabilities, emailLower, uid) {
+  if (!project) return false;
+  if (capabilities?.activePreview) {
+    return (
+      (capabilities.activePreview.role === 'ADMIN' || capabilities.activePreview.role === 'OWNER') &&
+      capabilities.activePreview.tier !== 'CORPORATE'
+    );
+  }
+  return isProjectAdmin(project, emailLower, uid) && adminTierForEmail(project, emailLower) !== 'CORPORATE';
+}
+
+export function effectiveIsSupervisor(project, capabilities, emailLower) {
+  if (!project) return false;
+  if (capabilities?.activePreview) {
+    return capabilities.activePreview.role === 'SUPERVISOR';
+  }
+  return isProjectSupervisor(project, emailLower);
+}
+
+export function attendanceDocId(emailOrKey, dateKey) {
+  const clean = normalizeEmail(emailOrKey)
+    .replace(/@/g, '_at_')
+    .replace(/[^a-z0-9_-]/g, '_')
+    .slice(0, 90) || 'member';
+  return `${clean}_${dateKey}`;
+}
+
+export function attendanceMemberKeyId(emailOrKey) {
+  const clean = normalizeEmail(emailOrKey)
+    .replace(/@/g, '_at_')
+    .replace(/[^a-z0-9_-]/g, '_')
+    .slice(0, 90) || 'member';
+  return `member_${clean}`;
+}
+
+export function workerProfileDocId(emailOrName) {
+  const clean = normalizeEmail(emailOrName)
+    .replace(/@/g, '_at_')
+    .replace(/[^a-z0-9_-]/g, '_')
+    .slice(0, 90) || 'perfil';
+  return `wp_${clean}`;
+}
+
+export function parseTimeToMinutes(hhmm) {
+  const parts = String(hhmm || '').trim().split(':');
+  if (parts.length !== 2) return null;
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return h * 60 + m;
+}
+
+export function calculateShiftMinutes(entryTime, exitTime, hasLunch = false) {
+  const start = parseTimeToMinutes(entryTime);
+  const end = parseTimeToMinutes(exitTime);
+  if (start == null || end == null) return 0;
+  const raw = Math.max(0, end - start);
+  return hasLunch && raw > 0 ? Math.max(0, raw - 60) : raw;
+}
+
+export function formatLunchWindow(lunchTime) {
+  const start = parseTimeToMinutes(lunchTime);
+  if (start == null) return '';
+  const end = (start + 60) % (24 * 60);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(Math.floor(start / 60))}:${pad(start % 60)} - ${pad(Math.floor(end / 60))}:${pad(end % 60)} (1h)`;
+}
+
+export function formatDurationMinutes(totalMinutes) {
+  const m = Math.max(0, Math.round(totalMinutes || 0));
+  if (m <= 0) return '0h 00m';
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return `${h}h ${String(rem).padStart(2, '0')}m`;
+}
+
+export function formatHoursDecimal(totalMinutes) {
+  return `${(Math.max(0, totalMinutes || 0) / 60).toFixed(2)} h`;
+}
+
+export function currentTodayDateKey(now = new Date()) {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function formatDisplayDate(dateKey) {
+  const parts = String(dateKey || '').split('-');
+  if (parts.length !== 3) return dateKey || '';
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
+export function formatExcelDateDash(displayDate, dateKey = '') {
+  const cleanKey = String(dateKey || '').trim();
+  const keyParts = cleanKey.split('-');
+  if (keyParts.length === 3 && keyParts[0].length === 4) {
+    return `${keyParts[2].padStart(2, '0')}-${keyParts[1].padStart(2, '0')}-${keyParts[0]}`;
+  }
+  const cleanDisplay = String(displayDate || '').trim();
+  if (cleanDisplay) return cleanDisplay.replace(/\//g, '-');
+  return '';
+}
+
+export function formatExcelTimeNoLeadingZero(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean || !clean.includes(':')) return '0:00';
+  const parts = clean.split(':');
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) return '0:00';
+  return `${h}:${String(m).padStart(2, '0')}`;
+}
+
+export function currentTimeHhMm(now = new Date()) {
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+export function netMinutesFromGrossSpan(grossMinutes) {
+  const gross = Math.max(0, Math.round(grossMinutes || 0));
+  return gross > 300 ? Math.max(0, gross - 60) : gross;
+}
+
+export function defaultOvertimePolicy() {
+  return {
+    useDailySchedule: true,
+    weeklyStandardHours: 42,
+    monMinutes: 540,
+    tueMinutes: 540,
+    wedMinutes: 540,
+    thuMinutes: 540,
+    friMinutes: 300,
+    satMinutes: 0,
+    sunMinutes: 0,
+    monWindow: '08:00-18:00',
+    tueWindow: '08:00-18:00',
+    wedWindow: '08:00-18:00',
+    thuWindow: '08:00-18:00',
+    friWindow: '08:00-13:00',
+    satWindow: '',
+    sunWindow: '',
+    saturday50: true,
+    sunday50: true,
+    saturday100: false,
+    sunday100: false,
+    holiday100: true,
+  };
+}
+
+export function normalizePolicy(policy) {
+  return { ...defaultOvertimePolicy(), ...(policy || {}) };
+}
+
+export function parseScheduleWindow(windowStr) {
+  const parts = String(windowStr || '').trim().split('-');
+  if (parts.length !== 2) return null;
+  const s = parseTimeToMinutes(parts[0]);
+  const e = parseTimeToMinutes(parts[1]);
+  if (s == null || e == null || e <= s) return null;
+  return [s, e];
+}
+
+export function getDayOfWeekFromDateKey(dateKey) {
+  const [y, m, d] = String(dateKey || '').split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(y, m - 1, d).getDay(); // 0=Sun..6=Sat
+}
+
+function windowAndMinutesForJsDay(policy, jsDay) {
+  switch (jsDay) {
+    case 1: return { win: policy.monWindow, min: policy.monMinutes };
+    case 2: return { win: policy.tueWindow, min: policy.tueMinutes };
+    case 3: return { win: policy.wedWindow, min: policy.wedMinutes };
+    case 4: return { win: policy.thuWindow, min: policy.thuMinutes };
+    case 5: return { win: policy.friWindow, min: policy.friMinutes };
+    case 6: return { win: policy.satWindow, min: policy.satMinutes };
+    case 0: return { win: policy.sunWindow, min: policy.sunMinutes };
+    default: return { win: '', min: 0 };
+  }
+}
+
+export function effectiveDailyMinutesForPolicy(policy, jsDay) {
+  const { win, min } = windowAndMinutesForJsDay(policy, jsDay);
+  const parsed = parseScheduleWindow(win);
+  if (parsed) return netMinutesFromGrossSpan(parsed[1] - parsed[0]);
+  return Math.max(0, min || 0);
+}
+
+export function configuredWeeklyScheduleMinutes(policy) {
+  const pol = normalizePolicy(policy);
+  let total = [1, 2, 3, 4, 5].reduce((acc, d) => acc + effectiveDailyMinutesForPolicy(pol, d), 0);
+  if (!pol.saturday50 && !pol.saturday100) total += effectiveDailyMinutesForPolicy(pol, 6);
+  if (!pol.sunday50 && !pol.sunday100) total += effectiveDailyMinutesForPolicy(pol, 0);
+  return total;
+}
+
+export function isoWeekKeyForDate(dateKey) {
+  const [y, m, d] = String(dateKey || '').split('-').map(Number);
+  if (!y || !m || !d) return dateKey;
+  const dt = new Date(y, m - 1, d);
+  const dow = dt.getDay();
+  const diff = (dow + 6) % 7; // Mon=0..Sun=6
+  dt.setDate(dt.getDate() - diff);
+  return currentTodayDateKey(dt);
+}
+
+export function recordDurationMinutes(rec) {
+  if ((rec?.workType || 'PROYECTO') === 'CASA') return 0;
+  const hasLunch = !!parseTimeToMinutes(rec?.lunchTime);
+  return calculateShiftMinutes(rec?.entryTime, rec?.exitTime, hasLunch);
+}
+
+export function isRecord100PercentDay(rec, policy) {
+  if ((rec?.workType || 'PROYECTO') === 'CASA') return false;
+  if (rec?.holiday && policy.holiday100) return true;
+  const dow = getDayOfWeekFromDateKey(rec?.dateKey);
+  if (dow === 6) return !!policy.saturday100;
+  if (dow === 0) return !!policy.sunday100;
+  return false;
+}
+
+export function isRecordFull50PercentDay(rec, policy) {
+  if ((rec?.workType || 'PROYECTO') === 'CASA') return false;
+  if (isRecord100PercentDay(rec, policy)) return false;
+  const dow = getDayOfWeekFromDateKey(rec?.dateKey);
+  if (dow === 6) return !!policy.saturday50;
+  if (dow === 0) return !!policy.sunday50;
+  return false;
+}
+
+export function computeRecordOvertimeMap(allRecords, defaultPolicy = defaultOvertimePolicy(), policyByProject = {}) {
+  const result = {};
+  const byPerson = new Map();
+  for (const rec of allRecords || []) {
+    const wt = rec.workType || 'PROYECTO';
+    const mins = recordDurationMinutes(rec);
+    if (mins <= 0 || wt === 'CASA') continue;
+    const key = normalizeEmail(rec.userEmail) || rec.userId || 'member';
+    if (!byPerson.has(key)) byPerson.set(key, []);
+    byPerson.get(key).push(rec);
+  }
+
+  for (const personRecs of byPerson.values()) {
+    const remainingDaily = {};
+    const remainingWeekly = {};
+    const ordered = [...personRecs].sort((a, b) =>
+      String(a.dateKey).localeCompare(String(b.dateKey)) ||
+      String(a.entryTime).localeCompare(String(b.entryTime)) ||
+      String(a.projectId).localeCompare(String(b.projectId))
+    );
+    for (const rec of ordered) {
+      const pKey = policyProjectKeyForRecord(rec);
+      const recPolicy = normalizePolicy(policyByProject[pKey] || policyByProject[rec.projectId] || defaultPolicy);
+      const mins = recordDurationMinutes(rec);
+      const wt = rec.workType || 'PROYECTO';
+      const mod = clampModalityForWorkType(wt, rec.modality);
+      let breakdown;
+      if (mod === 'STANDBY' && wt === 'PROYECTO') {
+        breakdown = { normalMinutes: 0, overtime50Minutes: 0, overtime100Minutes: 0, standbyMinutes: mins };
+      } else if (isRecord100PercentDay(rec, recPolicy)) {
+        breakdown = { normalMinutes: 0, overtime50Minutes: 0, overtime100Minutes: mins, standbyMinutes: 0 };
+      } else if (isRecordFull50PercentDay(rec, recPolicy)) {
+        breakdown = { normalMinutes: 0, overtime50Minutes: mins, overtime100Minutes: 0, standbyMinutes: 0 };
+      } else if (recPolicy.useDailySchedule) {
+        const dow = getDayOfWeekFromDateKey(rec.dateKey);
+        const { win } = dow != null ? windowAndMinutesForJsDay(recPolicy, dow) : { win: '' };
+        const parsedWin = parseScheduleWindow(win);
+        const entryMin = parseTimeToMinutes(rec.entryTime);
+        const exitMin = parseTimeToMinutes(rec.exitTime);
+        if (!(rec.dateKey in remainingDaily)) {
+          remainingDaily[rec.dateKey] = dow != null ? Math.min(1440, effectiveDailyMinutesForPolicy(recPolicy, dow)) : 0;
+        }
+        const rem = remainingDaily[rec.dateKey];
+        let eligible = mins;
+        let embeddedColacionBonus = 0;
+        let preShiftGrace = 0;
+        if (parsedWin && entryMin != null && exitMin != null && exitMin > entryMin) {
+          if (entryMin < parsedWin[0] && parsedWin[0] - entryMin <= 15) {
+            preShiftGrace = parsedWin[0] - entryMin;
+          }
+          const effectiveStart = parsedWin[0] - preShiftGrace;
+          const rawInside = Math.max(0, Math.min(exitMin, parsedWin[1]) - Math.max(entryMin, effectiveStart));
+          const lunchStart = parseTimeToMinutes(rec.lunchTime);
+          let lunchOverlap = 0;
+          if (lunchStart != null) {
+            const lunchEnd = lunchStart + 60;
+            lunchOverlap = Math.max(
+              0,
+              Math.min(lunchEnd, parsedWin[1], exitMin) - Math.max(lunchStart, effectiveStart, entryMin)
+            );
+          }
+          const grossSpan = parsedWin[1] - parsedWin[0];
+          if (lunchStart == null && grossSpan > 300 && rawInside > 300) {
+            embeddedColacionBonus = 60;
+          }
+          eligible = Math.min(mins, Math.max(0, rawInside - lunchOverlap));
+        }
+        const dayAllowance = Math.min(1440, Math.max(0, rem + embeddedColacionBonus + preShiftGrace));
+        const normal = Math.min(eligible, dayAllowance);
+        const extra50 = Math.max(0, mins - normal);
+        const extraFromBonus = Math.max(0, normal - rem);
+        remainingDaily[rec.dateKey] = Math.max(0, rem - (normal - extraFromBonus));
+        breakdown = { normalMinutes: normal, overtime50Minutes: extra50, overtime100Minutes: 0, standbyMinutes: 0 };
+      } else {
+        const wk = isoWeekKeyForDate(rec.dateKey);
+        if (!(wk in remainingWeekly)) {
+          remainingWeekly[wk] = Math.max(1, Math.min(80, recPolicy.weeklyStandardHours || 45)) * 60;
+        }
+        const rem = remainingWeekly[wk];
+        const normal = Math.min(mins, rem);
+        const extra50 = Math.max(0, mins - normal);
+        remainingWeekly[wk] = Math.max(0, rem - normal);
+        breakdown = { normalMinutes: normal, overtime50Minutes: extra50, overtime100Minutes: 0, standbyMinutes: 0 };
+      }
+      result[`${rec.projectId}_${rec.id}`] = breakdown;
+    }
+  }
+  return result;
+}
+
+export function cutoffDayForMonth(monthKey, asOfDateKey = currentTodayDateKey()) {
+  const [y, m] = String(monthKey || '').split('-').map(Number);
+  if (!y || !m || m < 1 || m > 12) return 0;
+  const maxDay = new Date(y, m, 0).getDate();
+  const asOfMonth = asOfDateKey.slice(0, 7);
+  if (monthKey < asOfMonth) return maxDay;
+  if (monthKey > asOfMonth) return 0;
+  const asOfDay = Number(asOfDateKey.split('-')[2]) || maxDay;
+  return Math.max(1, Math.min(maxDay, asOfDay));
+}
+
+export function resolveDominantDisplacedProject(userRecordsInMonth = [], projects = [], fallbackUserRecords = []) {
+  const projectsById = projects instanceof Map
+    ? projects
+    : new Map((projects || []).map((p) => [p.id, p]));
+  const pickDominantFrom = (recs) => {
+    const projectRecs = (recs || []).filter(
+      (r) =>
+        (r.workType || 'PROYECTO') === 'PROYECTO' &&
+        !String(r.id || '').startsWith('auto_') &&
+        r.projectId &&
+        (!!r.entryTime || !!r.exitTime)
+    );
+    if (projectRecs.length === 0) return null;
+    const byProj = new Map();
+    for (const r of projectRecs) {
+      if (!byProj.has(r.projectId)) byProj.set(r.projectId, []);
+      byProj.get(r.projectId).push(r);
+    }
+    const entries = [...byProj.entries()].sort((a, b) => {
+      if (b[1].length !== a[1].length) return b[1].length - a[1].length;
+      const maxDateA = a[1].reduce((mx, x) => (String(x.dateKey || '') > mx ? String(x.dateKey || '') : mx), '');
+      const maxDateB = b[1].reduce((mx, x) => (String(x.dateKey || '') > mx ? String(x.dateKey || '') : mx), '');
+      return maxDateB.localeCompare(maxDateA);
+    });
+    for (const [pid] of entries) {
+      const p = projectsById.get(pid);
+      if (p) return p;
+    }
+    return null;
+  };
+  const monthProj = pickDominantFrom(userRecordsInMonth);
+  const chosen = monthProj || pickDominantFrom(fallbackUserRecords);
+  return chosen && chosen.displaced && !chosen.deleted ? chosen : null;
+}
+
+const ISO_DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function sanitizeIsoDateKey(raw) {
+  const clean = String(raw || '').trim();
+  return ISO_DATE_KEY_RE.test(clean) ? clean : '';
+}
+
+export function formatIsoDateShortDisplay(dateKey) {
+  const clean = sanitizeIsoDateKey(dateKey);
+  if (!clean) return '';
+  const [y, m, d] = clean.split('-');
+  return `${d}/${m}/${y}`;
+}
+
+export function resolveProjectMemberDateWindow(project, workerProfile = null) {
+  const assignment = (workerProfile?.projectAssignments || []).find((a) => a.projectId === project?.id) || null;
+  const starts = [sanitizeIsoDateKey(project?.startDate), sanitizeIsoDateKey(assignment?.startDate)].filter(Boolean);
+  const minStartDate = starts.length > 0 ? starts.sort().slice(-1)[0] : '';
+  const ends = [
+    sanitizeIsoDateKey(project?.endDate),
+    sanitizeIsoDateKey(assignment?.endDate),
+    sanitizeIsoDateKey(workerProfile?.contractEndDate),
+  ].filter(Boolean);
+  const maxEndDate = ends.length > 0 ? ends.sort()[0] : '';
+  return {
+    minStartDate,
+    maxEndDate,
+    containsDate(dateKey) {
+      const clean = String(dateKey || '').trim();
+      if (!clean) return false;
+      if (minStartDate && clean < minStartDate) return false;
+      if (maxEndDate && clean > maxEndDate) return false;
+      return true;
+    },
+  };
+}
+
+export function resolveActiveAttendanceDateWindow(
+  memberEmailOrKey,
+  userRecords = [],
+  workerProfile = null,
+  projects = []
+) {
+  const cleanKey = normalizeEmail(memberEmailOrKey);
+  const projectsById = new Map((projects || []).map((p) => [p.id, p]));
+  const contractEnd = sanitizeIsoDateKey(workerProfile?.contractEndDate);
+  const relevantProjects = new Map();
+
+  for (const assign of workerProfile?.projectAssignments || []) {
+    const proj = projectsById.get(assign?.projectId);
+    if (proj && !proj.deleted) relevantProjects.set(proj.id, proj);
+  }
+  for (const proj of projects || []) {
+    if (!proj || proj.deleted) continue;
+    const isMember =
+      !!cleanKey &&
+      (normalizeEmail(proj.ownerEmail) === cleanKey ||
+        (proj.adminEmails || []).some((e) => normalizeEmail(e) === cleanKey) ||
+        (proj.supervisorEmails || []).some((e) => normalizeEmail(e) === cleanKey) ||
+        (proj.bodegueroEmails || []).some((e) => normalizeEmail(e) === cleanKey) ||
+        (proj.editorEmails || []).some((e) => normalizeEmail(e) === cleanKey) ||
+        (proj.memberEmails || []).some((e) => normalizeEmail(e) === cleanKey) ||
+        (proj.crewRoster || []).some((c) => normalizeEmail(c.email) === cleanKey));
+    if (isMember) relevantProjects.set(proj.id, proj);
+  }
+  for (const rec of userRecords || []) {
+    if (rec?.projectId && !isStandaloneAttendanceProjectId(rec.projectId)) {
+      const proj = projectsById.get(rec.projectId);
+      if (proj && !proj.deleted) relevantProjects.set(proj.id, proj);
+    }
+  }
+
+  const relList = [...relevantProjects.values()];
+  let minStartDate = '';
+  if (relList.length > 0) {
+    const starts = relList.map((p) => resolveProjectMemberDateWindow(p, workerProfile).minStartDate);
+    if (starts.every(Boolean)) {
+      minStartDate = [...starts].sort()[0] || '';
+    }
+  } else {
+    const explicitAssignStarts = (workerProfile?.projectAssignments || [])
+      .map((a) => sanitizeIsoDateKey(a?.startDate))
+      .filter(Boolean);
+    if (explicitAssignStarts.length > 0) {
+      minStartDate = [...explicitAssignStarts].sort()[0] || '';
+    }
+  }
+
+  let projectMaxEnd = '';
+  if (relList.length > 0) {
+    const ends = relList.map((proj) => {
+      const assign = (workerProfile?.projectAssignments || []).find((a) => a.projectId === proj.id);
+      const candidates = [sanitizeIsoDateKey(assign?.endDate), sanitizeIsoDateKey(proj.endDate)].filter(Boolean);
+      return candidates.length > 0 ? candidates.sort()[0] : '';
+    });
+    if (ends.every(Boolean)) {
+      projectMaxEnd = [...ends].sort().slice(-1)[0] || '';
+    }
+  } else {
+    const explicitAssignEnds = (workerProfile?.projectAssignments || []).map((a) => sanitizeIsoDateKey(a?.endDate));
+    if (explicitAssignEnds.length > 0 && explicitAssignEnds.every(Boolean)) {
+      projectMaxEnd = [...explicitAssignEnds].sort().slice(-1)[0] || '';
+    }
+  }
+
+  const endCandidates = [contractEnd, projectMaxEnd].filter(Boolean);
+  const maxEndDate = endCandidates.length > 0 ? endCandidates.sort()[0] : '';
+  return {
+    minStartDate,
+    maxEndDate,
+    containsDate(dateKey) {
+      const clean = String(dateKey || '').trim();
+      if (!clean) return false;
+      if (minStartDate && clean < minStartDate) return false;
+      if (maxEndDate && clean > maxEndDate) return false;
+      return true;
+    },
+  };
+}
+
+export function buildMonthRecordsWithAutoCasa(
+  monthKey,
+  userRecordsInMonth,
+  memberEmailOrKey,
+  memberDisplayName,
+  asOfDateKey = currentTodayDateKey(),
+  displacedProject = null,
+  workerProfile = null,
+  projects = [],
+  allUserRecords = userRecordsInMonth
+) {
+  const [y, m] = String(monthKey || '').split('-').map(Number);
+  if (!y || !m) return userRecordsInMonth;
+  const cutoff = cutoffDayForMonth(monthKey, asOfDateKey);
+  const byDate = new Map();
+  for (const r of userRecordsInMonth) {
+    if (!byDate.has(r.dateKey)) byDate.set(r.dateKey, []);
+    byDate.get(r.dateKey).push(r);
+  }
+  const globalWindow = resolveActiveAttendanceDateWindow(
+    memberEmailOrKey,
+    allUserRecords,
+    workerProfile,
+    projects
+  );
+  const displacedWindow =
+    displacedProject && !displacedProject.deleted
+      ? resolveProjectMemberDateWindow(displacedProject, workerProfile)
+      : null;
+
+  const out = [];
+  for (let d = 1; d <= cutoff; d++) {
+    const dk = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const dd = `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}`;
+    const existing = byDate.get(dk) || [];
+    const hasMark = existing.some((r) => r.workType === 'CASA' || !!r.entryTime || !!r.exitTime);
+    if (hasMark) {
+      out.push(...existing);
+    } else if (!globalWindow.containsDate(dk)) {
+      continue;
+    } else if (
+      displacedProject &&
+      !displacedProject.deleted &&
+      (!displacedWindow || displacedWindow.containsDate(dk))
+    ) {
+      out.push({
+        id: `auto_desplazado_${memberEmailOrKey}_${dk}`,
+        userId: attendanceMemberKeyId(memberEmailOrKey),
+        userEmail: memberEmailOrKey,
+        userName: memberDisplayName,
+        markedByEmail: 'sistema',
+        markedByName: 'Automático (sin ingreso)',
+        projectId: displacedProject.id || '',
+        projectName: displacedProject.name || 'Proyecto',
+        projectCode: displacedProject.code || '',
+        workType: 'PROYECTO',
+        modality: 'NORMAL',
+        dateKey: dk,
+        displayDate: dd,
+        monthKey,
+        entryTime: '',
+        lunchTime: '',
+        exitTime: '',
+        holiday: false,
+        note: 'Proyecto desplazado (sin registro)',
+      });
+    } else {
+      out.push({
+        id: `auto_casa_${memberEmailOrKey}_${dk}`,
+        userId: attendanceMemberKeyId(memberEmailOrKey),
+        userEmail: memberEmailOrKey,
+        userName: memberDisplayName,
+        markedByEmail: 'sistema',
+        markedByName: 'Automático (sin ingreso)',
+        projectId: '',
+        projectName: 'En casa',
+        projectCode: '001',
+        workType: 'CASA',
+        modality: 'NORMAL',
+        dateKey: dk,
+        displayDate: dd,
+        monthKey,
+        entryTime: '',
+        lunchTime: '',
+        exitTime: '',
+        holiday: false,
+        note: 'Sin registro de ingreso',
+      });
+    }
+  }
+  return out;
+}
+
+export function resolveProfileDisplayName(email, fallbackName = '', workerProfiles = [], projects = []) {
+  const clean = normalizeEmail(email);
+  if (clean) {
+    const ficha = (workerProfiles || []).find((w) => normalizeEmail(w.email) === clean);
+    if (ficha?.displayName?.trim() && !ficha.displayName.includes('@')) return ficha.displayName.trim();
+    for (const p of projects || []) {
+      const m = (p.memberProfiles || []).find((mp) => normalizeEmail(mp.email) === clean);
+      if (m?.displayName?.trim() && !m.displayName.includes('@')) return m.displayName.trim();
+      const c = (p.crewRoster || []).find((cr) => normalizeEmail(cr.email) === clean);
+      if (c?.displayName?.trim() && !c.displayName.includes('@')) return c.displayName.trim();
+    }
+  }
+  const fb = String(fallbackName || '').trim();
+  if (fb && !fb.includes('@')) return fb;
+  if (clean.includes('@')) return clean.split('@')[0] || 'Usuario';
+  return clean || 'Usuario';
+}
+
+export function recordBelongsToUser(rec, uid, emailLower) {
+  const clean = normalizeEmail(emailLower);
+  const recEmail = normalizeEmail(rec?.userEmail);
+  return (clean && recEmail === clean) || (uid && rec?.userId === uid);
+}
+
+export function computeUserMonthlyProfileStats({
+  allRecords,
+  monthKey,
+  targetUserId = '',
+  targetUserEmail,
+  targetDisplayName,
+  defaultPolicy = defaultOvertimePolicy(),
+  policyByProject = {},
+  asOfDateKey = currentTodayDateKey(),
+  projects = [],
+  workerProfiles = [],
+}) {
+  const overtimeMap = computeRecordOvertimeMap(allRecords, defaultPolicy, policyByProject);
+  const cleanEmail = normalizeEmail(targetUserEmail);
+  const workerProfile = cleanEmail
+    ? (workerProfiles || []).find((w) => normalizeEmail(w.email) === cleanEmail) || null
+    : null;
+  const userAllRecs = (allRecords || []).filter(
+    (r) =>
+      !String(r.id || '').startsWith('auto_') &&
+      recordBelongsToUser(r, targetUserId, cleanEmail) &&
+      (!!r.entryTime || !!r.exitTime || r.workType === 'CASA')
+  );
+  const userMonthRecs = userAllRecs.filter((r) => r.monthKey === monthKey);
+  const displacedProject = resolveDominantDisplacedProject(userMonthRecs, projects, userAllRecs);
+  const resolvedName =
+    targetDisplayName ||
+    userMonthRecs.find((r) => r.userName)?.userName ||
+    cleanEmail.split('@')[0] ||
+    'Usuario';
+  const filledRecords = buildMonthRecordsWithAutoCasa(
+    monthKey,
+    userMonthRecs,
+    cleanEmail || targetUserId,
+    resolvedName,
+    asOfDateKey,
+    displacedProject,
+    workerProfile,
+    projects,
+    userAllRecs
+  );
+  const [y, m] = monthKey.split('-').map(Number);
+  const maxDays = new Date(y, m, 0).getDate();
+  const cutoff = cutoffDayForMonth(monthKey, asOfDateKey);
+  const globalWindow = resolveActiveAttendanceDateWindow(
+    cleanEmail || targetUserId,
+    userAllRecs,
+    workerProfile,
+    projects
+  );
+  const displacedWindow =
+    displacedProject && !displacedProject.deleted
+      ? resolveProjectMemberDateWindow(displacedProject, workerProfile)
+      : null;
+
+  const byDate = new Map();
+  for (const r of userMonthRecs) {
+    if (!byDate.has(r.dateKey)) byDate.set(r.dateKey, []);
+    byDate.get(r.dateKey).push(r);
+  }
+  const filledByDate = new Map();
+  for (const r of filledRecords) {
+    if (!filledByDate.has(r.dateKey)) filledByDate.set(r.dateKey, []);
+    filledByDate.get(r.dateKey).push(r);
+  }
+
+  const calendarDays = [];
+  for (let d = 1; d <= maxDays; d++) {
+    const dk = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const dd = `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}`;
+    const jsDow = new Date(y, m - 1, d).getDay();
+    const dowMonFirst = ((jsDow + 6) % 7) + 1;
+    const dayRecs = byDate.get(dk) || [];
+    const workedRecs = dayRecs.filter((r) => r.workType !== 'CASA' && (!!r.entryTime || !!r.exitTime));
+    const totalMins = workedRecs.reduce((s, r) => s + recordDurationMinutes(r), 0);
+    const normalMins = workedRecs.reduce(
+      (s, r) => s + (overtimeMap[`${r.projectId}_${r.id}`]?.normalMinutes ?? recordDurationMinutes(r)),
+      0
+    );
+    const extra50Mins = workedRecs.reduce(
+      (s, r) => s + (overtimeMap[`${r.projectId}_${r.id}`]?.overtime50Minutes ?? 0),
+      0
+    );
+    const extra100Mins = workedRecs.reduce(
+      (s, r) => s + (overtimeMap[`${r.projectId}_${r.id}`]?.overtime100Minutes ?? 0),
+      0
+    );
+    const standbyMins = workedRecs.reduce(
+      (s, r) => s + (overtimeMap[`${r.projectId}_${r.id}`]?.standbyMinutes ?? 0),
+      0
+    );
+
+    let category = 'FUTURE';
+    if (workedRecs.length > 0) {
+      const has100 =
+        extra100Mins > 0 ||
+        workedRecs.some(
+          (r) => {
+            const pKey = policyProjectKeyForRecord(r);
+            return (
+              clampModalityForWorkType(r.workType, r.modality) !== 'STANDBY' &&
+              isRecord100PercentDay(r, normalizePolicy(policyByProject[pKey] || policyByProject[r.projectId] || defaultPolicy))
+            );
+          }
+        );
+      const hasStandby = workedRecs.some((r) => clampModalityForWorkType(r.workType, r.modality) === 'STANDBY');
+      if (has100) category = 'WORK_100';
+      else if (hasStandby) category = 'STANDBY';
+      else if (workedRecs.some((r) => (r.workType || 'PROYECTO') === 'PROYECTO')) category = 'PROJECT';
+      else if (workedRecs.some((r) => r.workType === 'OFICINA')) category = 'OFICINA';
+      else if (workedRecs.some((r) => r.workType === 'BODEGA')) category = 'BODEGA';
+      else if (workedRecs.some((r) => r.workType === 'VIAJE')) category = 'VIAJE';
+      else if (workedRecs.some((r) => r.workType === 'CURSO')) category = 'CURSO';
+      else if (workedRecs.some((r) => r.workType === 'CONGRESO')) category = 'CONGRESO';
+      else if (workedRecs.some((r) => r.workType === 'CUSTOM')) category = 'CUSTOM';
+      else category = 'PROJECT';
+    } else if (d <= cutoff && globalWindow.containsDate(dk)) {
+      category =
+        displacedProject && (!displacedWindow || displacedWindow.containsDate(dk))
+          ? 'PROJECT'
+          : 'CASA';
+    }
+
+    calendarDays.push({
+      dayOfMonth: d,
+      dateKey: dk,
+      displayDate: dd,
+      dayOfWeekMondayFirst: dowMonFirst,
+      category,
+      totalMinutes: totalMins,
+      normalMinutes: normalMins,
+      overtime50Minutes: extra50Mins,
+      overtime100Minutes: extra100Mins,
+      standbyMinutes: standbyMins,
+      records: filledByDate.get(dk) || [],
+    });
+  }
+
+  const weekBuckets = new Map();
+  for (const dayEntry of calendarDays) {
+    const wk = isoWeekKeyForDate(dayEntry.dateKey);
+    if (!weekBuckets.has(wk)) weekBuckets.set(wk, []);
+    weekBuckets.get(wk).push(dayEntry);
+  }
+  const weeklyBreakdown = [...weekBuckets.values()].map((days, idx) => {
+    const s = String(days[0].dayOfMonth).padStart(2, '0');
+    const e = String(days[days.length - 1].dayOfMonth).padStart(2, '0');
+    return {
+      weekIndex: idx + 1,
+      weekLabel: `Sem ${idx + 1} (${s}–${e})`,
+      projectDays: days.filter((d) => d.records.some((r) => (r.workType || 'PROYECTO') === 'PROYECTO')).length,
+      bodegaDays: days.filter((d) => d.records.some((r) => r.workType === 'BODEGA') && d.records.every((r) => r.workType !== 'PROYECTO')).length,
+      casaDays: days.filter((d) => d.category === 'CASA').length,
+      totalMinutes: days.reduce((sum, d) => sum + d.totalMinutes, 0),
+      normalMinutes: days.reduce((sum, d) => sum + d.normalMinutes, 0),
+      overtime50Minutes: days.reduce((sum, d) => sum + d.overtime50Minutes, 0),
+      overtime100Minutes: days.reduce((sum, d) => sum + d.overtime100Minutes, 0),
+      standbyMinutes: days.reduce((sum, d) => sum + d.standbyMinutes, 0),
+    };
+  });
+
+  const workedDays = calendarDays.filter((d) => d.category !== 'CASA' && d.category !== 'FUTURE');
+  return {
+    memberKey: cleanEmail || targetUserId,
+    displayName: resolvedName,
+    monthKey,
+    projectDaysCount: workedDays.filter((d) => d.records.some((r) => (r.workType || 'PROYECTO') === 'PROYECTO')).length,
+    bodegaDaysCount: workedDays.filter((d) => d.records.some((r) => r.workType === 'BODEGA') && d.records.every((r) => r.workType !== 'PROYECTO')).length,
+    casaDaysCount: calendarDays.filter((d) => d.category === 'CASA').length,
+    extra100DaysCount: workedDays.filter((d) => d.category === 'WORK_100').length,
+    totalMinutes: calendarDays.reduce((s, d) => s + d.totalMinutes, 0),
+    normalMinutes: calendarDays.reduce((s, d) => s + d.normalMinutes, 0),
+    overtime50Minutes: calendarDays.reduce((s, d) => s + d.overtime50Minutes, 0),
+    overtime100Minutes: calendarDays.reduce((s, d) => s + d.overtime100Minutes, 0),
+    standbyMinutes: calendarDays.reduce((s, d) => s + d.standbyMinutes, 0),
+    weeklyBreakdown,
+    calendarDays,
+    filledRecords,
+  };
+}
+
+export function buildAttendanceWhatsAppMessage({
+  isEntry,
+  projectName,
+  displayDate,
+  timeHhMm,
+  members,
+  isHoliday = false,
+  exitTimeHhMm = '',
+  workType = 'PROYECTO',
+  customActivityId = '',
+  codeCatalog = null,
+  latitude = null,
+  longitude = null,
+  projectCode = '',
+  lunchTimeHhMm = '',
+  modality = 'NORMAL',
+}) {
+  const wtKey = String(workType || 'PROYECTO').trim().toUpperCase();
+  const wt = WORK_TYPES[wtKey] || WORK_TYPES.PROYECTO;
+  const isFixedOrCustom = wtKey !== 'PROYECTO' && (!!wt.fixedCode || wtKey === 'CUSTOM');
+  const activityLabel = labelForWorkType(codeCatalog, wtKey, customActivityId);
+  const hasCombinedExit = !!exitTimeHhMm;
+  const resolvedCode = isFixedOrCustom
+    ? (codeForWorkType(codeCatalog, wtKey, customActivityId) || String(projectCode || '').trim())
+    : String(projectCode || '').trim();
+  const resolvedModality = clampModalityForWorkType(wtKey, modality);
+  const lines = [];
+  if (wtKey === 'CASA') lines.push('*REPORTE · EN CASA*');
+  else if (isFixedOrCustom && hasCombinedExit) lines.push(`*ASISTENCIA · ${activityLabel.toUpperCase()}*`);
+  else if (isFixedOrCustom && isEntry) lines.push(`*INICIO · ${activityLabel.toUpperCase()}*`);
+  else if (isFixedOrCustom) lines.push(`*FIN · ${activityLabel.toUpperCase()}*`);
+  else if (hasCombinedExit) lines.push('*REGISTRO DE ASISTENCIA*');
+  else if (isEntry) lines.push('*INGRESO A PARQUE*');
+  else lines.push('*SALIDA DE PARQUE*');
+
+  if (resolvedCode) lines.push(`Código: ${resolvedCode}`);
+  if (wtKey === 'CASA') lines.push(`Estado: ${activityLabel}`);
+  else if (isFixedOrCustom) lines.push(`Lugar: ${activityLabel}`);
+  else lines.push(`Proyecto: ${projectName || 'Parque Eólico'}`);
+  lines.push(`Fecha: ${displayDate}`);
+
+  if (workType !== 'CASA') {
+    if (hasCombinedExit) {
+      lines.push(`Ingreso: ${timeHhMm}`);
+      if (lunchTimeHhMm) lines.push(`Almuerzo: ${formatLunchWindow(lunchTimeHhMm)}`);
+      lines.push(`Salida: ${exitTimeHhMm}`);
+    } else {
+      lines.push(`Hora: ${timeHhMm}`);
+      if (lunchTimeHhMm) lines.push(`Almuerzo: ${formatLunchWindow(lunchTimeHhMm)}`);
+    }
+    lines.push(`Modalidad: ${MODALITIES[resolvedModality]?.label || 'Normal'}`);
+  }
+  if (isHoliday) lines.push('Día: Feriado');
+  if (latitude != null && longitude != null) {
+    const latStr = Number(latitude).toFixed(6);
+    const lonStr = Number(longitude).toFixed(6);
+    lines.push(`Ubicación: Lat ${latStr}, Lon ${lonStr}`);
+    lines.push(`Mapa: https://maps.google.com/?q=${latStr},${lonStr}`);
+  }
+  lines.push(`Integrantes (${members.length}):`);
+  for (const m of members) {
+    lines.push(`• ${m.displayName || normalizeEmail(m.email).split('@')[0]}`);
+  }
+  return lines.join('\n');
+}
+
+export function escapeTelegramHtml(raw) {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function buildAttendanceTelegramHtmlMessage({
+  isEntry,
+  projectName,
+  displayDate,
+  timeHhMm,
+  members = [],
+  isHoliday = false,
+  exitTimeHhMm = '',
+  workType = 'PROYECTO',
+  customActivityId = '',
+  codeCatalog = null,
+  latitude = null,
+  longitude = null,
+  projectCode = '',
+  lunchTimeHhMm = '',
+  modality = 'NORMAL',
+  note = '',
+  approvedByName = '',
+  isManualTime = false,
+}) {
+  const wtKey = String(workType || 'PROYECTO').trim().toUpperCase();
+  const wt = WORK_TYPES[wtKey] || WORK_TYPES.PROYECTO;
+  const isFixedOrCustom = wtKey !== 'PROYECTO' && (!!wt.fixedCode || wtKey === 'CUSTOM');
+  const activityLabel = labelForWorkType(codeCatalog, wtKey, customActivityId) || projectName || 'Parque Eólico';
+  const hasCombinedExit = !!String(exitTimeHhMm || '').trim();
+  const resolvedCode = isFixedOrCustom
+    ? (codeForWorkType(codeCatalog, wtKey, customActivityId) || String(projectCode || '').trim())
+    : String(projectCode || '').trim();
+  const resolvedModality = clampModalityForWorkType(wtKey, modality);
+  let titleText = '';
+  if (wtKey === 'CASA') titleText = `REPORTE · ${activityLabel.toUpperCase()}`;
+  else if (isFixedOrCustom && hasCombinedExit) titleText = `ASISTENCIA · ${activityLabel.toUpperCase()}`;
+  else if (isFixedOrCustom && isEntry) titleText = `INICIO · ${activityLabel.toUpperCase()}`;
+  else if (isFixedOrCustom) titleText = `FIN · ${activityLabel.toUpperCase()}`;
+  else if (hasCombinedExit) titleText = 'REGISTRO DE ASISTENCIA';
+  else if (isEntry) titleText = 'INGRESO A PARQUE';
+  else titleText = 'SALIDA DE PARQUE';
+
+  const lines = [`<b>${escapeTelegramHtml(titleText)}</b>`];
+  if (resolvedCode) lines.push(`Código: ${escapeTelegramHtml(resolvedCode)}`);
+  if (wtKey === 'CASA') lines.push(`Estado: ${escapeTelegramHtml(activityLabel)}`);
+  else if (isFixedOrCustom) lines.push(`Lugar: ${escapeTelegramHtml(activityLabel)}`);
+  else lines.push(`Proyecto: ${escapeTelegramHtml(projectName || 'Parque Eólico')}`);
+  lines.push(`Fecha: ${escapeTelegramHtml(displayDate)}`);
+
+  if (wtKey !== 'CASA') {
+    if (hasCombinedExit) {
+      if (String(timeHhMm || '').trim()) lines.push(`Ingreso: ${escapeTelegramHtml(timeHhMm)}`);
+      if (lunchTimeHhMm) lines.push(`Almuerzo: ${escapeTelegramHtml(formatLunchWindow(lunchTimeHhMm))}`);
+      lines.push(`Salida: ${escapeTelegramHtml(exitTimeHhMm)}`);
+    } else {
+      lines.push(`Hora: ${escapeTelegramHtml(timeHhMm)}`);
+      if (lunchTimeHhMm) lines.push(`Almuerzo: ${escapeTelegramHtml(formatLunchWindow(lunchTimeHhMm))}`);
+    }
+    lines.push(`Modalidad: ${escapeTelegramHtml(MODALITIES[resolvedModality]?.label || 'Normal')}`);
+    if (isManualTime) {
+      lines.push('Registro: Hora manual');
+    }
+  }
+  if (isHoliday) lines.push('Día: Feriado');
+  if (latitude != null && longitude != null) {
+    const latStr = Number(latitude).toFixed(6);
+    const lonStr = Number(longitude).toFixed(6);
+    lines.push(`Ubicación: Lat ${latStr}, Lon ${lonStr}`);
+    lines.push(`Mapa: https://maps.google.com/?q=${latStr},${lonStr}`);
+  }
+  const cleanNote = String(note || '').trim();
+  if (cleanNote) lines.push(`Comentario: ${escapeTelegramHtml(cleanNote)}`);
+  const cleanApprover = String(approvedByName || '').trim();
+  if (cleanApprover) lines.push(`Autorizado por: ${escapeTelegramHtml(cleanApprover)}`);
+  lines.push(`Integrantes (${members.length}):`);
+  for (const m of members) {
+    lines.push(`• ${escapeTelegramHtml(m.displayName || normalizeEmail(m.email).split('@')[0])}`);
+  }
+  return lines.join('\n');
+}
+
+export function normalizePersonNameForDedup(raw) {
+  return String(raw || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function deduplicateCrewMembersByEmailAndName(members = []) {
+  const byEmail = new Map();
+  for (const member of members || []) {
+    const rawEmail = normalizeEmail(member?.email);
+    const rawDisplay = String(member?.displayName || '').trim();
+    const key = rawEmail || rawDisplay.toLowerCase();
+    if (!key) continue;
+    const existing = byEmail.get(key);
+    if (!existing) {
+      byEmail.set(key, { email: key, displayName: rawDisplay });
+    } else if (!existing.displayName || existing.displayName === key.split('@')[0]) {
+      if (rawDisplay) {
+        byEmail.set(key, { email: key, displayName: rawDisplay });
+      }
+    }
+  }
+  const allMembers = [...byEmail.values()];
+  const emailBackedNames = new Set(
+    allMembers
+      .filter((m) => normalizeEmail(m.email).includes('@'))
+      .map((m) => normalizePersonNameForDedup(m.displayName || normalizeEmail(m.email).split('@')[0]))
+      .filter(Boolean)
+  );
+  const seenNonEmailNames = new Set();
+  return allMembers.filter((m) => {
+    if (normalizeEmail(m.email).includes('@')) return true;
+    const norm = normalizePersonNameForDedup(m.displayName || m.email);
+    if (!norm) return true;
+    if (emailBackedNames.has(norm)) return false;
+    if (seenNonEmailNames.has(norm)) return false;
+    seenNonEmailNames.add(norm);
+    return true;
+  });
+}
+
+export function predefinedProjectCrewMembers(
+  project,
+  extraMembers = [],
+  workerProfiles = [],
+  currentUserEmail = '',
+  currentUserName = '',
+) {
+  const byEmail = new Map();
+  const enrichLabel = (email, rawLabel) => {
+    const clean = normalizeEmail(email);
+    const ficha = (workerProfiles || []).find((w) => normalizeEmail(w.email) === clean);
+    if (ficha?.displayName?.trim()) return ficha.displayName.trim();
+    const profName = (project?.memberProfiles || [])
+      .find((mp) => normalizeEmail(mp.email) === clean)
+      ?.displayName?.trim();
+    if (profName) return profName;
+    if (rawLabel && String(rawLabel).trim()) return String(rawLabel).trim();
+    if (clean === normalizeEmail(currentUserEmail) && String(currentUserName || '').trim()) {
+      return String(currentUserName).trim();
+    }
+    return clean.split('@')[0];
+  };
+  const put = (emailRaw, labelRaw = '') => {
+    const clean = normalizeEmail(emailRaw);
+    if (!clean) return;
+    const label = enrichLabel(clean, labelRaw);
+    const existing = byEmail.get(clean);
+    if (!existing) {
+      byEmail.set(clean, { email: clean, displayName: label });
+    } else if (!existing.displayName || existing.displayName === clean.split('@')[0]) {
+      byEmail.set(clean, { email: clean, displayName: label });
+    }
+  };
+  (project?.memberProfiles || []).forEach((mp) => put(mp.email, mp.displayName));
+  (project?.memberEmails || []).forEach((em) => put(em));
+  (project?.crewRoster || []).forEach((m) => put(m.email, m.displayName));
+  (extraMembers || []).forEach((m) => put(m.email, m.displayName));
+  return deduplicateCrewMembersByEmailAndName([...byEmail.values()]);
+}
+
+export function scheduledStartMinutesForDate(policy, dateKey) {
+  const pol = normalizePolicy(policy || defaultOvertimePolicy());
+  const jsDay = getDayOfWeekFromDateKey(dateKey);
+  const effectiveDay = jsDay == null ? new Date().getDay() : jsDay;
+  const parsed =
+    parseScheduleWindow(windowAndMinutesForJsDay(pol, effectiveDay).win) ||
+    parseScheduleWindow(pol.monWindow);
+  return parsed ? parsed[0] : 8 * 60;
+}
+
+export function isAttendanceLateOver10Min(entryTimeHhMm, policy, dateKey) {
+  const entryMins = parseTimeToMinutes(entryTimeHhMm);
+  if (entryMins == null) return false;
+  const startMins = scheduledStartMinutesForDate(policy, dateKey);
+  return entryMins > startMins + 10;
+}
+
+export function shouldTriggerDailyTelegramDispatch(hourOfDay, todayDateKey, lastSentDateKey) {
+  return Number(hourOfDay) >= 22 && !!String(todayDateKey || '').trim() && todayDateKey !== String(lastSentDateKey || '').trim();
+}
+
+export function calculateHoistPercent(firstPartDate, secondPartDate, hoistResult = '') {
+  if (secondPartDate && hoistResult !== 'NO_CERTIFICADO') return 100;
+  if (secondPartDate && hoistResult === 'NO_CERTIFICADO') return 50;
+  if (firstPartDate) return 50;
+  return 0;
+}
+
+export function computeProjectSummary(tasks, projectType) {
+  const active = (tasks || []).filter((t) => !t.deleted);
+  const totalTasks = active.length;
+  const completedTasks = active.filter((t) => (t.progressPercent || 0) >= 100).length;
+  const partialTasks = active.filter((t) => (t.progressPercent || 0) > 0 && (t.progressPercent || 0) < 100).length;
+  const totalSteps = active.reduce((s, t) => s + (t.stages?.length || 0), 0);
+  const completedSteps = active.reduce((s, t) => s + (t.stages || []).filter((st) => st.completed).length, 0);
+  let progressPercent = 0;
+  if (projectType === 'POLIPASTO') {
+    progressPercent = totalTasks === 0 ? 0 : active.reduce((s, t) => s + (t.progressPercent || 0), 0) / totalTasks;
+  } else {
+    progressPercent = totalSteps === 0 ? 0 : (completedSteps * 100) / totalSteps;
+  }
+  return {
+    totalTasks,
+    completedTasks,
+    partialTasks,
+    totalSteps,
+    completedSteps,
+    progressPercent: Math.max(0, Math.min(100, progressPercent)),
+  };
+}
+
+export function approvalNotificationKey(req) {
+  return `${req.id}_${req.status}_${req.resolvedAtMillis || 0}`;
+}
+
+export function formatRecordLocationSummary(rec) {
+  const fmt = (lat, lon) => (lat != null && lon != null ? `Lat ${Number(lat).toFixed(6)}, Lon ${Number(lon).toFixed(6)}` : null);
+  const e = fmt(rec?.entryLat, rec?.entryLon);
+  const s = fmt(rec?.exitLat, rec?.exitLon);
+  if (e && s && e === s) return e;
+  if (e && s) return `Ing: ${e} | Sal: ${s}`;
+  if (e) return `Ing: ${e}`;
+  if (s) return `Sal: ${s}`;
+  return '';
+}
+
+export function normalizeStagesForSave(stages, defaultDate = formatDisplayDate(currentTodayDateKey())) {
+  const fallback = String(defaultDate || formatDisplayDate(currentTodayDateKey())).trim().slice(0, 32);
+  return (stages || []).slice(0, 30).map((s, idx) => {
+    if (typeof s === 'string') {
+      return {
+        stageId: `st_${Date.now().toString(36)}_${idx}`,
+        name: s.trim().slice(0, 80),
+        completed: false,
+        completedDate: '',
+      };
+    }
+    const completed = !!s?.completed;
+    return {
+      stageId: s?.stageId || `st_${Math.random().toString(36).slice(2, 10)}`,
+      name: String(s?.name || '').trim().slice(0, 80),
+      completed,
+      completedDate: completed ? (String(s?.completedDate || '').trim().slice(0, 32) || fallback) : '',
+    };
+  });
+}
+
+export function filterMyAndMarkedAttendanceRecords(records, monthKey, currentUserEmail, currentUserId = '') {
+  const cleanEmail = normalizeEmail(currentUserEmail);
+  return (records || [])
+    .filter((rec) => {
+      if (rec?.monthKey !== monthKey) return false;
+      const hasMark = !!rec.entryTime || !!rec.exitTime || rec.workType === 'CASA';
+      if (!hasMark) return false;
+      const belongs = recordBelongsToUser(rec, currentUserId, cleanEmail);
+      const markedByMe = !!cleanEmail && normalizeEmail(rec.markedByEmail) === cleanEmail;
+      return belongs || markedByMe;
+    })
+    .sort((a, b) => {
+      const dateCmp = String(b.dateKey || '').localeCompare(String(a.dateKey || ''));
+      if (dateCmp !== 0) return dateCmp;
+      const ownA = recordBelongsToUser(a, currentUserId, cleanEmail) ? 1 : 0;
+      const ownB = recordBelongsToUser(b, currentUserId, cleanEmail) ? 1 : 0;
+      if (ownB !== ownA) return ownB - ownA;
+      const nameA = (a.userName || normalizeEmail(a.userEmail) || '').toLowerCase();
+      const nameB = (b.userName || normalizeEmail(b.userEmail) || '').toLowerCase();
+      const nameCmp = nameA.localeCompare(nameB);
+      if (nameCmp !== 0) return nameCmp;
+      return String(b.entryTime || '').localeCompare(String(a.entryTime || ''));
+    });
+}
+
+function resolveEffectiveAdminTierForMemberEmail(emailLower, activeProjects, workerProfiles) {
+  const clean = normalizeEmail(emailLower);
+  if (!clean) return null;
+  const ficha = (workerProfiles || []).find((w) => normalizeEmail(w.email) === clean) || null;
+  const fichaTier =
+    ficha && (ficha.role === 'ADMIN' || ficha.role === 'OWNER')
+      ? ADMIN_TIERS[String(ficha.adminTier || '').toUpperCase()]
+        ? String(ficha.adminTier).toUpperCase()
+        : 'NORMAL'
+      : null;
+  const adminProjs = (activeProjects || []).filter(
+    (p) => !p.deleted && (roleForProject(p, clean, '') === 'OWNER' || roleForProject(p, clean, '') === 'ADMIN')
+  );
+  if (adminProjs.length === 0) return fichaTier;
+  const explicit = adminProjs.map((p) => {
+    const tiers = p.adminTiers || {};
+    for (const [k, v] of Object.entries(tiers)) {
+      if (normalizeEmail(k) === clean && v) {
+        return ADMIN_TIERS[String(v).toUpperCase()] ? String(v).toUpperCase() : 'NORMAL';
+      }
+    }
+    return null;
+  }).filter(Boolean);
+  if (explicit.length > 0) {
+    return explicit.sort((a, b) => (ADMIN_TIERS[b]?.rank || 0) - (ADMIN_TIERS[a]?.rank || 0))[0];
+  }
+  if (fichaTier) return fichaTier;
+  const isOwnerAnywhere = adminProjs.some((p) => normalizeEmail(p.ownerEmail) === clean);
+  return isOwnerAnywhere ? 'PLATINUM' : 'NORMAL';
+}
+
+export function buildAttendanceMemberDetailGroups({
+  projects = [],
+  workerProfiles = [],
+  allRecords = [],
+  monthKey,
+  defaultPolicy = defaultOvertimePolicy(),
+  policyByProject = {},
+  asOfDateKey = currentTodayDateKey(),
+}) {
+  const liveProjects = (projects || []).filter((p) => !p.deleted);
+  const overtimeMap = computeRecordOvertimeMap(allRecords, defaultPolicy, policyByProject);
+  const monthScoped = (allRecords || []).filter(
+    (r) => r.monthKey === monthKey && (!!r.entryTime || !!r.exitTime || r.workType === 'CASA')
+  );
+  const cutoffDay = cutoffDayForMonth(monthKey, asOfDateKey);
+
+  const fichasByEmail = new Map();
+  for (const w of workerProfiles || []) {
+    const em = normalizeEmail(w.email);
+    if (em) fichasByEmail.set(em, w);
+  }
+  const [yM, mM] = String(monthKey || '').split('-').map(Number);
+
+  const countActiveAutoCasa = (key, userRecs = [], workedDatesSet = new Set()) => {
+    if (!yM || !mM || cutoffDay <= 0) return 0;
+    const win = resolveActiveAttendanceDateWindow(key, userRecs, fichasByEmail.get(key) || null, liveProjects);
+    let cnt = 0;
+    for (let d = 1; d <= cutoffDay; d++) {
+      const dk = `${yM}-${String(mM).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      if (!workedDatesSet.has(dk) && win.containsDate(dk)) cnt++;
+    }
+    return cnt;
+  };
+
+  const byPersonMap = new Map();
+  for (const rec of monthScoped) {
+    const key = normalizeEmail(rec.userEmail) || rec.userId || '';
+    if (!key) continue;
+    if (!byPersonMap.has(key)) byPersonMap.set(key, []);
+    byPersonMap.get(key).push(rec);
+  }
+
+  const personByKey = new Map();
+  for (const [key, recs] of byPersonMap.entries()) {
+    const worked = recs.filter((r) => r.workType !== 'CASA' && (!!r.entryTime || !!r.exitTime));
+    const workedDates = new Set(worked.map((r) => r.dateKey));
+    const projectDates = new Set(worked.filter((r) => (r.workType || 'PROYECTO') === 'PROYECTO').map((r) => r.dateKey));
+    const bodegaDates = new Set(worked.filter((r) => r.workType === 'BODEGA').map((r) => r.dateKey));
+    const rawName = recs.find((r) => r.userName)?.userName || '';
+    personByKey.set(key, {
+      email: key,
+      displayName: resolveProfileDisplayName(key, rawName, workerProfiles, liveProjects),
+      daysCount: workedDates.size,
+      projectDaysCount: projectDates.size,
+      bodegaDaysCount: bodegaDates.size,
+      casaDaysCount: countActiveAutoCasa(key, recs, workedDates),
+      totalMinutes: worked.reduce((s, r) => s + recordDurationMinutes(r), 0),
+      normalMinutes: worked.reduce((s, r) => s + (overtimeMap[`${r.projectId}_${r.id}`]?.normalMinutes ?? recordDurationMinutes(r)), 0),
+      overtime50Minutes: worked.reduce((s, r) => s + (overtimeMap[`${r.projectId}_${r.id}`]?.overtime50Minutes ?? 0), 0),
+      overtime100Minutes: worked.reduce((s, r) => s + (overtimeMap[`${r.projectId}_${r.id}`]?.overtime100Minutes ?? 0), 0),
+      standbyMinutes: worked.reduce((s, r) => s + (overtimeMap[`${r.projectId}_${r.id}`]?.standbyMinutes ?? 0), 0),
+      records: [...recs].sort((a, b) => String(b.dateKey).localeCompare(String(a.dateKey))),
+    });
+  }
+
+  const allKnownEmails = new Set();
+  for (const em of fichasByEmail.keys()) allKnownEmails.add(em);
+  for (const p of liveProjects) {
+    if (normalizeEmail(p.ownerEmail)) allKnownEmails.add(normalizeEmail(p.ownerEmail));
+    for (const e of p.adminEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
+    for (const e of p.supervisorEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
+    for (const e of p.bodegueroEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
+    for (const e of p.editorEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
+    for (const e of p.memberEmails || []) if (normalizeEmail(e)) allKnownEmails.add(normalizeEmail(e));
+    for (const mp of p.memberProfiles || []) if (normalizeEmail(mp.email)) allKnownEmails.add(normalizeEmail(mp.email));
+  }
+  for (const key of personByKey.keys()) {
+    if (key.includes('@')) allKnownEmails.add(key);
+  }
+
+  const corporateKeys = new Set();
+  for (const em of allKnownEmails) {
+    if (resolveEffectiveAdminTierForMemberEmail(em, liveProjects, workerProfiles) === 'CORPORATE') {
+      corporateKeys.add(em);
+    }
+  }
+
+  const bodegueroKeys = new Set();
+  for (const em of allKnownEmails) {
+    if (corporateKeys.has(em)) continue;
+    const fichaRole = fichasByEmail.get(em)?.role || null;
+    if (fichaRole === 'BODEGUERO') {
+      bodegueroKeys.add(em);
+      continue;
+    }
+    if (fichaRole === 'ADMIN' || fichaRole === 'OWNER' || fichaRole === 'SUPERVISOR') continue;
+    const isBodProj = liveProjects.some((p) => isProjectBodeguero(p, em));
+    const isHigherProj = liveProjects.some((p) => {
+      const r = roleForProject(p, em, '');
+      return r === 'OWNER' || r === 'ADMIN' || r === 'SUPERVISOR';
+    });
+    if (isBodProj && !isHigherProj) {
+      bodegueroKeys.add(em);
+    }
+  }
+
+  const resolveEntry = (key) => {
+    const clean = normalizeEmail(key) || key;
+    if (personByKey.has(clean)) return personByKey.get(clean);
+    return {
+      email: clean,
+      displayName: resolveProfileDisplayName(clean, '', workerProfiles, liveProjects),
+      daysCount: 0,
+      projectDaysCount: 0,
+      bodegaDaysCount: 0,
+      casaDaysCount: countActiveAutoCasa(clean, [], new Set()),
+      totalMinutes: 0,
+      normalMinutes: 0,
+      overtime50Minutes: 0,
+      overtime100Minutes: 0,
+      standbyMinutes: 0,
+      records: [],
+    };
+  };
+
+  const sortMembers = (arr) =>
+    [...arr].sort(
+      (a, b) =>
+        (b.totalMinutes || 0) - (a.totalMinutes || 0) ||
+        (b.daysCount || 0) - (a.daysCount || 0) ||
+        a.displayName.localeCompare(b.displayName)
+    );
+
+  const placedKeys = new Set();
+  const groups = [];
+
+  for (const proj of liveProjects) {
+    const memberKeys = new Set();
+    const candidates = new Set([
+      normalizeEmail(proj.ownerEmail),
+      ...(proj.adminEmails || []).map(normalizeEmail),
+      ...(proj.supervisorEmails || []).map(normalizeEmail),
+      ...(proj.editorEmails || []).map(normalizeEmail),
+      ...(proj.memberEmails || []).map(normalizeEmail),
+      ...(proj.memberProfiles || []).map((mp) => normalizeEmail(mp.email)),
+    ]);
+    for (const em of candidates) {
+      if (!em || corporateKeys.has(em) || bodegueroKeys.has(em)) continue;
+      const roleInProj = roleForProject(proj, em, '');
+      const profRole = (proj.memberProfiles || []).find((mp) => normalizeEmail(mp.email) === em)?.role || 'VIEWER';
+      const fichaRole = fichasByEmail.get(em)?.role || 'VIEWER';
+      const isGuestOnly = roleInProj === 'VIEWER' && profRole === 'VIEWER' && fichaRole === 'VIEWER';
+      if (!isGuestOnly) memberKeys.add(em);
+    }
+
+    for (const person of personByKey.values()) {
+      const em = person.email;
+      if (corporateKeys.has(em) || bodegueroKeys.has(em)) continue;
+      if (!person.records.some((r) => r.projectId === proj.id)) continue;
+      const isExplicitGuest =
+        em.includes('@') &&
+        (proj.memberEmails || []).some((e) => normalizeEmail(e) === em) &&
+        roleForProject(proj, em, '') === 'VIEWER' &&
+        (fichasByEmail.get(em)?.role || 'VIEWER') === 'VIEWER';
+      if (!isExplicitGuest) memberKeys.add(em);
+    }
+
+    const members = sortMembers(
+      [...memberKeys].map((k) => {
+        placedKeys.add(k);
+        return resolveEntry(k);
+      })
+    );
+
+    groups.push({
+      id: `proj_${proj.id}`,
+      title: proj.code ? `${proj.code} · ${proj.name}` : proj.name,
+      kind: 'PROJECT',
+      projectId: proj.id,
+      members,
+      totalMinutes: members.reduce((s, m) => s + m.totalMinutes, 0),
+    });
+  }
+
+  if (corporateKeys.size > 0) {
+    const members = sortMembers(
+      [...corporateKeys].map((k) => {
+        placedKeys.add(k);
+        return resolveEntry(k);
+      })
+    );
+    groups.push({
+      id: 'role_corporate',
+      title: 'Corporativo',
+      kind: 'CORPORATE',
+      projectId: '',
+      members,
+      totalMinutes: members.reduce((s, m) => s + m.totalMinutes, 0),
+    });
+  }
+
+  if (bodegueroKeys.size > 0) {
+    const members = sortMembers(
+      [...bodegueroKeys].map((k) => {
+        placedKeys.add(k);
+        return resolveEntry(k);
+      })
+    );
+    groups.push({
+      id: 'role_bodeguero',
+      title: 'Bodeguero',
+      kind: 'BODEGUERO',
+      projectId: '',
+      members,
+      totalMinutes: members.reduce((s, m) => s + m.totalMinutes, 0),
+    });
+  }
+
+  const unassigned = sortMembers(
+    [...personByKey.keys()].filter((k) => !placedKeys.has(k)).map((k) => resolveEntry(k))
+  );
+  if (unassigned.length > 0) {
+    groups.push({
+      id: 'unassigned',
+      title: 'Sin proyecto asignado',
+      kind: 'UNASSIGNED',
+      projectId: '',
+      members: unassigned,
+      totalMinutes: unassigned.reduce((s, m) => s + m.totalMinutes, 0),
+    });
+  }
+
+  return { groups, overtimeMap };
+}
+
+export function defaultReminderConfig() {
+  return {
+    enabled: true,
+    entryBeforeMinutes: 10,
+    entryAfterMinutes: 5,
+    exitBeforeMinutes: 10,
+    exitAfterRepeatMinutes: 20,
+  };
+}
+
+export function normalizeReminderConfig(raw = {}) {
+  const def = defaultReminderConfig();
+  const clamp = (val, fallback, max) => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(0, Math.min(max, Math.round(n)));
+  };
+  return {
+    enabled: raw?.enabled !== undefined ? !!raw.enabled : def.enabled,
+    entryBeforeMinutes: clamp(raw?.entryBeforeMinutes, def.entryBeforeMinutes, 120),
+    entryAfterMinutes: clamp(raw?.entryAfterMinutes, def.entryAfterMinutes, 120),
+    exitBeforeMinutes: clamp(raw?.exitBeforeMinutes, def.exitBeforeMinutes, 120),
+    exitAfterRepeatMinutes: clamp(raw?.exitAfterRepeatMinutes, def.exitAfterRepeatMinutes, 180),
+  };
+}
+
+export function formatMinutesAsHhMm(minuteOfDay) {
+  const safe = Math.max(0, Math.min(23 * 60 + 59, Math.floor(Number(minuteOfDay) || 0)));
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function scheduledWindowForPolicyDate(policy, dateKey) {
+  const norm = normalizePolicy(policy || defaultOvertimePolicy());
+  const dow = getDayOfWeekFromDateKey(dateKey);
+  if (dow == null) return null;
+  if (norm.useDailySchedule) {
+    const { win } = windowAndMinutesForJsDay(norm, dow);
+    return parseScheduleWindow(win);
+  }
+  return dow === 0 || dow === 6 ? null : [8 * 60, 18 * 60];
+}
+
+export function evaluateAttendanceRemindersForDay({
+  dateKey,
+  nowMinuteOfDay,
+  scheduledWindow,
+  hasEntryMarked = false,
+  hasExitMarked = false,
+  config = defaultReminderConfig(),
+  firedOccurrenceKeys = [],
+  projectLabel = 'Parque',
+} = {}) {
+  const cfg = normalizeReminderConfig(config);
+  if (!cfg.enabled || !scheduledWindow || !dateKey) {
+    return { dueNotifications: [], nextTriggerMinuteToday: null };
+  }
+  const [startMin, endMin] = scheduledWindow;
+  if (endMin <= startMin) return { dueNotifications: [], nextTriggerMinuteToday: null };
+
+  const firedSet = firedOccurrenceKeys instanceof Set ? firedOccurrenceKeys : new Set(firedOccurrenceKeys || []);
+  const safeNow = Math.max(0, Math.min(23 * 60 + 59, Math.floor(nowMinuteOfDay || 0)));
+  const dueNotifications = [];
+  const futureCandidates = [];
+  const place = String(projectLabel || 'Parque').trim() || 'Parque';
+  const startStr = formatMinutesAsHhMm(startMin);
+  const endStr = formatMinutesAsHhMm(endMin);
+
+  if (!hasEntryMarked) {
+    if (cfg.entryBeforeMinutes > 0) {
+      const trigger = Math.max(0, Math.min(23 * 60 + 59, startMin - cfg.entryBeforeMinutes));
+      const key = `${dateKey}_entry_before`;
+      if (!firedSet.has(key)) {
+        if (safeNow >= trigger && safeNow < Math.min(endMin, startMin + 60)) {
+          dueNotifications.push({
+            occurrenceKey: key,
+            kind: 'ENTRY_BEFORE',
+            title: `Recordatorio de ingreso · ${place}`,
+            body: `Faltan ${cfg.entryBeforeMinutes} min para tu ingreso programado (${startStr}). Marca tu ingreso a parque.`,
+            triggerMinuteOfDay: trigger,
+          });
+        } else if (trigger > safeNow) {
+          futureCandidates.push(trigger);
+        }
+      }
+    }
+    if (cfg.entryAfterMinutes > 0) {
+      const trigger = Math.max(0, Math.min(23 * 60 + 59, startMin + cfg.entryAfterMinutes));
+      const key = `${dateKey}_entry_after`;
+      if (!firedSet.has(key)) {
+        if (safeNow >= trigger && safeNow < endMin) {
+          dueNotifications.push({
+            occurrenceKey: key,
+            kind: 'ENTRY_AFTER',
+            title: `Ingreso pendiente · ${place}`,
+            body: `Pasaron ${cfg.entryAfterMinutes} min desde tu ingreso programado (${startStr}) y aún no has marcado.`,
+            triggerMinuteOfDay: trigger,
+          });
+        } else if (trigger > safeNow) {
+          futureCandidates.push(trigger);
+        }
+      }
+    }
+  }
+
+  if (!hasExitMarked) {
+    if (cfg.exitBeforeMinutes > 0) {
+      const trigger = Math.max(0, Math.min(23 * 60 + 59, endMin - cfg.exitBeforeMinutes));
+      const key = `${dateKey}_exit_before`;
+      if (!firedSet.has(key)) {
+        if (safeNow >= trigger && safeNow < endMin + 30) {
+          dueNotifications.push({
+            occurrenceKey: key,
+            kind: 'EXIT_BEFORE',
+            title: `Recordatorio de salida · ${place}`,
+            body: `Faltan ${cfg.exitBeforeMinutes} min para tu salida programada (${endStr}). No olvides marcar salida de parque.`,
+            triggerMinuteOfDay: trigger,
+          });
+        } else if (trigger > safeNow) {
+          futureCandidates.push(trigger);
+        }
+      }
+    }
+    if (cfg.exitAfterRepeatMinutes > 0) {
+      const maxEndMin = Math.min(endMin + 240, 23 * 60 + 30);
+      let step = 1;
+      let latestDueTrigger = -1;
+      let latestDueKey = '';
+      let latestDueStep = 0;
+      let nextFutureTrigger = null;
+      while (true) {
+        const t = endMin + step * cfg.exitAfterRepeatMinutes;
+        if (t > maxEndMin) break;
+        const key = `${dateKey}_exit_after_${step}`;
+        if (t <= safeNow) {
+          latestDueTrigger = t;
+          latestDueKey = key;
+          latestDueStep = step;
+        } else {
+          nextFutureTrigger = t;
+          break;
+        }
+        step++;
+      }
+      if (latestDueTrigger >= 0 && latestDueKey && !firedSet.has(latestDueKey)) {
+        const elapsedMins = latestDueStep * cfg.exitAfterRepeatMinutes;
+        dueNotifications.push({
+          occurrenceKey: latestDueKey,
+          kind: 'EXIT_AFTER_REPEAT',
+          title: `Salida pendiente · ${place}`,
+          body: `Tu salida de parque fue a las ${endStr} (hace ${elapsedMins} min) y aún no registras la salida.`,
+          triggerMinuteOfDay: latestDueTrigger,
+        });
+      }
+      if (nextFutureTrigger != null) futureCandidates.push(nextFutureTrigger);
+    }
+  }
+
+  const nextTriggerMinuteToday = futureCandidates.filter((t) => t > safeNow).sort((a, b) => a - b)[0] ?? null;
+  return { dueNotifications, nextTriggerMinuteToday };
+}
