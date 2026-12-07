@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avance-wtg-pwa-v22';
+const CACHE_NAME = 'avance-wtg-pwa-v23';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -41,7 +41,6 @@ function fetchWithTimeout(req, timeoutMs = 2500) {
 }
 
 self.addEventListener('install', (event) => {
-  self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
       await cache.addAll(APP_SHELL).catch(() => {});
@@ -54,6 +53,12 @@ self.addEventListener('install', (event) => {
       );
     })
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {

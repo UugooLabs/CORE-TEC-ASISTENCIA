@@ -1167,6 +1167,12 @@ button {
   border-color: rgba(57, 122, 80, 0.35);
 }
 
+.offline-strip.is-update {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  border-color: var(--primary);
+}
+
 /* Projects Overview & Detail Android Phone Parity */
 .proj-strip-3 {
   display: grid;

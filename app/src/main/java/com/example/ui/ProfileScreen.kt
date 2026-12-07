@@ -1168,7 +1168,7 @@ fun ProfileScreen(
           viewModel.saveWorkerProfile(detailProfile.copy(photoUrl = newDataUri))
         }
       },
-      onRequestChangeEmail = if (isSelfProfile) {
+      onRequestChangeEmail = if (isSelfProfile && capabilities.isPlatinumEffective) {
         {
           selectedFichaEmail = null
           newEmailInput = ""
@@ -1239,13 +1239,13 @@ fun ProfileScreen(
     )
   }
 
-  if (showChangeEmailDialog) {
+  if (showChangeEmailDialog && capabilities.isPlatinumEffective) {
     val resolvedSelfForMigration = mySelfFicha ?: WorkerProfile(
       email = cleanUserEmail,
       displayName = userDisplayName.ifBlank { cleanUserEmail.substringBefore("@") },
       photoUrl = userPhotoUrl,
-      role = if (isAnyAdmin) CollaboratorRole.ADMIN.name else CollaboratorRole.EDITOR.name,
-      adminTier = (capabilities.effectiveAdminTier ?: AdminTier.NORMAL).name,
+      role = CollaboratorRole.ADMIN.name,
+      adminTier = AdminTier.PLATINUM.name,
     )
     val cleanTargetInput = newEmailInput.trim().lowercase(Locale.ROOT)
     val isValidTargetInput = cleanTargetInput.contains("@") &&
@@ -1261,59 +1261,44 @@ fun ProfileScreen(
             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
-          if (isAnyAdmin) {
-            Text(
-              text = "Si cambias a otra cuenta Google, se transferirá tu ficha, certificaciones, proyectos, cuadrillas y asistencias al nuevo correo.",
-              style = MaterialTheme.typography.bodySmall,
-            )
-            OutlinedTextField(
-              value = newEmailInput,
-              onValueChange = { newEmailInput = it },
-              label = { Text("Nuevo correo Google *") },
-              placeholder = { Text("nuevo.correo@gmail.com") },
-              singleLine = true,
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("change_account_email_input"),
-            )
-          } else {
-            Text(
-              text = "Por seguridad e integridad de permisos, solicita a un Administrativo Platinum o Gold que edite tu correo desde tu Ficha de Perfil. Al hacerlo, se migrarán automáticamente todos tus registros y proyectos.",
-              style = MaterialTheme.typography.bodySmall,
-            )
-          }
+          Text(
+            text = "Si cambias a otra cuenta Google, se transferirá tu ficha, certificaciones, proyectos, cuadrillas y asistencias al nuevo correo.",
+            style = MaterialTheme.typography.bodySmall,
+          )
+          OutlinedTextField(
+            value = newEmailInput,
+            onValueChange = { newEmailInput = it },
+            label = { Text("Nuevo correo Google *") },
+            placeholder = { Text("nuevo.correo@gmail.com") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("change_account_email_input"),
+          )
         }
       },
       confirmButton = {
-        if (isAnyAdmin) {
-          Button(
-            onClick = {
-              viewModel.migrateOwnAccountEmail(
-                newEmail = newEmailInput,
-                currentSelfProfile = resolvedSelfForMigration,
-              ) {
-                showChangeEmailDialog = false
-                newEmailInput = ""
-              }
-            },
-            enabled = isValidTargetInput && !isMutating,
-            modifier = Modifier.testTag("confirm_change_account_email_button"),
-          ) {
-            Text(if (isMutating) "Migrando..." else "Migrar cuenta")
-          }
-        } else {
-          TextButton(onClick = { showChangeEmailDialog = false }) {
-            Text("Entendido")
-          }
+        Button(
+          onClick = {
+            viewModel.migrateOwnAccountEmail(
+              newEmail = newEmailInput,
+              currentSelfProfile = resolvedSelfForMigration,
+            ) {
+              showChangeEmailDialog = false
+              newEmailInput = ""
+            }
+          },
+          enabled = isValidTargetInput && !isMutating,
+          modifier = Modifier.testTag("confirm_change_account_email_button"),
+        ) {
+          Text(if (isMutating) "Migrando..." else "Migrar cuenta")
         }
       },
-      dismissButton = if (isAnyAdmin) {
-        {
-          TextButton(onClick = { showChangeEmailDialog = false }) {
-            Text("Cancelar")
-          }
+      dismissButton = {
+        TextButton(onClick = { showChangeEmailDialog = false }) {
+          Text("Cancelar")
         }
-      } else null,
+      },
     )
   }
 
@@ -2052,7 +2037,11 @@ private fun SelfProfileFichaCard(
           }
         }
         Text(
-          text = "Toca tu tarjeta para ver ficha, foto o cambiar correo",
+          text = if (conciseCargo == "Administrativo" && adminTier == AdminTier.PLATINUM) {
+            "Toca tu tarjeta para ver ficha, foto o cambiar correo"
+          } else {
+            "Toca tu tarjeta para ver ficha o cambiar foto"
+          },
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

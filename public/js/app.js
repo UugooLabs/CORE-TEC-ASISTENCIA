@@ -152,6 +152,7 @@ const state = {
     projectsLoaded: false,
     workerProfilesLoaded: false,
   }),
+  waitingSw: null,
   errorMsg: '',
 };
 
@@ -466,6 +467,14 @@ function render() {
           return '';
         })()}
         ${
+          state.waitingSw
+            ? `<div class="offline-strip is-update" role="status">
+                <span>✨ <strong>Nueva actualización disponible</strong></span>
+                <button type="button" class="btn btn-sm btn-primary" data-shell-action="apply-pwa-update">Actualizar</button>
+              </div>`
+            : ''
+        }
+        ${
           caps.isPreviewActive
             ? `<div class="banner banner-preview">
                 <div class="row-between">
@@ -701,6 +710,19 @@ document.getElementById('app')?.addEventListener('click', async (e) => {
         });
       }
     );
+  } else if (act === 'apply-pwa-update') {
+    const sw = state.waitingSw;
+    if (sw) {
+      actBtn.disabled = true;
+      actBtn.textContent = 'Actualizando…';
+      try {
+        sw.postMessage({ type: 'SKIP_WAITING' });
+      } catch {
+        window.location.reload();
+      }
+    } else {
+      window.location.reload();
+    }
   } else if (act === 'ios-install') {
     openModal(
       'Instalar Avance WTG en iPhone',
@@ -715,8 +737,32 @@ document.getElementById('app')?.addEventListener('click', async (e) => {
 });
 
 // Boot service worker & Auth state listener & 60s reminder ticker & offline connectivity hooks
+let swRegistration = null;
+let swReloading = false;
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swReloading) return;
+    swReloading = true;
+    window.location.reload();
+  });
+  navigator.serviceWorker
+    .register('/sw.js')
+    .then((reg) => {
+      swRegistration = reg;
+      if (reg.waiting && navigator.serviceWorker.controller) {
+        setState({ waitingSw: reg.waiting });
+      }
+      reg.addEventListener('updatefound', () => {
+        const newWorker = reg.installing;
+        if (!newWorker) return;
+        newWorker.addEventListener('statechange', () => {
+          if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+            setState({ waitingSw: newWorker });
+          }
+        });
+      });
+    })
+    .catch(() => {});
 }
 if (typeof window !== 'undefined') {
   window.addEventListener('offline', () => {
@@ -738,6 +784,7 @@ if (typeof window !== 'undefined') {
       syncCurrentUserGooglePhotoInWorkerProfile(state.workerProfiles).catch(() => {});
       syncAdminFichasAccess(active, state.workerProfiles).catch(() => {});
     }
+    swRegistration?.update?.().catch(() => {});
   });
   window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener?.('change', () => {
     if (state.themeMode === 'system') {
@@ -753,6 +800,9 @@ if (typeof window !== 'undefined') {
         setState({ isOnline: onlineNow });
       } else if (state.userEmail && state.activeTab === 'attendance' && state.attSelectedMonth === curMonth) {
         render();
+      }
+      if (onlineNow) {
+        swRegistration?.update?.().catch(() => {});
       }
       dispatchShiftReminderNotifications();
     }

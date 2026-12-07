@@ -302,7 +302,11 @@ export function renderProfilesTab(state) {
             : ''
         }
 
-        <div class="muted" style="font-size:11.5px;margin-bottom:10px;">Toca tu tarjeta para ver ficha, foto o cambiar correo</div>
+        <div class="muted" style="font-size:11.5px;margin-bottom:10px;">${
+          caps.isPlatinumEffective
+            ? 'Toca tu tarjeta para ver ficha, foto o cambiar correo'
+            : 'Toca tu tarjeta para ver ficha o cambiar foto'
+        }</div>
 
         <div style="border-top:1px solid var(--outline-variant);padding-top:10px;">
           <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:4px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-self-labor-ficha">
@@ -1097,6 +1101,9 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
     } else if (action === 'set-theme') {
       setThemeMode?.(btn.dataset.themeVal);
     } else if (action === 'change-self-email') {
+      if (!state.capabilities?.isPlatinumEffective) {
+        return showToast('Solo Administrativo Platinum puede actualizar su correo');
+      }
       openChangeSelfEmailModal(state, activeProjects);
     } else if (action === 'delete-cloud-backup') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede eliminar respaldos');
@@ -1310,7 +1317,7 @@ function openSettingsEditProjectModal(project) {
 }
 
 function openChangeSelfEmailModal(state, activeProjects) {
-  const canMigrateSelf = !!state.capabilities.canManageWorkerProfiles;
+  const canMigrateSelf = !!state.capabilities?.isPlatinumEffective;
   const selfFicha = (state.workerProfiles || []).find((w) => normalizeEmail(w.email) === state.userEmail) || null;
   openModal(
     'Actualizar / Cambiar correo',
@@ -1321,7 +1328,7 @@ function openChangeSelfEmailModal(state, activeProjects) {
           ? `<div style="font-size:13px;">Si cambias a otra cuenta Google, se transferirá tu ficha, certificaciones, proyectos, cuadrillas y asistencias al nuevo correo.</div>
              <div class="field"><label>Nuevo correo Google *</label><input class="input" type="email" id="new-account-email-input" placeholder="nuevo.correo@gmail.com" required /></div>
              <button class="btn btn-primary btn-block" type="submit" id="confirm-change-email-btn">Migrar cuenta</button>`
-          : `<div class="card-subtle" style="font-size:13px;">Por seguridad e integridad de permisos, solicita a un Administrativo Platinum o Gold que edite tu correo desde tu Ficha de Perfil. Al hacerlo, se transferirán todos tus registros y proyectos.</div>`
+          : `<div class="card-subtle" style="font-size:13px;">Por seguridad e integridad de permisos, solo Administrativo Platinum puede actualizar su correo desde su ficha.</div>`
       }
     </form>`,
     (body, close) => {
@@ -1512,7 +1519,7 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
                     Cambiar foto
                     <input type="file" accept="image/*" id="ficha-photo-input" style="display:none;" />
                   </label>
-                  ${isOwn ? `<button type="button" class="btn btn-tonal btn-sm" id="ficha-change-email-btn">Actualizar correo</button>` : ''}
+                  ${isOwn && state.capabilities?.isPlatinumEffective ? `<button type="button" class="btn btn-tonal btn-sm" id="ficha-change-email-btn">Actualizar correo</button>` : ''}
                 </div>
               </div>
             </div>`

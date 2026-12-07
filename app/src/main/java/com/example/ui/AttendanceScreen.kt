@@ -284,17 +284,21 @@ fun AttendanceScreen(
   var isLocationServiceEnabled by remember {
     mutableStateOf(DeviceLocationHelper.isLocationServiceEnabled(context))
   }
+  var locationAttemptSeq by remember { mutableStateOf(0) }
 
   val refreshLocationOnly: () -> Unit = {
-    scope.launch {
-      isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
-      isLocatingLocation = true
-      val coords = DeviceLocationHelper.fetchBestCurrentLocation(context)
-      if (coords != null) {
-        currentCoords = coords
+    if (!isLocatingLocation) {
+      scope.launch {
+        isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
+        isLocatingLocation = true
+        val coords = DeviceLocationHelper.fetchBestCurrentLocation(context)
+        if (coords != null) {
+          currentCoords = coords
+        }
+        isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
+        isLocatingLocation = false
+        locationAttemptSeq += 1
       }
-      isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
-      isLocatingLocation = false
     }
   }
 
@@ -306,6 +310,8 @@ fun AttendanceScreen(
     isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
     if (granted) {
       refreshLocationOnly()
+    } else {
+      locationAttemptSeq += 1
     }
   }
 
@@ -1433,6 +1439,7 @@ fun AttendanceScreen(
         hasLocationPermission = hasLocationPermission,
         isLocatingLocation = isLocatingLocation,
         isLocationServiceEnabled = isLocationServiceEnabled,
+        locationAttemptSeq = locationAttemptSeq,
         currentCoords = currentCoords,
         onRequestOrRefreshLocation = requestOrRefreshLocation,
         onToggleMember = { if (!isSoloRestricted) viewModel.toggleTodayCrewMember(proj, it) },
@@ -1607,6 +1614,7 @@ fun AttendanceScreen(
       hasLocationPermission = hasLocationPermission,
       isLocatingLocation = isLocatingLocation,
       isLocationServiceEnabled = isLocationServiceEnabled,
+      locationAttemptSeq = locationAttemptSeq,
       currentCoords = currentCoords,
       onRequestOrRefreshLocation = requestOrRefreshLocation,
       isMutating = isMutating,

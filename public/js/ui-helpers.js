@@ -52,6 +52,7 @@ export function openModal(title, bodyHtml, onMount) {
     const fn = onCloseCb;
     onCloseCb = null;
     if (activeModalCleanup === fn) activeModalCleanup = null;
+    closeOverlayAlert();
     try { fn?.(); } catch {}
     root.innerHTML = '';
   };
@@ -63,6 +64,7 @@ export function openModal(title, bodyHtml, onMount) {
 }
 
 export function closeModal() {
+  closeOverlayAlert();
   if (activeModalCleanup) {
     try { activeModalCleanup(); } catch {}
     activeModalCleanup = null;
@@ -70,6 +72,71 @@ export function closeModal() {
   if (typeof document === 'undefined') return;
   const root = document.getElementById('modal-root');
   if (root) root.innerHTML = '';
+}
+
+export function closeOverlayAlert() {
+  if (typeof document === 'undefined') return;
+  const root = document.getElementById('alert-modal-root');
+  if (root) root.innerHTML = '';
+}
+
+export function openOverlayAlert({
+  title = 'Aviso',
+  message = '',
+  confirmLabel = 'Aceptar',
+  cancelLabel = 'Cerrar',
+  onConfirm = null,
+} = {}) {
+  if (typeof document === 'undefined') return;
+  let root = document.getElementById('alert-modal-root');
+  if (!root) {
+    root = document.createElement('div');
+    root.id = 'alert-modal-root';
+    document.body.appendChild(root);
+  }
+  root.innerHTML = `
+    <div class="modal-backdrop" id="alert-modal-backdrop" style="z-index:70;">
+      <div class="modal-sheet" role="alertdialog" aria-modal="true" aria-label="${esc(title)}">
+        <div class="modal-header">
+          <div class="modal-title">${esc(title)}</div>
+          <button class="icon-btn" type="button" id="alert-modal-close-btn" aria-label="Cerrar">✕</button>
+        </div>
+        <div class="list-stack">
+          <p id="alert-modal-message" style="margin:0;font-size:14px;line-height:1.45;">${esc(message)}</p>
+          <div class="modal-actions-2">
+            <button type="button" class="btn btn-secondary" id="alert-modal-cancel-btn">${esc(cancelLabel)}</button>
+            <button type="button" class="btn btn-primary" id="alert-modal-confirm-btn">${esc(confirmLabel)}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  const closeAlert = () => {
+    root.innerHTML = '';
+  };
+  const msgEl = root.querySelector('#alert-modal-message');
+  const confirmBtn = root.querySelector('#alert-modal-confirm-btn');
+  const cancelBtn = root.querySelector('#alert-modal-cancel-btn');
+  const setBusy = (busy, nextLabel, nextMessage) => {
+    if (confirmBtn) {
+      confirmBtn.disabled = !!busy;
+      if (nextLabel) confirmBtn.textContent = nextLabel;
+    }
+    if (cancelBtn) cancelBtn.disabled = !!busy;
+    if (nextMessage && msgEl) msgEl.textContent = nextMessage;
+  };
+  root.querySelector('#alert-modal-close-btn')?.addEventListener('click', closeAlert);
+  cancelBtn?.addEventListener('click', closeAlert);
+  root.querySelector('#alert-modal-backdrop')?.addEventListener('click', (e) => {
+    if (e.target?.id === 'alert-modal-backdrop' && !confirmBtn?.disabled) closeAlert();
+  });
+  confirmBtn?.addEventListener('click', () => {
+    if (onConfirm) {
+      onConfirm({ closeAlert, setBusy });
+    } else {
+      closeAlert();
+    }
+  });
 }
 
 export function renderAvatar(photoUrl, displayName, large = false) {
@@ -124,19 +191,16 @@ function recordValidPosition(pos) {
 
 function describeGpsError(err) {
   if (typeof window !== 'undefined' && window.isSecureContext === false) {
-    return 'La ubicación requiere conexión HTTPS o la app instalada.';
+    return 'Por favor abre la aplicación con HTTPS o instalada en inicio y activa la ubicación para marcar asistencia.';
   }
   const code = Number(err?.code || 0);
   if (code === 1) {
-    return 'Permiso de ubicación denegado. En iPhone revisa Ajustes > Privacidad y seguridad > Localización > Sitios de Safari (o Avance WTG) y activa "Al usar la app".';
+    return 'Por favor activa la ubicación para marcar asistencia. En iPhone revisa Ajustes > Privacidad y seguridad > Localización > Safari (o Avance WTG) y selecciona "Al usar la app".';
   }
-  if (code === 2) {
-    return 'Ubicación no disponible sin señal satelital. Verifica que Localización esté activa en el teléfono y pulsa Reintentar.';
+  if (code === 2 || code === 3) {
+    return 'Por favor activa la ubicación en tu dispositivo para marcar asistencia e inténtalo nuevamente.';
   }
-  if (code === 3) {
-    return 'Tiempo agotado buscando señal GPS (offline). Acércate a cielo abierto y pulsa Reintentar.';
-  }
-  return 'No se pudo obtener tu ubicación GPS. Verifica los permisos de Localización.';
+  return 'Por favor activa la ubicación para marcar asistencia.';
 }
 
 export async function requestLiveGpsFix({

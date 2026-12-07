@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -573,6 +572,7 @@ fun CrewConfirmAndShareDialog(
   hasLocationPermission: Boolean = true,
   isLocatingLocation: Boolean = false,
   isLocationServiceEnabled: Boolean = true,
+  locationAttemptSeq: Int = 0,
   currentCoords: DeviceCoordinates? = null,
   onRequestOrRefreshLocation: () -> Unit = {},
   onToggleMember: (CrewMember) -> Unit,
@@ -587,12 +587,15 @@ fun CrewConfirmAndShareDialog(
     comment: String,
   ) -> Unit,
 ) {
-  LaunchedEffect(hasLocationPermission, currentCoords) {
+  LaunchedEffect(Unit) {
     if (!hasLocationPermission || currentCoords == null) {
       onRequestOrRefreshLocation()
     }
   }
   val hasValidLocation = hasLocationPermission && currentCoords != null
+  var pendingAutoConfirm by remember { mutableStateOf(false) }
+  var pendingSinceSeq by remember { mutableIntStateOf(locationAttemptSeq) }
+  var showLastResortLocationDialog by remember { mutableStateOf(false) }
   var timeHhMm by remember(initialTimeHhMm) { mutableStateOf(initialTimeHhMm) }
   var isManualTimeSelected by remember(initialIsManualTime) { mutableStateOf(initialIsManualTime) }
   val workType = initialWorkType
@@ -625,6 +628,25 @@ fun CrewConfirmAndShareDialog(
   val isLateOver10Min = remember(isEntry, workType, timeHhMm, activePolicy, todayDateKey) {
     isEntry && workType != AttendanceWorkType.CASA &&
       isAttendanceLateOver10Min(timeHhMm, activePolicy, todayDateKey)
+  }
+
+  LaunchedEffect(locationAttemptSeq, hasLocationPermission, currentCoords, pendingAutoConfirm) {
+    if (!pendingAutoConfirm) return@LaunchedEffect
+    if (hasLocationPermission && currentCoords != null) {
+      pendingAutoConfirm = false
+      showLastResortLocationDialog = false
+      onConfirm(
+        timeHhMm,
+        workType,
+        if (workType == AttendanceWorkType.CUSTOM) customActivityId else "",
+        if (workType == AttendanceWorkType.PROYECTO) modality else AttendanceModality.NORMAL,
+        isManualTimeSelected,
+        if (isLateOver10Min) lateComment.trim() else "",
+      )
+    } else if (locationAttemptSeq > pendingSinceSeq && !isLocatingLocation) {
+      pendingAutoConfirm = false
+      showLastResortLocationDialog = true
+    }
   }
 
   AlertDialog(
@@ -802,64 +824,30 @@ fun CrewConfirmAndShareDialog(
               .testTag("late_entry_comment_input"),
           )
         }
-        // Mandatory GPS notice (only rendered while permission or coordinates are missing)
-        if (!hasValidLocation) {
-          Surface(
-            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("crew_location_required_banner"),
-          ) {
-            Column(
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-              verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              Text(
-                text = when {
-                  !hasLocationPermission ->
-                    "Ubicación obligatoria: concede permiso de Ubicación para registrar tu asistencia."
-                  isLocatingLocation ->
-                    "Obteniendo ubicación GPS (sin conexión toma unos segundos)…"
-                  !isLocationServiceEnabled ->
-                    "Activa el GPS / Ubicación del dispositivo para obtener tus coordenadas."
-                  else ->
-                    "No se han podido obtener tus coordenadas GPS aún. Reintenta para registrar."
-                },
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.colorScheme.onErrorContainer,
-              )
-              TextButton(
-                onClick = onRequestOrRefreshLocation,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-              ) {
-                Text(
-                  text = if (!hasLocationPermission) "Permitir ubicación" else "Reintentar ubicación",
-                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                )
-              }
-            }
-          }
-        }
       }
     },
     confirmButton = {
       Button(
         onClick = {
-          onConfirm(
-            timeHhMm,
-            workType,
-            if (workType == AttendanceWorkType.CUSTOM) customActivityId else "",
-            if (workType == AttendanceWorkType.PROYECTO) modality else AttendanceModality.NORMAL,
-            isManualTimeSelected,
-            if (isLateOver10Min) lateComment.trim() else "",
-          )
+          if (hasValidLocation) {
+            onConfirm(
+              timeHhMm,
+              workType,
+              if (workType == AttendanceWorkType.CUSTOM) customActivityId else "",
+              if (workType == AttendanceWorkType.PROYECTO) modality else AttendanceModality.NORMAL,
+              isManualTimeSelected,
+              if (isLateOver10Min) lateComment.trim() else "",
+            )
+          } else {
+            pendingSinceSeq = locationAttemptSeq
+            pendingAutoConfirm = true
+            onRequestOrRefreshLocation()
+          }
         },
-        enabled = !isMutating && hasValidLocation && activeCrew.isNotEmpty() && membersWithoutEntry.isEmpty(),
+        enabled = !isMutating && !pendingAutoConfirm && activeCrew.isNotEmpty() && membersWithoutEntry.isEmpty(),
         modifier = Modifier.testTag("confirm_crew_and_share_button"),
       ) {
-        Text("Confirmar")
+        Text(if (pendingAutoConfirm) "Confirmando…" else "Confirmar")
       }
     },
     dismissButton = {
@@ -868,6 +856,20 @@ fun CrewConfirmAndShareDialog(
       }
     },
   )
+
+  if (showLastResortLocationDialog) {
+    LocationRequiredLastResortDialog(
+      hasLocationPermission = hasLocationPermission,
+      isLocationServiceEnabled = isLocationServiceEnabled,
+      onRetry = {
+        showLastResortLocationDialog = false
+        pendingSinceSeq = locationAttemptSeq
+        pendingAutoConfirm = true
+        onRequestOrRefreshLocation()
+      },
+      onDismiss = { showLastResortLocationDialog = false },
+    )
+  }
 
   if (showTimePicker) {
     ManualTimePickerDialog(
@@ -1391,6 +1393,7 @@ fun AddPastAttendanceDialog(
   hasLocationPermission: Boolean = true,
   isLocatingLocation: Boolean = false,
   isLocationServiceEnabled: Boolean = true,
+  locationAttemptSeq: Int = 0,
   currentCoords: DeviceCoordinates? = null,
   onRequestOrRefreshLocation: () -> Unit = {},
   isMutating: Boolean,
@@ -1412,12 +1415,15 @@ fun AddPastAttendanceDialog(
     longitude: Double?,
   ) -> Unit,
 ) {
-  LaunchedEffect(hasLocationPermission, currentCoords) {
+  LaunchedEffect(Unit) {
     if (!hasLocationPermission || currentCoords == null) {
       onRequestOrRefreshLocation()
     }
   }
   val hasValidLocation = hasLocationPermission && currentCoords != null
+  var pendingAutoSave by remember { mutableStateOf(false) }
+  var pendingSinceSeq by remember { mutableIntStateOf(locationAttemptSeq) }
+  var showLastResortLocationDialog by remember { mutableStateOf(false) }
   val utc = remember { TimeZone.getTimeZone("UTC") }
   val workType = inheritedWorkType
   val customActivityId = if (workType == AttendanceWorkType.CUSTOM) inheritedCustomActivityId else ""
@@ -1747,69 +1753,35 @@ fun AddPastAttendanceDialog(
             Text(if (isHoliday) "Feriado marcado (100%)" else "Marcar como feriado (100%)")
           }
         }
-
-        if (!hasValidLocation) {
-          Surface(
-            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("past_location_required_banner"),
-          ) {
-            Column(
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-              verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              Text(
-                text = when {
-                  !hasLocationPermission ->
-                    "Ubicación obligatoria: concede permiso de Ubicación para registrar asistencia."
-                  isLocatingLocation ->
-                    "Obteniendo ubicación GPS (sin conexión toma unos segundos)…"
-                  !isLocationServiceEnabled ->
-                    "Activa el GPS / Ubicación del dispositivo para obtener tus coordenadas."
-                  else ->
-                    "No se han podido obtener tus coordenadas GPS aún. Reintenta para guardar."
-                },
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.colorScheme.onErrorContainer,
-              )
-              TextButton(
-                onClick = onRequestOrRefreshLocation,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-              ) {
-                Text(
-                  text = if (!hasLocationPermission) "Permitir ubicación" else "Reintentar ubicación",
-                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                )
-              }
-            }
-          }
-        }
       }
     },
     confirmButton = {
       Button(
         onClick = {
-          onSave(
-            project,
-            selectedUtcMillis,
-            selectedMembers,
-            entryTime,
-            exitTime,
-            if (workType == AttendanceWorkType.CASA) "" else preservedLunchTime,
-            isHoliday,
-            "",
-            workType,
-            customActivityId,
-            modality,
-            currentCoords?.latitude,
-            currentCoords?.longitude,
-          )
+          if (hasValidLocation) {
+            onSave(
+              project,
+              selectedUtcMillis,
+              selectedMembers,
+              entryTime,
+              exitTime,
+              if (workType == AttendanceWorkType.CASA) "" else preservedLunchTime,
+              isHoliday,
+              "",
+              workType,
+              customActivityId,
+              modality,
+              currentCoords?.latitude,
+              currentCoords?.longitude,
+            )
+          } else {
+            pendingSinceSeq = locationAttemptSeq
+            pendingAutoSave = true
+            onRequestOrRefreshLocation()
+          }
         },
         enabled = !isMutating &&
-          hasValidLocation &&
+          !pendingAutoSave &&
           (workType == AttendanceWorkType.CASA || entryTime.isNotBlank()) &&
           selectedMembers.isNotEmpty() &&
           !isExactDuplicate,
@@ -1817,6 +1789,7 @@ fun AddPastAttendanceDialog(
       ) {
         Text(
           when {
+            pendingAutoSave -> "Confirmando…"
             isExactDuplicate -> "Ya registrada"
             isAlreadyRegistered -> "Actualizar fecha"
             else -> "Confirmar"
@@ -1830,6 +1803,46 @@ fun AddPastAttendanceDialog(
       }
     },
   )
+
+  LaunchedEffect(locationAttemptSeq, hasLocationPermission, currentCoords, pendingAutoSave) {
+    if (!pendingAutoSave) return@LaunchedEffect
+    if (hasLocationPermission && currentCoords != null) {
+      pendingAutoSave = false
+      showLastResortLocationDialog = false
+      onSave(
+        project,
+        selectedUtcMillis,
+        selectedMembers,
+        entryTime,
+        exitTime,
+        if (workType == AttendanceWorkType.CASA) "" else preservedLunchTime,
+        isHoliday,
+        "",
+        workType,
+        customActivityId,
+        modality,
+        currentCoords.latitude,
+        currentCoords.longitude,
+      )
+    } else if (locationAttemptSeq > pendingSinceSeq && !isLocatingLocation) {
+      pendingAutoSave = false
+      showLastResortLocationDialog = true
+    }
+  }
+
+  if (showLastResortLocationDialog) {
+    LocationRequiredLastResortDialog(
+      hasLocationPermission = hasLocationPermission,
+      isLocationServiceEnabled = isLocationServiceEnabled,
+      onRetry = {
+        showLastResortLocationDialog = false
+        pendingSinceSeq = locationAttemptSeq
+        pendingAutoSave = true
+        onRequestOrRefreshLocation()
+      },
+      onDismiss = { showLastResortLocationDialog = false },
+    )
+  }
 
   if (showAddMemberDialog) {
     SelectWorkerFichaDialog(
@@ -2742,3 +2755,51 @@ private fun DayScheduleWindowRow(
     }
   }
 }
+
+@Composable
+private fun LocationRequiredLastResortDialog(
+  hasLocationPermission: Boolean,
+  isLocationServiceEnabled: Boolean,
+  onRetry: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val helperLine = when {
+    !hasLocationPermission ->
+      "Concede el permiso de ubicación para poder registrar tu asistencia."
+    !isLocationServiceEnabled ->
+      "Activa el GPS / Ubicación del teléfono e intenta nuevamente."
+    else ->
+      "No pudimos confirmar tu ubicación actual. Verifica que el GPS esté activo e inténtalo otra vez."
+  }
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text("Ubicación requerida") },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+          text = "Por favor activa la ubicación para marcar asistencia.",
+          style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+        )
+        Text(
+          text = helperLine,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = onRetry,
+        modifier = Modifier.testTag("last_resort_location_retry_button"),
+      ) {
+        Text("Activar / Reintentar")
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) {
+        Text("Cerrar")
+      }
+    },
+  )
+}
+

@@ -1480,11 +1480,15 @@ test('filterProjectTasksForUi and sortHoistTasksBySecondDateDesc handle search, 
   );
 });
 
-test('Service Worker pre-caches Firebase 10.14.1 ESM modules and uses ignoreSearch offline fallback', async () => {
+test('Service Worker pre-caches Firebase 10.14.1 ESM modules, uses ignoreSearch, and supports waiting update prompt', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(sw.includes('avance-wtg-pwa-v22'));
+  const appJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
+  assert.ok(sw.includes('avance-wtg-pwa-v23'));
+  assert.ok(sw.includes("event.data?.type === 'SKIP_WAITING'"));
+  assert.ok(appJs.includes('apply-pwa-update'));
+  assert.ok(appJs.includes("postMessage({ type: 'SKIP_WAITING' })"));
   assert.ok(sw.includes('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'));
   assert.ok(sw.includes('https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'));
   assert.ok(sw.includes('https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js'));
@@ -1542,30 +1546,42 @@ test('requestLiveGpsFix validates bounds, enforces iPhone/denied errors, and rec
   clearCachedGpsCoordinates();
 });
 
-test('openCrewConfirmModal has no bare dateKey ReferenceError and both registration modals block without GPS', async () => {
+test('openCrewConfirmModal has no bare dateKey ReferenceError and GPS uses unobtrusive last-resort prompt in PWA and Android', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const attSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-attendance.js'), 'utf8');
+  const uiSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'ui-helpers.js'), 'utf8');
+  const attKt = fs.readFileSync(
+    path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceComponents.kt'),
+    'utf8'
+  );
   const crewStart = attSrc.indexOf('function openCrewConfirmModal');
   const crewEnd = attSrc.indexOf('function openTodayLunchModal');
   assert.ok(crewStart !== -1 && crewEnd > crewStart);
   const crewModalBody = attSrc.slice(crewStart, crewEnd);
   assert.equal(/\bdateKey,\s*$/m.test(crewModalBody), false);
-  assert.ok(attSrc.includes('confirmBtn.disabled = isSubmitting || chosen.size === 0 || missing.length > 0 || !gpsState.coords'));
-  assert.ok(attSrc.includes('submitBtn.disabled = isSubmitting || !gpsState.coords'));
-  assert.ok(attSrc.includes('#pd-retry-gps-btn'));
-  assert.ok(attSrc.includes('#cc-retry-gps-btn'));
+  assert.equal(attSrc.includes('Obteniendo ubicación GPS'), false);
+  assert.equal(attKt.includes('Obteniendo ubicación GPS'), false);
+  assert.ok(attSrc.includes('confirmBtn.disabled = isSubmitting || chosen.size === 0 || missing.length > 0'));
+  assert.equal(/\.disabled\s*=[^\n]*gpsState\.coords/.test(attSrc), false);
+  assert.ok(attSrc.includes('showLocationRequiredLastResortModal'));
+  assert.ok(uiSrc.includes('openOverlayAlert'));
+  assert.ok(attKt.includes('LocationRequiredLastResortDialog'));
+  assert.ok(attKt.includes('Por favor activa la ubicación para marcar asistencia.'));
 });
 
-test('Backups UI is strictly gated to Administrativo Platinum in both Web PWA and Android', async () => {
+test('Backups UI and self email migration are strictly gated to Administrativo Platinum in both Web PWA and Android', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const profJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
   const profKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProfileScreen.kt'), 'utf8');
 
   assert.ok(profJs.includes('caps.isPlatinumEffective ? renderBackupRecoveryCard(state) :'));
+  assert.ok(profJs.includes('const canMigrateSelf = !!state.capabilities?.isPlatinumEffective;'));
+  assert.ok(profJs.includes('isOwn && state.capabilities?.isPlatinumEffective'));
   assert.ok(profJs.includes("data-theme-val=\"system\""));
   assert.ok(profJs.includes('Rotación de Roles (Platinum)'));
   assert.ok(profKt.includes('if (capabilities.isPlatinumEffective) {'));
+  assert.ok(profKt.includes('if (isSelfProfile && capabilities.isPlatinumEffective)'));
 });
 
