@@ -12,7 +12,8 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Looper
 import androidx.core.content.ContextCompat
-import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -38,10 +39,18 @@ object DeviceLocationHelper {
     return fine || coarse
   }
 
+  fun isLocationServiceEnabled(context: Context): Boolean {
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+    return runCatching {
+      lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+        lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+    }.getOrDefault(false)
+  }
+
   @SuppressLint("MissingPermission")
   suspend fun fetchBestCurrentLocation(
     context: Context,
-    timeoutMs: Long = 6000L,
+    timeoutMs: Long = 10_000L,
   ): DeviceCoordinates? {
     if (!hasLocationPermission(context)) return null
     val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
@@ -80,48 +89,70 @@ object DeviceLocationHelper {
     context: Context,
     lm: LocationManager,
   ): Location? {
-    val provider = when {
-      lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
-      lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
-      else -> return null
+    val enabledProviders = buildList {
+      if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) add(LocationManager.GPS_PROVIDER)
+      if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) add(LocationManager.NETWORK_PROVIDER)
     }
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      suspendCancellableCoroutine { cont ->
-        val signal = CancellationSignal()
-        cont.invokeOnCancellation { signal.cancel() }
-        runCatching {
-          lm.getCurrentLocation(provider, signal, context.mainExecutor) { loc ->
-            if (cont.isActive) {
-              val valid = loc?.takeIf { it.latitude.isFinite() && it.longitude.isFinite() }
-              cont.resume(valid)
-            }
-          }
-        }.onFailure {
-          if (cont.isActive) cont.resume(null)
-        }
-      }
-    } else {
-      suspendCancellableCoroutine { cont ->
-        val listener = object : LocationListener {
-          override fun onLocationChanged(location: Location) {
-            runCatching { lm.removeUpdates(this) }
-            if (cont.isActive) {
-              val valid = location.takeIf { it.latitude.isFinite() && it.longitude.isFinite() }
-              cont.resume(valid)
-            }
-          }
+    if (enabledProviders.isEmpty()) return null
+    return suspendCancellableCoroutine { cont ->
+      val signals = mutableListOf<CancellationSignal>()
+      val listeners = mutableListOf<LocationListener>()
+      val finished = AtomicBoolean(false)
+      val remaining = AtomicInteger(enabledProviders.size)
 
-          @Deprecated("Deprecated in Java")
-          override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-          override fun onProviderEnabled(provider: String) {}
-          override fun onProviderDisabled(provider: String) {}
-        }
-        cont.invokeOnCancellation { runCatching { lm.removeUpdates(listener) } }
-        runCatching {
-          @Suppress("DEPRECATION")
-          lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
-        }.onFailure {
-          if (cont.isActive) cont.resume(null)
+      fun finish(location: Location?) {
+        if (!finished.compareAndSet(false, true)) return
+        signals.forEach { runCatching { it.cancel() } }
+        listeners.forEach { runCatching { lm.removeUpdates(it) } }
+        if (cont.isActive) cont.resume(location)
+      }
+
+      cont.invokeOnCancellation {
+        signals.forEach { runCatching { it.cancel() } }
+        listeners.forEach { runCatching { lm.removeUpdates(it) } }
+      }
+
+      enabledProviders.forEach { provider ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          val signal = CancellationSignal()
+          signals += signal
+          runCatching {
+            lm.getCurrentLocation(provider, signal, context.mainExecutor) { loc ->
+              val valid = loc?.takeIf { it.latitude.isFinite() && it.longitude.isFinite() }
+              if (valid != null) {
+                finish(valid)
+              } else if (remaining.decrementAndGet() <= 0) {
+                finish(null)
+              }
+            }
+          }.onFailure {
+            if (remaining.decrementAndGet() <= 0) finish(null)
+          }
+        } else {
+          val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+              val valid = location.takeIf { it.latitude.isFinite() && it.longitude.isFinite() }
+              if (valid != null) {
+                finish(valid)
+              } else if (remaining.decrementAndGet() <= 0) {
+                finish(null)
+              }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {
+              if (remaining.decrementAndGet() <= 0) finish(null)
+            }
+          }
+          listeners += listener
+          runCatching {
+            @Suppress("DEPRECATION")
+            lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+          }.onFailure {
+            if (remaining.decrementAndGet() <= 0) finish(null)
+          }
         }
       }
     }

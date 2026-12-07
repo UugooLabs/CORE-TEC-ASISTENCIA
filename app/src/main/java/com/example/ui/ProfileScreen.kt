@@ -424,11 +424,15 @@ fun ProfileScreen(
         title = {
           Column {
             Text(
-              text = "Perfil y Respaldos",
+              text = if (capabilities.isPlatinumEffective) "Perfil y Respaldos" else "Perfil",
               style = MaterialTheme.typography.titleLarge,
             )
             Text(
-              text = "Fichas de personal, cuenta Google, tema y copias cada 24h",
+              text = if (capabilities.isPlatinumEffective) {
+                "Fichas de personal, cuenta Google, tema y copias cada 24h"
+              } else {
+                "Fichas de personal, certificaciones, horarios y tema"
+              },
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -834,36 +838,38 @@ fun ProfileScreen(
           )
         }
 
-        // 6. Copias de respaldo y recuperación (después de Colaboradores y Ajustes, plegable y cerrado por defecto)
-        item {
-          BackupRecoveryExpandableCard(
-            backups = backups,
-            lastAutoBackupMillis = lastAutoBackupMillis,
-            expanded = backupsExpanded,
-            isMutating = isMutating,
-            onToggle = { backupsExpanded = !backupsExpanded },
-            onCreateBackup = { viewModel.createManualBackup() },
-            onExportJson = {
-              viewModel.exportBackupJsonToCache(context) { file, summary ->
-                exportedBackupState = file to summary
-              }
-            },
-            onImportJson = {
-              importBackupJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-            },
-            onRestoreCloudBackup = { backup ->
-              selectedRestoreMode = BackupRestoreMode.RESTORE_IN_PLACE
-              backupToRestore = backup
-            },
-            onExportCloudBackup = { backup ->
-              viewModel.exportBackupJsonToCache(context, backupId = backup.id) { file, summary ->
-                exportedBackupState = file to summary
-              }
-            },
-            onDeleteCloudBackup = { backup ->
-              viewModel.deleteBackup(backup.id)
-            },
-          )
+        // 6. Copias de respaldo y recuperación (exclusivo Administrativo Platinum, plegable y cerrado por defecto)
+        if (capabilities.isPlatinumEffective) {
+          item {
+            BackupRecoveryExpandableCard(
+              backups = backups,
+              lastAutoBackupMillis = lastAutoBackupMillis,
+              expanded = backupsExpanded,
+              isMutating = isMutating,
+              onToggle = { backupsExpanded = !backupsExpanded },
+              onCreateBackup = { viewModel.createManualBackup() },
+              onExportJson = {
+                viewModel.exportBackupJsonToCache(context) { file, summary ->
+                  exportedBackupState = file to summary
+                }
+              },
+              onImportJson = {
+                importBackupJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+              },
+              onRestoreCloudBackup = { backup ->
+                selectedRestoreMode = BackupRestoreMode.RESTORE_IN_PLACE
+                backupToRestore = backup
+              },
+              onExportCloudBackup = { backup ->
+                viewModel.exportBackupJsonToCache(context, backupId = backup.id) { file, summary ->
+                  exportedBackupState = file to summary
+                }
+              },
+              onDeleteCloudBackup = { backup ->
+                viewModel.deleteBackup(backup.id)
+              },
+            )
+          }
         }
 
         // 7. Apariencia (Claro / Oscuro)

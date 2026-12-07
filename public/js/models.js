@@ -523,12 +523,21 @@ export function workerProfileDocId(emailOrName) {
   return `wp_${clean}`;
 }
 
-export function parseTimeToMinutes(hhmm) {
-  const parts = String(hhmm || '').trim().split(':');
-  if (parts.length !== 2) return null;
+export function normalizeTimeHhMm(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  const parts = clean.split(':');
+  if (parts.length !== 2 && parts.length !== 3) return '';
   const h = Number(parts[0]);
   const m = Number(parts[1]);
-  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) return '';
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function parseTimeToMinutes(hhmm) {
+  const norm = normalizeTimeHhMm(hhmm);
+  if (!norm) return null;
+  const [h, m] = norm.split(':').map(Number);
   return h * 60 + m;
 }
 
@@ -571,6 +580,19 @@ export function formatDisplayDate(dateKey) {
   const parts = String(dateKey || '').split('-');
   if (parts.length !== 3) return dateKey || '';
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
+const MONTHS_ES_TITLES = [
+  'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+  'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
+];
+
+export function formatMonthTitleEs(monthKey) {
+  const [yStr, mStr] = String(monthKey || '').split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!y || !m || m < 1 || m > 12) return monthKey || '';
+  return `${MONTHS_ES_TITLES[m - 1]} ${y}`;
 }
 
 export function formatExcelDateDash(displayDate, dateKey = '') {

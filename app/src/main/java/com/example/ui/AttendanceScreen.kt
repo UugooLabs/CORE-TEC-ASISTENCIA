@@ -281,14 +281,19 @@ fun AttendanceScreen(
   var hasLocationPermission by remember {
     mutableStateOf(DeviceLocationHelper.hasLocationPermission(context))
   }
+  var isLocationServiceEnabled by remember {
+    mutableStateOf(DeviceLocationHelper.isLocationServiceEnabled(context))
+  }
 
   val refreshLocationOnly: () -> Unit = {
     scope.launch {
+      isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
       isLocatingLocation = true
       val coords = DeviceLocationHelper.fetchBestCurrentLocation(context)
       if (coords != null) {
         currentCoords = coords
       }
+      isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
       isLocatingLocation = false
     }
   }
@@ -298,6 +303,7 @@ fun AttendanceScreen(
   ) { results ->
     val granted = results.values.any { it } || DeviceLocationHelper.hasLocationPermission(context)
     hasLocationPermission = granted
+    isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
     if (granted) {
       refreshLocationOnly()
     }
@@ -305,6 +311,7 @@ fun AttendanceScreen(
 
   val requestOrRefreshLocation: () -> Unit = {
     hasLocationPermission = DeviceLocationHelper.hasLocationPermission(context)
+    isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
     if (hasLocationPermission) {
       refreshLocationOnly()
     } else {
@@ -1423,6 +1430,11 @@ fun AttendanceScreen(
         activeCrew = activeCrew,
         isMutating = isMutating,
         todayRecordsForProject = todayRecordsForSelected,
+        hasLocationPermission = hasLocationPermission,
+        isLocatingLocation = isLocatingLocation,
+        isLocationServiceEnabled = isLocationServiceEnabled,
+        currentCoords = currentCoords,
+        onRequestOrRefreshLocation = requestOrRefreshLocation,
         onToggleMember = { if (!isSoloRestricted) viewModel.toggleTodayCrewMember(proj, it) },
         onOpenAddFichaMemberDialog = { showAddFichaMemberDialog = true },
         onDismiss = { crewConfirmRequest = null },
@@ -1592,7 +1604,11 @@ fun AttendanceScreen(
           else -> "Registrar una fecha anterior enviará una solicitud para autorización de Supervisor o Administrativo."
         }
       },
+      hasLocationPermission = hasLocationPermission,
+      isLocatingLocation = isLocatingLocation,
+      isLocationServiceEnabled = isLocationServiceEnabled,
       currentCoords = currentCoords,
+      onRequestOrRefreshLocation = requestOrRefreshLocation,
       isMutating = isMutating,
       onAddFichaMember = { proj, prof -> viewModel.addFichaCrewMember(proj, prof) },
       onDismiss = { showPastAttendanceDialog = false },

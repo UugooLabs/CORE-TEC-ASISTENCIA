@@ -165,8 +165,14 @@ let unsubStandaloneAtt = () => {};
 let unsubStandaloneApp = () => {};
 let lastStandaloneAdminFlag = null;
 
+function resolveEffectiveDarkTheme(mode = state.themeMode) {
+  if (mode === 'dark') return true;
+  if (mode === 'light') return false;
+  return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-color-scheme: dark)')?.matches;
+}
+
 function applyTheme() {
-  document.documentElement.setAttribute('data-theme', state.themeMode === 'dark' ? 'dark' : 'light');
+  document.documentElement.setAttribute('data-theme', resolveEffectiveDarkTheme() ? 'dark' : 'light');
 }
 
 function recomputeCapabilities() {
@@ -437,7 +443,7 @@ function render() {
         <div class="topbar-actions">
           ${caps.canRotateRoles ? `<button class="icon-btn" data-shell-action="rotate-role" title="Probar vistas de rol">🎭 ${esc(caps.activePreview?.shortLabel || 'Platinum')}</button>` : ''}
           ${isIosSafari() && !isIosStandalone() ? `<button class="icon-btn" data-shell-action="ios-install" title="Instalar en iPhone">📲 iPhone</button>` : ''}
-          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Tema">${state.themeMode === 'dark' ? '☀️' : '🌙'}</button>
+          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Tema">${resolveEffectiveDarkTheme() ? '☀️' : '🌙'}</button>
           <button class="icon-btn" data-shell-action="sign-out" aria-label="Cerrar sesión">Salir</button>
         </div>
       </header>
@@ -505,7 +511,7 @@ function render() {
         ackAllConfirmations,
         setState,
         setThemeMode: (mode) => {
-          const next = mode === 'dark' ? 'dark' : 'light';
+          const next = mode === 'dark' || mode === 'system' ? mode : 'light';
           localStorage.setItem(THEME_KEY, next);
           setState({ themeMode: next });
         },
@@ -672,7 +678,7 @@ document.getElementById('app')?.addEventListener('click', async (e) => {
     clearSubscriptions();
     await signOut(auth);
   } else if (act === 'toggle-theme') {
-    const next = state.themeMode === 'dark' ? 'light' : 'dark';
+    const next = resolveEffectiveDarkTheme() ? 'light' : 'dark';
     localStorage.setItem(THEME_KEY, next);
     setState({ themeMode: next });
   } else if (act === 'reset-role') {
@@ -731,6 +737,24 @@ if (typeof window !== 'undefined') {
       syncCurrentUserProfileInProjects(active).catch(() => {});
       syncCurrentUserGooglePhotoInWorkerProfile(state.workerProfiles).catch(() => {});
       syncAdminFichasAccess(active, state.workerProfiles).catch(() => {});
+    }
+  });
+  window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener?.('change', () => {
+    if (state.themeMode === 'system') {
+      applyTheme();
+      render();
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+      const curMonth = currentTodayDateKey().slice(0, 7);
+      if (onlineNow !== state.isOnline) {
+        setState({ isOnline: onlineNow });
+      } else if (state.userEmail && state.activeTab === 'attendance' && state.attSelectedMonth === curMonth) {
+        render();
+      }
+      dispatchShiftReminderNotifications();
     }
   });
 }

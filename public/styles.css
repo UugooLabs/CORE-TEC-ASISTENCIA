@@ -1525,4 +1525,136 @@ button {
   box-shadow: 0 6px 20px rgba(24, 29, 26, 0.24);
 }
 
+/* Profiles Android Phone UI Parity */
+.profile-page-header {
+  padding: 2px 2px 4px;
+}
+
+.profile-page-title {
+  font-size: 21px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.profile-page-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.self-profile-card {
+  border-width: 1.5px;
+}
+
+.self-profile-card.role-admin {
+  border-color: rgba(180, 105, 24, 0.45);
+}
+
+.self-profile-card.role-worker {
+  border-color: rgba(57, 122, 80, 0.45);
+}
+
+.avatar-ring {
+  display: inline-flex;
+  padding: 2.5px;
+  border-radius: 50%;
+  border: 2.5px solid var(--primary);
+  background: var(--primary-container);
+  flex-shrink: 0;
+}
+
+.avatar-ring.role-admin {
+  border-color: var(--tertiary);
+  background: var(--tertiary-container);
+}
+
+.avatar-ring.role-worker {
+  border-color: var(--primary);
+  background: var(--primary-container);
+}
+
+.avatar-ring.role-viewer {
+  border-color: var(--outline);
+  background: var(--surface-variant);
+}
+
+.avatar-ring .avatar {
+  width: 64px;
+  height: 64px;
+  font-size: 22px;
+}
+
+.avatar-ring.is-sm {
+  padding: 2px;
+  border-width: 2px;
+}
+
+.avatar-ring.is-sm .avatar {
+  width: 46px;
+  height: 46px;
+  font-size: 16px;
+}
+
+.prof-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 2px 2px;
+}
+
+.segmented-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--outline);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--surface-variant);
+}
+
+.segmented-btn {
+  min-height: 42px;
+  padding: 6px 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--outline-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.segmented-btn:last-child {
+  border-right: none;
+}
+
+.segmented-btn.selected {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-weight: 800;
+}
+
+.btn-signout-outline {
+  width: 100%;
+  min-height: 50px;
+  border-radius: 14px;
+  border: 1.5px solid rgba(198, 40, 40, 0.55);
+  background: transparent;
+  color: var(--error);
+  font-size: 14.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.btn-signout-outline:active {
+  background: var(--error-bg);
+}
 

@@ -8,10 +8,19 @@ import {
   buildAttendanceWhatsAppMessage,
   evaluateAttendanceRemindersForDay,
   filterProjectTasksForUi,
+  formatMonthTitleEs,
   normalizePolicy,
   normalizeReminderConfig,
+  normalizeTimeHhMm,
+  parseTimeToMinutes,
   sortHoistTasksBySecondDateDesc,
 } from './public/js/models.js';
+import {
+  clearCachedGpsCoordinates,
+  getCachedGpsCoordinates,
+  isValidGpsCoords,
+  requestLiveGpsFix,
+} from './public/js/ui-helpers.js';
 import {
   buildFirestoreSnapshotPayload,
   buildPortableBackupBundle,
@@ -1475,7 +1484,7 @@ test('Service Worker pre-caches Firebase 10.14.1 ESM modules and uses ignoreSear
   const fs = await import('node:fs');
   const path = await import('node:path');
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(sw.includes('avance-wtg-pwa-v21'));
+  assert.ok(sw.includes('avance-wtg-pwa-v22'));
   assert.ok(sw.includes('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'));
   assert.ok(sw.includes('https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'));
   assert.ok(sw.includes('https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js'));
@@ -1483,4 +1492,80 @@ test('Service Worker pre-caches Firebase 10.14.1 ESM modules and uses ignoreSear
   assert.ok(sw.includes('ignoreSearch: true'));
 });
 
+test('iOS Safari HH:MM:SS time values normalize and parse cleanly without rejecting', () => {
+  assert.equal(normalizeTimeHhMm('08:30:45'), '08:30');
+  assert.equal(normalizeTimeHhMm('7:05'), '07:05');
+  assert.equal(normalizeTimeHhMm('25:99'), '');
+  assert.equal(parseTimeToMinutes('08:30:45'), 510);
+  assert.equal(parseTimeToMinutes('18:00'), 1080);
+  assert.equal(formatMonthTitleEs('2026-12'), 'Diciembre 2026');
+});
+
+test('requestLiveGpsFix validates bounds, enforces iPhone/denied errors, and recovers via offline watchPosition', async () => {
+  clearCachedGpsCoordinates();
+  assert.equal(isValidGpsCoords(-33.45, -70.66), true);
+  assert.equal(isValidGpsCoords(NaN, -70.66), false);
+  assert.equal(isValidGpsCoords(95, -70.66), false);
+
+  // 1. Permission denied fails immediately with clear iPhone guidance and caches nothing
+  const deniedGeo = {
+    getCurrentPosition: (_ok, err) => err({ code: 1 }),
+  };
+  const deniedRes = await requestLiveGpsFix({ forceFresh: true, geo: deniedGeo });
+  assert.equal(deniedRes.ok, false);
+  assert.equal(deniedRes.denied, true);
+  assert.ok(deniedRes.error.includes('iPhone'));
+  assert.equal(getCachedGpsCoordinates(), null);
+
+  // 2. Primary + coarse timeout/unavailable in offline mode -> watchPosition satellite lock succeeds
+  const offlineWatchGeo = {
+    getCurrentPosition: (_ok, err) => err({ code: 2 }),
+    watchPosition: (ok) => {
+      setTimeout(() => ok({ coords: { latitude: -42.379031, longitude: -73.660957, accuracy: 18 } }), 15);
+      return 77;
+    },
+    clearWatch: () => {},
+  };
+  const offlineRes = await requestLiveGpsFix({ forceFresh: true, geo: offlineWatchGeo });
+  assert.equal(offlineRes.ok, true);
+  assert.equal(offlineRes.coords.latitude, -42.379031);
+  assert.equal(offlineRes.coords.longitude, -73.660957);
+  assert.ok(getCachedGpsCoordinates() !== null);
+
+  // 3. Cached fix within 2 minutes resolves immediately without calling geolocation
+  const cachedRes = await requestLiveGpsFix({
+    forceFresh: false,
+    geo: { getCurrentPosition: () => { throw new Error('Should use 2-min cache'); } },
+  });
+  assert.equal(cachedRes.ok, true);
+  assert.equal(cachedRes.coords.latitude, -42.379031);
+  clearCachedGpsCoordinates();
+});
+
+test('openCrewConfirmModal has no bare dateKey ReferenceError and both registration modals block without GPS', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const attSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-attendance.js'), 'utf8');
+  const crewStart = attSrc.indexOf('function openCrewConfirmModal');
+  const crewEnd = attSrc.indexOf('function openTodayLunchModal');
+  assert.ok(crewStart !== -1 && crewEnd > crewStart);
+  const crewModalBody = attSrc.slice(crewStart, crewEnd);
+  assert.equal(/\bdateKey,\s*$/m.test(crewModalBody), false);
+  assert.ok(attSrc.includes('confirmBtn.disabled = isSubmitting || chosen.size === 0 || missing.length > 0 || !gpsState.coords'));
+  assert.ok(attSrc.includes('submitBtn.disabled = isSubmitting || !gpsState.coords'));
+  assert.ok(attSrc.includes('#pd-retry-gps-btn'));
+  assert.ok(attSrc.includes('#cc-retry-gps-btn'));
+});
+
+test('Backups UI is strictly gated to Administrativo Platinum in both Web PWA and Android', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const profJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
+  const profKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProfileScreen.kt'), 'utf8');
+
+  assert.ok(profJs.includes('caps.isPlatinumEffective ? renderBackupRecoveryCard(state) :'));
+  assert.ok(profJs.includes("data-theme-val=\"system\""));
+  assert.ok(profJs.includes('Rotación de Roles (Platinum)'));
+  assert.ok(profKt.includes('if (capabilities.isPlatinumEffective) {'));
+});
 

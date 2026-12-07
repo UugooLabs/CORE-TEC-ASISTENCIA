@@ -5,6 +5,7 @@ import {
   ASSIGNABLE_ROLES,
   COLLABORATOR_ROLES,
   EDITABLE_BUILT_IN_WORK_TYPES,
+  ROLE_PREVIEW_OPTIONS,
   STANDALONE_OFICINA_PROJECT_ID,
   WORK_TYPES,
   approvalNotificationKey,
@@ -19,6 +20,7 @@ import {
   formatDurationMinutes,
   formatHoursDecimal,
   formatIsoDateShortDisplay,
+  formatMonthTitleEs,
   isStandaloneAttendanceProjectId,
   labelForWorkType,
   normalizeCodeCatalog,
@@ -59,6 +61,18 @@ import {
   renderAvatar,
   showToast,
 } from './ui-helpers.js';
+
+function shiftProfileMonthKey(monthKey, delta) {
+  const [yStr, mStr] = String(monthKey || currentTodayDateKey().slice(0, 7)).split('-');
+  const d = new Date(Number(yStr) || new Date().getFullYear(), (Number(mStr) || 1) - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function roleVisualClass(conciseCargo) {
+  if (conciseCargo === 'Administrativo' || conciseCargo === 'Corporativo') return 'role-admin';
+  if (conciseCargo === 'Invitado') return 'role-viewer';
+  return 'role-worker';
+}
 
 export function renderProfilesTab(state) {
   const activeProjects = state.projects.filter((p) => !p.deleted);
@@ -105,6 +119,11 @@ export function renderProfilesTab(state) {
   } else {
     inboxRequests = allApprovals.filter((r) => normalizeEmail(r.requesterEmail) === state.userEmail);
   }
+
+  const hasInboxContent =
+    caps.canApproveSupervisorInbox ||
+    isCorporateOnly ||
+    inboxRequests.length > 0;
 
   const hasPendingActionable =
     !isCorporateOnly &&
@@ -195,9 +214,34 @@ export function renderProfilesTab(state) {
 
   // Collaborators across projects for 3x4 cards
   const projectCollabEntries = buildProjectCollaboratorDirectory(state, activeProjects);
+  const selfRoleClass = roleVisualClass(selfConciseCargo);
+  const selfMonthTitle = formatMonthTitleEs(monthKey);
+  const needsNotifPrompt =
+    typeof Notification !== 'undefined' && Notification.permission === 'default';
 
   return `
     <div class="list-stack">
+      <div class="profile-page-header">
+        <div class="profile-page-title">${caps.isPlatinumEffective ? 'Perfil y Respaldos' : 'Perfil'}</div>
+        <div class="profile-page-sub">${
+          caps.isPlatinumEffective
+            ? 'Fichas de personal, cuenta Google, tema y copias cada 24h'
+            : 'Fichas de personal, certificaciones, horarios y tema'
+        }</div>
+      </div>
+
+      ${
+        needsNotifPrompt
+          ? `<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;border-radius:16px;">
+              <div style="min-width:0;flex:1;">
+                <div style="font-weight:700;font-size:13.5px;">🔔 Activa notificaciones</div>
+                <div class="muted" style="font-size:12px;">Recibe alertas cuando aprueben o rechacen tus solicitudes y recordatorios de jornada.</div>
+              </div>
+              <button type="button" class="btn btn-tonal btn-sm" data-action="request-notification-perm">Activar</button>
+            </div>`
+          : ''
+      }
+
       ${
         unreadMine.length > 0
           ? `<div class="card" style="border-color:var(--primary);">
@@ -228,11 +272,13 @@ export function renderProfilesTab(state) {
           : ''
       }
 
-      ${hasPendingActionable ? renderInboxSection() : ''}
+      ${hasInboxContent && hasPendingActionable ? renderInboxSection() : ''}
 
-      <div class="card" style="border-color:var(--primary);">
-        <button type="button" style="display:flex;align-items:center;gap:14px;width:100%;background:none;border:none;padding:0;margin-bottom:10px;text-align:left;cursor:pointer;color:inherit;" data-action="open-ficha" data-email="${esc(state.userEmail)}">
-          ${renderAvatar(selfCard.photoUrl, selfCard.displayName, true)}
+      <div class="card self-profile-card ${selfRoleClass}">
+        <button type="button" style="display:flex;align-items:center;gap:14px;width:100%;background:none;border:none;padding:0;margin-bottom:8px;text-align:left;cursor:pointer;color:inherit;" data-action="open-ficha" data-email="${esc(state.userEmail)}">
+          <div class="avatar-ring ${selfRoleClass}">
+            ${renderAvatar(selfCard.photoUrl, selfCard.displayName, true)}
+          </div>
           <div style="flex:1;min-width:0;">
             <div style="font-weight:800;font-size:17px;line-height:1.2;">${esc(selfCard.displayName)}</div>
             <div class="muted" style="font-size:12.5px;word-break:break-all;">${esc(state.userEmail)}</div>
@@ -240,49 +286,67 @@ export function renderProfilesTab(state) {
             <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">
               <span class="badge ${selfCard.isAdmin ? 'badge-amber' : 'badge-green'}">${esc(selfTierLabel)}</span>
               ${selfCard.userCode ? `<span class="badge">Cód. ${esc(selfCard.userCode)}</span>` : ''}
-              ${selfAssignments.length > 0 ? `<span class="badge">${selfAssignments.length} proyecto${selfAssignments.length === 1 ? '' : 's'}</span>` : ''}
             </div>
           </div>
           <span class="muted" style="font-size:18px;font-weight:800;flex-shrink:0;">›</span>
         </button>
 
         ${
-          selfCard.ficha && (selfCard.ficha.irataLevel || selfCard.ficha.gwoCert || selfCard.ficha.driverLicense)
-            ? `<div class="chips-row" style="margin-bottom:10px;">
-                ${selfCard.ficha.irataLevel ? `<span class="badge badge-green">IRATA: ${esc(selfCard.ficha.irataLevel)}${selfCard.ficha.irataRenewalDate ? ` · ${esc(selfCard.ficha.irataRenewalDate)}` : ''}</span>` : ''}
-                ${selfCard.ficha.gwoCert ? `<span class="badge badge-amber">GWO: ${esc(selfCard.ficha.gwoCert)}${selfCard.ficha.gwoRenewalDate ? ` · ${esc(selfCard.ficha.gwoRenewalDate)}` : ''}</span>` : ''}
-                ${selfCard.ficha.driverLicense ? `<span class="badge">Lic. ${esc(selfCard.ficha.driverLicense)}</span>` : ''}
+          (selfCard.ficha && (selfCard.ficha.irataLevel || selfCard.ficha.gwoCert || selfCard.ficha.driverLicense)) || selfAssignments.length > 0
+            ? `<div class="chips-row" style="margin-bottom:6px;">
+                ${selfCard.ficha?.irataLevel ? `<span class="badge badge-green">🛡 ${esc(selfCard.ficha.irataLevel)}${selfCard.ficha.irataRenewalDate ? ` (${esc(selfCard.ficha.irataRenewalDate)})` : ''}</span>` : ''}
+                ${selfCard.ficha?.gwoCert ? `<span class="badge badge-amber">🎓 ${esc(selfCard.ficha.gwoCert)}${selfCard.ficha.gwoRenewalDate ? ` (${esc(selfCard.ficha.gwoRenewalDate)})` : ''}</span>` : ''}
+                ${selfCard.ficha?.driverLicense ? `<span class="badge">🚗 Lic. ${esc(selfCard.ficha.driverLicense)}</span>` : ''}
+                ${selfAssignments.length > 0 ? `<span class="badge badge-green">${selfAssignments.length} proyecto${selfAssignments.length === 1 ? '' : 's'}</span>` : ''}
               </div>`
             : ''
         }
 
+        <div class="muted" style="font-size:11.5px;margin-bottom:10px;">Toca tu tarjeta para ver ficha, foto o cambiar correo</div>
+
         <div style="border-top:1px solid var(--outline-variant);padding-top:10px;">
           <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:4px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-self-labor-ficha">
-            <div>
-              <div style="font-weight:800;font-size:13.5px;">Mi Ficha Laboral · ${esc(monthKey)}</div>
+            <div style="min-width:0;flex:1;">
+              <div style="font-weight:800;font-size:13.5px;">📅 Mi Ficha Laboral · ${esc(selfMonthTitle)}</div>
               <div class="muted" style="font-size:12px;">
                 ${esc(formatDurationMinutes(selfStats.totalMinutes))} · Proy ${selfStats.projectDaysCount}d · Bod ${selfStats.bodegaDaysCount}d · Casa ${selfStats.casaDaysCount}d
               </div>
             </div>
-            <span style="font-size:14px;font-weight:800;">${state.selfLaborFichaExpanded ? '▲' : '▼'}</span>
+            <span style="font-size:14px;font-weight:800;margin-left:8px;">${state.selfLaborFichaExpanded ? '▲' : '▼'}</span>
           </button>
           ${
             state.selfLaborFichaExpanded
-              ? `<div style="margin-top:10px;">
+              ? `<div style="margin-top:10px;" class="list-stack">
+                  <div class="att-month-bar">
+                    <button type="button" class="att-month-nav-btn" data-action="prev-prof-month" aria-label="Mes anterior">◀</button>
+                    <div class="att-month-title" style="font-size:14px;">${esc(selfMonthTitle)}</div>
+                    <button type="button" class="att-month-nav-btn" data-action="next-prof-month" aria-label="Mes siguiente">▶</button>
+                  </div>
                   <div class="kpi-grid">
                     <div class="kpi-box"><div class="kpi-label">Total</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.totalMinutes))}</div></div>
                     <div class="kpi-box"><div class="kpi-label">Extra 50%</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.overtime50Minutes))}</div></div>
                     <div class="kpi-box"><div class="kpi-label">Extra 100%</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.overtime100Minutes))}</div></div>
                     <div class="kpi-box"><div class="kpi-label">Standby</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.standbyMinutes))}</div></div>
                   </div>
-                  <button class="btn btn-secondary btn-sm btn-block" style="margin-top:8px;" data-action="open-ficha" data-email="${esc(state.userEmail)}">Ver calendario completo</button>
+                  <div class="card-subtle">
+                    <div style="font-weight:700;font-size:12.5px;margin-bottom:4px;">Horas por semana</div>
+                    ${selfStats.weeklyBreakdown
+                      .map(
+                        (w) => `<div class="row-between" style="font-size:12px;padding:3px 0;border-bottom:1px solid var(--outline-variant);">
+                          <span>${esc(w.weekLabel)}</span>
+                          <strong>${esc(formatHoursDecimal(w.totalMinutes))}</strong>
+                        </div>`
+                      )
+                      .join('')}
+                  </div>
+                  <button class="btn btn-secondary btn-sm btn-block" data-action="open-ficha" data-email="${esc(state.userEmail)}">Ver ficha y calendario completo</button>
                 </div>`
               : ''
           }
         </div>
       </div>
 
-      ${!hasPendingActionable ? renderInboxSection() : ''}
+      ${hasInboxContent && !hasPendingActionable ? renderInboxSection() : ''}
 
       ${
         caps.canManageWorkerProfiles
@@ -290,7 +354,7 @@ export function renderProfilesTab(state) {
               <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-fichas">
                 <div>
                   <div class="section-title">Fichas de Colaboradores (${otherFichas.length})</div>
-                  <div class="section-subtitle">Certificaciones, proyectos asignados, correo y foto</div>
+                  <div class="section-subtitle">Agregar colaboradores, certificaciones, códigos y proyectos</div>
                 </div>
                 <span style="font-size:14px;font-weight:800;">${state.fichasExpanded ? '▲' : '▼'}</span>
               </button>
@@ -314,75 +378,76 @@ export function renderProfilesTab(state) {
           : ''
       }
 
-      <div class="card">
-        <div class="section-header">
-          <div>
-            <div class="section-title">Colaboradores en tus proyectos (${projectCollabEntries.length})</div>
-            <div class="section-subtitle">Toca una ficha para ver cargo y certificaciones</div>
-          </div>
+      <div class="prof-section-head">
+        <span style="font-size:18px;">👥</span>
+        <div>
+          <div class="section-title">Colaboradores en tus proyectos (${projectCollabEntries.length})</div>
+          <div class="section-subtitle">Toca cualquier tarjeta para ver su ficha y certificaciones</div>
         </div>
-        ${
-          projectCollabEntries.length === 0
-            ? `<div class="muted" style="text-align:center;padding:12px;">Aún no hay proyectos compartidos.</div>`
-            : `<div class="collab-grid-3">
-                ${projectCollabEntries
-                  .map((entry) => {
-                    const isSelf = entry.email === state.userEmail;
-                    const badgeCls =
-                      entry.conciseCargo === 'Administrativo' || entry.conciseCargo === 'Corporativo'
-                        ? 'badge-amber'
-                        : entry.conciseCargo === 'Invitado'
-                        ? ''
-                        : 'badge-green';
-                    return `<button type="button" class="collab-card-3x4 ${isSelf ? 'is-self' : ''}" data-action="open-ficha" data-email="${esc(entry.email)}">
-                      ${renderAvatar(entry.photoUrl, entry.displayName, false)}
-                      <div class="collab-name">${esc(isSelf ? `${entry.displayName} (Tú)` : entry.displayName)}</div>
-                      <span class="badge ${badgeCls}" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(entry.conciseCargo)}</span>
-                    </button>`;
-                  })
-                  .join('')}
-              </div>`
-        }
       </div>
+      ${
+        projectCollabEntries.length === 0
+          ? `<div class="card" style="padding:14px;"><div class="muted" style="text-align:center;">Aún no tienes proyectos compartidos. Cuando te agreguen a un proyecto verás a tus compañeros aquí.</div></div>`
+          : `<div class="collab-grid-3">
+              ${projectCollabEntries
+                .map((entry) => {
+                  const isSelf = entry.email === state.userEmail;
+                  const cRoleCls = roleVisualClass(entry.conciseCargo);
+                  const badgeCls =
+                    cRoleCls === 'role-admin' ? 'badge-amber' : cRoleCls === 'role-viewer' ? '' : 'badge-green';
+                  return `<button type="button" class="collab-card-3x4 ${isSelf ? 'is-self' : ''}" data-action="open-ficha" data-email="${esc(entry.email)}">
+                    <div class="avatar-ring is-sm ${cRoleCls}">
+                      ${renderAvatar(entry.photoUrl, entry.displayName, false)}
+                    </div>
+                    <div class="collab-name">${esc(isSelf ? `${entry.displayName} (Tú)` : entry.displayName)}</div>
+                    <span class="badge ${badgeCls}" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(entry.conciseCargo)}</span>
+                  </button>`;
+                })
+                .join('')}
+            </div>`
+      }
 
       ${caps.canManageWorkerProfiles ? renderCodesProjectsSettingsCard(state, activeProjects, caps) : ''}
 
       ${renderShiftReminderSettingsCard(state)}
 
-      ${renderBackupRecoveryCard(state)}
+      ${caps.isPlatinumEffective ? renderBackupRecoveryCard(state) : ''}
 
       <div class="card">
         <div class="section-header" style="margin-bottom:8px;">
           <div>
             <div class="section-title">Apariencia (Claro / Oscuro)</div>
-            <div class="section-subtitle">Elige el tema visual de la aplicación</div>
           </div>
         </div>
-        <div class="grid-2">
-          <button class="btn ${state.themeMode === 'light' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="set-theme" data-theme-val="light">☀️ Claro</button>
-          <button class="btn ${state.themeMode === 'dark' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="set-theme" data-theme-val="dark">🌙 Oscuro</button>
+        <div class="segmented-3">
+          <button type="button" class="segmented-btn ${(state.themeMode || 'light') === 'system' ? 'selected' : ''}" data-action="set-theme" data-theme-val="system">📱 Sistema</button>
+          <button type="button" class="segmented-btn ${state.themeMode === 'light' ? 'selected' : ''}" data-action="set-theme" data-theme-val="light">☀️ Claro</button>
+          <button type="button" class="segmented-btn ${state.themeMode === 'dark' ? 'selected' : ''}" data-action="set-theme" data-theme-val="dark">🌙 Oscuro</button>
         </div>
       </div>
 
       ${
         caps.canRotateRoles
-          ? `<div class="card">
-              <div class="section-header" style="margin-bottom:8px;">
-                <div>
-                  <div class="section-title">Rotación de perfiles (Platinum)</div>
-                  <div class="section-subtitle">${caps.isPreviewActive ? `Vista activa: ${esc(caps.activePreview.label)}` : 'Simula la interfaz de cualquier cargo sin afectar tus permisos'}</div>
+          ? `<div class="card" style="${caps.isPreviewActive ? 'border-color:var(--tertiary);border-width:1.5px;' : ''}">
+              <div class="row-between" style="margin-bottom:8px;">
+                <div style="min-width:0;flex:1;">
+                  <div class="section-title">⇄ Rotación de Roles (Platinum)</div>
+                  <div class="section-subtitle">${caps.isPreviewActive ? `Viendo la app como: ${esc(caps.activePreview.label)}` : 'Prueba cómo ven la aplicación los demás perfiles'}</div>
                 </div>
+                ${caps.isPreviewActive ? `<button type="button" class="btn btn-tonal btn-sm" data-shell-action="reset-role">Restaurar</button>` : ''}
               </div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button class="btn btn-tonal btn-sm" style="flex:1;" data-shell-action="rotate-role">🎭 ${caps.isPreviewActive ? esc(caps.activePreview.shortLabel) : 'Cambiar vista'}</button>
-                ${caps.isPreviewActive ? `<button class="btn btn-secondary btn-sm" data-shell-action="reset-role">Volver a Platinum</button>` : ''}
+              <div class="chips-row">
+                ${ROLE_PREVIEW_OPTIONS.map((opt) => {
+                  const isSel = !caps.activePreview ? opt.id === 'ADMIN_PLATINUM' : caps.activePreview.id === opt.id;
+                  return `<button type="button" class="chip ${isSel ? 'selected' : ''}" data-action="pick-role-preview" data-preview-id="${esc(opt.id)}">${esc(opt.shortLabel)}</button>`;
+                }).join('')}
               </div>
             </div>`
           : ''
       }
 
-      <div class="card" style="padding:12px;">
-        <button class="btn btn-danger btn-block" data-shell-action="sign-out">Cerrar sesión</button>
+      <div style="padding-top:4px;">
+        <button type="button" class="btn-signout-outline" data-shell-action="sign-out">↪ Cerrar sesión</button>
       </div>
     </div>
   `;
@@ -919,6 +984,7 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
     } else if (action === 'open-ficha') {
       openWorkerFichaDetailModal(btn.dataset.email, state, activeProjects);
     } else if (action === 'create-cloud-backup') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede gestionar respaldos');
       if (activeProjects.length === 0) {
         showToast('No hay proyectos activos para respaldar');
         return;
@@ -931,6 +997,7 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
         showToast(err.message || 'Error al crear respaldo');
       }
     } else if (action === 'export-backup-json') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede exportar respaldos');
       if (activeProjects.length === 0) {
         showToast('No hay proyectos activos para exportar');
         return;
@@ -945,6 +1012,7 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
         showToast(err.message || 'No se pudo exportar el respaldo');
       }
     } else if (action === 'export-cloud-backup') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede gestionar respaldos');
       const backupId = btn.dataset.backupId;
       if (!backupId) return;
       try {
@@ -955,6 +1023,7 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
         showToast(err.message || 'No se pudo exportar este respaldo');
       }
     } else if (action === 'restore-cloud-backup') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede restaurar respaldos');
       const backup = (state.backups || []).find((b) => b.id === btn.dataset.backupId);
       if (!backup) return;
       openBackupRecoveryModal({
@@ -967,7 +1036,18 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
         },
       });
     } else if (action === 'toggle-backups') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede gestionar respaldos');
       setState?.({ backupsExpanded: !state.backupsExpanded });
+    } else if (action === 'prev-prof-month') {
+      const cur = state.attSelectedMonth || currentTodayDateKey().slice(0, 7);
+      setState?.({ attSelectedMonth: shiftProfileMonthKey(cur, -1) });
+    } else if (action === 'next-prof-month') {
+      const cur = state.attSelectedMonth || currentTodayDateKey().slice(0, 7);
+      setState?.({ attSelectedMonth: shiftProfileMonthKey(cur, 1) });
+    } else if (action === 'pick-role-preview') {
+      if (!state.capabilities?.canRotateRoles) return;
+      const pid = btn.dataset.previewId || '';
+      setState?.({ activePreviewId: pid === 'ADMIN_PLATINUM' || !pid ? null : pid });
     } else if (action === 'toggle-inbox') {
       setState?.({ inboxExpanded: !state.inboxExpanded });
     } else if (action === 'toggle-fichas') {
@@ -1019,6 +1099,7 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
     } else if (action === 'change-self-email') {
       openChangeSelfEmailModal(state, activeProjects);
     } else if (action === 'delete-cloud-backup') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede eliminar respaldos');
       const backupId = btn.dataset.backupId;
       if (!backupId) return;
       try {
@@ -1071,6 +1152,10 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
   root.addEventListener('change', async (e) => {
     const fileInput = e.target.closest('#import-backup-file');
     if (!fileInput) return;
+    if (!getState()?.capabilities?.isPlatinumEffective) {
+      fileInput.value = '';
+      return showToast('Solo Administrativo Platinum puede importar respaldos');
+    }
     const file = fileInput.files?.[0];
     if (!file) return;
     try {
@@ -1451,8 +1536,13 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
 
       ${
         showMonthlyStats && stats
-          ? `<div class="kpi-grid">
-              <div class="kpi-box"><div class="kpi-label">Total (${esc(monthKey)})</div><div class="kpi-value">${esc(formatHoursDecimal(stats.totalMinutes))}</div></div>
+          ? `<div class="att-month-bar">
+              <button type="button" class="att-month-nav-btn" id="ficha-prev-month" aria-label="Mes anterior">◀</button>
+              <div class="att-month-title" style="font-size:15px;">${esc(formatMonthTitleEs(monthKey))}</div>
+              <button type="button" class="att-month-nav-btn" id="ficha-next-month" aria-label="Mes siguiente">▶</button>
+            </div>
+            <div class="kpi-grid">
+              <div class="kpi-box"><div class="kpi-label">Total</div><div class="kpi-value">${esc(formatHoursDecimal(stats.totalMinutes))}</div></div>
               <div class="kpi-box"><div class="kpi-label">Extra 50%</div><div class="kpi-value">${esc(formatHoursDecimal(stats.overtime50Minutes))}</div></div>
               <div class="kpi-box"><div class="kpi-label">Extra 100%</div><div class="kpi-value">${esc(formatHoursDecimal(stats.overtime100Minutes))}</div></div>
               <div class="kpi-box"><div class="kpi-label">Standby</div><div class="kpi-value">${esc(formatHoursDecimal(stats.standbyMinutes))}</div></div>
@@ -1472,7 +1562,7 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
             </div>
 
             <div>
-              <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Calendario del mes (${esc(monthKey)})</div>
+              <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Calendario del mes · ${esc(formatMonthTitleEs(monthKey))}</div>
               <div class="calendar-grid">
                 ${['L', 'M', 'X', 'J', 'V', 'S', 'D'].map((d) => `<div class="cal-head">${d}</div>`).join('')}
                 ${calPad
@@ -1499,6 +1589,20 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
       }
     </div>`,
     (body, close) => {
+      body.querySelector('#ficha-prev-month')?.addEventListener('click', () => {
+        openWorkerFichaDetailModal(
+          targetEmail,
+          { ...state, attSelectedMonth: shiftProfileMonthKey(monthKey, -1) },
+          activeProjects
+        );
+      });
+      body.querySelector('#ficha-next-month')?.addEventListener('click', () => {
+        openWorkerFichaDetailModal(
+          targetEmail,
+          { ...state, attSelectedMonth: shiftProfileMonthKey(monthKey, 1) },
+          activeProjects
+        );
+      });
       body.querySelector('#ficha-edit-btn')?.addEventListener('click', () => {
         close();
         openEditFichaModal(ficha || { email: cleanEmail, displayName, photoUrl }, state, activeProjects);

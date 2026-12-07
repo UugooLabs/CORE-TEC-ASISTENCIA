@@ -31,6 +31,7 @@ import {
   normalizeCodeCatalog,
   normalizeEmail,
   normalizePolicy,
+  normalizeTimeHhMm,
   parseTimeToMinutes,
   pillLabelForWorkType,
   predefinedProjectCrewMembers,
@@ -47,7 +48,14 @@ import {
   updateWorkspaceSchedulePolicy,
   upsertAttendanceBatch,
 } from './repository.js';
-import { captureGpsCoordinates, esc, openModal, showToast } from './ui-helpers.js';
+import {
+  captureGpsCoordinates,
+  esc,
+  getCachedGpsCoordinates,
+  openModal,
+  requestLiveGpsFix,
+  showToast,
+} from './ui-helpers.js';
 import { openWorkerFichaDetailModal } from './views-profiles.js';
 import { downloadExcelWorkbook } from './xlsx-exporter.js';
 
@@ -1003,6 +1011,14 @@ function openCrewConfirmModal({
   let isManualTime = false;
   let lateComment = '';
   let isSubmitting = false;
+  const cachedGps = getCachedGpsCoordinates();
+  const gpsState = {
+    coords: cachedGps,
+    locating: !cachedGps,
+    denied: false,
+    error: '',
+  };
+  const gpsCancelRef = { cancel: null };
 
   const scheduledStartMins = scheduledStartMinutesForDate(activeSchedulePolicy, todayKey);
   const scheduledStartLabel = `${String(Math.floor(scheduledStartMins / 60)).padStart(2, '0')}:${String(scheduledStartMins % 60).padStart(2, '0')}`;
@@ -1020,6 +1036,7 @@ function openCrewConfirmModal({
     `<div class="list-stack" id="cc-modal-wrap">
       <div style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-6px;">${esc(placeSubtitle)}${esc(holidaySuffix)}</div>
       <div id="cc-missing-warning"></div>
+      <div id="cc-location-guard"></div>
       ${
         isSoloRestricted
           ? `<div class="card-subtle" style="font-size:13px;">
@@ -1053,8 +1070,9 @@ function openCrewConfirmModal({
         <button type="button" class="btn btn-primary" id="cc-confirm-btn">Confirmar</button>
       </div>
     </div>`,
-    (body, close) => {
+    (body, close, registerOnClose) => {
       const warningEl = body.querySelector('#cc-missing-warning');
+      const locationGuardEl = body.querySelector('#cc-location-guard');
       const headingEl = body.querySelector('#cc-members-heading');
       const chipsEl = body.querySelector('#cc-members-chips');
       const pickerWrap = body.querySelector('#cc-ficha-picker-inline');
@@ -1094,6 +1112,24 @@ function openCrewConfirmModal({
                   <strong>Sin ingreso previo:</strong> ${esc(missing.map((m) => m.displayName).join(', '))}. Deben marcar ingreso antes de poder marcar la salida (o desmárcalos arriba).
                 </div>`
               : '';
+        }
+        if (locationGuardEl) {
+          if (gpsState.coords) {
+            // Keep clean when valid GPS coordinates are captured
+            locationGuardEl.innerHTML = '';
+          } else if (gpsState.locating) {
+            locationGuardEl.innerHTML = `<div class="notice-box notice-box-warn">
+              📍 Obteniendo ubicación GPS… es obligatoria para registrar tu asistencia (funciona sin internet).
+            </div>`;
+          } else {
+            locationGuardEl.innerHTML = `<div class="notice-box notice-box-error">
+              <div style="margin-bottom:6px;"><strong>Ubicación obligatoria:</strong> ${esc(gpsState.error || 'Activa la Localización para poder registrar asistencia.')}</div>
+              <button type="button" class="btn btn-tonal btn-sm" id="cc-retry-gps-btn">Permitir / Reintentar ubicación</button>
+            </div>`;
+            locationGuardEl.querySelector('#cc-retry-gps-btn')?.addEventListener('click', () => {
+              triggerGpsCapture(true);
+            });
+          }
         }
         if (manualToggleBtn) {
           manualToggleBtn.textContent = isManualTime
@@ -1135,8 +1171,23 @@ function openCrewConfirmModal({
           }
         }
         if (confirmBtn) {
-          confirmBtn.disabled = isSubmitting || chosen.size === 0 || missing.length > 0;
+          confirmBtn.disabled = isSubmitting || chosen.size === 0 || missing.length > 0 || !gpsState.coords;
         }
+      };
+
+      const triggerGpsCapture = (forceFresh = false) => {
+        gpsCancelRef.cancel?.();
+        requestLiveGpsFix({
+          forceFresh,
+          cancelRef: gpsCancelRef,
+          onStatus: (st) => {
+            gpsState.coords = st.coords || null;
+            gpsState.locating = st.status === 'locating';
+            gpsState.denied = !!st.denied;
+            gpsState.error = st.error || '';
+            syncDynamicSections();
+          },
+        });
       };
 
       const renderCrewChips = () => {
@@ -1242,7 +1293,7 @@ function openCrewConfirmModal({
       }
       if (timeInput) {
         timeInput.addEventListener('change', () => {
-          const val = String(timeInput.value || '').trim();
+          const val = normalizeTimeHhMm(timeInput.value);
           if (val) {
             timeHhMm = val;
             isManualTime = true;
@@ -1258,20 +1309,46 @@ function openCrewConfirmModal({
           syncDynamicSections();
         };
       }
+      const clockTickTimer = setInterval(() => {
+        if (!isManualTime) {
+          const refreshed = currentTimeHhMm(new Date());
+          if (refreshed !== timeHhMm) {
+            timeHhMm = refreshed;
+            if (timeInput) timeInput.value = refreshed;
+            syncDynamicSections();
+          }
+        }
+      }, 10000);
+      registerOnClose?.(() => {
+        clearInterval(clockTickTimer);
+        gpsCancelRef.cancel?.();
+      });
+
       cancelBtn.onclick = close;
       confirmBtn.onclick = async () => {
         const chosenList = getChosenMembers();
         const missing = getMembersWithoutEntry();
         if (chosenList.length === 0 || missing.length > 0 || isSubmitting) return;
+        if (!gpsState.coords) {
+          showToast('Debes permitir y obtener tu ubicación GPS antes de registrar.');
+          triggerGpsCapture(true);
+          return;
+        }
         isSubmitting = true;
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Guardando…';
-        const finalTime = (timeInput?.value || timeHhMm).trim() || currentTimeHhMm(new Date());
+        const confirmNow = new Date();
+        const confirmDateKey = isManualTime ? todayKey : currentTodayDateKey(confirmNow);
+        const confirmDisplayDate = formatDisplayDate(confirmDateKey);
+        const confirmMonthKey = confirmDateKey.slice(0, 7);
+        const finalTime = isManualTime
+          ? (normalizeTimeHhMm(timeInput?.value || timeHhMm) || currentTimeHhMm(confirmNow))
+          : currentTimeHhMm(confirmNow);
         const noteToSave =
-          isEntry && workType !== 'CASA' && isAttendanceLateOver10Min(finalTime, activeSchedulePolicy, todayKey)
+          isEntry && workType !== 'CASA' && isAttendanceLateOver10Min(finalTime, activeSchedulePolicy, confirmDateKey)
             ? lateComment.trim().slice(0, 150)
             : '';
-        const coords = await captureGpsCoordinates();
+        const coords = gpsState.coords;
         const offlineNote =
           typeof navigator !== 'undefined' && navigator.onLine === false
             ? ' · Sin conexión: guardado en Pendiente de carga'
@@ -1292,15 +1369,15 @@ function openCrewConfirmModal({
                 customActivityId,
                 codeCatalog,
                 modality,
-                dateKey,
-                displayDate,
-                monthKey,
+                dateKey: confirmDateKey,
+                displayDate: confirmDisplayDate,
+                monthKey: confirmMonthKey,
                 entryTime: isEntry ? finalTime : (existingForDate[0]?.entryTime || ''),
                 exitTime: isEntry ? '' : finalTime,
                 holiday: !!state.attHoliday,
                 manualTime: isManualTime,
-                latitude: coords?.latitude ?? null,
-                longitude: coords?.longitude ?? null,
+                latitude: coords.latitude,
+                longitude: coords.longitude,
                 note: noteToSave,
                 requesterRole: myRole,
                 knownWorkerProfiles: state.workerProfiles,
@@ -1322,15 +1399,15 @@ function openCrewConfirmModal({
                 customActivityId,
                 codeCatalog,
                 modality,
-                dateKey,
-                displayDate,
-                monthKey,
+                dateKey: confirmDateKey,
+                displayDate: confirmDisplayDate,
+                monthKey: confirmMonthKey,
                 entryTime: isEntry ? finalTime : '',
                 exitTime: isEntry ? '' : finalTime,
                 holiday: !!state.attHoliday,
                 manualTime: true,
-                latitude: coords?.latitude ?? null,
-                longitude: coords?.longitude ?? null,
+                latitude: coords.latitude,
+                longitude: coords.longitude,
                 note: noteToSave,
                 requesterRole: myRole,
                 knownWorkerProfiles: state.workerProfiles,
@@ -1348,15 +1425,15 @@ function openCrewConfirmModal({
                 customActivityId,
                 codeCatalog,
                 modality,
-                dateKey,
-                displayDate,
-                monthKey,
+                dateKey: confirmDateKey,
+                displayDate: confirmDisplayDate,
+                monthKey: confirmMonthKey,
                 entryTime: isEntry ? finalTime : '',
                 exitTime: isEntry ? '' : finalTime,
                 holiday: !!state.attHoliday,
                 manualTime: isManualTime,
-                latitude: coords?.latitude ?? null,
-                longitude: coords?.longitude ?? null,
+                latitude: coords.latitude,
+                longitude: coords.longitude,
                 note: noteToSave,
                 requesterRole: myRole,
                 knownWorkerProfiles: state.workerProfiles,
@@ -1370,17 +1447,17 @@ function openCrewConfirmModal({
           await upsertAttendanceBatch({
             project,
             members: chosenList,
-            dateKey,
-            displayDate,
-            monthKey,
+            dateKey: confirmDateKey,
+            displayDate: confirmDisplayDate,
+            monthKey: confirmMonthKey,
             entryTime: isEntry ? finalTime : null,
             exitTime: isEntry ? null : finalTime,
             workType,
             customActivityId,
             codeCatalog,
             modality,
-            latitude: coords?.latitude ?? null,
-            longitude: coords?.longitude ?? null,
+            latitude: coords.latitude,
+            longitude: coords.longitude,
             holiday: !!state.attHoliday,
             manualTime: isManualTime,
             note: noteToSave || null,
@@ -1399,6 +1476,9 @@ function openCrewConfirmModal({
 
       renderCrewChips();
       syncDynamicSections();
+      if (!gpsState.coords) {
+        triggerGpsCapture(false);
+      }
     }
   );
 }
@@ -1521,6 +1601,14 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
   });
   const chosen = new Set(isSoloRestricted ? [state.userEmail] : initialMembers.map((m) => m.email));
   let isHoliday = false;
+  let isSubmitting = false;
+  const cachedGps = getCachedGpsCoordinates();
+  const gpsState = {
+    coords: cachedGps,
+    locating: !cachedGps,
+    error: '',
+  };
+  const gpsCancelRef = { cancel: null };
 
   const renderMemberChips = (container) => {
     if (!container) return;
@@ -1606,6 +1694,7 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
     'Registrar fecha anterior',
     `<form id="past-form">
       <div class="muted" style="font-size:12.5px;font-weight:700;color:var(--primary);margin-bottom:10px;">${esc(placeLabel)}</div>
+      <div id="pd-location-guard" style="margin-bottom:8px;"></div>
       ${
         !isSoloRestricted
           ? `<div class="field"><label>Integrantes predefinidos</label>
@@ -1630,19 +1719,63 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
             </div>`
           : ''
       }
-      <button type="submit" class="btn btn-primary btn-block">${isApprover ? 'Confirmar' : 'Enviar solicitud'}</button>
+      <button type="submit" class="btn btn-primary btn-block" id="pd-submit-btn">${isApprover ? 'Confirmar' : 'Enviar solicitud'}</button>
     </form>`,
-    (body, close) => {
+    (body, close, registerOnClose) => {
       if (!isSoloRestricted) {
         renderMemberChips(body.querySelector('#pd-members'));
       }
+      const locationGuardEl = body.querySelector('#pd-location-guard');
+      const submitBtn = body.querySelector('#pd-submit-btn');
       const holidayBtn = body.querySelector('#pd-holiday-btn');
+      const syncSubmitAndLocation = () => {
+        if (locationGuardEl) {
+          if (gpsState.coords) {
+            locationGuardEl.innerHTML = '';
+          } else if (gpsState.locating) {
+            locationGuardEl.innerHTML = `<div class="notice-box notice-box-warn">
+              📍 Obteniendo ubicación GPS… es obligatoria para registrar asistencia (funciona sin internet).
+            </div>`;
+          } else {
+            locationGuardEl.innerHTML = `<div class="notice-box notice-box-error">
+              <div style="margin-bottom:6px;"><strong>Ubicación obligatoria:</strong> ${esc(gpsState.error || 'Activa la Localización para registrar fecha anterior.')}</div>
+              <button type="button" class="btn btn-tonal btn-sm" id="pd-retry-gps-btn">Permitir / Reintentar ubicación</button>
+            </div>`;
+            locationGuardEl.querySelector('#pd-retry-gps-btn')?.addEventListener('click', () => {
+              triggerPdGps(true);
+            });
+          }
+        }
+        if (submitBtn) {
+          submitBtn.disabled = isSubmitting || !gpsState.coords;
+        }
+      };
+      const triggerPdGps = (forceFresh = false) => {
+        gpsCancelRef.cancel?.();
+        requestLiveGpsFix({
+          forceFresh,
+          cancelRef: gpsCancelRef,
+          onStatus: (st) => {
+            gpsState.coords = st.coords || null;
+            gpsState.locating = st.status === 'locating';
+            gpsState.error = st.error || '';
+            syncSubmitAndLocation();
+          },
+        });
+      };
+      registerOnClose?.(() => {
+        gpsCancelRef.cancel?.();
+      });
+
       const syncHolidayBtn = () => {
         if (!holidayBtn) return;
         holidayBtn.className = `btn ${isHoliday ? 'btn-primary' : 'btn-secondary'} btn-block`;
         holidayBtn.textContent = isHoliday ? '✓ Feriado marcado (100%)' : 'Marcar como feriado (100%)';
       };
       syncHolidayBtn();
+      syncSubmitAndLocation();
+      if (!gpsState.coords) triggerPdGps(false);
+
       if (holidayBtn) {
         holidayBtn.onclick = () => {
           isHoliday = !isHoliday;
@@ -1651,14 +1784,23 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
       }
       body.querySelector('#past-form').onsubmit = async (ev) => {
         ev.preventDefault();
+        if (isSubmitting) return;
+        if (!gpsState.coords) {
+          showToast('Debes permitir y obtener tu ubicación GPS antes de registrar.');
+          triggerPdGps(true);
+          return;
+        }
         const dk = body.querySelector('#pd-date').value;
         if (!dk) return showToast('Selecciona la fecha');
-        const entryVal = workType === 'CASA' ? '' : String(body.querySelector('#pd-entry')?.value || '').trim();
-        const exitVal = workType === 'CASA' ? '' : String(body.querySelector('#pd-exit')?.value || '').trim();
+        const entryVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-entry')?.value);
+        const exitVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-exit')?.value);
         if (workType !== 'CASA' && exitVal && !entryVal) {
           return showToast('Debes ingresar hora de entrada antes de registrar la salida.');
         }
         const membersList = [...chosen].map((em) => memberMap.get(em) || { email: em, displayName: em.split('@')[0] });
+        const coords = gpsState.coords;
+        isSubmitting = true;
+        if (submitBtn) submitBtn.disabled = true;
         try {
           if (isApprover) {
             await upsertAttendanceBatch({
@@ -1675,6 +1817,8 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
               customActivityId,
               codeCatalog,
               modality,
+              latitude: coords.latitude,
+              longitude: coords.longitude,
               manualTime: false,
               knownWorkerProfiles: state.workerProfiles,
             });
@@ -1695,6 +1839,8 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
               lunchTime: '',
               exitTime: exitVal,
               holiday: workType === 'CASA' ? false : isHoliday,
+              latitude: coords.latitude,
+              longitude: coords.longitude,
               manualTime: false,
               requesterRole: myRole,
               knownWorkerProfiles: state.workerProfiles,
@@ -1703,6 +1849,8 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
           }
           close();
         } catch (err) {
+          isSubmitting = false;
+          syncSubmitAndLocation();
           showToast(err.message);
         }
       };

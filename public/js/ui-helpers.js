@@ -22,9 +22,16 @@ export function showToast(message) {
   }, 3400);
 }
 
+let activeModalCleanup = null;
+
 export function openModal(title, bodyHtml, onMount) {
+  if (typeof document === 'undefined') return;
   const root = document.getElementById('modal-root');
   if (!root) return;
+  if (activeModalCleanup) {
+    try { activeModalCleanup(); } catch {}
+    activeModalCleanup = null;
+  }
   root.innerHTML = `
     <div class="modal-backdrop" id="modal-backdrop">
       <div class="modal-sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
@@ -36,15 +43,31 @@ export function openModal(title, bodyHtml, onMount) {
       </div>
     </div>
   `;
-  const close = () => { root.innerHTML = ''; };
+  let onCloseCb = null;
+  const registerOnClose = (fn) => {
+    onCloseCb = typeof fn === 'function' ? fn : null;
+    activeModalCleanup = onCloseCb;
+  };
+  const close = () => {
+    const fn = onCloseCb;
+    onCloseCb = null;
+    if (activeModalCleanup === fn) activeModalCleanup = null;
+    try { fn?.(); } catch {}
+    root.innerHTML = '';
+  };
   root.querySelector('#modal-close-btn')?.addEventListener('click', close);
   root.querySelector('#modal-backdrop')?.addEventListener('click', (e) => {
     if (e.target?.id === 'modal-backdrop') close();
   });
-  if (onMount) onMount(root.querySelector('#modal-body'), close);
+  if (onMount) onMount(root.querySelector('#modal-body'), close, registerOnClose);
 }
 
 export function closeModal() {
+  if (activeModalCleanup) {
+    try { activeModalCleanup(); } catch {}
+    activeModalCleanup = null;
+  }
+  if (typeof document === 'undefined') return;
   const root = document.getElementById('modal-root');
   if (root) root.innerHTML = '';
 }
@@ -58,15 +81,245 @@ export function renderAvatar(photoUrl, displayName, large = false) {
   return `<div class="${cls}" aria-label="${esc(displayName)}">${esc(initial)}</div>`;
 }
 
-export async function captureGpsCoordinates(timeoutMs = 5000) {
-  if (typeof navigator === 'undefined' || !navigator.geolocation) return null;
-  return new Promise((resolve) => {
-    navigator.geolocation.getCurrentPosition(
-      (pos) => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude }),
-      () => resolve(null),
-      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 60000 }
-    );
+const GPS_CACHE_MAX_AGE_MS = 120_000;
+let lastKnownGps = null;
+
+export function isValidGpsCoords(lat, lon) {
+  return (
+    typeof lat === 'number' &&
+    typeof lon === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180
+  );
+}
+
+export function getCachedGpsCoordinates(maxAgeMs = GPS_CACHE_MAX_AGE_MS) {
+  if (!lastKnownGps) return null;
+  if (Date.now() - lastKnownGps.timestamp > maxAgeMs) return null;
+  return { ...lastKnownGps };
+}
+
+export function clearCachedGpsCoordinates() {
+  lastKnownGps = null;
+}
+
+function recordValidPosition(pos) {
+  const lat = Number(pos?.coords?.latitude);
+  const lon = Number(pos?.coords?.longitude);
+  if (!isValidGpsCoords(lat, lon)) return null;
+  const accRaw = Number(pos?.coords?.accuracy);
+  const entry = {
+    latitude: lat,
+    longitude: lon,
+    accuracy: Number.isFinite(accRaw) ? accRaw : null,
+    timestamp: Date.now(),
+  };
+  lastKnownGps = entry;
+  return { ...entry };
+}
+
+function describeGpsError(err) {
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    return 'La ubicación requiere conexión HTTPS o la app instalada.';
+  }
+  const code = Number(err?.code || 0);
+  if (code === 1) {
+    return 'Permiso de ubicación denegado. En iPhone revisa Ajustes > Privacidad y seguridad > Localización > Sitios de Safari (o Avance WTG) y activa "Al usar la app".';
+  }
+  if (code === 2) {
+    return 'Ubicación no disponible sin señal satelital. Verifica que Localización esté activa en el teléfono y pulsa Reintentar.';
+  }
+  if (code === 3) {
+    return 'Tiempo agotado buscando señal GPS (offline). Acércate a cielo abierto y pulsa Reintentar.';
+  }
+  return 'No se pudo obtener tu ubicación GPS. Verifica los permisos de Localización.';
+}
+
+export async function requestLiveGpsFix({
+  forceFresh = false,
+  onStatus = null,
+  cancelRef = null,
+  geo = typeof navigator !== 'undefined' ? navigator.geolocation : null,
+} = {}) {
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    const res = {
+      ok: false,
+      denied: false,
+      coords: null,
+      error: 'La ubicación requiere HTTPS o la app instalada.',
+    };
+    onStatus?.({ status: 'error', ...res });
+    return res;
+  }
+  if (!geo || typeof geo.getCurrentPosition !== 'function') {
+    const res = {
+      ok: false,
+      denied: false,
+      coords: null,
+      error: 'Tu navegador no soporta geolocalización.',
+    };
+    onStatus?.({ status: 'error', ...res });
+    return res;
+  }
+  if (!forceFresh) {
+    const cached = getCachedGpsCoordinates();
+    if (cached) {
+      const res = { ok: true, denied: false, coords: cached, error: '' };
+      onStatus?.({ status: 'ready', ...res });
+      return res;
+    }
+  }
+
+  let cancelled = false;
+  let activeWatchId = null;
+  let watchTimer = null;
+  const cancel = () => {
+    cancelled = true;
+    if (watchTimer != null) {
+      clearTimeout(watchTimer);
+      watchTimer = null;
+    }
+    if (activeWatchId != null && typeof geo.clearWatch === 'function') {
+      try { geo.clearWatch(activeWatchId); } catch {}
+      activeWatchId = null;
+    }
+  };
+  if (cancelRef && typeof cancelRef === 'object') {
+    cancelRef.cancel = cancel;
+  }
+
+  onStatus?.({ status: 'locating', ok: false, denied: false, coords: null, error: '' });
+
+  const tryGetCurrent = (options) =>
+    new Promise((resolve) => {
+      try {
+        geo.getCurrentPosition(
+          (pos) => resolve({ pos, err: null }),
+          (err) => resolve({ pos: null, err }),
+          options
+        );
+      } catch (err) {
+        resolve({ pos: null, err });
+      }
+    });
+
+  // 1) Synchronous call preserves Safari/iOS user-gesture requirement
+  const primary = await tryGetCurrent({
+    enableHighAccuracy: true,
+    timeout: 12000,
+    maximumAge: forceFresh ? 0 : GPS_CACHE_MAX_AGE_MS,
   });
+  if (cancelled) return { ok: false, denied: false, coords: null, error: '' };
+  const primaryCoords = recordValidPosition(primary.pos);
+  if (primaryCoords) {
+    const res = { ok: true, denied: false, coords: primaryCoords, error: '' };
+    onStatus?.({ status: 'ready', ...res });
+    return res;
+  }
+
+  if (Number(primary.err?.code) === 1) {
+    const res = {
+      ok: false,
+      denied: true,
+      coords: null,
+      error: describeGpsError(primary.err),
+    };
+    onStatus?.({ status: 'denied', ...res });
+    return res;
+  }
+
+  // 2) Offline GPS cold-start fallback: brief coarse check + watchPosition for satellite lock
+  const coarsePromise = tryGetCurrent({
+    enableHighAccuracy: false,
+    timeout: 7000,
+    maximumAge: 300000,
+  });
+
+  const watchPromise =
+    typeof geo.watchPosition === 'function'
+      ? new Promise((resolve) => {
+          let settled = false;
+          const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            if (watchTimer != null) {
+              clearTimeout(watchTimer);
+              watchTimer = null;
+            }
+            if (activeWatchId != null && typeof geo.clearWatch === 'function') {
+              try { geo.clearWatch(activeWatchId); } catch {}
+              activeWatchId = null;
+            }
+            resolve(val);
+          };
+          watchTimer = setTimeout(() => finish({ pos: null, err: { code: 3 } }), 8000);
+          try {
+            activeWatchId = geo.watchPosition(
+              (pos) => {
+                if (isValidGpsCoords(Number(pos?.coords?.latitude), Number(pos?.coords?.longitude))) {
+                  finish({ pos, err: null });
+                }
+              },
+              (err) => {
+                if (Number(err?.code) === 1) finish({ pos: null, err });
+              },
+              { enableHighAccuracy: true, maximumAge: 0 }
+            );
+          } catch (err) {
+            finish({ pos: null, err });
+          }
+        })
+      : Promise.resolve({ pos: null, err: null });
+
+  const coarse = await coarsePromise;
+  if (cancelled) return { ok: false, denied: false, coords: null, error: '' };
+  const coarseCoords = recordValidPosition(coarse.pos);
+  if (coarseCoords) {
+    cancel();
+    const res = { ok: true, denied: false, coords: coarseCoords, error: '' };
+    onStatus?.({ status: 'ready', ...res });
+    return res;
+  }
+  if (Number(coarse.err?.code) === 1) {
+    cancel();
+    const res = {
+      ok: false,
+      denied: true,
+      coords: null,
+      error: describeGpsError(coarse.err),
+    };
+    onStatus?.({ status: 'denied', ...res });
+    return res;
+  }
+
+  const watched = await watchPromise;
+  if (cancelled) return { ok: false, denied: false, coords: null, error: '' };
+  const watchedCoords = recordValidPosition(watched.pos);
+  if (watchedCoords) {
+    const res = { ok: true, denied: false, coords: watchedCoords, error: '' };
+    onStatus?.({ status: 'ready', ...res });
+    return res;
+  }
+
+  const finalErr = watched.err || coarse.err || primary.err;
+  const denied = Number(finalErr?.code) === 1;
+  const res = {
+    ok: false,
+    denied,
+    coords: null,
+    error: describeGpsError(finalErr),
+  };
+  onStatus?.({ status: denied ? 'denied' : 'error', ...res });
+  return res;
+}
+
+export async function captureGpsCoordinates(timeoutMs = 10000) {
+  const res = await requestLiveGpsFix();
+  return res.ok && res.coords ? { latitude: res.coords.latitude, longitude: res.coords.longitude } : null;
 }
 
 export function openWhatsAppShare(text) {

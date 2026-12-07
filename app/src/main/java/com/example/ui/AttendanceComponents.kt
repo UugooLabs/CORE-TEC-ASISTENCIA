@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -569,6 +570,11 @@ fun CrewConfirmAndShareDialog(
   activeCrew: List<CrewMember>,
   isMutating: Boolean,
   todayRecordsForProject: List<AttendanceRecord> = emptyList(),
+  hasLocationPermission: Boolean = true,
+  isLocatingLocation: Boolean = false,
+  isLocationServiceEnabled: Boolean = true,
+  currentCoords: DeviceCoordinates? = null,
+  onRequestOrRefreshLocation: () -> Unit = {},
   onToggleMember: (CrewMember) -> Unit,
   onOpenAddFichaMemberDialog: () -> Unit,
   onDismiss: () -> Unit,
@@ -581,6 +587,12 @@ fun CrewConfirmAndShareDialog(
     comment: String,
   ) -> Unit,
 ) {
+  LaunchedEffect(hasLocationPermission, currentCoords) {
+    if (!hasLocationPermission || currentCoords == null) {
+      onRequestOrRefreshLocation()
+    }
+  }
+  val hasValidLocation = hasLocationPermission && currentCoords != null
   var timeHhMm by remember(initialTimeHhMm) { mutableStateOf(initialTimeHhMm) }
   var isManualTimeSelected by remember(initialIsManualTime) { mutableStateOf(initialIsManualTime) }
   val workType = initialWorkType
@@ -790,6 +802,46 @@ fun CrewConfirmAndShareDialog(
               .testTag("late_entry_comment_input"),
           )
         }
+        // Mandatory GPS notice (only rendered while permission or coordinates are missing)
+        if (!hasValidLocation) {
+          Surface(
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("crew_location_required_banner"),
+          ) {
+            Column(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text(
+                text = when {
+                  !hasLocationPermission ->
+                    "Ubicación obligatoria: concede permiso de Ubicación para registrar tu asistencia."
+                  isLocatingLocation ->
+                    "Obteniendo ubicación GPS (sin conexión toma unos segundos)…"
+                  !isLocationServiceEnabled ->
+                    "Activa el GPS / Ubicación del dispositivo para obtener tus coordenadas."
+                  else ->
+                    "No se han podido obtener tus coordenadas GPS aún. Reintenta para registrar."
+                },
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onErrorContainer,
+              )
+              TextButton(
+                onClick = onRequestOrRefreshLocation,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+              ) {
+                Text(
+                  text = if (!hasLocationPermission) "Permitir ubicación" else "Reintentar ubicación",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                )
+              }
+            }
+          }
+        }
       }
     },
     confirmButton = {
@@ -804,7 +856,7 @@ fun CrewConfirmAndShareDialog(
             if (isLateOver10Min) lateComment.trim() else "",
           )
         },
-        enabled = !isMutating && activeCrew.isNotEmpty() && membersWithoutEntry.isEmpty(),
+        enabled = !isMutating && hasValidLocation && activeCrew.isNotEmpty() && membersWithoutEntry.isEmpty(),
         modifier = Modifier.testTag("confirm_crew_and_share_button"),
       ) {
         Text("Confirmar")
@@ -1336,7 +1388,11 @@ fun AddPastAttendanceDialog(
   isSoloRestricted: Boolean = false,
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
   approvalNoticeForProject: (Project, Boolean) -> String? = { _, _ -> null },
+  hasLocationPermission: Boolean = true,
+  isLocatingLocation: Boolean = false,
+  isLocationServiceEnabled: Boolean = true,
   currentCoords: DeviceCoordinates? = null,
+  onRequestOrRefreshLocation: () -> Unit = {},
   isMutating: Boolean,
   onAddFichaMember: (Project, WorkerProfile) -> CrewMember?,
   onDismiss: () -> Unit,
@@ -1356,6 +1412,12 @@ fun AddPastAttendanceDialog(
     longitude: Double?,
   ) -> Unit,
 ) {
+  LaunchedEffect(hasLocationPermission, currentCoords) {
+    if (!hasLocationPermission || currentCoords == null) {
+      onRequestOrRefreshLocation()
+    }
+  }
+  val hasValidLocation = hasLocationPermission && currentCoords != null
   val utc = remember { TimeZone.getTimeZone("UTC") }
   val workType = inheritedWorkType
   val customActivityId = if (workType == AttendanceWorkType.CUSTOM) inheritedCustomActivityId else ""
@@ -1685,6 +1747,46 @@ fun AddPastAttendanceDialog(
             Text(if (isHoliday) "Feriado marcado (100%)" else "Marcar como feriado (100%)")
           }
         }
+
+        if (!hasValidLocation) {
+          Surface(
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("past_location_required_banner"),
+          ) {
+            Column(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text(
+                text = when {
+                  !hasLocationPermission ->
+                    "Ubicación obligatoria: concede permiso de Ubicación para registrar asistencia."
+                  isLocatingLocation ->
+                    "Obteniendo ubicación GPS (sin conexión toma unos segundos)…"
+                  !isLocationServiceEnabled ->
+                    "Activa el GPS / Ubicación del dispositivo para obtener tus coordenadas."
+                  else ->
+                    "No se han podido obtener tus coordenadas GPS aún. Reintenta para guardar."
+                },
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onErrorContainer,
+              )
+              TextButton(
+                onClick = onRequestOrRefreshLocation,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+              ) {
+                Text(
+                  text = if (!hasLocationPermission) "Permitir ubicación" else "Reintentar ubicación",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                )
+              }
+            }
+          }
+        }
       }
     },
     confirmButton = {
@@ -1707,6 +1809,7 @@ fun AddPastAttendanceDialog(
           )
         },
         enabled = !isMutating &&
+          hasValidLocation &&
           (workType == AttendanceWorkType.CASA || entryTime.isNotBlank()) &&
           selectedMembers.isNotEmpty() &&
           !isExactDuplicate,
