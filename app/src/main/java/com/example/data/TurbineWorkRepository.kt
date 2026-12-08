@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import com.example.R
 import com.example.model.ActivityCodeOverride
 import com.example.model.AdminTier
+import com.example.model.AppReleaseInfo
 import com.example.model.ApprovalRequestType
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
@@ -3810,6 +3811,117 @@ class TurbineWorkRepository(
             "updatedAt" to FieldValue.serverTimestamp(),
           )
         ).awaitQueued()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  fun observeAppReleaseConfig(): Flow<AppReleaseInfo?> = flow {
+    val uid = auth.currentUser?.uid ?: run {
+      emit(null)
+      return@flow
+    }
+    val path = "workspaceConfig/appRelease"
+    emitAll(
+      workspaceConfigCollection()
+        .document("appRelease")
+        .snapshots()
+        .map { snapshot ->
+          if (!snapshot.exists()) {
+            null
+          } else {
+            val code = (snapshot.get("latestVersionCode") as? Number)?.toInt() ?: 0
+            val name = snapshot.getString("latestVersionName").orEmpty().trim()
+            val url = snapshot.getString("apkDownloadUrl").orEmpty().trim()
+            if (code <= 0 || name.isBlank() || !url.startsWith("https://")) {
+              null
+            } else {
+              AppReleaseInfo(
+                latestVersionCode = code,
+                latestVersionName = name,
+                apkDownloadUrl = url,
+                releaseNotes = snapshot.getString("releaseNotes").orEmpty().trim(),
+                mandatory = snapshot.getBoolean("mandatory") ?: false,
+                publishedAtMillis = (snapshot.get("publishedAtMillis") as? Number)?.toLong() ?: 0L,
+                publishedByEmail = snapshot.getString("publishedByEmail").orEmpty().trim(),
+              )
+            }
+          }
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.GET, path, uid)
+          emit(null)
+        }
+    )
+  }
+
+  suspend fun publishAppReleaseConfig(
+    release: AppReleaseInfo,
+    adminProjects: List<Project>,
+  ): Result<Unit> {
+    val path = "workspaceConfig/appRelease"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val sourceProject = adminProjects.firstOrNull { proj ->
+        !proj.deleted && (
+          proj.ownerId == uid ||
+            proj.ownerEmail.equals(actorEmail, ignoreCase = true) ||
+            proj.adminTierForEmail(actorEmail) == AdminTier.PLATINUM
+          )
+      } ?: return Result.failure(
+        IllegalStateException("Solo Administrativo Platinum con proyecto activo puede publicar actualizaciones APK.")
+      )
+
+      val cleanCode = release.latestVersionCode
+      if (cleanCode !in 1..1_000_000) {
+        return Result.failure(IllegalArgumentException("El código de versión debe estar entre 1 y 1.000.000."))
+      }
+      val cleanName = release.latestVersionName.trim().take(40)
+      if (cleanName.isBlank()) {
+        return Result.failure(IllegalArgumentException("Ingresa el nombre de versión (ej. 1.1)."))
+      }
+      val cleanUrl = release.apkDownloadUrl.trim().take(500)
+      if (cleanUrl.length < 10 || !cleanUrl.startsWith("https://") || cleanUrl.any(Char::isWhitespace)) {
+        return Result.failure(IllegalArgumentException("Ingresa un enlace HTTPS válido para descargar el APK."))
+      }
+      val cleanNotes = release.releaseNotes.trim().take(400)
+      val nowMillis = System.currentTimeMillis()
+      val docRef = workspaceConfigCollection().document("appRelease")
+      val existing = getDocumentCacheFirstOrNull(docRef)
+      if (existing?.exists() != true) {
+        val payload = mapOf(
+          "ownerId" to uid,
+          "sourceProjectId" to sourceProject.id,
+          "latestVersionCode" to cleanCode,
+          "latestVersionName" to cleanName,
+          "apkDownloadUrl" to cleanUrl,
+          "releaseNotes" to cleanNotes,
+          "mandatory" to release.mandatory,
+          "publishedAtMillis" to nowMillis,
+          "publishedByEmail" to actorEmail.take(120),
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        docRef.set(payload).awaitQueued()
+      } else {
+        val updates = mapOf(
+          "sourceProjectId" to sourceProject.id,
+          "latestVersionCode" to cleanCode,
+          "latestVersionName" to cleanName,
+          "apkDownloadUrl" to cleanUrl,
+          "releaseNotes" to cleanNotes,
+          "mandatory" to release.mandatory,
+          "publishedAtMillis" to nowMillis,
+          "publishedByEmail" to actorEmail.take(120),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        docRef.update(updates).awaitQueued()
       }
       Result.success(Unit)
     } catch (e: CancellationException) {

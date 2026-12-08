@@ -345,6 +345,37 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AppReleaseConfig": {
+      "title": "AppReleaseConfig",
+      "description": "Metadatos compartidos de la última versión publicada del APK Android.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "sourceProjectId": { "type": "string" },
+        "latestVersionCode": { "type": "integer" },
+        "latestVersionName": { "type": "string" },
+        "apkDownloadUrl": { "type": "string" },
+        "releaseNotes": { "type": "string" },
+        "mandatory": { "type": "boolean" },
+        "publishedAtMillis": { "type": "integer" },
+        "publishedByEmail": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "sourceProjectId",
+        "latestVersionCode",
+        "latestVersionName",
+        "apkDownloadUrl",
+        "releaseNotes",
+        "mandatory",
+        "publishedAtMillis",
+        "publishedByEmail",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -373,7 +404,7 @@
       "description": "Fichas de perfil administradas por Administrativos y legibles por su titular."
     },
     "/workspaceConfig/{configId}": {
-      "description": "Configuración compartida de jornadas laborales para Oficina y Bodega."
+      "description": "Configuración compartida de jornadas laborales, catálogo de códigos, despacho diario Telegram y versión APK (appRelease)."
     },
     "/standaloneAttendance/{attendanceId}": {
       "schema": { "$ref": "#/entities/AttendanceRecord" },

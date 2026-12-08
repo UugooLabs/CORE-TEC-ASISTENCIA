@@ -864,7 +864,20 @@ service cloud.firestore {
              (!('sentByEmail' in data) || (data.sentByEmail is string && data.sentByEmail.size() <= 120));
     }
 
-    // Shared Workspace Config (Schedules, Activity Codes & Daily Telegram Dispatch)
+    function isValidAppRelease(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.sourceProjectId is string && isValidId(data.sourceProjectId) &&
+             data.latestVersionCode is int && data.latestVersionCode >= 1 && data.latestVersionCode <= 1000000 &&
+             data.latestVersionName is string && data.latestVersionName.size() >= 1 && data.latestVersionName.size() <= 40 &&
+             data.apkDownloadUrl is string && data.apkDownloadUrl.size() >= 10 && data.apkDownloadUrl.size() <= 500 &&
+             data.apkDownloadUrl.matches('^https://[^\\s]+$') &&
+             (!('releaseNotes' in data) || (data.releaseNotes is string && data.releaseNotes.size() <= 400)) &&
+             (!('mandatory' in data) || data.mandatory is bool) &&
+             (!('publishedAtMillis' in data) || (data.publishedAtMillis is int && data.publishedAtMillis >= 0)) &&
+             (!('publishedByEmail' in data) || (data.publishedByEmail is string && data.publishedByEmail.size() <= 120));
+    }
+
+    // Shared Workspace Config (Schedules, Activity Codes, Daily Telegram Dispatch & App Release)
     match /workspaceConfig/{configId} {
       allow get: if hasVerifiedEmail() && isValidId(configId);
 
@@ -893,6 +906,13 @@ service cloud.firestore {
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'createdAt', 'updatedAt']) &&
                            incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'sentByEmail', 'createdAt', 'updatedAt']) &&
                            isValidTelegramDaily(incoming())
+                         ) ||
+                         (
+                           configId == 'appRelease' &&
+                           isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidAppRelease(incoming())
                          )
                        );
 
@@ -918,6 +938,13 @@ service cloud.firestore {
                            configId == 'telegramDaily' &&
                            incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'sentByEmail', 'createdAt', 'updatedAt']) &&
                            isValidTelegramDaily(incoming())
+                         ) ||
+                         (
+                           configId == 'appRelease' &&
+                           isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidAppRelease(incoming())
                          )
                        );
     }

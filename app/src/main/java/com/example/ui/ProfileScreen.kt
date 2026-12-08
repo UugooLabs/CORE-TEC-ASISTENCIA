@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -62,6 +63,7 @@ import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -117,7 +119,9 @@ import com.example.auth.signOut
 import com.example.data.BackupBundle
 import com.example.data.BackupRestoreMode
 import com.example.data.BackupRestoreSummary
+import com.example.BuildConfig
 import com.example.model.AdminTier
+import com.example.model.AppReleaseInfo
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceModality
@@ -140,6 +144,7 @@ import com.example.model.formatDurationMinutes
 import com.example.model.formatIsoDateShortDisplay
 import com.example.model.resolveConciseCargoLabel
 import com.example.notifications.AttendanceNotificationHelper
+import com.example.telegram.TelegramBotClient
 import com.example.ui.components.CollaboratorFichaDetailCard
 import com.example.ui.components.CreateProjectSheet
 import com.example.ui.components.EditSelfCertificationsDialog
@@ -187,6 +192,7 @@ fun ProfileScreen(
   val overtimePolicyByProject by viewModel.overtimePolicyByProject.collectAsStateWithLifecycle()
   val workspaceCodeCatalog by viewModel.workspaceCodeCatalog.collectAsStateWithLifecycle()
   val attendanceReminderConfig by viewModel.attendanceReminderConfig.collectAsStateWithLifecycle()
+  val appReleaseInfo by viewModel.appReleaseInfo.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
 
@@ -215,6 +221,8 @@ fun ProfileScreen(
   var ajustesExpanded by remember { mutableStateOf(false) }
   var remindersExpanded by remember { mutableStateOf(false) }
   var backupsExpanded by remember { mutableStateOf(false) }
+  var releasePublisherExpanded by remember { mutableStateOf(false) }
+  var showPublishReleaseDialog by remember { mutableStateOf(false) }
   var inboxExpanded by remember { mutableStateOf(false) }
   var inboxHistoryExpanded by remember { mutableStateOf(false) }
   var selectedFichaEmail by remember { mutableStateOf<String?>(null) }
@@ -496,6 +504,27 @@ fun ProfileScreen(
                 }
               }
             }
+          }
+        }
+
+        val currentUpdate = appReleaseInfo?.takeIf { it.hasUpdateFor(BuildConfig.VERSION_CODE) }
+        if (currentUpdate != null) {
+          item {
+            AppUpdateAvailableCard(
+              release = currentUpdate,
+              installedVersionName = BuildConfig.VERSION_NAME,
+              installedVersionCode = BuildConfig.VERSION_CODE,
+              onDownload = {
+                runCatching {
+                  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(currentUpdate.apkDownloadUrl.trim())).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  context.startActivity(intent)
+                }.onFailure {
+                  Toast.makeText(context, "No se pudo abrir el enlace de descarga", Toast.LENGTH_SHORT).show()
+                }
+              },
+            )
           }
         }
 
@@ -872,6 +901,31 @@ fun ProfileScreen(
           }
         }
 
+        // 6B. Publicación de actualizaciones APK (exclusivo Administrativo Platinum)
+        if (capabilities.isPlatinumEffective) {
+          item {
+            AppReleasePublisherCard(
+              currentRelease = appReleaseInfo,
+              installedVersionCode = BuildConfig.VERSION_CODE,
+              installedVersionName = BuildConfig.VERSION_NAME,
+              expanded = releasePublisherExpanded,
+              telegramConfigured = TelegramBotClient.isConfigured(),
+              onToggle = { releasePublisherExpanded = !releasePublisherExpanded },
+              onOpenPublishDialog = { showPublishReleaseDialog = true },
+              onTestDownload = { url ->
+                runCatching {
+                  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  context.startActivity(intent)
+                }.onFailure {
+                  Toast.makeText(context, "No se pudo abrir el enlace de descarga", Toast.LENGTH_SHORT).show()
+                }
+              },
+            )
+          }
+        }
+
         // 7. Apariencia (Claro / Oscuro)
         item {
           Card(
@@ -945,6 +999,26 @@ fun ProfileScreen(
         }
       }
     }
+  }
+
+  if (showPublishReleaseDialog) {
+    PublishAppReleaseDialog(
+      currentRelease = appReleaseInfo,
+      installedVersionCode = BuildConfig.VERSION_CODE,
+      isMutating = isMutating,
+      onDismiss = { showPublishReleaseDialog = false },
+      onPublish = { code, name, url, notes, mandatory, notifyTelegram ->
+        viewModel.publishAppRelease(
+          versionCode = code,
+          versionName = name,
+          apkDownloadUrl = url,
+          releaseNotes = notes,
+          mandatory = mandatory,
+          notifyTelegram = notifyTelegram,
+          onSuccess = { showPublishReleaseDialog = false },
+        )
+      },
+    )
   }
 
   backupToRestore?.let { backup ->
@@ -3429,6 +3503,391 @@ private fun AttendanceReminderSettingsCard(
       }
     }
   }
+}
+
+@Composable
+private fun AppUpdateAvailableCard(
+  release: AppReleaseInfo,
+  installedVersionName: String,
+  installedVersionCode: Int,
+  onDownload: () -> Unit,
+) {
+  Surface(
+    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+    shape = RoundedCornerShape(18.dp),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("profile_update_available_card"),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.SystemUpdate,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+        )
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = if (release.mandatory) {
+              "Actualización obligatoria · v${release.latestVersionName}"
+            } else {
+              "Nueva versión disponible · v${release.latestVersionName}"
+            },
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+          )
+          Text(
+            text = "Instalada: v$installedVersionName (código $installedVersionCode) → Nueva: código ${release.latestVersionCode}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+          )
+        }
+      }
+      if (release.releaseNotes.isNotBlank()) {
+        Text(
+          text = release.releaseNotes,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onPrimaryContainer,
+        )
+      }
+      Button(
+        onClick = onDownload,
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(48.dp)
+          .testTag("profile_update_download_button"),
+        shape = RoundedCornerShape(12.dp),
+      ) {
+        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Descargar APK v${release.latestVersionName}")
+      }
+    }
+  }
+}
+
+@Composable
+private fun AppReleasePublisherCard(
+  currentRelease: AppReleaseInfo?,
+  installedVersionCode: Int,
+  installedVersionName: String,
+  expanded: Boolean,
+  telegramConfigured: Boolean,
+  onToggle: () -> Unit,
+  onOpenPublishDialog: () -> Unit,
+  onTestDownload: (String) -> Unit,
+) {
+  Card(
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("app_release_publisher_card"),
+    shape = RoundedCornerShape(20.dp),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clickable(onClick = onToggle),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          modifier = Modifier.weight(1f),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.SystemUpdate,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+          )
+          Column {
+            Text(
+              text = "Actualización APK (Platinum)",
+              style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            )
+            Text(
+              text = if (currentRelease != null) {
+                "Publicada: v${currentRelease.latestVersionName} (cód. ${currentRelease.latestVersionCode}) · App: v$installedVersionName"
+              } else {
+                "Sin versión publicada · App instalada: v$installedVersionName ($installedVersionCode)"
+              },
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+        Icon(
+          imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+          contentDescription = if (expanded) "Contraer" else "Expandir",
+        )
+      }
+
+      AnimatedVisibility(visible = expanded) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          HorizontalDivider()
+          Text(
+            text = "Publica aquí la nueva versión y su enlace HTTPS (GitHub Releases o Vercel). La app avisará a todo el equipo al instante y, si activas Telegram, enviará el anuncio con enlace directo.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          if (currentRelease != null) {
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Text(
+                  text = "Última publicación: v${currentRelease.latestVersionName} (código ${currentRelease.latestVersionCode})${if (currentRelease.mandatory) " · Obligatoria" else ""}",
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                )
+                Text(
+                  text = currentRelease.apkDownloadUrl,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.primary,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                if (currentRelease.releaseNotes.isNotBlank()) {
+                  Text(
+                    text = currentRelease.releaseNotes,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                if (currentRelease.publishedAtMillis > 0L) {
+                  Text(
+                    text = "${formatBackupDate(currentRelease.publishedAtMillis)} · ${currentRelease.publishedByEmail}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                TextButton(
+                  onClick = { onTestDownload(currentRelease.apkDownloadUrl) },
+                  contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                ) {
+                  Text("Probar enlace de descarga")
+                }
+              }
+            }
+          }
+          Button(
+            onClick = onOpenPublishDialog,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("open_publish_release_dialog_button"),
+            shape = RoundedCornerShape(12.dp),
+          ) {
+            Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(if (currentRelease == null) "Publicar actualización APK" else "Publicar nueva versión")
+          }
+          if (!telegramConfigured) {
+            Text(
+              text = "Nota: Para envío automático por Telegram desde Android, configura TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID en Secrets.",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun PublishAppReleaseDialog(
+  currentRelease: AppReleaseInfo?,
+  installedVersionCode: Int,
+  isMutating: Boolean,
+  onDismiss: () -> Unit,
+  onPublish: (
+    versionCode: Int,
+    versionName: String,
+    apkDownloadUrl: String,
+    releaseNotes: String,
+    mandatory: Boolean,
+    notifyTelegram: Boolean,
+  ) -> Unit,
+) {
+  val suggestedCode = maxOf(
+    installedVersionCode + 1,
+    (currentRelease?.latestVersionCode ?: installedVersionCode) + 1,
+  )
+  var versionCodeText by remember(currentRelease) { mutableStateOf(suggestedCode.toString()) }
+  var versionNameText by remember(currentRelease) {
+    mutableStateOf(
+      currentRelease?.latestVersionName?.takeIf { it.isNotBlank() } ?: "1.$suggestedCode",
+    )
+  }
+  var urlText by remember(currentRelease) { mutableStateOf(currentRelease?.apkDownloadUrl.orEmpty()) }
+  var notesText by remember(currentRelease) { mutableStateOf(currentRelease?.releaseNotes.orEmpty()) }
+  var mandatory by remember(currentRelease) { mutableStateOf(currentRelease?.mandatory ?: false) }
+  var notifyTelegram by remember { mutableStateOf(true) }
+  var validationError by remember { mutableStateOf<String?>(null) }
+
+  AlertDialog(
+    onDismissRequest = { if (!isMutating) onDismiss() },
+    title = { Text("Publicar actualización APK") },
+    text = {
+      Column(
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Text(
+          text = "Versión actual instalada en este teléfono: código $installedVersionCode.",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedTextField(
+            value = versionCodeText,
+            onValueChange = { raw ->
+              versionCodeText = raw.filter(Char::isDigit).take(7)
+              validationError = null
+            },
+            label = { Text("Código *") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier
+              .weight(1f)
+              .testTag("release_version_code_input"),
+          )
+          OutlinedTextField(
+            value = versionNameText,
+            onValueChange = {
+              versionNameText = it.take(40)
+              validationError = null
+            },
+            label = { Text("Versión *") },
+            placeholder = { Text("1.1") },
+            singleLine = true,
+            modifier = Modifier
+              .weight(1.2f)
+              .testTag("release_version_name_input"),
+          )
+        }
+        OutlinedTextField(
+          value = urlText,
+          onValueChange = {
+            urlText = it.take(500)
+            validationError = null
+          },
+          label = { Text("Enlace HTTPS del APK *") },
+          placeholder = { Text("https://github.com/.../AvanceWTG.apk") },
+          singleLine = true,
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("release_url_input"),
+        )
+        OutlinedTextField(
+          value = notesText,
+          onValueChange = { notesText = it.take(400) },
+          label = { Text("Novedades / notas (opcional)") },
+          minLines = 2,
+          maxLines = 4,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("release_notes_input"),
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "Actualización obligatoria",
+              style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            )
+            Text(
+              text = "Mantiene fijo el banner hasta instalarla",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Switch(checked = mandatory, onCheckedChange = { mandatory = it })
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "Avisar por Bot de Telegram",
+              style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            )
+            Text(
+              text = "Envía versión, novedades y link al grupo",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Switch(checked = notifyTelegram, onCheckedChange = { notifyTelegram = it })
+        }
+        validationError?.let { err ->
+          Text(
+            text = err,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.error,
+          )
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        enabled = !isMutating,
+        onClick = {
+          val code = versionCodeText.toIntOrNull()
+          val cleanName = versionNameText.trim()
+          val cleanUrl = urlText.trim()
+          when {
+            code == null || code !in 1..1_000_000 ->
+              validationError = "Ingresa un código entero válido (1 a 1.000.000)."
+            cleanName.isBlank() ->
+              validationError = "Ingresa el nombre de versión (ej. 1.1)."
+            cleanUrl.length < 10 || !cleanUrl.startsWith("https://") || cleanUrl.any(Char::isWhitespace) ->
+              validationError = "Ingresa una URL HTTPS válida sin espacios."
+            else -> onPublish(code, cleanName, cleanUrl, notesText.trim(), mandatory, notifyTelegram)
+          }
+        },
+        modifier = Modifier.testTag("publish_release_confirm_button"),
+      ) {
+        Text(if (isMutating) "Publicando..." else "Publicar")
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss, enabled = !isMutating) {
+        Text("Cancelar")
+      }
+    },
+  )
 }
 
 private fun formatBackupDate(millis: Long): String {

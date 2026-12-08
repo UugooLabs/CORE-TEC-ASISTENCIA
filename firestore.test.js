@@ -2068,3 +2068,102 @@ test("Project startDate/endDate, workerProfiles viewerEmails & contract/assignme
     })
   );
 });
+
+test("workspaceConfig/appRelease allows verified read and restricts create/update strictly to Platinum Admin with valid HTTPS URL", async () => {
+  const CORP_UID = "corp_rel_uid";
+  const CORP_EMAIL = "corprel@example.com";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, CORP_EMAIL, DAVE_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL, CORP_EMAIL, DAVE_EMAIL];
+  const admins = [ALICE_EMAIL, BOB_EMAIL, CORP_EMAIL];
+  const adminTiers = {
+    [ALICE_EMAIL]: "PLATINUM",
+    [BOB_EMAIL]: "NORMAL",
+    [CORP_EMAIL]: "CORPORATE",
+  };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_rel_plat").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers)
+    )
+  );
+
+  const validReleasePayload = (ownerUid, actorEmail) => ({
+    ownerId: ownerUid,
+    sourceProjectId: "proj_rel_plat",
+    latestVersionCode: 2,
+    latestVersionName: "1.1",
+    apkDownloadUrl: "https://github.com/example/avance-wtg/releases/download/v1.1/AvanceWTG.apk",
+    releaseNotes: "Mejoras en asistencia y notificaciones.",
+    mandatory: false,
+    publishedAtMillis: Date.now(),
+    publishedByEmail: actorEmail,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  // Unauthenticated read fails
+  await assertFails(unauthDb.collection("workspaceConfig").doc("appRelease").get());
+
+  // Non-Platinum roles (Tech, Gold Admin, Corporate Admin) cannot create
+  await assertFails(
+    daveDb.collection("workspaceConfig").doc("appRelease").set(validReleasePayload(DAVE_UID, DAVE_EMAIL))
+  );
+  await assertFails(
+    bobDb.collection("workspaceConfig").doc("appRelease").set(validReleasePayload(BOB_UID, BOB_EMAIL))
+  );
+  await assertFails(
+    corpDb.collection("workspaceConfig").doc("appRelease").set(validReleasePayload(CORP_UID, CORP_EMAIL))
+  );
+
+  // Non-HTTPS URL fails even for Platinum
+  await assertFails(
+    aliceDb.collection("workspaceConfig").doc("appRelease").set({
+      ...validReleasePayload(ALICE_UID, ALICE_EMAIL),
+      apkDownloadUrl: "http://example.com/AvanceWTG.apk",
+    })
+  );
+
+  // Platinum creates appRelease with valid HTTPS URL
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("appRelease").set(validReleasePayload(ALICE_UID, ALICE_EMAIL))
+  );
+
+  // Verified workspace user can read
+  const readSnap = await assertSucceeds(daveDb.collection("workspaceConfig").doc("appRelease").get());
+  if (readSnap.data().latestVersionName !== "1.1") {
+    throw new Error("Expected appRelease versionName 1.1");
+  }
+
+  // Gold Admin cannot update existing appRelease
+  await assertFails(
+    bobDb.collection("workspaceConfig").doc("appRelease").update({
+      latestVersionCode: 3,
+      latestVersionName: "1.2",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Platinum Admin can update existing appRelease preserving ownerId & createdAt
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("appRelease").update({
+      sourceProjectId: "proj_rel_plat",
+      latestVersionCode: 3,
+      latestVersionName: "1.2",
+      apkDownloadUrl: "https://github.com/example/avance-wtg/releases/download/v1.2/AvanceWTG.apk",
+      releaseNotes: "Nueva compilación",
+      mandatory: true,
+      publishedAtMillis: Date.now(),
+      publishedByEmail: ALICE_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+});
+

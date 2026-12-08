@@ -2608,6 +2608,45 @@ fun buildAttendanceTelegramHtmlMessage(
   }
 }.trim()
 
+@Keep
+@IgnoreExtraProperties
+data class AppReleaseInfo(
+  val latestVersionCode: Int = 0,
+  val latestVersionName: String = "",
+  val apkDownloadUrl: String = "",
+  val releaseNotes: String = "",
+  val mandatory: Boolean = false,
+  val publishedAtMillis: Long = 0L,
+  val publishedByEmail: String = "",
+) {
+  fun hasUpdateFor(installedVersionCode: Int): Boolean =
+    latestVersionCode > installedVersionCode && apkDownloadUrl.trim().startsWith("https://")
+}
+
+fun buildAppReleaseTelegramHtmlMessage(
+  versionCode: Int,
+  versionName: String,
+  apkDownloadUrl: String,
+  releaseNotes: String = "",
+  mandatory: Boolean = false,
+  publishedByLabel: String = "",
+): String = buildString {
+  appendLine("<b>NUEVA ACTUALIZACIÓN · AVANCE WTG</b>")
+  appendLine("Versión: <b>v${escapeTelegramHtml(versionName.trim())}</b> (código $versionCode)")
+  if (mandatory) {
+    appendLine("Prioridad: Obligatoria")
+  }
+  val cleanNotes = releaseNotes.trim()
+  if (cleanNotes.isNotBlank()) {
+    appendLine("Novedades: ${escapeTelegramHtml(cleanNotes)}")
+  }
+  val cleanPublisher = publishedByLabel.trim()
+  if (cleanPublisher.isNotBlank()) {
+    appendLine("Publicado por: ${escapeTelegramHtml(cleanPublisher)}")
+  }
+  appendLine("Descarga APK: ${escapeTelegramHtml(apkDownloadUrl.trim())}")
+}.trim()
+
 fun normalizePersonNameForDedup(raw: String): String {
   val normalized = java.text.Normalizer.normalize(raw.trim(), java.text.Normalizer.Form.NFD)
     .replace(Regex("\\p{M}+"), "")

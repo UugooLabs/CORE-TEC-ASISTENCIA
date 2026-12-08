@@ -34,6 +34,7 @@ import {
   isProjectSupervisor,
   isStandaloneAttendanceProjectId,
   labelForWorkType,
+  normalizeAppRelease,
   normalizeCodeCatalog,
   normalizeEmail,
   normalizePersonNameForDedup,
@@ -520,6 +521,93 @@ export async function updateWorkspaceCodeCatalog(catalog, adminProjects) {
         activityCodes: activityCodesPayload,
         customActivities: customActivitiesPayload,
         updatedByEmail: email,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+}
+
+export function observeWorkspaceAppRelease(onData, onError) {
+  return onSnapshot(
+    doc(db, 'workspaceConfig', 'appRelease'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData(normalizeAppRelease(snap.data() || {}));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function publishWorkspaceAppRelease(
+  {
+    latestVersionCode,
+    latestVersionName,
+    apkDownloadUrl,
+    releaseNotes = '',
+    mandatory = false,
+  },
+  adminProjects
+) {
+  const { uid, email } = requireUser();
+  const sourceProj = (adminProjects || []).find(
+    (p) =>
+      !p.deleted &&
+      (p.ownerId === uid ||
+        normalizeEmail(p.ownerEmail) === email ||
+        adminTierForEmail(p, email) === ADMIN_TIERS.PLATINUM)
+  );
+  if (!sourceProj) {
+    throw new Error('Solo un Administrativo Platinum con proyecto activo puede publicar actualizaciones APK.');
+  }
+
+  const cleanCode = Number(latestVersionCode);
+  if (!Number.isInteger(cleanCode) || cleanCode < 1 || cleanCode > 1000000) {
+    throw new Error('El código de versión debe ser un entero entre 1 y 1.000.000.');
+  }
+  const cleanName = String(latestVersionName || '').trim().slice(0, 40);
+  if (!cleanName) {
+    throw new Error('Ingresa el nombre de versión (ej. 1.1).');
+  }
+  const cleanUrl = String(apkDownloadUrl || '').trim().slice(0, 500);
+  if (cleanUrl.length < 10 || !/^https:\/\/[^\s]+$/.test(cleanUrl)) {
+    throw new Error('Ingresa una URL HTTPS válida sin espacios para descargar el APK.');
+  }
+  const cleanNotes = String(releaseNotes || '').trim().slice(0, 400);
+  const nowMillis = Date.now();
+  const ref = doc(db, 'workspaceConfig', 'appRelease');
+  const snap = await getDocCacheFirst(ref);
+  if (snap?.exists?.() !== true) {
+    await commitWriteQueued(
+      setDoc(ref, {
+        ownerId: uid,
+        sourceProjectId: sourceProj.id,
+        latestVersionCode: cleanCode,
+        latestVersionName: cleanName,
+        apkDownloadUrl: cleanUrl,
+        releaseNotes: cleanNotes,
+        mandatory: !!mandatory,
+        publishedAtMillis: nowMillis,
+        publishedByEmail: email.slice(0, 120),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } else {
+    await commitWriteQueued(
+      updateDoc(ref, {
+        sourceProjectId: sourceProj.id,
+        latestVersionCode: cleanCode,
+        latestVersionName: cleanName,
+        apkDownloadUrl: cleanUrl,
+        releaseNotes: cleanNotes,
+        mandatory: !!mandatory,
+        publishedAtMillis: nowMillis,
+        publishedByEmail: email.slice(0, 120),
         updatedAt: serverTimestamp(),
       })
     );

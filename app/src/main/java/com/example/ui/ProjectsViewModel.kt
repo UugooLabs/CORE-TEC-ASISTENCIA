@@ -11,6 +11,7 @@ import com.example.data.BackupRestoreMode
 import com.example.data.BackupRestoreSummary
 import com.example.data.TurbineWorkRepository
 import com.example.model.AdminTier
+import com.example.model.AppReleaseInfo
 import com.example.model.ApprovalRequestType
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
@@ -34,6 +35,7 @@ import com.example.model.STANDALONE_BODEGA_PROJECT_ID
 import com.example.model.STANDALONE_OFICINA_PROJECT_ID
 import com.example.model.WorkerProfile
 import com.example.model.WorkspaceCodeCatalog
+import com.example.model.buildAppReleaseTelegramHtmlMessage
 import com.example.model.buildAttendanceTelegramHtmlMessage
 import com.example.model.createStandaloneAttendanceProject
 import com.example.model.deduplicateCrewMembersByEmailAndName
@@ -259,6 +261,18 @@ class ProjectsViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = emptyList(),
+      )
+
+  val appReleaseInfo: StateFlow<AppReleaseInfo?> =
+    repository.observeAppReleaseConfig()
+      .catch { error ->
+        Log.w(TAG, "Error observing app release config", error)
+        emit(null)
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = null,
       )
 
   private val _rolePreviewOption = MutableStateFlow<RolePreviewOption?>(null)
@@ -3343,6 +3357,87 @@ class ProjectsViewModel(
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "Error al vincular con correo"
+        }
+    }
+  }
+
+  fun publishAppRelease(
+    versionCode: Int,
+    versionName: String,
+    apkDownloadUrl: String,
+    releaseNotes: String,
+    mandatory: Boolean,
+    notifyTelegram: Boolean,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) {
+      _feedbackMessage.value = "Solo Administrativo Platinum puede publicar actualizaciones APK."
+      return
+    }
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val cleanCode = versionCode
+    val cleanName = versionName.trim().take(40)
+    val cleanUrl = apkDownloadUrl.trim().take(500)
+    val cleanNotes = releaseNotes.trim().take(400)
+    val cleanSelfEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    val publisherLabel = workerProfilesState.value
+      .firstOrNull { it.normalizedEmail == cleanSelfEmail }
+      ?.displayName
+      ?.trim()
+      .orEmpty()
+      .ifBlank { currentUserDisplayName.trim().ifBlank { currentUserEmail } }
+
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.publishAppReleaseConfig(
+        release = AppReleaseInfo(
+          latestVersionCode = cleanCode,
+          latestVersionName = cleanName,
+          apkDownloadUrl = cleanUrl,
+          releaseNotes = cleanNotes,
+          mandatory = mandatory,
+        ),
+        adminProjects = activeProjects,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          var telegramDispatched = false
+          var telegramQueued = false
+          if (notifyTelegram && TelegramBotClient.isConfigured()) {
+            val html = buildAppReleaseTelegramHtmlMessage(
+              versionCode = cleanCode,
+              versionName = cleanName,
+              apkDownloadUrl = cleanUrl,
+              releaseNotes = cleanNotes,
+              mandatory = mandatory,
+              publishedByLabel = publisherLabel,
+            )
+            if (!repository.isDeviceOnlineNow()) {
+              preferencesStore.enqueuePendingTelegramMessage(htmlText = html)
+              telegramQueued = true
+            } else {
+              val tgRes = TelegramBotClient.sendHtmlMessage(html)
+              if (tgRes.isSuccess) {
+                telegramDispatched = true
+                flushPendingTelegramQueue()
+              } else if (TelegramBotClient.isRetryableNetworkFailure(tgRes.exceptionOrNull())) {
+                preferencesStore.enqueuePendingTelegramMessage(htmlText = html)
+                telegramQueued = true
+              }
+            }
+          }
+          _feedbackMessage.value = when {
+            telegramDispatched -> "Actualización v$cleanName publicada y avisada en Telegram"
+            telegramQueued -> "Actualización v$cleanName publicada (aviso de Telegram en cola offline)"
+            notifyTelegram && !TelegramBotClient.isConfigured() ->
+              "Actualización v$cleanName publicada (configura Secrets de Telegram para aviso automático)"
+            else -> "Actualización v$cleanName publicada"
+          }
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al publicar actualización APK"
         }
     }
   }

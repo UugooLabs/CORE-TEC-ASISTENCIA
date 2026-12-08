@@ -1,8 +1,12 @@
 package com.example
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -27,9 +31,11 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.EventAvailable
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.WindPower
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -185,6 +191,8 @@ private fun AuthenticatedAppNav(
   val policiesForReminders by projectsViewModel.overtimePolicyByProject.collectAsStateWithLifecycle()
   val selectedAttProjForReminders by projectsViewModel.selectedAttendanceProjectId.collectAsStateWithLifecycle()
   val reminderConfig by projectsViewModel.attendanceReminderConfig.collectAsStateWithLifecycle()
+  val appReleaseInfo by projectsViewModel.appReleaseInfo.collectAsStateWithLifecycle()
+  var dismissedReleaseCode by remember { mutableStateOf<Int?>(null) }
   val showBottomBar = currentRoute in setOf(ROUTE_OVERVIEW, ROUTE_ATTENDANCE, ROUTE_PROFILE)
 
   val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -378,6 +386,78 @@ private fun AuthenticatedAppNav(
         }
       }
 
+      val availableRelease = appReleaseInfo?.takeIf { rel ->
+        rel.hasUpdateFor(BuildConfig.VERSION_CODE) &&
+          (rel.mandatory || dismissedReleaseCode != rel.latestVersionCode)
+      }
+      if (availableRelease != null) {
+        Surface(
+          color = MaterialTheme.colorScheme.primaryContainer,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("app_update_banner"),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.SystemUpdate,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = if (availableRelease.mandatory) {
+                  "Actualización obligatoria · v${availableRelease.latestVersionName}"
+                } else {
+                  "Nueva actualización · v${availableRelease.latestVersionName}"
+                },
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              if (availableRelease.releaseNotes.isNotBlank()) {
+                Text(
+                  text = availableRelease.releaseNotes,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+            TextButton(
+              onClick = { openApkDownloadUrl(context, availableRelease.apkDownloadUrl) },
+              modifier = Modifier.testTag("app_update_download_button"),
+            ) {
+              Text("Descargar", fontWeight = FontWeight.Bold)
+            }
+            if (!availableRelease.mandatory) {
+              IconButton(
+                onClick = { dismissedReleaseCode = availableRelease.latestVersionCode },
+                modifier = Modifier
+                  .size(36.dp)
+                  .testTag("app_update_dismiss_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Close,
+                  contentDescription = "Ocultar aviso de actualización",
+                  tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
+          }
+        }
+      }
+
       NavHost(
         navController = navController,
         startDestination = if (capabilities.canSeeProjectsTab) ROUTE_OVERVIEW else ROUTE_ATTENDANCE,
@@ -469,5 +549,16 @@ private fun AuthenticatedAppNav(
       }
     }
     }
+  }
+}
+
+private fun openApkDownloadUrl(context: Context, url: String) {
+  val clean = url.trim()
+  if (!clean.startsWith("https://")) return
+  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+  }
+  runCatching { context.startActivity(intent) }.onFailure {
+    Toast.makeText(context, "No se pudo abrir el enlace de descarga", Toast.LENGTH_SHORT).show()
   }
 }

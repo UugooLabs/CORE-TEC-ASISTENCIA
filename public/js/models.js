@@ -2140,3 +2140,57 @@ export function filterProjectTasksForUi({
   return [...filtered].sort((a, b) => (a?.sortOrder || 0) - (b?.sortOrder || 0));
 }
 
+export function normalizeAppRelease(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const code = Number(raw.latestVersionCode);
+  const versionName = String(raw.latestVersionName || '').trim().slice(0, 40);
+  const url = String(raw.apkDownloadUrl || '').trim().slice(0, 500);
+  if (
+    !Number.isInteger(code) ||
+    code < 1 ||
+    code > 1000000 ||
+    !versionName ||
+    url.length < 10 ||
+    !/^https:\/\/[^\s]+$/.test(url)
+  ) {
+    return null;
+  }
+  return {
+    latestVersionCode: code,
+    latestVersionName: versionName,
+    apkDownloadUrl: url,
+    releaseNotes: String(raw.releaseNotes || '').trim().slice(0, 400),
+    mandatory: !!raw.mandatory,
+    publishedAtMillis: Number(raw.publishedAtMillis) || 0,
+    publishedByEmail: normalizeEmail(raw.publishedByEmail || ''),
+  };
+}
+
+export function buildAppReleaseShareText({
+  versionCode,
+  versionName,
+  apkDownloadUrl,
+  releaseNotes = '',
+  mandatory = false,
+  publishedByLabel = '',
+}) {
+  const lines = [
+    'NUEVA ACTUALIZACIÓN · AVANCE WTG',
+    `Versión: v${String(versionName || '').trim()} (código ${Number(versionCode) || 0})`,
+  ];
+  if (mandatory) {
+    lines.push('Prioridad: Obligatoria');
+  }
+  const cleanNotes = String(releaseNotes || '').trim();
+  if (cleanNotes) {
+    lines.push(`Novedades: ${cleanNotes}`);
+  }
+  const cleanPublisher = String(publishedByLabel || '').trim();
+  if (cleanPublisher) {
+    lines.push(`Publicado por: ${cleanPublisher}`);
+  }
+  lines.push(`Descarga APK: ${String(apkDownloadUrl || '').trim()}`);
+  return lines.join('\n');
+}
+
+

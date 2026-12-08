@@ -1585,3 +1585,68 @@ test('Backups UI and self email migration are strictly gated to Administrativo P
   assert.ok(profKt.includes('if (isSelfProfile && capabilities.isPlatinumEffective)'));
 });
 
+test('APK release notifier & Platinum publisher follow validation, Platinum gating, Telegram share, and Play policy', async () => {
+  const { normalizeAppRelease, buildAppReleaseShareText } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  assert.equal(normalizeAppRelease(null), null);
+  assert.equal(
+    normalizeAppRelease({
+      latestVersionCode: 2,
+      latestVersionName: '1.1',
+      apkDownloadUrl: 'http://insecure.example.com/app.apk',
+    }),
+    null
+  );
+  assert.equal(
+    normalizeAppRelease({
+      latestVersionCode: 0,
+      latestVersionName: '1.0',
+      apkDownloadUrl: 'https://example.com/app.apk',
+    }),
+    null
+  );
+
+  const valid = normalizeAppRelease({
+    latestVersionCode: 3,
+    latestVersionName: '1.2',
+    apkDownloadUrl: 'https://github.com/org/repo/releases/download/v1.2/AvanceWTG.apk',
+    releaseNotes: 'Correcciones offline',
+    mandatory: true,
+    publishedAtMillis: 1796600000000,
+    publishedByEmail: 'PLAT@ACME.COM',
+  });
+  assert.ok(valid);
+  assert.equal(valid.latestVersionCode, 3);
+  assert.equal(valid.latestVersionName, '1.2');
+  assert.equal(valid.mandatory, true);
+  assert.equal(valid.publishedByEmail, 'plat@acme.com');
+
+  const notice = buildAppReleaseShareText({
+    versionCode: valid.latestVersionCode,
+    versionName: valid.latestVersionName,
+    apkDownloadUrl: valid.apkDownloadUrl,
+    releaseNotes: valid.releaseNotes,
+    mandatory: valid.mandatory,
+    publishedByLabel: 'Victor Admin',
+  });
+  assert.ok(notice.includes('Versión: v1.2 (código 3)'));
+  assert.ok(notice.includes('Prioridad: Obligatoria'));
+  assert.ok(notice.includes('Novedades: Correcciones offline'));
+  assert.ok(notice.includes('Descarga APK: https://github.com/org/repo/releases/download/v1.2/AvanceWTG.apk'));
+
+  const profJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
+  const profKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProfileScreen.kt'), 'utf8');
+  const mainKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'MainActivity.kt'), 'utf8');
+  const manifestXml = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8');
+
+  assert.ok(profJs.includes('caps.isPlatinumEffective ? renderAppReleasePublisherCard(state) :'));
+  assert.ok(profKt.includes('AppReleasePublisherCard'));
+  assert.ok(profKt.includes('AppUpdateAvailableCard'));
+  assert.ok(mainKt.includes('app_update_banner'));
+  assert.ok(mainKt.includes('Intent.ACTION_VIEW'));
+  assert.equal(manifestXml.includes('REQUEST_INSTALL_PACKAGES'), false);
+});
+
+

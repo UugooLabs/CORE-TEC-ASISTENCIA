@@ -33,6 +33,7 @@ import {
   observeStandaloneApprovalRequests,
   observeStandaloneAttendance,
   observeWorkerProfiles,
+  observeWorkspaceAppRelease,
   observeWorkspaceCodeCatalog,
   observeWorkspaceSchedules,
   restoreBackupBundle,
@@ -136,11 +137,13 @@ const state = {
   approvalsByProject: {},
   workspaceSchedules: {},
   workspaceCodeCatalog: null,
+  appRelease: null,
   workerProfiles: [],
   backups: [],
   acknowledgedApprovalKeys: readStoredList(ACK_KEY),
   notifiedApprovalKeys: readStoredList(NOTIFIED_KEY),
   backupsExpanded: false,
+  appReleaseExpanded: false,
   fichasExpanded: false,
   settingsCodesExpanded: false,
   reminderSettingsExpanded: false,
@@ -162,6 +165,7 @@ let unsubWorkers = () => {};
 let unsubBackups = () => {};
 let unsubSchedules = () => {};
 let unsubCodes = () => {};
+let unsubAppRelease = () => {};
 let unsubStandaloneAtt = () => {};
 let unsubStandaloneApp = () => {};
 let lastStandaloneAdminFlag = null;
@@ -371,6 +375,7 @@ function clearSubscriptions() {
   unsubBackups();
   unsubSchedules();
   unsubCodes();
+  unsubAppRelease();
   unsubStandaloneAtt();
   unsubStandaloneApp();
   for (const unsub of projectSubUnsubs.values()) unsub();
@@ -866,6 +871,14 @@ function startUserSubscriptions(user, email) {
     () => {}
   );
 
+  unsubAppRelease = observeWorkspaceAppRelease(
+    (release) => {
+      state.appRelease = release || null;
+      render();
+    },
+    () => {}
+  );
+
   unsubProjects = observeProjects(
     email,
     (projects) => {
@@ -909,6 +922,7 @@ onAuthStateChanged(auth, (user) => {
       approvalsByProject: {},
       workspaceSchedules: {},
       workspaceCodeCatalog: null,
+      appRelease: null,
       workerProfiles: [],
       backups: [],
       activePreviewId: null,
@@ -930,6 +944,7 @@ onAuthStateChanged(auth, (user) => {
     workerProfilesLoaded: false,
     workspaceSchedules: {},
     workspaceCodeCatalog: null,
+    appRelease: null,
     errorMsg: '',
   });
 

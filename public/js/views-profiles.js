@@ -9,6 +9,7 @@ import {
   STANDALONE_OFICINA_PROJECT_ID,
   WORK_TYPES,
   approvalNotificationKey,
+  buildAppReleaseShareText,
   codeForWorkType,
   computeUserMonthlyProfileStats,
   createStandaloneAttendanceProject,
@@ -23,6 +24,7 @@ import {
   formatMonthTitleEs,
   isStandaloneAttendanceProjectId,
   labelForWorkType,
+  normalizeAppRelease,
   normalizeCodeCatalog,
   normalizeEmail,
   normalizePolicy,
@@ -41,6 +43,7 @@ import {
   deleteWorkerProfile,
   loadCloudBackupBundle,
   migrateOwnAccountEmail,
+  publishWorkspaceAppRelease,
   rejectAttendanceRequest,
   restoreBackupBundle,
   restoreCloudBackup,
@@ -417,6 +420,8 @@ export function renderProfilesTab(state) {
 
       ${caps.isPlatinumEffective ? renderBackupRecoveryCard(state) : ''}
 
+      ${caps.isPlatinumEffective ? renderAppReleasePublisherCard(state) : ''}
+
       <div class="card">
         <div class="section-header" style="margin-bottom:8px;">
           <div>
@@ -757,6 +762,131 @@ function renderBackupRecoveryCard(state) {
   `;
 }
 
+function renderAppReleasePublisherCard(state) {
+  const expanded = !!state.appReleaseExpanded;
+  const rel = normalizeAppRelease(state.appRelease);
+  const formatDate = (ms) => {
+    if (!ms) return '';
+    try {
+      return new Intl.DateTimeFormat('es-CL', {
+        day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+      }).format(new Date(ms));
+    } catch {
+      return '';
+    }
+  };
+  return `
+    <div class="card">
+      <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-app-release">
+        <div>
+          <div class="section-title">Actualización APK Android (Platinum)</div>
+          <div class="section-subtitle">${
+            rel
+              ? `Publicada: v${esc(rel.latestVersionName)} (cód. ${rel.latestVersionCode})${rel.mandatory ? ' · Obligatoria' : ''}`
+              : 'Publicar versión nueva del APK para el equipo'
+          }</div>
+        </div>
+        <span style="font-size:14px;font-weight:800;">${expanded ? '▲' : '▼'}</span>
+      </button>
+      ${
+        expanded
+          ? `<div style="margin-top:12px;border-top:1px solid var(--outline-variant);padding-top:12px;" class="list-stack">
+              <div class="muted" style="font-size:12.5px;">
+                Pega aquí el enlace HTTPS directo de tu nuevo APK (por ejemplo GitHub Releases o Vercel). La app Android avisará al instante a todo el equipo.
+              </div>
+              ${
+                rel
+                  ? `<div class="card-subtle list-stack" style="gap:6px;">
+                      <div style="font-weight:700;font-size:13px;">v${esc(rel.latestVersionName)} (código ${rel.latestVersionCode})${rel.mandatory ? ' · Obligatoria' : ''}</div>
+                      <a href="${esc(rel.apkDownloadUrl)}" target="_blank" rel="noopener noreferrer" style="font-size:12px;word-break:break-all;">${esc(rel.apkDownloadUrl)}</a>
+                      ${rel.releaseNotes ? `<div style="font-size:12.5px;">${esc(rel.releaseNotes)}</div>` : ''}
+                      ${rel.publishedAtMillis ? `<div class="muted" style="font-size:11.5px;">${esc(formatDate(rel.publishedAtMillis))} · ${esc(rel.publishedByEmail)}</div>` : ''}
+                    </div>`
+                  : ''
+              }
+              <button type="button" class="btn btn-primary btn-block" data-action="open-publish-app-release">
+                ${rel ? 'Publicar nueva versión APK' : 'Publicar actualización APK'}
+              </button>
+              ${
+                rel
+                  ? `<button type="button" class="btn btn-tonal btn-sm btn-block" data-action="copy-app-release-notice">Copiar aviso para Telegram / WhatsApp</button>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function openPublishAppReleaseModal(state, activeProjects) {
+  const cur = normalizeAppRelease(state.appRelease);
+  const suggestedCode = (cur?.latestVersionCode || 1) + 1;
+  const suggestedName = cur?.latestVersionName || `1.${suggestedCode}`;
+  openModal(
+    'Publicar actualización APK',
+    `<form id="publish-release-form" class="list-stack">
+      <div class="grid-2">
+        <div class="field" style="margin:0;">
+          <label>Código de versión *</label>
+          <input class="input" type="number" min="1" max="1000000" id="rel-code" value="${suggestedCode}" required />
+        </div>
+        <div class="field" style="margin:0;">
+          <label>Nombre versión *</label>
+          <input class="input" id="rel-name" maxlength="40" value="${esc(suggestedName)}" placeholder="1.1" required />
+        </div>
+      </div>
+      <div class="field" style="margin:0;">
+        <label>Enlace HTTPS de descarga del APK *</label>
+        <input class="input" type="url" id="rel-url" maxlength="500" value="${esc(cur?.apkDownloadUrl || '')}" placeholder="https://github.com/.../AvanceWTG.apk" required />
+      </div>
+      <div class="field" style="margin:0;">
+        <label>Novedades / notas (opcional)</label>
+        <textarea class="textarea" id="rel-notes" maxlength="400" rows="3" placeholder="Mejoras en asistencia y correcciones...">${esc(cur?.releaseNotes || '')}</textarea>
+      </div>
+      <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
+        <div>
+          <strong style="font-size:13px;">Actualización obligatoria</strong>
+          <div class="muted">Mantiene visible el banner hasta actualizar</div>
+        </div>
+        <input type="checkbox" id="rel-mandatory" ${cur?.mandatory ? 'checked' : ''} />
+      </label>
+      <button class="btn btn-primary btn-block" type="submit" id="rel-submit">Publicar en Firebase</button>
+    </form>`,
+    (body, close) => {
+      body.querySelector('#publish-release-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const btn = body.querySelector('#rel-submit');
+        const code = Number(body.querySelector('#rel-code').value);
+        const name = body.querySelector('#rel-name').value.trim();
+        const url = body.querySelector('#rel-url').value.trim();
+        const notes = body.querySelector('#rel-notes').value.trim();
+        const mandatory = !!body.querySelector('#rel-mandatory').checked;
+        btn.disabled = true;
+        btn.textContent = 'Publicando…';
+        try {
+          await publishWorkspaceAppRelease(
+            {
+              latestVersionCode: code,
+              latestVersionName: name,
+              apkDownloadUrl: url,
+              releaseNotes: notes,
+              mandatory,
+            },
+            activeProjects
+          );
+          close();
+          showToast(`Actualización v${name} publicada para Android`);
+        } catch (err) {
+          showToast(err.message || 'No se pudo publicar la actualización');
+          btn.disabled = false;
+          btn.textContent = 'Publicar en Firebase';
+        }
+      };
+    }
+  );
+}
+
 function canResolveApprovalRequest(req, activeProjects, caps, state) {
   const proj = resolveApprovalProject(req, activeProjects, state);
   const typeMeta = APPROVAL_TYPES[req.requestType] || APPROVAL_TYPES.ENTRY;
@@ -1042,6 +1172,30 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
     } else if (action === 'toggle-backups') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede gestionar respaldos');
       setState?.({ backupsExpanded: !state.backupsExpanded });
+    } else if (action === 'toggle-app-release') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede publicar actualizaciones APK');
+      setState?.({ appReleaseExpanded: !state.appReleaseExpanded });
+    } else if (action === 'open-publish-app-release') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede publicar actualizaciones APK');
+      openPublishAppReleaseModal(state, activeProjects);
+    } else if (action === 'copy-app-release-notice') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede gestionar actualizaciones APK');
+      const rel = normalizeAppRelease(state.appRelease);
+      if (!rel) return showToast('Primero publica una versión APK');
+      const msg = buildAppReleaseShareText({
+        versionCode: rel.latestVersionCode,
+        versionName: rel.latestVersionName,
+        apkDownloadUrl: rel.apkDownloadUrl,
+        releaseNotes: rel.releaseNotes,
+        mandatory: rel.mandatory,
+        publishedByLabel: state.userDisplayName || state.userEmail,
+      });
+      try {
+        await navigator.clipboard.writeText(msg);
+        showToast('Aviso copiado para Telegram / WhatsApp');
+      } catch {
+        showToast('Copiado no disponible en este navegador');
+      }
     } else if (action === 'prev-prof-month') {
       const cur = state.attSelectedMonth || currentTodayDateKey().slice(0, 7);
       setState?.({ attSelectedMonth: shiftProfileMonthKey(cur, -1) });
