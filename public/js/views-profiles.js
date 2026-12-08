@@ -64,6 +64,7 @@ import {
   renderAvatar,
   showToast,
 } from './ui-helpers.js';
+import { openTrashProjectsModal } from './views-projects.js';
 
 function shiftProfileMonthKey(monthKey, delta) {
   const [yStr, mStr] = String(monthKey || currentTodayDateKey().slice(0, 7)).split('-');
@@ -388,13 +389,13 @@ export function renderProfilesTab(state) {
       <div class="prof-section-head">
         <span style="font-size:18px;">👥</span>
         <div>
-          <div class="section-title">Colaboradores en tus proyectos (${projectCollabEntries.length})</div>
+          <div class="section-title">Equipo y colaboradores (${projectCollabEntries.length})</div>
           <div class="section-subtitle">Toca cualquier tarjeta para ver su ficha y certificaciones</div>
         </div>
       </div>
       ${
         projectCollabEntries.length === 0
-          ? `<div class="card" style="padding:14px;"><div class="muted" style="text-align:center;">Aún no tienes proyectos compartidos. Cuando te agreguen a un proyecto verás a tus compañeros aquí.</div></div>`
+          ? `<div class="card" style="padding:14px;"><div class="muted" style="text-align:center;">Aún no hay colaboradores ni fichas registradas.</div></div>`
           : `<div class="collab-grid-3">
               ${projectCollabEntries
                 .map((entry) => {
@@ -466,6 +467,7 @@ function renderCodesProjectsSettingsCard(state, activeProjects, caps) {
   const expanded = !!state.settingsCodesExpanded;
   const catalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
   const customActivities = catalog.customActivities || [];
+  const trashedCount = (state.projects || []).filter((p) => p.deleted).length;
   return `
     <div class="card">
       <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-settings-codes">
@@ -548,6 +550,11 @@ function renderCodesProjectsSettingsCard(state, activeProjects, caps) {
                           )
                           .join('')}
                       </div>`
+                }
+                ${
+                  caps.isPlatinumEffective
+                    ? `<button class="btn btn-secondary btn-sm btn-block" type="button" style="margin-top:10px;" data-action="settings-open-trash">🗑️ Papelera de proyectos (${trashedCount})</button>`
+                    : ''
                 }
               </div>
             </div>`
@@ -1050,6 +1057,18 @@ function buildProjectCollaboratorDirectory(state, activeProjects) {
       }
     }
   }
+  for (const wp of state.workerProfiles || []) {
+    const em = normalizeEmail(wp?.email);
+    if (!em || byEmail.has(em)) continue;
+    const displayName = resolveProfileDisplayName(em, wp.displayName || '', state.workerProfiles, activeProjects);
+    const photoUrl = wp.photoUrl || resolveKnownGooglePhoto(em, state, activeProjects) || '';
+    byEmail.set(em, {
+      email: em,
+      displayName,
+      photoUrl,
+      projectAssignments: [],
+    });
+  }
   return [...byEmail.values()]
     .map((entry) => ({
       ...entry,
@@ -1252,6 +1271,9 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
     } else if (action === 'settings-edit-project') {
       const p = activeProjects.find((x) => x.id === btn.dataset.id);
       if (p) openSettingsEditProjectModal(p);
+    } else if (action === 'settings-open-trash') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum tiene acceso a la papelera');
+      openTrashProjectsModal(state);
     } else if (action === 'set-theme') {
       setThemeMode?.(btn.dataset.themeVal);
     } else if (action === 'change-self-email') {

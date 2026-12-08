@@ -28,11 +28,13 @@ import {
 } from './models.js';
 import {
   observeBackups,
+  observeInventoryItems,
   observeProjectSubcollection,
   observeProjects,
   observeStandaloneApprovalRequests,
   observeStandaloneAttendance,
   observeWorkerProfiles,
+  observeWorkspaceAdmins,
   observeWorkspaceAppRelease,
   observeWorkspaceCodeCatalog,
   observeWorkspaceSchedules,
@@ -137,7 +139,12 @@ const state = {
   approvalsByProject: {},
   workspaceSchedules: {},
   workspaceCodeCatalog: null,
+  workspaceAdmins: { approverEmails: [], platinumEmails: [] },
   appRelease: null,
+  inventoryItems: [],
+  showInventoryView: false,
+  selectedInventoryCategory: null,
+  inventorySearch: '',
   workerProfiles: [],
   backups: [],
   acknowledgedApprovalKeys: readStoredList(ACK_KEY),
@@ -165,7 +172,9 @@ let unsubWorkers = () => {};
 let unsubBackups = () => {};
 let unsubSchedules = () => {};
 let unsubCodes = () => {};
+let unsubWorkspaceAdmins = () => {};
 let unsubAppRelease = () => {};
+let unsubInventory = () => {};
 let unsubStandaloneAtt = () => {};
 let unsubStandaloneApp = () => {};
 let lastStandaloneAdminFlag = null;
@@ -347,25 +356,51 @@ function syncProjectListeners(projects) {
   }
 
   syncAdminFichasAccess(projects.filter((p) => !p.deleted), state.workerProfiles).catch(() => {});
-  const realApproverAdmin = projects.some(
+  refreshStandaloneSubscriptions();
+}
+
+function refreshStandaloneSubscriptions() {
+  const email = state.userEmail;
+  if (!email) return;
+  const selfFicha = (state.workerProfiles || []).find((w) => normalizeEmail(w?.email) === email);
+  const fichaIsApprover =
+    !!selfFicha &&
+    (selfFicha.role === 'ADMIN' || selfFicha.role === 'OWNER') &&
+    String(selfFicha.adminTier || 'NORMAL').toUpperCase() !== 'CORPORATE';
+  const projectApprover = (state.projects || []).some(
     (p) =>
       !p.deleted &&
-      isProjectAdmin(p, state.userEmail, state.userUid) &&
-      adminTierForEmail(p, state.userEmail) !== 'CORPORATE'
+      isProjectAdmin(p, email, state.userUid) &&
+      adminTierForEmail(p, email) !== 'CORPORATE'
   );
+  const workspaceApprover = (state.workspaceAdmins?.approverEmails || []).includes(email);
+  const realApproverAdmin = projectApprover || fichaIsApprover || workspaceApprover;
+
   if (lastStandaloneAdminFlag !== realApproverAdmin) {
     lastStandaloneAdminFlag = realApproverAdmin;
     unsubStandaloneAtt();
     unsubStandaloneApp();
-    unsubStandaloneAtt = observeStandaloneAttendance(state.userEmail, realApproverAdmin, (items) => {
-      state.attendanceByProject['__standalone__'] = items;
-      render();
-    });
-    unsubStandaloneApp = observeStandaloneApprovalRequests(state.userEmail, realApproverAdmin, (items) => {
-      state.approvalsByProject['__standalone__'] = items;
-      dispatchWebNotifications();
-      render();
-    });
+    unsubStandaloneAtt = observeStandaloneAttendance(
+      email,
+      realApproverAdmin,
+      (items) => {
+        state.attendanceByProject['__standalone__'] = items;
+        render();
+      },
+      () => {},
+      realApproverAdmin
+    );
+    unsubStandaloneApp = observeStandaloneApprovalRequests(
+      email,
+      realApproverAdmin,
+      (items) => {
+        state.approvalsByProject['__standalone__'] = items;
+        dispatchWebNotifications();
+        render();
+      },
+      () => {},
+      realApproverAdmin
+    );
   }
 }
 
@@ -375,7 +410,9 @@ function clearSubscriptions() {
   unsubBackups();
   unsubSchedules();
   unsubCodes();
+  unsubWorkspaceAdmins();
   unsubAppRelease();
+  unsubInventory();
   unsubStandaloneAtt();
   unsubStandaloneApp();
   for (const unsub of projectSubUnsubs.values()) unsub();
@@ -674,7 +711,7 @@ function bindPendingAssignmentEvents(root) {
 document.getElementById('app')?.addEventListener('click', async (e) => {
   const navBtn = e.target.closest('[data-nav]');
   if (navBtn) {
-    setState({ activeTab: navBtn.dataset.nav });
+    setState({ activeTab: navBtn.dataset.nav, showInventoryView: false });
     return;
   }
   const actBtn = e.target.closest('[data-shell-action]');
@@ -842,6 +879,7 @@ function startUserSubscriptions(user, email) {
     recomputeCapabilities();
     syncCurrentUserGooglePhotoInWorkerProfile(profiles).catch(() => {});
     syncAdminFichasAccess(state.projects.filter((p) => !p.deleted), profiles).catch(() => {});
+    refreshStandaloneSubscriptions();
     render();
   });
 
@@ -871,9 +909,26 @@ function startUserSubscriptions(user, email) {
     () => {}
   );
 
+  unsubWorkspaceAdmins = observeWorkspaceAdmins(
+    (adminsCfg) => {
+      state.workspaceAdmins = adminsCfg || { approverEmails: [], platinumEmails: [] };
+      refreshStandaloneSubscriptions();
+      render();
+    },
+    () => {}
+  );
+
   unsubAppRelease = observeWorkspaceAppRelease(
     (release) => {
       state.appRelease = release || null;
+      render();
+    },
+    () => {}
+  );
+
+  unsubInventory = observeInventoryItems(
+    (items) => {
+      state.inventoryItems = items || [];
       render();
     },
     () => {}
@@ -922,7 +977,12 @@ onAuthStateChanged(auth, (user) => {
       approvalsByProject: {},
       workspaceSchedules: {},
       workspaceCodeCatalog: null,
+      workspaceAdmins: { approverEmails: [], platinumEmails: [] },
       appRelease: null,
+      inventoryItems: [],
+      showInventoryView: false,
+      selectedInventoryCategory: null,
+      inventorySearch: '',
       workerProfiles: [],
       backups: [],
       activePreviewId: null,
@@ -944,7 +1004,12 @@ onAuthStateChanged(auth, (user) => {
     workerProfilesLoaded: false,
     workspaceSchedules: {},
     workspaceCodeCatalog: null,
+    workspaceAdmins: { approverEmails: [], platinumEmails: [] },
     appRelease: null,
+    inventoryItems: [],
+    showInventoryView: false,
+    selectedInventoryCategory: null,
+    inventorySearch: '',
     errorMsg: '',
   });
 

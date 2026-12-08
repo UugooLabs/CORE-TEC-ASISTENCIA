@@ -2167,3 +2167,206 @@ test("workspaceConfig/appRelease allows verified read and restricts create/updat
   );
 });
 
+test("workspaceConfig/admins empowers Platinum & Gold to inspect all Corporate standalone records even without project adminEmails", async () => {
+  const CORP_UID = "corp_sa_uid";
+  const CORP_EMAIL = "corpsa@example.com";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_adm_sync").set(
+      validSharedProjectPayload(
+        ALICE_UID,
+        ALICE_EMAIL,
+        [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL, BOB_EMAIL],
+        ts,
+        [],
+        { [ALICE_EMAIL]: "PLATINUM", [BOB_EMAIL]: "NORMAL" }
+      )
+    )
+  );
+
+  // Technician & Corporate cannot create workspaceConfig/admins
+  await assertFails(
+    daveDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: DAVE_UID,
+      sourceProjectId: "proj_adm_sync",
+      approverEmails: [DAVE_EMAIL],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Gold Admin syncs workspaceConfig/admins with both Platinum & Gold emails
+  await assertSucceeds(
+    bobDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: BOB_UID,
+      sourceProjectId: "proj_adm_sync",
+      approverEmails: [ALICE_EMAIL, BOB_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      updatedByEmail: BOB_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Corporate Admin submits standalone attendance & approval missing Gold/Platinum from its local adminEmails
+  await assertSucceeds(
+    corpDb.collection("standaloneAttendance").doc("corp_sa_1").set({
+      ownerId: CORP_UID,
+      userId: "member_corpsa",
+      userEmail: CORP_EMAIL,
+      userName: "Sofia Corp",
+      markedByEmail: CORP_EMAIL,
+      markedByName: "Sofia Corp",
+      markedAtMillis: Date.now(),
+      projectId: "standalone_oficina",
+      projectName: "Oficina",
+      projectCode: "005",
+      workType: "OFICINA",
+      modality: "NORMAL",
+      memberEmails: [CORP_EMAIL],
+      editorEmails: [CORP_EMAIL],
+      adminEmails: [CORP_EMAIL],
+      adminTiers: { [CORP_EMAIL]: "CORPORATE" },
+      dateKey: "2026-12-08",
+      displayDate: "08/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:30",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      manualTime: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  await assertSucceeds(
+    corpDb.collection("standaloneApprovals").doc("corp_sreq_1").set({
+      ownerId: CORP_UID,
+      projectId: "standalone_oficina",
+      projectName: "Oficina",
+      projectCode: "005",
+      memberEmails: [CORP_EMAIL],
+      editorEmails: [CORP_EMAIL],
+      adminEmails: [CORP_EMAIL],
+      adminTiers: { [CORP_EMAIL]: "CORPORATE" },
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: CORP_EMAIL,
+      requesterName: "Sofia Corp",
+      requesterRole: "ADMIN",
+      targetUserEmail: CORP_EMAIL,
+      targetUserName: "Sofia Corp",
+      workType: "OFICINA",
+      modality: "NORMAL",
+      dateKey: "2026-12-08",
+      displayDate: "08/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:30",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      manualTime: false,
+      note: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Gold & Platinum can read & resolve Corporate standalone requests via isWorkspaceApproverAdmin()
+  await assertSucceeds(bobDb.collection("standaloneAttendance").doc("corp_sa_1").get());
+  await assertSucceeds(aliceDb.collection("standaloneApprovals").doc("corp_sreq_1").get());
+  await assertSucceeds(
+    bobDb.collection("standaloneApprovals").doc("corp_sreq_1").update({
+      status: "APPROVED",
+      resolvedByEmail: BOB_EMAIL,
+      resolvedByName: "Bob Gold",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Normal technician Dave cannot list Corporate's unfiltered standalone attendance
+  await assertFails(daveDb.collection("standaloneAttendance").get());
+});
+
+test("inventoryItems supports collaborative CRUD for verified workspace members and validates fields and delete permissions", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_inv_ref").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL], [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL], [ALICE_EMAIL, BOB_EMAIL], ts)
+    )
+  );
+  await assertSucceeds(
+    bobDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: BOB_UID,
+      sourceProjectId: "proj_inv_ref",
+      approverEmails: [ALICE_EMAIL, BOB_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      updatedByEmail: BOB_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  const validItem = (ownerUid, email) => ({
+    ownerId: ownerUid,
+    name: "Arnés Petzl Volt",
+    code: "EPP-101",
+    category: "EPP",
+    quantity: 4,
+    photoUrl: "",
+    notes: "Bodega central",
+    createdByEmail: email,
+    updatedByEmail: email,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  // Unauthenticated access denied
+  await assertFails(unauthDb.collection("inventoryItems").get());
+
+  // Invalid category or negative stock fails
+  await assertFails(
+    daveDb.collection("inventoryItems").doc("bad_cat").set({ ...validItem(DAVE_UID, DAVE_EMAIL), category: "OTRO_MALO" })
+  );
+  await assertFails(
+    daveDb.collection("inventoryItems").doc("bad_qty").set({ ...validItem(DAVE_UID, DAVE_EMAIL), quantity: -2 })
+  );
+
+  // Technician Bob/Dave can create, read, and update quantity collaboratively
+  await assertSucceeds(daveDb.collection("inventoryItems").doc("item_epp_1").set(validItem(DAVE_UID, DAVE_EMAIL)));
+  await assertSucceeds(bobDb.collection("inventoryItems").get());
+  await assertSucceeds(
+    bobDb.collection("inventoryItems").doc("item_epp_1").update({
+      quantity: 3,
+      updatedByEmail: BOB_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Carol (non-author, non-approver) cannot delete; Approver Admin (Alice/Bob) or author (Dave) can delete
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  await assertFails(carolDb.collection("inventoryItems").doc("item_epp_1").delete());
+  await assertSucceeds(bobDb.collection("inventoryItems").doc("item_epp_1").delete());
+});
+
+

@@ -610,7 +610,7 @@ test('buildAttendanceMemberDetailGroups separates projects (excluding Invitado a
   assert.equal(migratedCaps.selfFicha?.email, 'crissolano2405@gmail.com');
 });
 
-test('Requirement #10: 42h colación math, OFICINA 005, no CASA in manual pickers, solo flags, Código Usuario in Excel & backup', async () => {
+test('Requirement #10: gross 45h schedule (colación no resta), OFICINA 005, no CASA in manual pickers, solo flags, Código Usuario in Excel & backup', async () => {
   const {
     WORK_TYPES,
     PAST_WORK_TYPES,
@@ -628,11 +628,11 @@ test('Requirement #10: 42h colación math, OFICINA 005, no CASA in manual picker
   assert.deepEqual(selectableWorkTypesFor(true, false), ['OFICINA', 'VIAJE', 'CURSO', 'CONGRESO']);
   assert.deepEqual(selectableWorkTypesFor(false, true), ['BODEGA', 'VIAJE', 'CURSO', 'CONGRESO']);
 
-  // Mon-Thu 08:00-18:00 (9h net each) + Fri 08:00-15:00 (6h net) = 42h (1h colación/día)
-  assert.equal(netMinutesFromGrossSpan(600), 540);
-  assert.equal(netMinutesFromGrossSpan(420), 360);
-  const policy42 = { ...defaultOvertimePolicy(), friWindow: '08:00-15:00', friMinutes: 360 };
-  assert.equal(configuredWeeklyScheduleMinutes(policy42), 42 * 60);
+  // Mon-Thu 08:00-18:00 (10h each) + Fri 08:00-13:00 (5h) = 45h (la colación no resta horas)
+  assert.equal(netMinutesFromGrossSpan(600), 600);
+  assert.equal(netMinutesFromGrossSpan(420), 420);
+  const policy45 = defaultOvertimePolicy();
+  assert.equal(configuredWeeklyScheduleMinutes(policy45), 45 * 60);
 
   // Solo flags for Corporativo and Bodeguero
   const corpCaps = computeEffectiveCapabilities(
@@ -1485,7 +1485,8 @@ test('Service Worker pre-caches Firebase 10.14.1 ESM modules, uses ignoreSearch,
   const path = await import('node:path');
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
   const appJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
-  assert.ok(sw.includes('avance-wtg-pwa-v23'));
+  assert.ok(sw.includes('avance-wtg-pwa-v24'));
+  assert.ok(sw.includes("'/js/views-inventory.js'"));
   assert.ok(sw.includes("event.data?.type === 'SKIP_WAITING'"));
   assert.ok(appJs.includes('apply-pwa-update'));
   assert.ok(appJs.includes("postMessage({ type: 'SKIP_WAITING' })"));
@@ -1641,12 +1642,76 @@ test('APK release notifier & Platinum publisher follow validation, Platinum gati
   const mainKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'MainActivity.kt'), 'utf8');
   const manifestXml = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8');
 
+  const dlKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'update', 'ApkUpdateDownloader.kt'), 'utf8');
   assert.ok(profJs.includes('caps.isPlatinumEffective ? renderAppReleasePublisherCard(state) :'));
   assert.ok(profKt.includes('AppReleasePublisherCard'));
   assert.ok(profKt.includes('AppUpdateAvailableCard'));
   assert.ok(mainKt.includes('app_update_banner'));
-  assert.ok(mainKt.includes('Intent.ACTION_VIEW'));
+  assert.ok(dlKt.includes('Intent.ACTION_VIEW'));
   assert.equal(manifestXml.includes('REQUEST_INSTALL_PACKAGES'), false);
 });
+
+test('Requirement #11: Solo non-project activities, colación keeps gross hours, full 3x4 cards, Corporate standalone sync, Inventory & APK progress', async () => {
+  const {
+    allowsCrewSelectionForWorkType,
+    calculateShiftMinutes,
+    INVENTORY_CATEGORIES,
+    inventoryCategoryMeta,
+  } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1. Only PROYECTO & CUSTOM allow multi-person crew selection
+  assert.equal(allowsCrewSelectionForWorkType('PROYECTO'), true);
+  assert.equal(allowsCrewSelectionForWorkType('CUSTOM'), true);
+  for (const soloWt of ['BODEGA', 'VIAJE', 'OFICINA', 'CONGRESO', 'CURSO', 'CASA']) {
+    assert.equal(allowsCrewSelectionForWorkType(soloWt), false);
+  }
+
+  // 2. Colación is informational and does NOT deduct 60m from daily shift duration
+  assert.equal(calculateShiftMinutes('08:00', '18:00', '13:00'), 600);
+  assert.equal(calculateShiftMinutes('08:00', '18:00', ''), 600);
+
+  // 3. Six Inventory categories with labels, icons & colors
+  assert.equal(INVENTORY_CATEGORIES.length, 6);
+  assert.deepEqual(
+    INVENTORY_CATEGORIES.map((c) => c.id),
+    ['CONSUMIBLES', 'HERRAMIENTAS', 'ACCESORIOS', 'EPP', 'EQUIPO_COMPUTACIONAL', 'REPUESTO_OTRO']
+  );
+  assert.equal(inventoryCategoryMeta('EPP').label, 'EPP');
+  assert.equal(inventoryCategoryMeta('UNKNOWN').id, 'REPUESTO_OTRO');
+
+  // 4. Contract checks across Web PWA & Android sources
+  const attJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-attendance.js'), 'utf8');
+  const projJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-projects.js'), 'utf8');
+  const profJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
+  const invJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-inventory.js'), 'utf8');
+  const repoJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'repository.js'), 'utf8');
+  const appJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
+
+  assert.ok(attJs.includes('allowsCrewSelectionForWorkType'));
+  assert.ok(attJs.includes('state.workspaceAdmins?.approverEmails'));
+  assert.ok(projJs.includes('open-inventory'));
+  assert.ok(profJs.includes('settings-open-trash'));
+  assert.ok(profJs.includes('for (const wp of state.workerProfiles || [])'));
+  assert.ok(invJs.includes('inv-product-grid'));
+  assert.ok(invJs.includes('inv-cat-circle'));
+  assert.ok(repoJs.includes('observeWorkspaceAdmins'));
+  assert.ok(repoJs.includes('observeInventoryItems'));
+  assert.ok(appJs.includes('refreshStandaloneSubscriptions'));
+
+  const buildGradle = fs.readFileSync(path.join(process.cwd(), 'app', 'build.gradle.kts'), 'utf8');
+  const overviewKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'OverviewScreen.kt'), 'utf8');
+  const invKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'InventoryScreen.kt'), 'utf8');
+  const dlKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'update', 'ApkUpdateDownloader.kt'), 'utf8');
+  const prefsKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'data', 'AppPreferencesStore.kt'), 'utf8');
+
+  assert.ok(buildGradle.includes('versionCode = 2'));
+  assert.ok(overviewKt.includes('open_inventory_button'));
+  assert.ok(invKt.includes('InventoryCategory'));
+  assert.ok(dlKt.includes('DownloadManager'));
+  assert.ok(prefsKt.includes('dismissedAppReleaseKey'));
+});
+
 
 

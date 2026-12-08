@@ -30,6 +30,7 @@ import {
   clampModalityForWorkType,
   codeForWorkType,
   computeProjectSummary,
+  inventoryCategoryMeta,
   isProjectAdmin,
   isProjectSupervisor,
   isStandaloneAttendanceProjectId,
@@ -213,6 +214,32 @@ function collectWorkspacePlatinumAdmins(projects = [], fichas = []) {
     }
   }
   return [...out].slice(0, 30);
+}
+
+function collectWorkspaceApproverAdmins(projects = [], fichas = []) {
+  const out = new Set(collectWorkspacePlatinumAdmins(projects, fichas));
+  for (const proj of projects || []) {
+    if (!proj || proj.deleted) continue;
+    for (const em of resolvedAdminEmails(proj)) {
+      const clean = normalizeEmail(em);
+      if (clean && adminTierForEmail(proj, clean) !== 'CORPORATE') out.add(clean);
+    }
+    for (const [k, tier] of Object.entries(proj.adminTiers || {})) {
+      const clean = normalizeEmail(k);
+      if (clean && String(tier || '').toUpperCase() !== 'CORPORATE') out.add(clean);
+    }
+  }
+  for (const wp of fichas || []) {
+    const clean = normalizeEmail(wp?.email);
+    if (
+      clean &&
+      (wp.role === 'ADMIN' || wp.role === 'OWNER') &&
+      String(wp.adminTier || '').toUpperCase() !== 'CORPORATE'
+    ) {
+      out.add(clean);
+    }
+  }
+  return [...out].slice(0, 50);
 }
 
 function computeViewerEmailsForProfile(
@@ -614,7 +641,36 @@ export async function publishWorkspaceAppRelease(
   }
 }
 
-export function observeStandaloneAttendance(emailLower, includeAdminManaged, onData, onError) {
+export function observeWorkspaceAdmins(onData, onError) {
+  return onSnapshot(
+    doc(db, 'workspaceConfig', 'admins'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({ approverEmails: [], platinumEmails: [] });
+        return;
+      }
+      const d = snap.data() || {};
+      const approverEmails = (Array.isArray(d.approverEmails) ? d.approverEmails : [])
+        .map(normalizeEmail)
+        .filter(Boolean);
+      const platinumEmails = (Array.isArray(d.platinumEmails) ? d.platinumEmails : [])
+        .map(normalizeEmail)
+        .filter(Boolean);
+      onData({ approverEmails, platinumEmails });
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export function observeStandaloneAttendance(
+  emailLower,
+  includeAdminManaged,
+  onData,
+  onError,
+  includeWorkspaceUnfiltered = false
+) {
   const clean = normalizeEmail(emailLower);
   if (!clean) {
     onData([]);
@@ -622,11 +678,13 @@ export function observeStandaloneAttendance(emailLower, includeAdminManaged, onD
   }
   const ownMap = new Map();
   const adminMap = new Map();
+  const allMap = new Map();
   let ownSettled = false;
   let adminSettled = !includeAdminManaged;
+  let allSettled = !includeWorkspaceUnfiltered;
   const emit = () => {
-    if (!ownSettled || !adminSettled) return;
-    const merged = new Map([...adminMap, ...ownMap]);
+    if (!ownSettled || !adminSettled || !allSettled) return;
+    const merged = new Map([...allMap, ...adminMap, ...ownMap]);
     onData([...merged.values()]);
   };
   const unsubOwn = onSnapshot(
@@ -666,13 +724,40 @@ export function observeStandaloneAttendance(emailLower, includeAdminManaged, onD
       }
     );
   }
+  let unsubAll = () => {};
+  if (includeWorkspaceUnfiltered) {
+    unsubAll = onSnapshot(
+      collection(db, 'standaloneAttendance'),
+      { includeMetadataChanges: true },
+      (snap) => {
+        allMap.clear();
+        snap.docs.forEach((d) =>
+          allMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+        );
+        allSettled = true;
+        emit();
+      },
+      (err) => {
+        allSettled = true;
+        emit();
+        onError?.(err);
+      }
+    );
+  }
   return () => {
     unsubOwn();
     unsubAdmin();
+    unsubAll();
   };
 }
 
-export function observeStandaloneApprovalRequests(emailLower, includeAdminManaged, onData, onError) {
+export function observeStandaloneApprovalRequests(
+  emailLower,
+  includeAdminManaged,
+  onData,
+  onError,
+  includeWorkspaceUnfiltered = false
+) {
   const clean = normalizeEmail(emailLower);
   if (!clean) {
     onData([]);
@@ -680,11 +765,13 @@ export function observeStandaloneApprovalRequests(emailLower, includeAdminManage
   }
   const ownMap = new Map();
   const adminMap = new Map();
+  const allMap = new Map();
   let ownSettled = false;
   let adminSettled = !includeAdminManaged;
+  let allSettled = !includeWorkspaceUnfiltered;
   const emit = () => {
-    if (!ownSettled || !adminSettled) return;
-    const merged = new Map([...adminMap, ...ownMap]);
+    if (!ownSettled || !adminSettled || !allSettled) return;
+    const merged = new Map([...allMap, ...adminMap, ...ownMap]);
     onData([...merged.values()]);
   };
   const unsubOwn = onSnapshot(
@@ -724,9 +811,30 @@ export function observeStandaloneApprovalRequests(emailLower, includeAdminManage
       }
     );
   }
+  let unsubAll = () => {};
+  if (includeWorkspaceUnfiltered) {
+    unsubAll = onSnapshot(
+      collection(db, 'standaloneApprovals'),
+      { includeMetadataChanges: true },
+      (snap) => {
+        allMap.clear();
+        snap.docs.forEach((d) =>
+          allMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+        );
+        allSettled = true;
+        emit();
+      },
+      (err) => {
+        allSettled = true;
+        emit();
+        onError?.(err);
+      }
+    );
+  }
   return () => {
     unsubOwn();
     unsubAdmin();
+    unsubAll();
   };
 }
 
@@ -2597,16 +2705,67 @@ export async function migrateOwnAccountEmail(newEmail, selfProfile, activeProjec
 
 const cleanedProjectOrphanSignatureJs = new Map();
 
+let lastWorkspaceAdminsSig = '';
+
 export async function syncAdminFichasAccess(adminProjects, currentFichas) {
   if (!isDeviceOnline()) return;
   const user = auth.currentUser;
   if (!user || !user.uid) return;
   const actorEmail = normalizeEmail(user.email);
-  if (!actorEmail || !currentFichas || currentFichas.length === 0) return;
+  if (!actorEmail) return;
   const eligible = (adminProjects || []).filter((p) => !p.deleted && isProjectAdmin(p, actorEmail, user.uid));
   if (eligible.length === 0) return;
 
   const platinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, currentFichas);
+  const approverAdmins = collectWorkspaceApproverAdmins(adminProjects, currentFichas);
+  const actorIsApprover = eligible.some((p) => adminTierForEmail(p, actorEmail) !== 'CORPORATE');
+  if (actorIsApprover && approverAdmins.length > 0) {
+    const adminsSig = `${eligible[0].id}|${platinumAdmins.join(',')}|${approverAdmins.join(',')}`;
+    if (adminsSig !== lastWorkspaceAdminsSig) {
+      try {
+        const adminsRef = doc(db, 'workspaceConfig', 'admins');
+        const snap = await getDocCacheFirst(adminsRef);
+        const existingApp = snap?.exists?.()
+          ? (snap.data()?.approverEmails || []).map(normalizeEmail).filter(Boolean)
+          : [];
+        const existingPlat = snap?.exists?.()
+          ? (snap.data()?.platinumEmails || []).map(normalizeEmail).filter(Boolean)
+          : [];
+        const sameApp =
+          existingApp.length === approverAdmins.length &&
+          approverAdmins.every((em) => existingApp.includes(em));
+        const samePlat =
+          existingPlat.length === platinumAdmins.length &&
+          platinumAdmins.every((em) => existingPlat.includes(em));
+        if (snap?.exists?.() !== true) {
+          await commitWriteQueued(
+            setDoc(adminsRef, {
+              ownerId: user.uid,
+              sourceProjectId: eligible[0].id,
+              approverEmails: approverAdmins,
+              platinumEmails: platinumAdmins,
+              updatedByEmail: actorEmail,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        } else if (!sameApp || !samePlat) {
+          await commitWriteQueued(
+            updateDoc(adminsRef, {
+              sourceProjectId: eligible[0].id,
+              approverEmails: approverAdmins,
+              platinumEmails: platinumAdmins,
+              updatedByEmail: actorEmail,
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+        lastWorkspaceAdminsSig = adminsSig;
+      } catch {}
+    }
+  }
+
+  if (!currentFichas || currentFichas.length === 0) return;
   const expectedAdmins = [
     ...new Set([actorEmail, ...platinumAdmins, ...eligible.flatMap((p) => resolvedAdminEmails(p))].filter(Boolean)),
   ].slice(0, 30);
@@ -3445,3 +3604,115 @@ export async function deleteCloudBackup(backupId) {
   batch.delete(backupRef);
   await batch.commit();
 }
+
+export function observeInventoryItems(onData, onError) {
+  return onSnapshot(
+    collection(db, 'inventoryItems'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      const items = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...d.data(),
+          _hasPendingWrites: !!d.metadata?.hasPendingWrites,
+        }))
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+      onData(items);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function saveInventoryItem(item) {
+  const { uid, email } = requireUser();
+  const cleanName = String(item?.name || '').trim().slice(0, 80);
+  if (!cleanName) throw new Error('El nombre del artículo es obligatorio.');
+  const cleanCode = String(item?.code || '').trim().slice(0, 40);
+  const catMeta = inventoryCategoryMeta(item?.category);
+  const qtyRaw = Number(item?.quantity);
+  const cleanQuantity = Number.isFinite(qtyRaw) ? Math.max(0, Math.min(1000000, Math.floor(qtyRaw))) : 0;
+  const cleanPhotoUrl = String(item?.photoUrl || '').trim();
+  if (cleanPhotoUrl.length > 450000) {
+    throw new Error('La imagen seleccionada es demasiado pesada. Intenta con una foto más liviana.');
+  }
+  const cleanNotes = String(item?.notes || '').trim().slice(0, 200);
+  const existingId = String(item?.id || '').trim();
+
+  if (existingId && isValidFirestoreId(existingId)) {
+    const ref = doc(db, 'inventoryItems', existingId);
+    const snap = await getDocCacheFirst(ref);
+    if (snap?.exists?.()) {
+      const prev = snap.data() || {};
+      await commitWriteQueued(
+        updateDoc(ref, {
+          ownerId: prev.ownerId || uid,
+          name: cleanName,
+          code: cleanCode,
+          category: catMeta.id,
+          quantity: cleanQuantity,
+          photoUrl: cleanPhotoUrl,
+          notes: cleanNotes,
+          createdByEmail: prev.createdByEmail || email,
+          updatedByEmail: email,
+          createdAt: prev.createdAt || serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      return existingId;
+    }
+  }
+
+  const ref = doc(collection(db, 'inventoryItems'));
+  await commitWriteQueued(
+    setDoc(ref, {
+      ownerId: uid,
+      name: cleanName,
+      code: cleanCode,
+      category: catMeta.id,
+      quantity: cleanQuantity,
+      photoUrl: cleanPhotoUrl,
+      notes: cleanNotes,
+      createdByEmail: email,
+      updatedByEmail: email,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  return ref.id;
+}
+
+export async function updateInventoryItemQuantity(itemId, nextQuantity) {
+  const { email } = requireUser();
+  const cleanId = String(itemId || '').trim();
+  if (!isValidFirestoreId(cleanId)) throw new Error('ID de artículo inválido.');
+  const cleanQuantity = Math.max(0, Math.min(1000000, Math.floor(Number(nextQuantity) || 0)));
+  const ref = doc(db, 'inventoryItems', cleanId);
+  const snap = await getDocCacheFirst(ref);
+  if (!snap?.exists?.()) throw new Error('Artículo no encontrado en inventario.');
+  const prev = snap.data() || {};
+  await commitWriteQueued(
+    updateDoc(ref, {
+      ownerId: prev.ownerId,
+      name: prev.name,
+      code: prev.code || '',
+      category: prev.category,
+      quantity: cleanQuantity,
+      photoUrl: prev.photoUrl || '',
+      notes: prev.notes || '',
+      createdByEmail: prev.createdByEmail,
+      updatedByEmail: email,
+      createdAt: prev.createdAt,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export async function deleteInventoryItem(itemId) {
+  requireUser();
+  const cleanId = String(itemId || '').trim();
+  if (!isValidFirestoreId(cleanId)) throw new Error('ID de artículo inválido.');
+  await commitWriteQueued(deleteDoc(doc(db, 'inventoryItems', cleanId)));
+}
+

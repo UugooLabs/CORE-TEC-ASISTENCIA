@@ -155,6 +155,16 @@ class AppPreferencesStore(context: Context) {
     ).normalized()
   }
 
+  val dismissedAppReleaseKey: Flow<String> = dataStore.data.map { prefs ->
+    prefs[KEY_DISMISSED_APP_RELEASE_KEY].orEmpty()
+  }
+
+  suspend fun setDismissedAppReleaseKey(key: String) {
+    dataStore.edit { prefs ->
+      prefs[KEY_DISMISSED_APP_RELEASE_KEY] = key.trim().take(600)
+    }
+  }
+
   suspend fun saveAttendanceReminderConfig(config: AttendanceReminderConfig) {
     val clean = config.normalized()
     dataStore.edit { prefs ->
@@ -729,6 +739,7 @@ class AppPreferencesStore(context: Context) {
     val KEY_REMINDER_ENTRY_AFTER_MIN = intPreferencesKey("attendance_reminder_entry_after_min")
     val KEY_REMINDER_EXIT_BEFORE_MIN = intPreferencesKey("attendance_reminder_exit_before_min")
     val KEY_REMINDER_EXIT_AFTER_REPEAT_MIN = intPreferencesKey("attendance_reminder_exit_after_repeat_min")
+    val KEY_DISMISSED_APP_RELEASE_KEY = stringPreferencesKey("dismissed_app_release_key")
 
     val DEFAULT_REPORT_PROCEDURES = listOf(
       "Se realiza inducción de parque.",

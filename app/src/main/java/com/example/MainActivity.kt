@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.WindPower
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -78,6 +79,7 @@ import com.example.model.approvalNotificationKey
 import com.example.notifications.AttendanceNotificationHelper
 import com.example.telegram.TelegramDailyDispatcher
 import com.example.ui.AttendanceScreen
+import com.example.ui.InventoryScreen
 import com.example.ui.OverviewScreen
 import com.example.ui.PendingAssignmentScreen
 import com.example.ui.ProfileScreen
@@ -87,6 +89,9 @@ import com.example.ui.ProjectsViewModel
 import com.example.ui.TrashScreen
 import com.example.ui.theme.AvanceWtgTheme
 import com.example.ui.theme.ThemeMode
+import com.example.update.ApkDownloadState
+import com.example.update.ApkUpdateDownloader
+import com.example.update.formatApkBytesMb
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -97,6 +102,7 @@ const val ROUTE_OVERVIEW = "overview"
 const val ROUTE_ATTENDANCE = "attendance"
 const val ROUTE_PROFILE = "profile"
 const val ROUTE_TRASH = "trash"
+const val ROUTE_INVENTORY = "inventory"
 const val ROUTE_PROJECT_DETAIL = "project/{projectId}"
 
 class MainActivity : ComponentActivity() {
@@ -192,7 +198,9 @@ private fun AuthenticatedAppNav(
   val selectedAttProjForReminders by projectsViewModel.selectedAttendanceProjectId.collectAsStateWithLifecycle()
   val reminderConfig by projectsViewModel.attendanceReminderConfig.collectAsStateWithLifecycle()
   val appReleaseInfo by projectsViewModel.appReleaseInfo.collectAsStateWithLifecycle()
-  var dismissedReleaseCode by remember { mutableStateOf<Int?>(null) }
+  val dismissedReleaseKey by projectsViewModel.dismissedAppReleaseKey.collectAsStateWithLifecycle()
+  val apkDownloadState by ApkUpdateDownloader.state.collectAsStateWithLifecycle()
+  val inventoryItems by projectsViewModel.inventoryItemsState.collectAsStateWithLifecycle()
   val showBottomBar = currentRoute in setOf(ROUTE_OVERVIEW, ROUTE_ATTENDANCE, ROUTE_PROFILE)
 
   val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -387,8 +395,9 @@ private fun AuthenticatedAppNav(
       }
 
       val availableRelease = appReleaseInfo?.takeIf { rel ->
+        val relKey = "${rel.latestVersionCode}|${rel.apkDownloadUrl.trim()}"
         rel.hasUpdateFor(BuildConfig.VERSION_CODE) &&
-          (rel.mandatory || dismissedReleaseCode != rel.latestVersionCode)
+          (rel.mandatory || dismissedReleaseKey != relKey)
       }
       if (availableRelease != null) {
         Surface(
@@ -398,61 +407,160 @@ private fun AuthenticatedAppNav(
             .fillMaxWidth()
             .testTag("app_update_banner"),
         ) {
-          Row(
+          Column(
             modifier = Modifier
               .fillMaxWidth()
               .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
           ) {
-            Icon(
-              imageVector = Icons.Rounded.SystemUpdate,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.onPrimaryContainer,
-              modifier = Modifier.size(20.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = if (availableRelease.mandatory) {
-                  "Actualización obligatoria · v${availableRelease.latestVersionName}"
-                } else {
-                  "Nueva actualización · v${availableRelease.latestVersionName}"
-                },
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.SystemUpdate,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(20.dp),
               )
-              if (availableRelease.releaseNotes.isNotBlank()) {
+              Column(modifier = Modifier.weight(1f)) {
                 Text(
-                  text = availableRelease.releaseNotes,
-                  style = MaterialTheme.typography.labelSmall,
-                  color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
-                  maxLines = 2,
+                  text = if (availableRelease.mandatory) {
+                    "Actualización obligatoria · v${availableRelease.latestVersionName}"
+                  } else {
+                    "Nueva actualización · v${availableRelease.latestVersionName}"
+                  },
+                  style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                  color = MaterialTheme.colorScheme.onPrimaryContainer,
+                  maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
                 )
+                if (availableRelease.releaseNotes.isNotBlank()) {
+                  Text(
+                    text = availableRelease.releaseNotes,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+              when (val dl = apkDownloadState) {
+                is ApkDownloadState.Downloading -> {
+                  TextButton(
+                    onClick = { ApkUpdateDownloader.openDownloads(context) },
+                    modifier = Modifier.testTag("app_update_downloading_button"),
+                  ) {
+                    Text(
+                      text = dl.progressPercent?.let { "$it%" } ?: "Descargando…",
+                      fontWeight = FontWeight.Bold,
+                    )
+                  }
+                }
+                is ApkDownloadState.Completed -> {
+                  TextButton(
+                    onClick = { ApkUpdateDownloader.openDownloads(context) },
+                    modifier = Modifier.testTag("app_update_open_downloads_button"),
+                  ) {
+                    Text("Descargas", fontWeight = FontWeight.Bold)
+                  }
+                }
+                else -> {
+                  TextButton(
+                    onClick = {
+                      ApkUpdateDownloader.startDownload(
+                        context = context,
+                        url = availableRelease.apkDownloadUrl,
+                        versionName = availableRelease.latestVersionName,
+                      )
+                    },
+                    modifier = Modifier.testTag("app_update_download_button"),
+                  ) {
+                    Text("Descargar", fontWeight = FontWeight.Bold)
+                  }
+                }
+              }
+              if (!availableRelease.mandatory) {
+                IconButton(
+                  onClick = { projectsViewModel.dismissAppRelease(availableRelease) },
+                  modifier = Modifier
+                    .size(36.dp)
+                    .testTag("app_update_dismiss_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Ocultar aviso de actualización",
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(18.dp),
+                  )
+                }
               }
             }
-            TextButton(
-              onClick = { openApkDownloadUrl(context, availableRelease.apkDownloadUrl) },
-              modifier = Modifier.testTag("app_update_download_button"),
-            ) {
-              Text("Descargar", fontWeight = FontWeight.Bold)
-            }
-            if (!availableRelease.mandatory) {
-              IconButton(
-                onClick = { dismissedReleaseCode = availableRelease.latestVersionCode },
-                modifier = Modifier
-                  .size(36.dp)
-                  .testTag("app_update_dismiss_button"),
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.Close,
-                  contentDescription = "Ocultar aviso de actualización",
-                  tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                  modifier = Modifier.size(18.dp),
+
+            when (val dl = apkDownloadState) {
+              is ApkDownloadState.Downloading -> {
+                val pct = dl.progressPercent
+                if (pct != null) {
+                  LinearProgressIndicator(
+                    progress = { (pct / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                  )
+                } else {
+                  LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                val bytesLabel = buildString {
+                  if (dl.downloadedBytes > 0L) append(formatApkBytesMb(dl.downloadedBytes))
+                  if (dl.totalBytes > 0L) append(" / ${formatApkBytesMb(dl.totalBytes)}")
+                }
+                Text(
+                  text = listOfNotNull(
+                    pct?.let { "Descargando APK: $it%" } ?: "Descargando APK…",
+                    bytesLabel.takeIf { it.isNotBlank() },
+                  ).joinToString(" · "),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
               }
+              is ApkDownloadState.Completed -> {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "Descarga completa. Abre el APK desde Descargas del sistema.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.weight(1f),
+                  )
+                  TextButton(
+                    onClick = { ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl) },
+                  ) {
+                    Text("Enlace")
+                  }
+                }
+              }
+              is ApkDownloadState.Failed -> {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = dl.reason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f),
+                  )
+                  TextButton(
+                    onClick = { ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl) },
+                  ) {
+                    Text("Navegador")
+                  }
+                }
+              }
+              ApkDownloadState.Idle -> Unit
             }
           }
         }
@@ -468,11 +576,12 @@ private fun AuthenticatedAppNav(
           viewModel = projectsViewModel,
           currentUserId = currentUserId,
           currentUserEmail = currentUserEmail,
+          inventoryCount = inventoryItems.size,
           onOpenProject = { projectId ->
             navController.navigate("project/$projectId")
           },
-          onOpenTrash = {
-            navController.navigate(ROUTE_TRASH)
+          onOpenInventory = {
+            navController.navigate(ROUTE_INVENTORY)
           },
         )
       }
@@ -490,6 +599,13 @@ private fun AuthenticatedAppNav(
           userEmail = currentUserEmail,
           userPhotoUrl = userPhotoUrl,
           userId = currentUserId,
+          onOpenTrash = { navController.navigate(ROUTE_TRASH) },
+        )
+      }
+      composable(ROUTE_INVENTORY) {
+        InventoryScreen(
+          viewModel = projectsViewModel,
+          onNavigateBack = { navController.popBackStack() },
         )
       }
       composable(ROUTE_TRASH) {
@@ -549,16 +665,5 @@ private fun AuthenticatedAppNav(
       }
     }
     }
-  }
-}
-
-private fun openApkDownloadUrl(context: Context, url: String) {
-  val clean = url.trim()
-  if (!clean.startsWith("https://")) return
-  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
-    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-  }
-  runCatching { context.startActivity(intent) }.onFailure {
-    Toast.makeText(context, "No se pudo abrir el enlace de descarga", Toast.LENGTH_SHORT).show()
   }
 }

@@ -5,9 +5,11 @@ import {
   TODAY_FIXED_WORK_TYPES,
   WORK_TYPES,
   adminTierForEmail,
+  allowsCrewSelectionForWorkType,
   approvalNotificationKey,
   buildAttendanceMemberDetailGroups,
   clampModalityForWorkType,
+  codeForWorkType,
   computeRecordOvertimeMap,
   configuredWeeklyScheduleMinutes,
   createStandaloneAttendanceProject,
@@ -113,8 +115,8 @@ function summarizeScheduleLabel(policy) {
   const pol = normalizePolicy(policy || defaultOvertimePolicy());
   const weeklyStr = formatDurationMinutes(configuredWeeklyScheduleMinutes(pol));
   const base = pol.useDailySchedule
-    ? `L-J ${pol.monWindow || '08:00-18:00'} · V ${pol.friWindow || '08:00-13:00'} (${weeklyStr} · 1h colación/día)`
-    : `${pol.weeklyStandardHours || 42}h semanales (1h colación/día)`;
+    ? `L-J ${pol.monWindow || '08:00-18:00'} · V ${pol.friWindow || '08:00-13:00'} (${weeklyStr})`
+    : `${pol.weeklyStandardHours || 45}h semanales`;
   const half = [
     pol.saturday50 && !pol.saturday100 ? 'Sáb' : null,
     pol.sunday50 && !pol.sunday100 ? 'Dom' : null,
@@ -164,6 +166,18 @@ function resolveStandaloneAdminContext(state, activeProjects) {
       const prevRank = ADMIN_TIERS[adminTiers[clean]]?.rank || 0;
       if ((ADMIN_TIERS[t]?.rank || 0) > prevRank) adminTiers[clean] = t;
     }
+  }
+  for (const em of state.workspaceAdmins?.platinumEmails || []) {
+    const clean = normalizeEmail(em);
+    if (!clean) continue;
+    adminEmailsSet.add(clean);
+    adminTiers[clean] = 'PLATINUM';
+  }
+  for (const em of state.workspaceAdmins?.approverEmails || []) {
+    const clean = normalizeEmail(em);
+    if (!clean) continue;
+    adminEmailsSet.add(clean);
+    if (!adminTiers[clean]) adminTiers[clean] = 'NORMAL';
   }
   if (state.capabilities?.isCorporateSolo && state.userEmail) {
     adminEmailsSet.add(state.userEmail);
@@ -227,6 +241,8 @@ export function renderAttendanceTab(state) {
     : allowedWorkTypes.includes(state.attWorkType)
     ? state.attWorkType
     : fallbackWt;
+  const allowsCrew = allowsCrewSelectionForWorkType(workType);
+  const isSoloAttendanceLocked = isSoloRestricted || !allowsCrew;
   const modality = isSoloRestricted ? 'NORMAL' : clampModalityForWorkType(workType, state.attModality || 'NORMAL');
   const todayKey = currentTodayDateKey();
   const displayDate = formatDisplayDate(todayKey);
@@ -350,8 +366,8 @@ export function renderAttendanceTab(state) {
 
   const lunchBtnLabel =
     markedLunches.length > 0
-      ? `Almuerzo: ${markedLunches[markedLunches.length - 1].lunchTime} (1h)`
-      : 'Hora de almuerzo (1h)';
+      ? `Almuerzo: ${markedLunches[markedLunches.length - 1].lunchTime}`
+      : 'Hora de almuerzo';
 
   const todaySummaryNames = todayRecordsForScope
     .slice(0, 4)
@@ -434,7 +450,7 @@ export function renderAttendanceTab(state) {
                         <button class="chip chip-standby ${modality === 'STANDBY' ? 'selected' : ''}" data-action="select-att-modality" data-mod="STANDBY">🏨 Standby</button>
                       </div>
                     </div>`
-                  : `<div class="muted" style="margin-bottom:10px;font-size:11.5px;">Modalidad: <strong>Normal</strong>${isSoloRestricted ? ' · Marcaje individual' : ''}</div>`
+                  : `<div class="muted" style="margin-bottom:10px;font-size:11.5px;">Modalidad: <strong>Normal</strong>${isSoloAttendanceLocked ? ' · Marcaje individual' : ''}</div>`
               }
 
               <div class="att-clock-grid" style="margin-bottom:8px;">
@@ -471,7 +487,11 @@ export function renderAttendanceTab(state) {
                       Hoy (${todayRecordsForScope.length}): ${esc(todaySummaryNames.join(', '))}${todayExtraCount > 0 ? ` +${todayExtraCount} más` : ''}
                     </div>`
                   : `<div class="muted" style="font-size:11.5px;margin-bottom:8px;line-height:1.35;">
-                      Toca Ingreso o Salida para elegir integrantes y confirmar · Almuerzo descuenta 1h
+                      ${
+                        isSoloAttendanceLocked
+                          ? 'Marcaje individual · Almuerzo no resta horas del día'
+                          : 'Toca Ingreso o Salida para elegir integrantes y confirmar · Almuerzo no resta horas del día'
+                      }
                     </div>`
               }
 
@@ -912,18 +932,6 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
 
     if (!project) return;
 
-    const extraForProject = state.attExtraMembersByProject?.[project.id] || [];
-    const roster = isSoloRestricted
-      ? [{ email: state.userEmail, displayName: resolveProfileDisplayName(state.userEmail, state.userDisplayName, state.workerProfiles, activeProjects) }]
-      : predefinedProjectCrewMembers(project, extraForProject, state.workerProfiles, state.userEmail, state.userDisplayName);
-    const allowedRosterEmails = new Set(roster.map((m) => m.email));
-    const filteredSelected = (state.attSelectedMembers || []).filter((em) => allowedRosterEmails.has(em));
-    const selectedEmails = isSoloRestricted
-      ? [state.userEmail]
-      : filteredSelected.length
-      ? filteredSelected
-      : roster.map((m) => m.email);
-    const selectedCrewMembers = selectedEmails.map((em) => roster.find((m) => m.email === em) || { email: em, displayName: em.split('@')[0] });
     const allowedWorkTypes = selectableWorkTypesFor(isCorporateSolo, isBodegueroSolo, !!selectedRealProject);
     const fallbackWt = isCorporateSolo ? 'OFICINA' : isBodegueroSolo ? 'BODEGA' : 'PROYECTO';
     const customActivities = codeCatalog.customActivities || [];
@@ -936,6 +944,19 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
       : allowedWorkTypes.includes(state.attWorkType)
       ? state.attWorkType
       : fallbackWt;
+    const isSoloAttendanceLocked = isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
+    const extraForProject = state.attExtraMembersByProject?.[project.id] || [];
+    const roster = isSoloAttendanceLocked
+      ? [{ email: state.userEmail, displayName: resolveProfileDisplayName(state.userEmail, state.userDisplayName, state.workerProfiles, activeProjects) }]
+      : predefinedProjectCrewMembers(project, extraForProject, state.workerProfiles, state.userEmail, state.userDisplayName);
+    const allowedRosterEmails = new Set(roster.map((m) => m.email));
+    const filteredSelected = (state.attSelectedMembers || []).filter((em) => allowedRosterEmails.has(em));
+    const selectedEmails = isSoloAttendanceLocked
+      ? [state.userEmail]
+      : filteredSelected.length
+      ? filteredSelected
+      : roster.map((m) => m.email);
+    const selectedCrewMembers = selectedEmails.map((em) => roster.find((m) => m.email === em) || { email: em, displayName: em.split('@')[0] });
     const modality = isSoloRestricted ? 'NORMAL' : clampModalityForWorkType(workType, state.attModality || 'NORMAL');
     const isApprover = isSoloRestricted ? false : effectiveIsApproverAdmin(project, state.capabilities, state.userEmail, state.userUid);
     const isSupervisor = isSoloRestricted ? false : effectiveIsSupervisor(project, state.capabilities, state.userEmail);
@@ -1034,7 +1055,8 @@ function openCrewConfirmModal({
   selectedCrewMembers.forEach((m) => {
     if (m?.email && !memberMap.has(m.email)) memberMap.set(m.email, m);
   });
-  const chosen = new Set(isSoloRestricted ? [state.userEmail] : selectedCrewMembers.map((m) => m.email));
+  const soloLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
+  const chosen = new Set(soloLocked ? [state.userEmail] : selectedCrewMembers.map((m) => m.email));
 
   let timeHhMm = currentTimeHhMm(now);
   let isManualTime = false;
@@ -1066,7 +1088,7 @@ function openCrewConfirmModal({
       <div style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-6px;">${esc(placeSubtitle)}${esc(holidaySuffix)}</div>
       <div id="cc-missing-warning"></div>
       ${
-        isSoloRestricted
+        soloLocked
           ? `<div class="card-subtle" style="font-size:13px;">
               <strong>Registro individual:</strong> ${esc(roster[0]?.displayName || state.userDisplayName || state.userEmail)}
             </div>`
@@ -1216,7 +1238,7 @@ function openCrewConfirmModal({
             } else {
               chosen.add(em);
             }
-            if (!isSoloRestricted) {
+            if (!soloLocked) {
               state.attSelectedMembers = [...chosen];
             }
             renderCrewChips();
@@ -1566,20 +1588,21 @@ function openTodayLunchModal({
         knownWorkerProfiles: state.workerProfiles,
       });
       close();
-      showToast(lunchVal ? `Almuerzo 1h marcado (${formatLunchWindow(lunchVal)})${offlineNote}` : `Almuerzo quitado${offlineNote}`);
+      showToast(lunchVal ? `Almuerzo registrado (${formatLunchWindow(lunchVal)})${offlineNote}` : `Almuerzo quitado${offlineNote}`);
     } catch (err) {
       showToast(err.message);
     }
   };
 
+  const soloLunchLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
   openModal(
-    'Hora de almuerzo (1 hora)',
+    'Hora de almuerzo',
     `<div class="list-stack">
       <div class="muted" style="font-size:13px;">
         ${
-          isSoloRestricted
-            ? 'Descuenta 1 hora de almuerzo en tu marcación de hoy.'
-            : `Descuenta 1 hora de almuerzo a la cuadrilla (${selectedCrewMembers.length} ${selectedCrewMembers.length === 1 ? 'integrante' : 'integrantes'}).`
+          soloLunchLocked
+            ? 'Registra la hora de colación en tu marcación de hoy (informativa; no resta horas del día).'
+            : `Registra la hora de colación para la cuadrilla (${selectedCrewMembers.length} ${selectedCrewMembers.length === 1 ? 'integrante' : 'integrantes'}) · solo informativa, no resta horas del día.`
         }
       </div>
       ${
@@ -1588,7 +1611,7 @@ function openTodayLunchModal({
           : ''
       }
       <button type="button" class="btn btn-primary btn-block" id="tl-default-btn">
-        ☕ Marcar 1h (${esc(formatLunchWindow(defaultLunch))})
+        ☕ Registrar almuerzo (${esc(formatLunchWindow(defaultLunch))})
       </button>
       <div class="card-subtle">
         <div class="field" style="margin-bottom:8px;">
@@ -1639,7 +1662,8 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
   initialMembers.forEach((m) => {
     if (m?.email && !memberMap.has(m.email)) memberMap.set(m.email, m);
   });
-  const chosen = new Set(isSoloRestricted ? [state.userEmail] : initialMembers.map((m) => m.email));
+  const soloLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
+  const chosen = new Set(soloLocked ? [state.userEmail] : initialMembers.map((m) => m.email));
   let isHoliday = false;
   let isSubmitting = false;
   const cachedGps = getCachedGpsCoordinates();
@@ -1735,7 +1759,7 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
     `<form id="past-form">
       <div class="muted" style="font-size:12.5px;font-weight:700;color:var(--primary);margin-bottom:10px;">${esc(placeLabel)}</div>
       ${
-        !isSoloRestricted
+        !soloLocked
           ? `<div class="field"><label>Integrantes predefinidos</label>
               <div class="chips-row" id="pd-members"></div>
               <div id="pd-ficha-picker-inline" style="display:none;"></div>
@@ -1761,7 +1785,7 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
       <button type="submit" class="btn btn-primary btn-block" id="pd-submit-btn">${isApprover ? 'Confirmar' : 'Enviar solicitud'}</button>
     </form>`,
     (body, close, registerOnClose) => {
-      if (!isSoloRestricted) {
+      if (!soloLocked) {
         renderMemberChips(body.querySelector('#pd-members'));
       }
       const submitBtn = body.querySelector('#pd-submit-btn');
@@ -2087,9 +2111,9 @@ function openScheduleModal(initialProject, allProjects = [], workspaceSchedules 
         <div class="field"><label>Viernes (ej. 08:00-15:00)</label><input class="input" id="sc-fri" value="${esc(initPol.friWindow || '08:00-13:00')}" /></div>
       </div>
       <div class="card-subtle" id="sc-colacion-info" style="font-size:12.5px;margin-bottom:10px;">
-        <strong>Total semanal neto: ${esc(formatDurationMinutes(initSummary.weeklyNet))}</strong> (con 1h de colación diaria descontada en jornadas &gt; 5h).
+        <strong>Total semanal base: ${esc(formatDurationMinutes(initSummary.weeklyNet))}</strong> (la hora de colación se registra en Excel pero no resta horas del día).
       </div>
-      <div class="field"><label>Tope semanal (h) si no aplica horario diario</label><input class="input" type="number" id="sc-wk" value="${initPol.weeklyStandardHours || 42}" min="1" max="80" /></div>
+      <div class="field"><label>Tope semanal (h) si no aplica horario diario</label><input class="input" type="number" id="sc-wk" value="${initPol.weeklyStandardHours || 45}" min="1" max="80" /></div>
       <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;"><input type="checkbox" id="sc-use-daily" ${initPol.useDailySchedule ? 'checked' : ''} /> Calcular horas extra fuera del horario diario</label>
       <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;"><input type="checkbox" id="sc-sat50" ${initPol.saturday50 ? 'checked' : ''} /> Sábados al 50%</label>
       <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;"><input type="checkbox" id="sc-sun50" ${initPol.sunday50 ? 'checked' : ''} /> Domingos al 50%</label>
@@ -2105,7 +2129,7 @@ function openScheduleModal(initialProject, allProjects = [], workspaceSchedules 
       const refreshSummary = () => {
         const s = computeNetSummary(monInput.value, friInput.value);
         if (infoBox) {
-          infoBox.innerHTML = `<strong>Total semanal neto: ${esc(formatDurationMinutes(s.weeklyNet))}</strong> (con 1h de colación diaria descontada en jornadas &gt; 5h).`;
+          infoBox.innerHTML = `<strong>Total semanal base: ${esc(formatDurationMinutes(s.weeklyNet))}</strong> (la hora de colación se registra en Excel pero no resta horas del día).`;
         }
       };
       monInput.addEventListener('input', refreshSummary);
@@ -2117,7 +2141,7 @@ function openScheduleModal(initialProject, allProjects = [], workspaceSchedules 
           const p = buildPolicyState(currentProj);
           monInput.value = p.monWindow || '08:00-18:00';
           friInput.value = p.friWindow || '08:00-13:00';
-          wkInput.value = p.weeklyStandardHours || 42;
+          wkInput.value = p.weeklyStandardHours || 45;
           body.querySelector('#sc-use-daily').checked = !!p.useDailySchedule;
           body.querySelector('#sc-sat50').checked = !!p.saturday50;
           body.querySelector('#sc-sun50').checked = !!p.sunday50;

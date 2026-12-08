@@ -434,9 +434,12 @@ fun AttendanceScreen(
     } ?: false
   }
 
+  val isActivityCrewAllowed = selectedTodayWorkType.allowsCrewSelection
+  val effectiveSoloForSelection = isSoloRestricted || !isActivityCrewAllowed
+
   val (activeCrew, _) = remember(
     effectiveClockProject,
-    isSoloRestricted,
+    effectiveSoloForSelection,
     manualCrewMap,
     extraMembersMap,
     allRecords,
@@ -444,7 +447,7 @@ fun AttendanceScreen(
     workerProfiles,
   ) {
     when {
-      isSoloRestricted -> listOf(viewModel.defaultSelfCrewMember()) to false
+      effectiveSoloForSelection -> listOf(viewModel.defaultSelfCrewMember()) to false
       effectiveClockProject != null ->
         viewModel.resolvedCrewForDate(effectiveClockProject, todayKey, manualCrewMap, allRecords, workerProfiles)
       else -> emptyList<CrewMember>() to false
@@ -453,12 +456,12 @@ fun AttendanceScreen(
 
   val predefinedMembers = remember(
     effectiveClockProject,
-    isSoloRestricted,
+    effectiveSoloForSelection,
     extraMembersMap,
     workerProfiles,
   ) {
     when {
-      isSoloRestricted -> listOf(viewModel.defaultSelfCrewMember())
+      effectiveSoloForSelection -> listOf(viewModel.defaultSelfCrewMember())
       effectiveClockProject != null -> viewModel.predefinedMembersForProject(
         project = effectiveClockProject,
         extraMembers = extraMembersMap[effectiveClockProject.id].orEmpty(),
@@ -1297,10 +1300,10 @@ fun AttendanceScreen(
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           Text(
-            text = if (isSoloRestricted) {
-              "Descuenta 1 hora de almuerzo en tu marcación de hoy."
+            text = if (effectiveSoloForSelection) {
+              "Registra tu hora de almuerzo de hoy (no descuenta horas del total del día)."
             } else {
-              "Descuenta 1 hora de almuerzo a la cuadrilla seleccionada (${activeCrew.size} ${if (activeCrew.size == 1) "integrante" else "integrantes"})."
+              "Registra la hora de almuerzo para la cuadrilla seleccionada (${activeCrew.size} ${if (activeCrew.size == 1) "integrante" else "integrantes"}; no descuenta horas del total del día)."
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1430,7 +1433,7 @@ fun AttendanceScreen(
               overtimePolicyByProject[proj.id] ?: overtimePolicy
           }
         },
-        isSoloRestricted = isSoloRestricted,
+        isSoloRestricted = effectiveSoloForSelection,
         codeCatalog = workspaceCodeCatalog,
         predefinedMembers = predefinedMembers,
         activeCrew = activeCrew,
@@ -1442,7 +1445,7 @@ fun AttendanceScreen(
         locationAttemptSeq = locationAttemptSeq,
         currentCoords = currentCoords,
         onRequestOrRefreshLocation = requestOrRefreshLocation,
-        onToggleMember = { if (!isSoloRestricted) viewModel.toggleTodayCrewMember(proj, it) },
+        onToggleMember = { if (!effectiveSoloForSelection) viewModel.toggleTodayCrewMember(proj, it) },
         onOpenAddFichaMemberDialog = { showAddFichaMemberDialog = true },
         onDismiss = { crewConfirmRequest = null },
         onConfirm = { finalTime, workType, customActivityId, modality, isManualPicked, comment ->
@@ -1517,7 +1520,7 @@ fun AttendanceScreen(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           Text(
             text = if (rec.lunchTime.isNotBlank()) {
-              "Actual: ${formatLunchWindow(rec.lunchTime)} (descuenta 1 hora)."
+              "Actual: ${formatLunchWindow(rec.lunchTime)} (no descuenta horas del total)."
             } else {
               "Sin hora de almuerzo marcada."
             },

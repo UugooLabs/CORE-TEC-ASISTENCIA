@@ -27,6 +27,7 @@ import com.example.model.CrewMember
 import com.example.model.CustomAttendanceActivity
 import com.example.model.DeletedTaskEntry
 import com.example.model.EffectiveUserCapabilities
+import com.example.model.InventoryItem
 import com.example.model.OvertimePolicy
 import com.example.model.Project
 import com.example.model.ProjectType
@@ -34,7 +35,9 @@ import com.example.model.RolePreviewOption
 import com.example.model.STANDALONE_BODEGA_PROJECT_ID
 import com.example.model.STANDALONE_OFICINA_PROJECT_ID
 import com.example.model.WorkerProfile
+import com.example.model.WorkspaceAdminsConfig
 import com.example.model.WorkspaceCodeCatalog
+import com.example.model.allowsCrewSelection
 import com.example.model.buildAppReleaseTelegramHtmlMessage
 import com.example.model.buildAttendanceTelegramHtmlMessage
 import com.example.model.createStandaloneAttendanceProject
@@ -180,16 +183,54 @@ class ProjectsViewModel(
         initialValue = emptyList(),
       )
 
+  val workspaceAdminsConfig: StateFlow<WorkspaceAdminsConfig> =
+    repository.observeWorkspaceAdmins()
+      .catch { error ->
+        Log.w(TAG, "Error observing workspace admins", error)
+        emit(WorkspaceAdminsConfig())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = WorkspaceAdminsConfig(),
+      )
+
+  val inventoryItemsState: StateFlow<List<InventoryItem>> =
+    repository.observeInventoryItems()
+      .catch { error ->
+        Log.w(TAG, "Error observing inventory items", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
   private val isAdminForStandaloneFlows: StateFlow<Boolean> =
-    combine(projectsState, workerProfilesState) { state, fichas ->
+    combine(projectsState, workerProfilesState, workspaceAdminsConfig) { state, fichas, adminsCfg ->
       val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
       if (activeProjects.any { it.isAdmin(currentUserEmail, currentUserId) }) return@combine true
       val cleanSelf = currentUserEmail.trim().lowercase(Locale.ROOT)
       val selfFicha = fichas.firstOrNull { it.normalizedEmail == cleanSelf }
-      selfFicha != null &&
+      val isFichaApprover = selfFicha != null &&
         selfFicha.resolvedRole.isAdminRole &&
         selfFicha.resolvedAdminTier != AdminTier.CORPORATE
+      val isListedInWorkspace = cleanSelf.isNotBlank() && cleanSelf in adminsCfg.approverEmails
+      isFichaApprover || isListedInWorkspace
     }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = false,
+      )
+
+  private val isListedWorkspaceApprover: StateFlow<Boolean> =
+    workspaceAdminsConfig
+      .map { cfg ->
+        val cleanSelf = currentUserEmail.trim().lowercase(Locale.ROOT)
+        cleanSelf.isNotBlank() && cleanSelf in cfg.approverEmails
+      }
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -203,8 +244,14 @@ class ProjectsViewModel(
         if (activeProjects.isEmpty()) flowOf(emptyList())
         else repository.observeAllProjectsAttendance(activeProjects, currentUserEmail)
       },
-      isAdminForStandaloneFlows.flatMapLatest { isAdmin ->
-        repository.observeStandaloneAttendance(currentUserEmail, includeAdminManaged = isAdmin)
+      combine(isAdminForStandaloneFlows, isListedWorkspaceApprover) { isAdmin, isListed ->
+        isAdmin to isListed
+      }.flatMapLatest { (isAdmin, isListed) ->
+        repository.observeStandaloneAttendance(
+          userEmail = currentUserEmail,
+          includeAdminManaged = isAdmin || isListed,
+          includeWorkspaceUnfiltered = isListed,
+        )
       },
     ) { projectRecords, standaloneRecords ->
       (projectRecords + standaloneRecords)
@@ -237,8 +284,14 @@ class ProjectsViewModel(
         if (activeProjects.isEmpty()) flowOf(emptyList())
         else repository.observeAllProjectsApprovalRequests(activeProjects, currentUserEmail)
       },
-      isAdminForStandaloneFlows.flatMapLatest { isAdmin ->
-        repository.observeStandaloneApprovalRequests(currentUserEmail, includeAdminManaged = isAdmin)
+      combine(isAdminForStandaloneFlows, isListedWorkspaceApprover) { isAdmin, isListed ->
+        isAdmin to isListed
+      }.flatMapLatest { (isAdmin, isListed) ->
+        repository.observeStandaloneApprovalRequests(
+          userEmail = currentUserEmail,
+          includeAdminManaged = isAdmin || isListed,
+          includeWorkspaceUnfiltered = isListed,
+        )
       },
     ) { projectReqs, standaloneReqs ->
       (projectReqs + standaloneReqs)
@@ -472,6 +525,21 @@ class ProjectsViewModel(
         initialValue = AttendanceReminderConfig(),
       )
 
+  val dismissedAppReleaseKey: StateFlow<String> =
+    preferencesStore.dismissedAppReleaseKey
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = "",
+      )
+
+  fun dismissAppRelease(release: AppReleaseInfo) {
+    val key = "${release.latestVersionCode}|${release.apkDownloadUrl.trim()}"
+    viewModelScope.launch {
+      preferencesStore.setDismissedAppReleaseKey(key)
+    }
+  }
+
   private val _selectedAttendanceMonth = MutableStateFlow(currentMonthKey())
   val selectedAttendanceMonth: StateFlow<String> = _selectedAttendanceMonth.asStateFlow()
 
@@ -539,6 +607,9 @@ class ProjectsViewModel(
       }.collect { (activeProjects, fichas) ->
         if (fichas.isNotEmpty()) {
           repository.syncCurrentUserGooglePhotoInWorkerProfile(fichas)
+        }
+        if (activeProjects.isNotEmpty()) {
+          repository.syncWorkspaceAdminsConfig(activeProjects, fichas)
         }
         if (activeProjects.isNotEmpty() && fichas.isNotEmpty()) {
           repository.syncAdminFichasAccess(activeProjects, fichas)
@@ -627,9 +698,10 @@ class ProjectsViewModel(
 
     fichas.forEach { ficha ->
       val email = ficha.normalizedEmail
-      if (email.isNotBlank()) {
+      if (email.isNotBlank() && email.contains("@")) {
         if (ficha.displayName.isNotBlank()) names[email] = ficha.displayName
         if (ficha.photoUrl.isNotBlank()) photos[email] = ficha.photoUrl
+        map.getOrPut(email) { mutableListOf() }
       }
     }
 
@@ -975,7 +1047,8 @@ class ProjectsViewModel(
       .filter { it.resolvedRole.isAdminRole && it.resolvedAdminTier != AdminTier.CORPORATE }
       .map { it.normalizedEmail }
     val referencedAdmins = workerProfilesState.value.flatMap { it.adminEmails }
-    return (projectAdmins + fichaAdmins + referencedAdmins)
+    val workspaceApprovers = workspaceAdminsConfig.value.approverEmails
+    return (projectAdmins + fichaAdmins + referencedAdmins + workspaceApprovers)
       .map { it.trim().lowercase(Locale.ROOT) }
       .filter { it.isNotBlank() }
       .distinct()
@@ -2227,7 +2300,12 @@ class ProjectsViewModel(
     customActivityId: String = "",
     note: String = "",
   ) {
-    if (members.isEmpty()) {
+    val effectiveMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+      listOf(defaultSelfCrewMember())
+    } else {
+      members
+    }
+    if (effectiveMembers.isEmpty()) {
       _feedbackMessage.value = "Selecciona al menos un integrante"
       return
     }
@@ -2251,10 +2329,10 @@ class ProjectsViewModel(
     val isSupervisor = effectiveIsSupervisor(project)
 
     if (!isAdmin) {
-      val alreadyMarkedMembers = members.filter { m ->
+      val alreadyMarkedMembers = effectiveMembers.filter { m ->
         isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
       }
-      val unmarkedMembers = members.filterNot { m ->
+      val unmarkedMembers = effectiveMembers.filterNot { m ->
         isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
       }
 
@@ -2337,7 +2415,7 @@ class ProjectsViewModel(
 
     saveAttendanceBatchEntryExit(
       project = project,
-      members = members,
+      members = effectiveMembers,
       dateKey = dateKey,
       displayDate = displayDate,
       monthKey = monthKey,
@@ -2370,7 +2448,12 @@ class ProjectsViewModel(
     customActivityId: String = "",
     note: String = "",
   ) {
-    if (members.isEmpty()) {
+    val effectiveMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+      listOf(defaultSelfCrewMember())
+    } else {
+      members
+    }
+    if (effectiveMembers.isEmpty()) {
       _feedbackMessage.value = "Selecciona al menos un integrante"
       return
     }
@@ -2391,7 +2474,7 @@ class ProjectsViewModel(
     val missingEntryMembers = if (workType == AttendanceWorkType.CASA) {
       emptyList()
     } else {
-      members.filter { m ->
+      effectiveMembers.filter { m ->
         val ex = findExistingRecordForMember(project.id, dateKey, m)
         ex == null || ex.entryTime.isBlank()
       }
@@ -2412,7 +2495,7 @@ class ProjectsViewModel(
     val isSupervisor = effectiveIsSupervisor(project)
 
     if (!isAdmin) {
-      val closedMembers = members.filter { m ->
+      val closedMembers = effectiveMembers.filter { m ->
         val ex = findExistingRecordForMember(project.id, dateKey, m)
         ex != null && ex.exitTime.isNotBlank()
       }
@@ -2443,7 +2526,7 @@ class ProjectsViewModel(
           )
         }
       }
-      val openShiftMembers = (members - closedMembers.toSet()).filter { m ->
+      val openShiftMembers = (effectiveMembers - closedMembers.toSet()).filter { m ->
         val ex = findExistingRecordForMember(project.id, dateKey, m)
         ex != null && ex.entryTime.isNotBlank() && ex.exitTime.isBlank()
       }
@@ -2501,7 +2584,7 @@ class ProjectsViewModel(
 
     saveAttendanceBatchEntryExit(
       project = project,
-      members = members,
+      members = effectiveMembers,
       dateKey = dateKey,
       displayDate = displayDate,
       monthKey = monthKey,
@@ -2528,7 +2611,12 @@ class ProjectsViewModel(
     modality: AttendanceModality = AttendanceModality.NORMAL,
     customActivityId: String = "",
   ) {
-    if (members.isEmpty()) {
+    val effectiveMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+      listOf(defaultSelfCrewMember())
+    } else {
+      members
+    }
+    if (effectiveMembers.isEmpty()) {
       _feedbackMessage.value = "Selecciona al menos un integrante"
       return
     }
@@ -2541,7 +2629,7 @@ class ProjectsViewModel(
     val isAdmin = effectiveIsApproverAdmin(project)
 
     if (!isAdmin) {
-      val needsAdminApproval = members.filter { m ->
+      val needsAdminApproval = effectiveMembers.filter { m ->
         val ex = findExistingRecordForMember(project.id, dateKey, m)
         ex != null && (ex.lunchTime.isNotBlank() || ex.exitTime.isNotBlank())
       }
@@ -2567,7 +2655,7 @@ class ProjectsViewModel(
             customActivityId = ex.customActivityId,
           )
         }
-        val directOpen = members - needsAdminApproval.toSet()
+        val directOpen = effectiveMembers - needsAdminApproval.toSet()
         if (directOpen.isEmpty()) return
         saveAttendanceBatchEntryExit(
           project = project,
@@ -2588,7 +2676,7 @@ class ProjectsViewModel(
 
     saveAttendanceBatchEntryExit(
       project = project,
-      members = members,
+      members = effectiveMembers,
       dateKey = dateKey,
       displayDate = displayDate,
       monthKey = monthKey,
@@ -2994,7 +3082,12 @@ class ProjectsViewModel(
     longitude: Double? = null,
     customActivityId: String = "",
   ) {
-    if (members.isEmpty()) {
+    val effectiveMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+      listOf(defaultSelfCrewMember())
+    } else {
+      members
+    }
+    if (effectiveMembers.isEmpty()) {
       _feedbackMessage.value = "Selecciona al menos un integrante"
       return
     }
@@ -3013,10 +3106,10 @@ class ProjectsViewModel(
     val isSupervisor = effectiveIsSupervisor(project)
 
     if (!isAdmin) {
-      val alreadyMarkedMembers = members.filter { m ->
+      val alreadyMarkedMembers = effectiveMembers.filter { m ->
         isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
       }
-      val unmarkedMembers = members.filterNot { m ->
+      val unmarkedMembers = effectiveMembers.filterNot { m ->
         isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
       }
 
@@ -3099,7 +3192,7 @@ class ProjectsViewModel(
 
     saveAttendanceBatchEntryExit(
       project = project,
-      members = members,
+      members = effectiveMembers,
       dateKey = dateKey,
       displayDate = displayDate,
       monthKey = monthKey,
@@ -3438,6 +3531,53 @@ class ProjectsViewModel(
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "Error al publicar actualización APK"
+        }
+    }
+  }
+
+  fun saveInventoryItem(
+    item: InventoryItem,
+    onSaved: () -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.saveInventoryItem(item)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val offlineSuffix = if (!repository.isDeviceOnlineNow()) " · Guardado en cola offline" else ""
+          _feedbackMessage.value = "Ítem \"${item.name.trim()}\" guardado$offlineSuffix"
+          onSaved()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar el ítem de inventario"
+        }
+    }
+  }
+
+  fun adjustInventoryQuantity(item: InventoryItem, delta: Int) {
+    val nextQty = (item.quantity + delta).coerceIn(0, 1_000_000)
+    if (nextQty == item.quantity || item.id.isBlank()) return
+    viewModelScope.launch {
+      val result = repository.updateInventoryQuantity(item.id, nextQty)
+      result.onFailure { error ->
+        _feedbackMessage.value = error.localizedMessage ?: "No se pudo actualizar el stock"
+      }
+    }
+  }
+
+  fun deleteInventoryItem(item: InventoryItem) {
+    if (item.id.isBlank()) return
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.deleteInventoryItem(item.id)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Ítem \"${item.name}\" eliminado"
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo eliminar el ítem"
         }
     }
   }

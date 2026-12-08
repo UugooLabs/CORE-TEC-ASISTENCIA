@@ -578,6 +578,12 @@ enum class AttendanceWorkType(
   val isCustomActivity: Boolean
     get() = this == CUSTOM
 
+  val allowsCrewSelection: Boolean
+    get() = this == PROYECTO || this == CUSTOM
+
+  val isSoloOnly: Boolean
+    get() = !allowsCrewSelection
+
   val pillLabel: String
     get() = if (fixedCode.isNotBlank()) "$fixedCode · $label" else label
 
@@ -599,6 +605,8 @@ enum class AttendanceWorkType(
       entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: PROYECTO
   }
 }
+
+fun allowsCrewSelection(workType: AttendanceWorkType): Boolean = workType.allowsCrewSelection
 
 enum class AttendanceModality(val label: String) {
   NORMAL("Normal"),
@@ -921,7 +929,7 @@ data class ProjectMonthlyAttendance(
 )
 
 fun netMinutesFromGrossSpan(grossMinutes: Int): Int =
-  if (grossMinutes > 300) (grossMinutes - 60).coerceAtLeast(0) else grossMinutes.coerceAtLeast(0)
+  grossMinutes.coerceAtLeast(0)
 
 fun policyProjectKeyForRecord(record: AttendanceRecord): String = when (record.resolvedWorkType) {
   AttendanceWorkType.BODEGA -> STANDALONE_BODEGA_PROJECT_ID
@@ -933,11 +941,11 @@ fun policyProjectKeyForRecord(record: AttendanceRecord): String = when (record.r
 @IgnoreExtraProperties
 data class OvertimePolicy(
   val useDailySchedule: Boolean = true,
-  val weeklyStandardHours: Int = 42,
-  val monMinutes: Int = 540,
-  val tueMinutes: Int = 540,
-  val wedMinutes: Int = 540,
-  val thuMinutes: Int = 540,
+  val weeklyStandardHours: Int = 45,
+  val monMinutes: Int = 600,
+  val tueMinutes: Int = 600,
+  val wedMinutes: Int = 600,
+  val thuMinutes: Int = 600,
   val friMinutes: Int = 300,
   val satMinutes: Int = 0,
   val sunMinutes: Int = 0,
@@ -978,15 +986,12 @@ data class OvertimePolicy(
   fun parseWindowForDayOfWeek(dayOfWeek: Int): Pair<Int, Int>? =
     parseScheduleWindow(windowForDayOfWeek(dayOfWeek))
 
-  fun hasColacionDeductionForDayOfWeek(dayOfWeek: Int): Boolean {
-    val parsed = parseWindowForDayOfWeek(dayOfWeek) ?: return false
-    return (parsed.second - parsed.first) > 300
-  }
+  fun hasColacionDeductionForDayOfWeek(dayOfWeek: Int): Boolean = false
 
   fun effectiveDailyMinutes(dayOfWeek: Int): Int {
     val parsed = parseWindowForDayOfWeek(dayOfWeek)
     return if (parsed != null) {
-      netMinutesFromGrossSpan(parsed.second - parsed.first)
+      (parsed.second - parsed.first).coerceAtLeast(0)
     } else {
       dailyLimitMinutesForDayOfWeek(dayOfWeek)
     }
@@ -1009,13 +1014,13 @@ data class OvertimePolicy(
       monWindow == tueWindow && tueWindow == wedWindow && wedWindow == thuWindow
     val totalStr = formatDurationMinutes(configuredWeeklyScheduleMinutes)
     if (monToThuSameWindow && friWindow.isNotBlank()) {
-      return "Horario: L-J ${monWindow.replace("-", "–")} · V ${friWindow.replace("-", "–")} ($totalStr · 1h colación/día)"
+      return "Horario: L-J ${monWindow.replace("-", "–")} · V ${friWindow.replace("-", "–")} ($totalStr)"
     }
     val monToThuSame = monMinutes == tueMinutes && tueMinutes == wedMinutes && wedMinutes == thuMinutes
     return if (monToThuSame) {
-      "Horario: L-J ${formatShortHoursMinutes(monMinutes)} · V ${formatShortHoursMinutes(friMinutes)} ($totalStr · 1h colación/día)"
+      "Horario: L-J ${formatShortHoursMinutes(monMinutes)} · V ${formatShortHoursMinutes(friMinutes)} ($totalStr)"
     } else {
-      "Horario diario ($totalStr/sem · 1h colación/día)"
+      "Horario diario ($totalStr/sem)"
     }
   }
 
@@ -1046,11 +1051,11 @@ data class OvertimePolicy(
   companion object {
     fun defaultSchedulePolicy(): OvertimePolicy = OvertimePolicy(
       useDailySchedule = true,
-      weeklyStandardHours = 42,
-      monMinutes = 540,
-      tueMinutes = 540,
-      wedMinutes = 540,
-      thuMinutes = 540,
+      weeklyStandardHours = 45,
+      monMinutes = 600,
+      tueMinutes = 600,
+      wedMinutes = 600,
+      thuMinutes = 600,
       friMinutes = 300,
       satMinutes = 0,
       sunMinutes = 0,
@@ -1246,11 +1251,10 @@ fun parseTimeToMinutes(hhmm: String): Int? {
   return h * 60 + m
 }
 
-fun calculateShiftMinutes(entryTime: String, exitTime: String, hasLunch: Boolean = false): Int {
+fun calculateShiftMinutes(entryTime: String, exitTime: String, @Suppress("UNUSED_PARAMETER") hasLunch: Boolean = false): Int {
   val start = parseTimeToMinutes(entryTime) ?: return 0
   val end = parseTimeToMinutes(exitTime) ?: return 0
-  val raw = (end - start).coerceAtLeast(0)
-  return if (hasLunch && raw > 0) (raw - 60).coerceAtLeast(0) else raw
+  return (end - start).coerceAtLeast(0)
 }
 
 fun formatLunchWindow(lunchTime: String): String {
@@ -1709,7 +1713,6 @@ fun computeRecordOvertimeMap(
           val remaining = remainingDailyByDate.getOrPut(rec.dateKey) {
             if (dow != null) recPolicy.effectiveDailyMinutes(dow).coerceIn(0, 24 * 60) else 0
           }
-          var embeddedColacionBonus = 0
           var preShiftGrace = 0
           val eligibleInsideSchedule = if (window != null && entryMin != null && exitMin != null && exitMin > entryMin) {
             preShiftGrace = if (entryMin < window.first && (window.first - entryMin) <= PRE_SHIFT_GRACE_MINUTES) {
@@ -1719,24 +1722,15 @@ fun computeRecordOvertimeMap(
             }
             val effectiveStart = window.first - preShiftGrace
             val rawInside = (minOf(exitMin, window.second) - maxOf(entryMin, effectiveStart)).coerceAtLeast(0)
-            val lunchStart = if (rec.hasLunch) parseTimeToMinutes(rec.lunchTime) else null
-            val lunchOverlapInside = if (lunchStart != null) {
-              val lunchEnd = lunchStart + 60
-              (minOf(lunchEnd, window.second, exitMin) - maxOf(lunchStart, effectiveStart, entryMin)).coerceAtLeast(0)
-            } else 0
-            val grossSpan = window.second - window.first
-            if (!rec.hasLunch && grossSpan > 300 && rawInside > 300) {
-              embeddedColacionBonus = 60
-            }
-            minOf(mins, (rawInside - lunchOverlapInside).coerceAtLeast(0))
+            minOf(mins, rawInside)
           } else {
             mins
           }
-          val dayAllowance = (remaining + embeddedColacionBonus + preShiftGrace).coerceIn(0, 24 * 60)
+          val dayAllowance = (remaining + preShiftGrace).coerceIn(0, 24 * 60)
           val normal = minOf(eligibleInsideSchedule, dayAllowance)
           val extra50 = (mins - normal).coerceAtLeast(0)
-          val extraFromBonus = (normal - remaining).coerceAtLeast(0)
-          remainingDailyByDate[rec.dateKey] = (remaining - (normal - extraFromBonus)).coerceAtLeast(0)
+          val extraFromGrace = (normal - remaining).coerceAtLeast(0)
+          remainingDailyByDate[rec.dateKey] = (remaining - (normal - extraFromGrace)).coerceAtLeast(0)
           AttendanceOvertimeBreakdown(
             normalMinutes = normal,
             overtime50Minutes = extra50,
@@ -3207,3 +3201,48 @@ object DefaultFieldPresets {
 
   val bladeOptions = listOf("Pala A", "Pala B", "Pala C")
 }
+
+enum class InventoryCategory(
+  val label: String,
+  val shortLabel: String,
+) {
+  CONSUMIBLES("Consumibles", "Consumibles"),
+  HERRAMIENTAS("Herramientas", "Herramientas"),
+  ACCESORIOS("Accesorios", "Accesorios"),
+  EPP("EPP", "EPP"),
+  EQUIPO_COMPUTACIONAL("Equipo computacional", "Computacional"),
+  REPUESTO_OTRO("Repuesto / Otro", "Repuesto / Otro");
+
+  companion object {
+    fun fromRaw(raw: String): InventoryCategory =
+      entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: REPUESTO_OTRO
+  }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class InventoryItem(
+  @DocumentId val id: String = "",
+  val ownerId: String = "",
+  val name: String = "",
+  val code: String = "",
+  val category: String = InventoryCategory.CONSUMIBLES.name,
+  val quantity: Int = 0,
+  val photoUrl: String = "",
+  val notes: String = "",
+  val createdByEmail: String = "",
+  val updatedByEmail: String = "",
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+  @get:Exclude val hasPendingWrites: Boolean = false,
+) {
+  @get:Exclude
+  val resolvedCategory: InventoryCategory
+    get() = InventoryCategory.fromRaw(category)
+}
+
+data class WorkspaceAdminsConfig(
+  val approverEmails: List<String> = emptyList(),
+  val platinumEmails: List<String> = emptyList(),
+  val sourceProjectId: String = "",
+)

@@ -189,6 +189,11 @@ export function selectableWorkTypesFor(isCorporateSolo = false, isBodegueroSolo 
   return includeProyecto ? [...PAST_WORK_TYPES] : [...TODAY_FIXED_WORK_TYPES];
 }
 
+export function allowsCrewSelectionForWorkType(workType) {
+  const wt = String(workType || 'PROYECTO').trim().toUpperCase();
+  return wt === 'PROYECTO' || wt === 'CUSTOM';
+}
+
 export function policyProjectKeyForRecord(rec) {
   const wt = String(rec?.workType || 'PROYECTO').toUpperCase();
   if (wt === 'BODEGA') return STANDALONE_BODEGA_PROJECT_ID;
@@ -541,12 +546,11 @@ export function parseTimeToMinutes(hhmm) {
   return h * 60 + m;
 }
 
-export function calculateShiftMinutes(entryTime, exitTime, hasLunch = false) {
+export function calculateShiftMinutes(entryTime, exitTime, _hasLunch = false) {
   const start = parseTimeToMinutes(entryTime);
   const end = parseTimeToMinutes(exitTime);
   if (start == null || end == null) return 0;
-  const raw = Math.max(0, end - start);
-  return hasLunch && raw > 0 ? Math.max(0, raw - 60) : raw;
+  return Math.max(0, end - start);
 }
 
 export function formatLunchWindow(lunchTime) {
@@ -621,18 +625,17 @@ export function currentTimeHhMm(now = new Date()) {
 }
 
 export function netMinutesFromGrossSpan(grossMinutes) {
-  const gross = Math.max(0, Math.round(grossMinutes || 0));
-  return gross > 300 ? Math.max(0, gross - 60) : gross;
+  return Math.max(0, Math.round(grossMinutes || 0));
 }
 
 export function defaultOvertimePolicy() {
   return {
     useDailySchedule: true,
-    weeklyStandardHours: 42,
-    monMinutes: 540,
-    tueMinutes: 540,
-    wedMinutes: 540,
-    thuMinutes: 540,
+    weeklyStandardHours: 45,
+    monMinutes: 600,
+    tueMinutes: 600,
+    wedMinutes: 600,
+    thuMinutes: 600,
     friMinutes: 300,
     satMinutes: 0,
     sunMinutes: 0,
@@ -776,7 +779,6 @@ export function computeRecordOvertimeMap(allRecords, defaultPolicy = defaultOver
         }
         const rem = remainingDaily[rec.dateKey];
         let eligible = mins;
-        let embeddedColacionBonus = 0;
         let preShiftGrace = 0;
         if (parsedWin && entryMin != null && exitMin != null && exitMin > entryMin) {
           if (entryMin < parsedWin[0] && parsedWin[0] - entryMin <= 15) {
@@ -784,22 +786,9 @@ export function computeRecordOvertimeMap(allRecords, defaultPolicy = defaultOver
           }
           const effectiveStart = parsedWin[0] - preShiftGrace;
           const rawInside = Math.max(0, Math.min(exitMin, parsedWin[1]) - Math.max(entryMin, effectiveStart));
-          const lunchStart = parseTimeToMinutes(rec.lunchTime);
-          let lunchOverlap = 0;
-          if (lunchStart != null) {
-            const lunchEnd = lunchStart + 60;
-            lunchOverlap = Math.max(
-              0,
-              Math.min(lunchEnd, parsedWin[1], exitMin) - Math.max(lunchStart, effectiveStart, entryMin)
-            );
-          }
-          const grossSpan = parsedWin[1] - parsedWin[0];
-          if (lunchStart == null && grossSpan > 300 && rawInside > 300) {
-            embeddedColacionBonus = 60;
-          }
-          eligible = Math.min(mins, Math.max(0, rawInside - lunchOverlap));
+          eligible = Math.min(mins, rawInside);
         }
-        const dayAllowance = Math.min(1440, Math.max(0, rem + embeddedColacionBonus + preShiftGrace));
+        const dayAllowance = Math.min(1440, Math.max(0, rem + preShiftGrace));
         const normal = Math.min(eligible, dayAllowance);
         const extra50 = Math.max(0, mins - normal);
         const extraFromBonus = Math.max(0, normal - rem);
@@ -2193,4 +2182,16 @@ export function buildAppReleaseShareText({
   return lines.join('\n');
 }
 
+export const INVENTORY_CATEGORIES = [
+  { id: 'CONSUMIBLES', label: 'Consumibles', shortLabel: 'Consumibles', icon: '🧴', color: '#0D9488', bgLight: '#CCFBF1', bgDark: '#134E4A' },
+  { id: 'HERRAMIENTAS', label: 'Herramientas', shortLabel: 'Herramientas', icon: '🛠️', color: '#D97706', bgLight: '#FEF3C7', bgDark: '#78350F' },
+  { id: 'ACCESORIOS', label: 'Accesorios', shortLabel: 'Accesorios', icon: '🧩', color: '#4F46E5', bgLight: '#E0E7FF', bgDark: '#312E81' },
+  { id: 'EPP', label: 'EPP', shortLabel: 'EPP', icon: '🦺', color: '#DC2626', bgLight: '#FEE2E2', bgDark: '#7F1D1D' },
+  { id: 'EQUIPO_COMPUTACIONAL', label: 'Equipo computacional', shortLabel: 'Computación', icon: '💻', color: '#0284C7', bgLight: '#E0F2FE', bgDark: '#0C4A6E' },
+  { id: 'REPUESTO_OTRO', label: 'Repuesto / Otro', shortLabel: 'Repuestos', icon: '⚙️', color: '#7C3AED', bgLight: '#EDE9FE', bgDark: '#4C1D95' },
+];
 
+export function inventoryCategoryMeta(categoryId) {
+  const clean = String(categoryId || '').trim().toUpperCase();
+  return INVENTORY_CATEGORIES.find((c) => c.id === clean) || INVENTORY_CATEGORIES[INVENTORY_CATEGORIES.length - 1];
+}

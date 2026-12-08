@@ -103,7 +103,7 @@
     },
     "AttendanceRecord": {
       "title": "AttendanceRecord",
-      "description": "Registro diario de ingreso y salida de parque asociado a un proyecto para el cómputo mensual.",
+      "description": "Registro diario de ingreso y salida de parque asociado a un proyecto para el cómputo mensual (la colación se registra de forma informativa y no descuenta del total de horas).",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string" },
@@ -376,6 +376,37 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Ítem de inventario por categoría (Consumibles, Herramientas, Accesorios, EPP, Equipo computacional, Repuesto / Otro).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" },
+        "category": { "type": "string", "enum": ["CONSUMIBLES", "HERRAMIENTAS", "ACCESORIOS", "EPP", "EQUIPO_COMPUTACIONAL", "REPUESTO_OTRO"] },
+        "quantity": { "type": "integer" },
+        "photoUrl": { "type": "string" },
+        "notes": { "type": "string" },
+        "createdByEmail": { "type": "string" },
+        "updatedByEmail": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "code",
+        "category",
+        "quantity",
+        "photoUrl",
+        "notes",
+        "createdByEmail",
+        "updatedByEmail",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -404,7 +435,11 @@
       "description": "Fichas de perfil administradas por Administrativos y legibles por su titular."
     },
     "/workspaceConfig/{configId}": {
-      "description": "Configuración compartida de jornadas laborales, catálogo de códigos, despacho diario Telegram y versión APK (appRelease)."
+      "description": "Configuración compartida de jornadas laborales, catálogo de códigos, despacho diario Telegram, versión APK (appRelease) y directorio de administradores aprobadores (admins)."
+    },
+    "/inventoryItems/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Catálogo compartido de inventario con foto, código, categoría y cantidad disponible."
     },
     "/standaloneAttendance/{attendanceId}": {
       "schema": { "$ref": "#/entities/AttendanceRecord" },

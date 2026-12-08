@@ -79,6 +79,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -157,6 +158,9 @@ import com.example.ui.components.isoDateKeyToUtcMillis
 import com.example.ui.components.roleVisualColors
 import com.example.ui.theme.LocalIsDarkTheme
 import com.example.ui.theme.ThemeMode
+import com.example.update.ApkDownloadState
+import com.example.update.ApkUpdateDownloader
+import com.example.update.formatApkBytesMb
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -173,9 +177,11 @@ fun ProfileScreen(
   userPhotoUrl: String,
   modifier: Modifier = Modifier,
   userId: String = "",
+  onOpenTrash: () -> Unit = {},
 ) {
   val projectsState by viewModel.projectsState.collectAsStateWithLifecycle()
   val allProjects = (projectsState as? UiState.Success)?.data ?: emptyList()
+  val trashedProjects by viewModel.trashedProjectsState.collectAsStateWithLifecycle()
   val projectsById = remember(allProjects) { allProjects.associateBy { it.id } }
   val capabilities by viewModel.effectiveCapabilities.collectAsStateWithLifecycle()
   val isAnyAdmin = capabilities.canManageWorkerProfiles
@@ -193,6 +199,7 @@ fun ProfileScreen(
   val workspaceCodeCatalog by viewModel.workspaceCodeCatalog.collectAsStateWithLifecycle()
   val attendanceReminderConfig by viewModel.attendanceReminderConfig.collectAsStateWithLifecycle()
   val appReleaseInfo by viewModel.appReleaseInfo.collectAsStateWithLifecycle()
+  val apkDownloadState by ApkUpdateDownloader.state.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
 
@@ -514,16 +521,16 @@ fun ProfileScreen(
               release = currentUpdate,
               installedVersionName = BuildConfig.VERSION_NAME,
               installedVersionCode = BuildConfig.VERSION_CODE,
+              downloadState = apkDownloadState,
               onDownload = {
-                runCatching {
-                  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(currentUpdate.apkDownloadUrl.trim())).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                  }
-                  context.startActivity(intent)
-                }.onFailure {
-                  Toast.makeText(context, "No se pudo abrir el enlace de descarga", Toast.LENGTH_SHORT).show()
-                }
+                ApkUpdateDownloader.startDownload(
+                  context = context,
+                  url = currentUpdate.apkDownloadUrl,
+                  versionName = currentUpdate.latestVersionName,
+                )
               },
+              onOpenDownloads = { ApkUpdateDownloader.openDownloads(context) },
+              onOpenFallbackLink = { ApkUpdateDownloader.openInBrowser(context, currentUpdate.apkDownloadUrl) },
             )
           }
         }
@@ -758,7 +765,7 @@ fun ProfileScreen(
             )
             Column {
               Text(
-                text = "Colaboradores en tus proyectos (${collaborators.size})",
+                text = "Equipo y colaboradores (${collaborators.size})",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
               )
               Text(
@@ -778,7 +785,7 @@ fun ProfileScreen(
               border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
               Text(
-                text = "Aún no tienes proyectos compartidos. Cuando te agreguen a un proyecto verás a tus compañeros aquí.",
+                text = "Aún no tienes fichas o colaboradores registrados.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(16.dp),
@@ -831,6 +838,7 @@ fun ProfileScreen(
               expanded = ajustesExpanded,
               codeCatalog = workspaceCodeCatalog,
               projects = allProjects,
+              trashedProjectsCount = trashedProjects.size,
               canCreateProjects = capabilities.isPlatinumEffective,
               isMutating = isMutating,
               onToggle = { ajustesExpanded = !ajustesExpanded },
@@ -845,6 +853,7 @@ fun ProfileScreen(
               },
               onEditProject = { projectToEditInSettings = it },
               onCreateProject = { showCreateProjectInSettings = true },
+              onOpenTrash = onOpenTrash,
             )
           }
         }
@@ -3008,6 +3017,7 @@ private fun SettingsCodesAndProjectsCard(
   expanded: Boolean,
   codeCatalog: WorkspaceCodeCatalog,
   projects: List<Project>,
+  trashedProjectsCount: Int = 0,
   canCreateProjects: Boolean,
   isMutating: Boolean,
   onToggle: () -> Unit,
@@ -3017,6 +3027,7 @@ private fun SettingsCodesAndProjectsCard(
   onDeleteCustomActivity: (CustomAttendanceActivity) -> Unit,
   onEditProject: (Project) -> Unit,
   onCreateProject: () -> Unit,
+  onOpenTrash: () -> Unit = {},
 ) {
   Card(
     modifier = Modifier
@@ -3276,6 +3287,18 @@ private fun SettingsCodesAndProjectsCard(
               Spacer(modifier = Modifier.width(6.dp))
               Text("Nuevo proyecto")
             }
+            OutlinedButton(
+              onClick = onOpenTrash,
+              enabled = !isMutating,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("settings_open_trash_button"),
+            ) {
+              Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Papelera de proyectos ($trashedProjectsCount)")
+            }
           }
         }
       }
@@ -3510,7 +3533,10 @@ private fun AppUpdateAvailableCard(
   release: AppReleaseInfo,
   installedVersionName: String,
   installedVersionCode: Int,
+  downloadState: ApkDownloadState,
   onDownload: () -> Unit,
+  onOpenDownloads: () -> Unit,
+  onOpenFallbackLink: () -> Unit,
 ) {
   Surface(
     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
@@ -3559,17 +3585,116 @@ private fun AppUpdateAvailableCard(
           color = MaterialTheme.colorScheme.onPrimaryContainer,
         )
       }
-      Button(
-        onClick = onDownload,
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(48.dp)
-          .testTag("profile_update_download_button"),
-        shape = RoundedCornerShape(12.dp),
-      ) {
-        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(6.dp))
-        Text("Descargar APK v${release.latestVersionName}")
+      when (downloadState) {
+        is ApkDownloadState.Downloading -> {
+          val pct = downloadState.progressPercent
+          if (pct != null) {
+            LinearProgressIndicator(
+              progress = { (pct / 100f).coerceIn(0f, 1f) },
+              modifier = Modifier.fillMaxWidth(),
+            )
+          } else {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+          }
+          val bytesText = buildString {
+            if (downloadState.downloadedBytes > 0L) append(formatApkBytesMb(downloadState.downloadedBytes))
+            if (downloadState.totalBytes > 0L) append(" / ${formatApkBytesMb(downloadState.totalBytes)}")
+          }
+          Text(
+            text = listOfNotNull(
+              pct?.let { "Descargando: $it%" } ?: "Descargando actualización…",
+              bytesText.takeIf { it.isNotBlank() },
+            ).joinToString(" · "),
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+          )
+          OutlinedButton(
+            onClick = onOpenDownloads,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("profile_update_downloading_button"),
+            shape = RoundedCornerShape(12.dp),
+          ) {
+            Text("Ver progreso en Descargas")
+          }
+        }
+        is ApkDownloadState.Completed -> {
+          Text(
+            text = "Descarga completa. Ábrela desde Descargas del teléfono para actualizar.",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Button(
+              onClick = onOpenDownloads,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("profile_update_open_downloads_button"),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Abrir Descargas")
+            }
+            OutlinedButton(
+              onClick = onOpenFallbackLink,
+              modifier = Modifier.height(48.dp),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Text("Enlace")
+            }
+          }
+        }
+        is ApkDownloadState.Failed -> {
+          Text(
+            text = downloadState.reason,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.error,
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Button(
+              onClick = onDownload,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("profile_update_download_button"),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Reintentar")
+            }
+            OutlinedButton(
+              onClick = onOpenFallbackLink,
+              modifier = Modifier.height(48.dp),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Text("Navegador")
+            }
+          }
+        }
+        ApkDownloadState.Idle -> {
+          Button(
+            onClick = onDownload,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("profile_update_download_button"),
+            shape = RoundedCornerShape(12.dp),
+          ) {
+            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Descargar APK v${release.latestVersionName}")
+          }
+        }
       }
     }
   }

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
@@ -108,11 +109,11 @@ fun OverviewScreen(
   viewModel: ProjectsViewModel,
   currentUserId: String,
   currentUserEmail: String,
+  inventoryCount: Int = 0,
   onOpenProject: (String) -> Unit,
-  onOpenTrash: () -> Unit,
+  onOpenInventory: () -> Unit,
 ) {
   val uiState by viewModel.projectsState.collectAsStateWithLifecycle()
-  val trashedProjects by viewModel.trashedProjectsState.collectAsStateWithLifecycle()
   val workerProfiles by viewModel.workerProfilesState.collectAsStateWithLifecycle()
   val selectedTypeFilter by viewModel.selectedTypeFilter.collectAsStateWithLifecycle()
   val capabilities by viewModel.effectiveCapabilities.collectAsStateWithLifecycle()
@@ -178,25 +179,23 @@ fun OverviewScreen(
           }
         },
         actions = {
-          if (isPlatinum) {
-            IconButton(
-              onClick = onOpenTrash,
-              modifier = Modifier
-                .size(48.dp)
-                .testTag("open_trash_button"),
+          IconButton(
+            onClick = onOpenInventory,
+            modifier = Modifier
+              .size(48.dp)
+              .testTag("open_inventory_button"),
+          ) {
+            BadgedBox(
+              badge = {
+                if (inventoryCount > 0) {
+                  Badge { Text("$inventoryCount") }
+                }
+              },
             ) {
-              BadgedBox(
-                badge = {
-                  if (trashedProjects.isNotEmpty()) {
-                    Badge { Text("${trashedProjects.size}") }
-                  }
-                },
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.DeleteOutline,
-                  contentDescription = "Papelera",
-                )
-              }
+              Icon(
+                imageVector = Icons.Rounded.Inventory2,
+                contentDescription = "Inventario",
+              )
             }
           }
           IconButton(

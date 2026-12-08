@@ -99,7 +99,6 @@ import com.example.model.formatRecordLocationSummary
 import com.example.model.formatScheduleWindow
 import com.example.model.formatShortHoursMinutes
 import com.example.model.isAttendanceLateOver10Min
-import com.example.model.netMinutesFromGrossSpan
 import com.example.model.parseScheduleWindow
 import com.example.model.policyProjectKeyForRecord
 import com.example.model.resolveConciseCargoLabel
@@ -523,11 +522,7 @@ fun TodayClockCard(
             )
           } else {
             Text(
-              text = if (isSoloRestricted) {
-                "Toca Ingreso o Salida para confirmar y enviar a Telegram · Almuerzo descuenta 1h · Mantén presionado para hora manual"
-              } else {
-                "Toca Ingreso o Salida para confirmar y enviar a Telegram · Almuerzo descuenta 1h · Mantén presionado para hora manual"
-              },
+              text = "Toca Ingreso o Salida para confirmar y enviar a Telegram · El almuerzo queda registrado sin descontar horas · Mantén presionado para hora manual",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -701,14 +696,20 @@ fun CrewConfirmAndShareDialog(
         }
 
         // Predefined project members + "Añadir" (solo ficha creada)
-        if (isSoloRestricted) {
+        val effectiveSoloConfirm = isSoloRestricted || !workType.allowsCrewSelection
+        if (effectiveSoloConfirm) {
           Surface(
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.fillMaxWidth(),
           ) {
+            val soloReason = if (!workType.allowsCrewSelection) {
+              "Registro individual (${codeCatalog.labelFor(workType, customActivityId)})"
+            } else {
+              "Registro individual"
+            }
             Text(
-              text = "Registro individual: ${activeCrew.firstOrNull()?.bestLabel().orEmpty()}",
+              text = "$soloReason: ${activeCrew.firstOrNull()?.bestLabel().orEmpty()}",
               style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
               color = MaterialTheme.colorScheme.onSurface,
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -1433,6 +1434,7 @@ fun AddPastAttendanceDialog(
     inheritedModality
   }
 
+  val effectivePastSolo = isSoloRestricted || !workType.allowsCrewSelection
   var selectedUtcMillis by remember { mutableLongStateOf(todayUtcMillis()) }
   var entryTime by remember { mutableStateOf("08:00") }
   var exitTime by remember { mutableStateOf("18:00") }
@@ -1441,7 +1443,7 @@ fun AddPastAttendanceDialog(
   var localExtraMembers by remember { mutableStateOf<List<CrewMember>>(emptyList()) }
   var selectedMembers by remember {
     mutableStateOf(
-      if (isSoloRestricted) listOf(defaultSelf) else predefinedMembers.ifEmpty { listOf(defaultSelf) }
+      if (effectivePastSolo) listOf(defaultSelf) else predefinedMembers.ifEmpty { listOf(defaultSelf) }
     )
   }
   var showAddMemberDialog by remember { mutableStateOf(false) }
@@ -1469,13 +1471,13 @@ fun AddPastAttendanceDialog(
   }
 
   // Load saved entry/exit/holiday/members when selecting a registered date while preserving main page selection
-  LaunchedEffect(project.id, selectedDateKey, isSoloRestricted) {
+  LaunchedEffect(project.id, selectedDateKey, effectivePastSolo) {
     if (existingForDate.isNotEmpty()) {
       entryTime = existingForDate.firstOrNull { it.entryTime.isNotBlank() }?.entryTime ?: "08:00"
       exitTime = existingForDate.firstOrNull { it.exitTime.isNotBlank() }?.exitTime.orEmpty()
       preservedLunchTime = existingForDate.firstOrNull { it.lunchTime.isNotBlank() }?.lunchTime.orEmpty()
       isHoliday = existingForDate.any { it.holiday }
-      selectedMembers = if (isSoloRestricted) {
+      selectedMembers = if (effectivePastSolo) {
         listOf(defaultSelf)
       } else {
         existingForDate
@@ -1492,7 +1494,7 @@ fun AddPastAttendanceDialog(
       exitTime = "18:00"
       preservedLunchTime = ""
       isHoliday = false
-      selectedMembers = if (isSoloRestricted) {
+      selectedMembers = if (effectivePastSolo) {
         listOf(defaultSelf)
       } else {
         predefinedMembers.ifEmpty { listOf(defaultSelf) }
@@ -1612,14 +1614,19 @@ fun AddPastAttendanceDialog(
         }
 
         // 1. Integrantes predefinidos + botón Añadir (ficha creada)
-        if (isSoloRestricted) {
+        if (effectivePastSolo) {
           Surface(
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.fillMaxWidth(),
           ) {
+            val pastSoloReason = if (!workType.allowsCrewSelection) {
+              "Registro individual (${codeCatalog.labelFor(workType, customActivityId)})"
+            } else {
+              "Registro individual"
+            }
             Text(
-              text = "Registro individual: ${defaultSelf.bestLabel()}",
+              text = "$pastSoloReason: ${defaultSelf.bestLabel()}",
               style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
               color = MaterialTheme.colorScheme.onSurface,
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -2226,12 +2233,7 @@ private fun resolveInitialScheduleWindow(rawWindow: String, minutes: Int): Strin
 
 private fun windowDurationOrFallback(window: String, fallbackMinutes: Int): Int {
   val parsed = parseScheduleWindow(window)
-  return if (parsed != null) netMinutesFromGrossSpan((parsed.second - parsed.first).coerceAtLeast(0)) else fallbackMinutes
-}
-
-private fun windowHasDailyColacion(window: String): Boolean {
-  val parsed = parseScheduleWindow(window) ?: return false
-  return (parsed.second - parsed.first) > 300
+  return if (parsed != null) (parsed.second - parsed.first).coerceAtLeast(0) else fallbackMinutes
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -2501,7 +2503,7 @@ fun OvertimeConfigDialog(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Text(
-              text = "Total horario semanal: ${formatDurationMinutes(draftPolicy.configuredWeeklyScheduleMinutes)} (con 1h de colación diaria)",
+              text = "Total horario semanal: ${formatDurationMinutes(draftPolicy.configuredWeeklyScheduleMinutes)}",
               style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
               color = MaterialTheme.colorScheme.primary,
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -2705,11 +2707,7 @@ private fun DayScheduleWindowRow(
         overflow = TextOverflow.Ellipsis,
       )
       Text(
-        text = if (windowHasDailyColacion(window)) {
-          "${formatShortHoursMinutes(durationMinutes)} · -1h colación"
-        } else {
-          formatShortHoursMinutes(durationMinutes)
-        },
+        text = formatShortHoursMinutes(durationMinutes),
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )

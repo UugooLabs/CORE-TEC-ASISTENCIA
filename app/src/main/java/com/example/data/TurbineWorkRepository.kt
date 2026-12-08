@@ -19,6 +19,8 @@ import com.example.model.CollaboratorRole
 import com.example.model.CrewMember
 import com.example.model.CustomAttendanceActivity
 import com.example.model.DeletedTaskEntry
+import com.example.model.InventoryCategory
+import com.example.model.InventoryItem
 import com.example.model.MemberProfile
 import com.example.model.NewTaskSpec
 import com.example.model.OvertimePolicy
@@ -29,6 +31,7 @@ import com.example.model.ProjectType
 import com.example.model.TaskStage
 import com.example.model.WorkerProfile
 import com.example.model.WorkerProjectAssignment
+import com.example.model.WorkspaceAdminsConfig
 import com.example.model.WorkspaceCodeCatalog
 import com.example.model.attendanceDocId
 import com.example.model.attendanceMemberKeyId
@@ -194,6 +197,7 @@ class TurbineWorkRepository(
     if (isStandaloneAttendanceProjectId(projectId)) standaloneApprovalsCollection()
     else projectsCollection().document(projectId).collection("approvalRequests")
   private fun workerProfilesCollection() = db.collection("workerProfiles")
+  private fun inventoryItemsCollection() = db.collection("inventoryItems")
   private fun backupsCollection(uid: String) = db.collection("users").document(uid).collection("backups")
 
   fun observeProjects(userId: String, userEmail: String): Flow<List<Project>> = flow {
@@ -768,6 +772,8 @@ class TurbineWorkRepository(
     if (currentFichas.isEmpty()) return
     val eligibleAdminProjects = adminProjects.filter { !it.deleted && it.isAdmin(actorEmail, uid) }
     if (eligibleAdminProjects.isEmpty()) return
+
+    syncWorkspaceAdminsConfig(adminProjects, currentFichas)
 
     val workspacePlatinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, currentFichas)
     val expectedAdmins = (listOf(actorEmail) + workspacePlatinumAdmins + eligibleAdminProjects.flatMap { it.resolvedAdminEmails() })
@@ -3535,6 +3541,7 @@ class TurbineWorkRepository(
   fun observeStandaloneAttendance(
     userEmail: String,
     includeAdminManaged: Boolean,
+    includeWorkspaceUnfiltered: Boolean = false,
   ): Flow<List<AttendanceRecord>> = flow {
     val uid = auth.currentUser?.uid
     if (uid == null) {
@@ -3574,13 +3581,35 @@ class TurbineWorkRepository(
           logFlowError(error, OperationType.LIST, path, uid)
           emit(emptyList())
         }
-      emitAll(
-        combine(selfFlow, adminFlow) { mine, managed ->
-          (managed + mine)
-            .distinctBy { it.id.ifBlank { it.uniqueRecordKey } }
-            .sortedWith(compareByDescending<AttendanceRecord> { it.dateKey }.thenBy { it.userName })
-        }
-      )
+      if (!includeWorkspaceUnfiltered) {
+        emitAll(
+          combine(selfFlow, adminFlow) { mine, managed ->
+            (managed + mine)
+              .distinctBy { it.id.ifBlank { it.uniqueRecordKey } }
+              .sortedWith(compareByDescending<AttendanceRecord> { it.dateKey }.thenBy { it.userName })
+          }
+        )
+      } else {
+        val unfilteredFlow = standaloneAttendanceCollection()
+          .snapshots(MetadataChanges.INCLUDE)
+          .map { snapshot ->
+            snapshot.documents.mapNotNull { doc ->
+              doc.toObject(AttendanceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+            }
+          }
+          .catch { error ->
+            logFlowError(error, OperationType.LIST, path, uid)
+            emit(emptyList())
+          }
+        emitAll(
+          combine(selfFlow, adminFlow, unfilteredFlow) { mine, managed, unfiltered ->
+            (unfiltered + managed + mine)
+              .distinctBy { it.id.ifBlank { it.uniqueRecordKey } }
+              .sortedWith(compareByDescending<AttendanceRecord> { it.dateKey }.thenBy { it.userName })
+          }
+        )
+      }
     }
   }
 
@@ -3928,6 +3957,251 @@ class TurbineWorkRepository(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  private var lastSyncedWorkspaceAdminsSignature: String? = null
+
+  fun observeWorkspaceAdmins(): Flow<WorkspaceAdminsConfig> = flow {
+    val uid = auth.currentUser?.uid ?: run {
+      emit(WorkspaceAdminsConfig())
+      return@flow
+    }
+    val path = "workspaceConfig/admins"
+    emitAll(
+      workspaceConfigCollection()
+        .document("admins")
+        .snapshots()
+        .map { snapshot ->
+          if (!snapshot.exists()) {
+            WorkspaceAdminsConfig()
+          } else {
+            @Suppress("UNCHECKED_CAST")
+            val approvers = (snapshot.get("approverEmails") as? List<*>)
+              ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) }
+              ?.distinct()
+              ?: emptyList()
+            @Suppress("UNCHECKED_CAST")
+            val platinums = (snapshot.get("platinumEmails") as? List<*>)
+              ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) }
+              ?.distinct()
+              ?: emptyList()
+            WorkspaceAdminsConfig(
+              approverEmails = approvers,
+              platinumEmails = platinums,
+              sourceProjectId = snapshot.getString("sourceProjectId").orEmpty().trim(),
+            )
+          }
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.GET, path, uid)
+          emit(WorkspaceAdminsConfig())
+        }
+    )
+  }
+
+  suspend fun syncWorkspaceAdminsConfig(
+    adminProjects: List<Project>,
+    currentFichas: List<WorkerProfile> = emptyList(),
+  ) {
+    val uid = auth.currentUser?.uid ?: return
+    val actorEmail = auth.currentUser?.email?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return
+    val sourceProject = adminProjects.firstOrNull { proj ->
+      !proj.deleted &&
+        proj.isAdmin(actorEmail, uid) &&
+        proj.adminTierForEmail(actorEmail) != AdminTier.CORPORATE
+    } ?: return
+
+    val platinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, currentFichas)
+    val approvers = buildSet {
+      add(actorEmail)
+      addAll(platinumAdmins)
+      adminProjects.filter { !it.deleted }.forEach { proj ->
+        proj.resolvedAdminEmails().forEach { em ->
+          val clean = em.trim().lowercase(Locale.ROOT)
+          if (clean.contains("@") && proj.adminTierForEmail(clean) != AdminTier.CORPORATE) {
+            add(clean)
+          }
+        }
+      }
+      currentFichas.forEach { wp ->
+        val clean = wp.normalizedEmail
+        if (clean.contains("@") && wp.resolvedRole.isAdminRole && wp.resolvedAdminTier != AdminTier.CORPORATE) {
+          add(clean)
+        }
+      }
+    }.toList().sorted().take(60)
+    if (approvers.isEmpty()) return
+
+    val platinums = platinumAdmins.map { it.trim().lowercase(Locale.ROOT) }.filter { it.contains("@") }.distinct().sorted().take(30)
+    val signature = "${sourceProject.id}|${approvers.joinToString(",")}|${platinums.joinToString(",")}"
+    if (lastSyncedWorkspaceAdminsSignature == signature) return
+
+    val path = "workspaceConfig/admins"
+    runCatching {
+      val docRef = workspaceConfigCollection().document("admins")
+      val existing = getDocumentCacheFirstOrNull(docRef)
+      if (existing?.exists() == true) {
+        @Suppress("UNCHECKED_CAST")
+        val existingApprovers = (existing.get("approverEmails") as? List<*>)
+          ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT) }
+          ?.sorted()
+          ?: emptyList()
+        @Suppress("UNCHECKED_CAST")
+        val existingPlatinums = (existing.get("platinumEmails") as? List<*>)
+          ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT) }
+          ?.sorted()
+          ?: emptyList()
+        val existingSource = existing.getString("sourceProjectId").orEmpty().trim()
+        if (existingApprovers == approvers && existingPlatinums == platinums && existingSource == sourceProject.id) {
+          lastSyncedWorkspaceAdminsSignature = signature
+          return
+        }
+        docRef.update(
+          mapOf(
+            "sourceProjectId" to sourceProject.id,
+            "approverEmails" to approvers,
+            "platinumEmails" to platinums,
+            "updatedByEmail" to actorEmail.take(120),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+      } else {
+        docRef.set(
+          mapOf(
+            "ownerId" to uid,
+            "sourceProjectId" to sourceProject.id,
+            "approverEmails" to approvers,
+            "platinumEmails" to platinums,
+            "updatedByEmail" to actorEmail.take(120),
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+      }
+      lastSyncedWorkspaceAdminsSignature = signature
+    }.onFailure { error ->
+      logFlowError(error, OperationType.WRITE, path, uid)
+    }
+  }
+
+  fun observeInventoryItems(): Flow<List<InventoryItem>> = flow {
+    val uid = auth.currentUser?.uid ?: run {
+      emit(emptyList())
+      return@flow
+    }
+    val path = "inventoryItems"
+    emitAll(
+      inventoryItemsCollection()
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snapshot ->
+          snapshot.documents.mapNotNull { doc ->
+            doc.toObject(InventoryItem::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+              ?.copy(id = doc.id)
+          }.sortedWith(
+            compareBy<InventoryItem> { it.resolvedCategory.ordinal }
+              .thenBy { it.name.lowercase(Locale.ROOT) }
+          )
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.LIST, path, uid)
+          emit(emptyList())
+        }
+    )
+  }
+
+  suspend fun saveInventoryItem(item: InventoryItem): Result<String> {
+    val cleanId = item.id.trim().take(64).ifBlank { UUID.randomUUID().toString().replace("-", "").take(20) }
+    val path = "inventoryItems/$cleanId"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanName = item.name.trim().take(80)
+      require(cleanName.isNotEmpty()) { "El nombre del ítem es obligatorio." }
+      val cleanCode = item.code.trim().take(40)
+      val cleanCategory = item.resolvedCategory.name
+      val cleanQuantity = item.quantity.coerceIn(0, 1_000_000)
+      val cleanPhoto = item.photoUrl.trim().take(450_000)
+      val cleanNotes = item.notes.trim().take(200)
+
+      val docRef = inventoryItemsCollection().document(cleanId)
+      val existing = if (item.id.isNotBlank()) getDocumentCacheFirstOrNull(docRef) else null
+      if (existing?.exists() == true) {
+        docRef.update(
+          mapOf(
+            "name" to cleanName,
+            "code" to cleanCode,
+            "category" to cleanCategory,
+            "quantity" to cleanQuantity,
+            "photoUrl" to cleanPhoto,
+            "notes" to cleanNotes,
+            "updatedByEmail" to actorEmail.take(120),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+      } else {
+        docRef.set(
+          mapOf(
+            "ownerId" to uid,
+            "name" to cleanName,
+            "code" to cleanCode,
+            "category" to cleanCategory,
+            "quantity" to cleanQuantity,
+            "photoUrl" to cleanPhoto,
+            "notes" to cleanNotes,
+            "createdByEmail" to actorEmail.take(120),
+            "updatedByEmail" to actorEmail.take(120),
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+      }
+      Result.success(cleanId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun updateInventoryQuantity(itemId: String, newQuantity: Int): Result<Unit> {
+    val cleanId = itemId.trim()
+    val path = "inventoryItems/$cleanId"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      require(cleanId.isNotBlank()) { "Ítem inválido." }
+      val clamped = newQuantity.coerceIn(0, 1_000_000)
+      inventoryItemsCollection().document(cleanId).update(
+        mapOf(
+          "quantity" to clamped,
+          "updatedByEmail" to actorEmail.take(120),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteInventoryItem(itemId: String): Result<Unit> {
+    val cleanId = itemId.trim()
+    val path = "inventoryItems/$cleanId"
+    return try {
+      requireUserId()
+      require(cleanId.isNotBlank()) { "Ítem inválido." }
+      inventoryItemsCollection().document(cleanId).delete().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
       Result.failure(e)
     }
   }
@@ -4904,6 +5178,7 @@ class TurbineWorkRepository(
   fun observeStandaloneApprovalRequests(
     userEmail: String,
     includeAdminManaged: Boolean,
+    includeWorkspaceUnfiltered: Boolean = false,
   ): Flow<List<AttendanceApprovalRequest>> = flow {
     val uid = auth.currentUser?.uid
     if (uid == null) {
@@ -4943,13 +5218,35 @@ class TurbineWorkRepository(
           logFlowError(error, OperationType.LIST, path, uid)
           emit(emptyList())
         }
-      emitAll(
-        combine(selfFlow, adminFlow) { mine, managed ->
-          (managed + mine)
-            .distinctBy { it.id }
-            .sortedByDescending { it.requestedAtMillis }
-        }
-      )
+      if (!includeWorkspaceUnfiltered) {
+        emitAll(
+          combine(selfFlow, adminFlow) { mine, managed ->
+            (managed + mine)
+              .distinctBy { it.id }
+              .sortedByDescending { it.requestedAtMillis }
+          }
+        )
+      } else {
+        val unfilteredFlow = standaloneApprovalsCollection()
+          .snapshots(MetadataChanges.INCLUDE)
+          .map { snapshot ->
+            snapshot.documents.mapNotNull { doc ->
+              doc.toObject(AttendanceApprovalRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+            }
+          }
+          .catch { error ->
+            logFlowError(error, OperationType.LIST, path, uid)
+            emit(emptyList())
+          }
+        emitAll(
+          combine(selfFlow, adminFlow, unfilteredFlow) { mine, managed, unfiltered ->
+            (unfiltered + managed + mine)
+              .distinctBy { it.id }
+              .sortedByDescending { it.requestedAtMillis }
+          }
+        )
+      }
     }
   }
 

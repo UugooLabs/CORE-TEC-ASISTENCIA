@@ -51,6 +51,7 @@ import {
   updateTaskStages,
 } from './repository.js';
 import { esc, openModal, renderAvatar, showToast } from './ui-helpers.js';
+import { bindInventoryEvents, renderInventoryView } from './views-inventory.js';
 
 function projectVisualMeta(projectType) {
   if (projectType === 'REPARACION') {
@@ -152,8 +153,11 @@ function renderStackedAvatars(project) {
 }
 
 export function renderProjectsTab(state, actions) {
+  if (state.showInventoryView) {
+    return renderInventoryView(state);
+  }
+
   const activeProjects = state.projects.filter((p) => !p.deleted);
-  const trashedProjects = state.projects.filter((p) => p.deleted);
 
   if (state.selectedProjectId) {
     const project = activeProjects.find((p) => p.id === state.selectedProjectId);
@@ -166,6 +170,7 @@ export function renderProjectsTab(state, actions) {
       ? activeProjects
       : activeProjects.filter((p) => (p.projectType || 'POLIPASTO') === filter);
   const isPlatinum = !!state.capabilities?.isPlatinumEffective;
+  const inventoryCount = (state.inventoryItems || []).length;
   const counts = {
     ALL: activeProjects.length,
     POLIPASTO: activeProjects.filter((p) => (p.projectType || 'POLIPASTO') === 'POLIPASTO').length,
@@ -181,11 +186,7 @@ export function renderProjectsTab(state, actions) {
         <div>
           <div style="font-size:15px;font-weight:800;">Proyectos (${filtered.length})</div>
         </div>
-        ${
-          isPlatinum && trashedProjects.length > 0
-            ? `<button class="btn btn-secondary btn-sm" data-action="open-trash">🗑️ Papelera (${trashedProjects.length})</button>`
-            : ''
-        }
+        <button class="btn btn-tonal btn-sm" data-action="open-inventory">📦 Inventario${inventoryCount > 0 ? ` (${inventoryCount})` : ''}</button>
       </div>
 
       <div class="proj-filter-grid-2">
@@ -627,10 +628,20 @@ export function bindProjectEvents(root, state, { setState }) {
     };
   }
 
+  if (state.showInventoryView) {
+    bindInventoryEvents(root, () => state, { setState });
+    return;
+  }
+
   root.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
     const action = btn.dataset.action;
+
+    if (action === 'open-inventory') {
+      setState({ showInventoryView: true, selectedInventoryCategory: null, inventorySearch: '' });
+      return;
+    }
 
     if (action === 'project-card-menu') {
       e.stopPropagation();
@@ -684,32 +695,7 @@ export function bindProjectEvents(root, state, { setState }) {
       const id = btn.dataset.id;
       openTrashProjectConfirmModal(id, setState);
     } else if (action === 'open-trash') {
-      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum tiene acceso a la papelera');
-      const trashed = state.projects.filter((p) => p.deleted);
-      openModal(
-        'Papelera de proyectos',
-        `<div class="list-stack">${trashed
-          .map(
-            (p) => `<div class="card-subtle row-between">
-              <div><strong>${esc(p.name)}</strong><div class="muted">${esc(p.code || '')}</div></div>
-              <button class="btn btn-tonal btn-sm" data-restore-id="${esc(p.id)}">Restaurar</button>
-            </div>`
-          )
-          .join('')}</div>`,
-        (body, close) => {
-          body.querySelectorAll('[data-restore-id]').forEach((el) => {
-            el.onclick = async () => {
-              try {
-                await restoreProjectFromTrash(el.dataset.restoreId);
-                close();
-                showToast('Proyecto restaurado');
-              } catch (err) {
-                showToast(err.message);
-              }
-            };
-          });
-        }
-      );
+      openTrashProjectsModal(state);
     } else if (action === 'manage-team') {
       const p = state.projects.find((x) => x.id === btn.dataset.id);
       if (p) openTeamModal(p, state);
@@ -881,6 +867,40 @@ export function bindProjectEvents(root, state, { setState }) {
       }
     }
   });
+}
+
+export function openTrashProjectsModal(state) {
+  if (!state.capabilities?.isPlatinumEffective) {
+    showToast('Solo Administrativo Platinum tiene acceso a la papelera');
+    return;
+  }
+  const trashed = (state.projects || []).filter((p) => p.deleted);
+  openModal(
+    'Papelera de proyectos',
+    trashed.length === 0
+      ? '<div class="muted" style="text-align:center;padding:12px;">La papelera de proyectos está vacía.</div>'
+      : `<div class="list-stack">${trashed
+          .map(
+            (p) => `<div class="card-subtle row-between">
+              <div><strong>${esc(p.name)}</strong><div class="muted">${esc(p.code || '')}</div></div>
+              <button class="btn btn-tonal btn-sm" data-restore-id="${esc(p.id)}">Restaurar</button>
+            </div>`
+          )
+          .join('')}</div>`,
+    (body, close) => {
+      body.querySelectorAll('[data-restore-id]').forEach((el) => {
+        el.onclick = async () => {
+          try {
+            await restoreProjectFromTrash(el.dataset.restoreId);
+            close();
+            showToast('Proyecto restaurado');
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      });
+    }
+  );
 }
 
 function openTrashProjectConfirmModal(projectId, setState) {

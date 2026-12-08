@@ -840,20 +840,39 @@ service cloud.firestore {
              ));
     }
 
-    function isStandaloneAdmin(data) {
+    function isWorkspaceApproverAdmin() {
       return hasVerifiedEmail() &&
+             exists(/databases/$(database)/documents/workspaceConfig/admins) &&
+             ('approverEmails' in get(/databases/$(database)/documents/workspaceConfig/admins).data) &&
+             get(/databases/$(database)/documents/workspaceConfig/admins).data.approverEmails is list &&
+             userEmail() in get(/databases/$(database)/documents/workspaceConfig/admins).data.approverEmails;
+    }
+
+    function isValidWorkspaceAdmins(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.sourceProjectId is string && isValidId(data.sourceProjectId) &&
+             data.approverEmails is list && data.approverEmails.size() >= 1 && data.approverEmails.size() <= 50 &&
+             data.approverEmails[0] is string &&
+             (!('platinumEmails' in data) || (data.platinumEmails is list && data.platinumEmails.size() <= 50)) &&
+             (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120));
+    }
+
+    function isStandaloneAdmin(data) {
+      return (hasVerifiedEmail() &&
              ('adminEmails' in data) &&
              data.adminEmails is list &&
-             userEmail() in data.adminEmails;
+             userEmail() in data.adminEmails) ||
+             isWorkspaceApproverAdmin();
     }
 
     function isStandaloneApproverAdmin(data) {
-      return isStandaloneAdmin(data) &&
+      return (isStandaloneAdmin(data) &&
              (
                !('adminTiers' in data) ||
                !(data.adminTiers is map) ||
                data.adminTiers.get(userEmail(), 'NORMAL') != 'CORPORATE'
-             );
+             )) ||
+             isWorkspaceApproverAdmin();
     }
 
     function isValidTelegramDaily(data) {
@@ -877,7 +896,7 @@ service cloud.firestore {
              (!('publishedByEmail' in data) || (data.publishedByEmail is string && data.publishedByEmail.size() <= 120));
     }
 
-    // Shared Workspace Config (Schedules, Activity Codes, Daily Telegram Dispatch & App Release)
+    // Shared Workspace Config (Schedules, Activity Codes, Daily Telegram Dispatch, App Release & Approver Admins)
     match /workspaceConfig/{configId} {
       allow get: if hasVerifiedEmail() && isValidId(configId);
 
@@ -906,6 +925,12 @@ service cloud.firestore {
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'createdAt', 'updatedAt']) &&
                            incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'sentByEmail', 'createdAt', 'updatedAt']) &&
                            isValidTelegramDaily(incoming())
+                         ) ||
+                         (
+                           configId == 'admins' &&
+                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'approverEmails', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'approverEmails', 'platinumEmails', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceAdmins(incoming())
                          ) ||
                          (
                            configId == 'appRelease' &&
@@ -940,12 +965,65 @@ service cloud.firestore {
                            isValidTelegramDaily(incoming())
                          ) ||
                          (
+                           configId == 'admins' &&
+                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'approverEmails', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'approverEmails', 'platinumEmails', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceAdmins(incoming())
+                         ) ||
+                         (
                            configId == 'appRelease' &&
                            isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
                            incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidAppRelease(incoming())
                          )
+                       );
+    }
+
+    // Workspace Inventory Items (Consumibles, Herramientas, Accesorios, EPP, Equipo computacional, Repuesto / Otro)
+    function isValidInventoryItem(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.code is string && data.code.size() <= 40 &&
+             data.category in ['CONSUMIBLES', 'HERRAMIENTAS', 'ACCESORIOS', 'EPP', 'EQUIPO_COMPUTACIONAL', 'REPUESTO_OTRO'] &&
+             data.quantity is int && data.quantity >= 0 && data.quantity <= 1000000 &&
+             data.photoUrl is string && data.photoUrl.size() <= 450000 &&
+             data.notes is string && data.notes.size() <= 200 &&
+             data.createdByEmail is string && data.createdByEmail.size() <= 120 &&
+             data.updatedByEmail is string && data.updatedByEmail.size() <= 120;
+    }
+
+    match /inventoryItems/{itemId} {
+      allow get: if hasVerifiedEmail() && isValidId(itemId);
+      allow list: if hasVerifiedEmail();
+
+      allow create: if hasVerifiedEmail() &&
+                       isValidId(itemId) &&
+                       incoming().keys().hasAll(['ownerId', 'name', 'code', 'category', 'quantity', 'photoUrl', 'notes', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'name', 'code', 'category', 'quantity', 'photoUrl', 'notes', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().createdByEmail == userEmail() &&
+                       incoming().updatedByEmail == userEmail() &&
+                       isValidInventoryItem(incoming()) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+
+      allow update: if hasVerifiedEmail() &&
+                       isValidId(itemId) &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdByEmail == existing().createdByEmail &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedByEmail == userEmail() &&
+                       incoming().keys().hasOnly(['ownerId', 'name', 'code', 'category', 'quantity', 'photoUrl', 'notes', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                       isValidInventoryItem(incoming()) &&
+                       isValidTimestamp(incoming().updatedAt);
+
+      allow delete: if hasVerifiedEmail() &&
+                       isValidId(itemId) &&
+                       (
+                         existing().ownerId == request.auth.uid ||
+                         existing().createdByEmail == userEmail() ||
+                         isWorkspaceApproverAdmin()
                        );
     }
 
@@ -956,14 +1034,16 @@ service cloud.firestore {
         existing().ownerId == request.auth.uid ||
         existing().userEmail == userEmail() ||
         (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
-        userEmail() in existing().memberEmails
+        userEmail() in existing().memberEmails ||
+        isWorkspaceApproverAdmin()
       );
 
       allow list: if hasVerifiedEmail() && (
         existing().ownerId == request.auth.uid ||
         existing().userEmail == userEmail() ||
         (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
-        userEmail() in existing().memberEmails
+        userEmail() in existing().memberEmails ||
+        isWorkspaceApproverAdmin()
       );
 
       allow create: if hasVerifiedEmail() &&
@@ -1012,7 +1092,7 @@ service cloud.firestore {
                          ) ||
                          (
                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
-                           isStandaloneAdmin(resource.data)
+                           (isStandaloneAdmin(resource.data) || resource.data.userEmail == userEmail() || resource.data.userId == request.auth.uid)
                          ) ||
                          (
                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'markedByEmail', 'markedByName', 'updatedAt']) &&
@@ -1037,14 +1117,16 @@ service cloud.firestore {
         existing().ownerId == request.auth.uid ||
         existing().requesterEmail == userEmail() ||
         existing().targetUserEmail == userEmail() ||
-        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails)
+        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
+        isWorkspaceApproverAdmin()
       );
 
       allow list: if hasVerifiedEmail() && (
         existing().ownerId == request.auth.uid ||
         existing().requesterEmail == userEmail() ||
         existing().targetUserEmail == userEmail() ||
-        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails)
+        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
+        isWorkspaceApproverAdmin()
       );
 
       allow create: if hasVerifiedEmail() &&
@@ -1080,7 +1162,7 @@ service cloud.firestore {
                          ) ||
                          (
                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
-                           isStandaloneAdmin(resource.data)
+                           (isStandaloneAdmin(resource.data) || resource.data.requesterEmail == userEmail() || resource.data.ownerId == request.auth.uid)
                          ) ||
                          (
                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
