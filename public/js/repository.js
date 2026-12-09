@@ -1049,12 +1049,22 @@ async function commitTeamChange(project, {
   };
 
   const { uid, email } = requireUser();
+  let taskDocs = [];
   for (const sub of ['tasks', 'attendance', 'crews', 'approvalRequests', 'consumableLists', 'projectInventory']) {
     try {
       const snap = await getDocsCacheFirst(
         query(collection(db, 'projects', project.id, sub), where('memberEmails', 'array-contains', email))
       );
+      if (sub === 'tasks') taskDocs = snap.docs;
       snap.docs.forEach((d) => batch.update(d.ref, teamSync));
+    } catch {}
+  }
+  for (const tDoc of taskDocs) {
+    try {
+      const vnSnap = await getDocsCacheFirst(
+        collection(db, 'projects', project.id, 'tasks', tDoc.id, 'voiceNotes')
+      );
+      vnSnap.docs.forEach((vnDoc) => batch.update(vnDoc.ref, teamSync));
     } catch {}
   }
   try {
@@ -1642,8 +1652,6 @@ export async function upsertAttendanceBatch({
       batch.set(attRef, payload);
     } else {
       const updates = {
-        userId: targetUid,
-        userEmail: targetEmail,
         userName: resolvedName,
         markedByEmail: actorEmail,
         markedByName: actorName,
@@ -1835,6 +1843,48 @@ export async function submitAttendanceApprovalRequests({
   return cleanMembers.length;
 }
 
+export async function attachExitToPendingApprovalRequest({
+  project,
+  request,
+  exitTime,
+  lunchTime = '',
+  holiday = null,
+  manualTime = false,
+  latitude = null,
+  longitude = null,
+  note = '',
+}) {
+  requireUser();
+  if (!project?.id || !request?.id) {
+    throw new Error('Solicitud pendiente inválida.');
+  }
+  const cleanExit = String(exitTime || '').trim().slice(0, 16);
+  if (!cleanExit) {
+    throw new Error('Hora de salida inválida.');
+  }
+  const isStandalone = isStandaloneAttendanceProjectId(project.id);
+  const reqRef = isStandalone
+    ? doc(db, 'standaloneApprovals', request.id)
+    : doc(db, 'projects', project.id, 'approvalRequests', request.id);
+  const cleanLunch = String(lunchTime || '').trim().slice(0, 16) || String(request.lunchTime || '').trim().slice(0, 16);
+  const effectiveHoliday = holiday === null || holiday === undefined ? !!request.holiday : !!holiday;
+  const effectiveManual = !!request.manualTime || !!manualTime;
+  const effectiveNote = String(note || '').trim().slice(0, 200) || String(request.note || '').trim().slice(0, 200);
+  const updates = {
+    exitTime: cleanExit,
+    lunchTime: cleanLunch,
+    holiday: effectiveHoliday,
+    manualTime: effectiveManual,
+    note: effectiveNote,
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof latitude === 'number' && Number.isFinite(latitude) && typeof longitude === 'number' && Number.isFinite(longitude)) {
+    updates.latitude = latitude;
+    updates.longitude = longitude;
+  }
+  await commitWriteQueued(updateDoc(reqRef, updates));
+}
+
 export async function approveAttendanceRequest(project, request, knownWorkerProfiles = [], codeCatalog = null) {
   const { uid, email: actorEmail } = requireUser();
   const isAdmin = isProjectAdmin(project, actorEmail, uid);
@@ -1957,7 +2007,6 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
     batch.set(attRef, attPayload);
   } else {
     const attUpdates = {
-      userEmail: targetEmail,
       userName: resolvedTargetUserName,
       markedByEmail: markerEmail,
       markedByName: markerName,
@@ -2079,8 +2128,16 @@ function replaceEmailInProjectJs(proj, uid, oldEmail, newEmail, newDisplayName) 
     seenCr.add(nextEm);
     crewRoster.push(
       em === oldEmail
-        ? { email: newEmail, displayName: (newDisplayName || cm.displayName || '').slice(0, 100) }
-        : { email: em, displayName: cm.displayName || '' }
+        ? {
+            email: newEmail,
+            displayName: (newDisplayName || cm.displayName || '').slice(0, 100),
+            ...(cm.userCode ? { userCode: cm.userCode } : {}),
+          }
+        : {
+            email: em,
+            displayName: cm.displayName || '',
+            ...(cm.userCode ? { userCode: cm.userCode } : {}),
+          }
     );
   }
   return {
@@ -2112,6 +2169,7 @@ async function migrateAttendanceRecordDocJs({
   parentAdminEmails,
   parentAdminTiers = null,
   isStandalone = false,
+  newUserCode = '',
 }) {
   const newRef = doc(colRef, newDocId);
   let existingTarget = null;
@@ -2124,12 +2182,14 @@ async function migrateAttendanceRecordDocJs({
     normalizeEmail(oldRec.markedByEmail) === oldEmail && newUserName
       ? newUserName
       : oldRec.markedByName || '';
+  const resolvedCode = String(newUserCode || oldRec.userCode || '').trim().slice(0, 30);
 
   if (existingTarget?.exists?.() !== true) {
     const payload = {
       ownerId: oldRec.ownerId,
       userId: newUserId,
       userEmail: newEmail,
+      userCode: resolvedCode,
       userName: (newUserName || oldRec.userName || '').slice(0, 100),
       projectId: oldRec.projectId,
       projectName: String(oldRec.projectName || (isStandalone ? 'Oficina' : 'Proyecto')).slice(0, 80),
@@ -2170,6 +2230,7 @@ async function migrateAttendanceRecordDocJs({
       userName: (newUserName || cur.userName || '').slice(0, 100),
       updatedAt: serverTimestamp(),
     };
+    if (resolvedCode && !cur.userCode) updates.userCode = resolvedCode;
     if (!cur.entryTime && oldRec.entryTime) updates.entryTime = oldRec.entryTime;
     if (!cur.lunchTime && oldRec.lunchTime) updates.lunchTime = String(oldRec.lunchTime).slice(0, 16);
     if (!cur.exitTime && oldRec.exitTime) updates.exitTime = oldRec.exitTime;
@@ -2191,6 +2252,7 @@ async function performEmailMigrationPreProjectPassesJs({
   oldEmail,
   newEmail,
   newDisplayName,
+  newUserCode = '',
   oldProfileId,
   newProfileDocId,
   eligibleAdminProjects,
@@ -2222,6 +2284,7 @@ async function performEmailMigrationPreProjectPassesJs({
             parentSupervisorEmails: proj.supervisorEmails || [],
             parentAdminEmails: resolvedAdminEmails(proj),
             isStandalone: false,
+            newUserCode,
           });
         } catch {}
       }
@@ -2257,6 +2320,7 @@ async function performEmailMigrationPreProjectPassesJs({
             parentAdminEmails: replaceEmailInListJs(rec.adminEmails, oldEmail, newEmail),
             parentAdminTiers: replacedTiers,
             isStandalone: true,
+            newUserCode,
           });
         } catch {}
       } else {
@@ -2384,9 +2448,11 @@ async function performEmailMigrationProjectPassesJs({
   oldEmail,
   newEmail,
   newDisplayName,
+  newUserCode = '',
   projects,
 }) {
   const migratedName = String(newDisplayName || newEmail.split('@')[0]).trim().slice(0, 100);
+  const cleanNewCode = String(newUserCode || '').trim().slice(0, 30);
   for (const proj of projects) {
     const touchesProj =
       normalizeEmail(proj.ownerEmail) === oldEmail ||
@@ -2418,6 +2484,36 @@ async function performEmailMigrationProjectPassesJs({
           });
         });
         await batch.commit();
+      }
+      for (const tDoc of tSnap.docs) {
+        try {
+          const vnSnap = await getDocs(
+            query(
+              collection(db, 'projects', proj.id, 'tasks', tDoc.id, 'voiceNotes'),
+              where('memberEmails', 'array-contains', actorEmail)
+            )
+          );
+          for (let i = 0; i < vnSnap.docs.length; i += 350) {
+            const vnBatch = writeBatch(db);
+            vnSnap.docs.slice(i, i + 350).forEach((vnDoc) => {
+              const authorEmail = normalizeEmail(vnDoc.data()?.authorEmail);
+              const vnUpdates = {
+                memberEmails: replaced.memberEmails,
+                editorEmails: replaced.editorEmails,
+                bodegueroEmails: replaced.bodegueroEmails,
+                supervisorEmails: replaced.supervisorEmails,
+                adminEmails: projectAdmins,
+                updatedAt: serverTimestamp(),
+              };
+              if (authorEmail === oldEmail) {
+                vnUpdates.authorEmail = newEmail;
+                vnUpdates.authorName = migratedName;
+              }
+              vnBatch.update(vnDoc.ref, vnUpdates);
+            });
+            await vnBatch.commit();
+          }
+        } catch {}
       }
     } catch {}
 
@@ -2454,9 +2550,20 @@ async function performEmailMigrationProjectPassesJs({
           const createdBy = normalizeEmail(data.createdByEmail);
           const updatedMembers = (data.members || []).map((entry) => {
             const em = normalizeEmail(entry?.email);
-            return em === oldEmail
-              ? { email: newEmail, displayName: migratedName || entry?.displayName || '' }
-              : { email: em, displayName: entry?.displayName || '' };
+            const uc = String(entry?.userCode || '').trim();
+            if (em === oldEmail) {
+              const resolvedCode = cleanNewCode || uc;
+              return {
+                email: newEmail,
+                displayName: migratedName || entry?.displayName || '',
+                ...(resolvedCode ? { userCode: resolvedCode } : {}),
+              };
+            }
+            return {
+              email: em,
+              displayName: entry?.displayName || '',
+              ...(uc ? { userCode: uc } : {}),
+            };
           });
           const updates = {
             members: updatedMembers,
@@ -2649,7 +2756,7 @@ async function propagateWorkerIdentityUpdatesJs({
       const matching = rSnap.docs.filter((d) => {
         const data = d.data() || {};
         const tgtEmail = normalizeEmail(data.targetUserEmail);
-        const tgtCode = normalizeUserCode(data.targetUserCode);
+        const tgtCode = normalizeUserCode(data.userCode || data.targetUserCode);
         const reqEmail = normalizeEmail(data.requesterEmail);
         return tgtEmail === cleanEmail || reqEmail === cleanEmail || (cleanNormCode && tgtCode === cleanNormCode);
       });
@@ -2658,12 +2765,12 @@ async function propagateWorkerIdentityUpdatesJs({
         matching.slice(i, i + 350).forEach((d) => {
           const data = d.data() || {};
           const tgtEmail = normalizeEmail(data.targetUserEmail);
-          const tgtCode = normalizeUserCode(data.targetUserCode);
+          const tgtCode = normalizeUserCode(data.userCode || data.targetUserCode);
           const reqEmail = normalizeEmail(data.requesterEmail);
           const updates = { updatedAt: serverTimestamp() };
           if (tgtEmail === cleanEmail || (cleanNormCode && tgtCode === cleanNormCode)) {
             updates.targetUserName = cleanName;
-            if (rawCode) updates.targetUserCode = rawCode;
+            if (rawCode) updates.userCode = rawCode;
           }
           if (reqEmail === cleanEmail) updates.requesterName = cleanName;
           batch.update(d.ref, updates);
@@ -2695,7 +2802,7 @@ async function propagateWorkerIdentityUpdatesJs({
     const matching = sAppSnap.docs.filter((d) => {
       const data = d.data() || {};
       const tgtEmail = normalizeEmail(data.targetUserEmail);
-      const tgtCode = normalizeUserCode(data.targetUserCode);
+      const tgtCode = normalizeUserCode(data.userCode || data.targetUserCode);
       const reqEmail = normalizeEmail(data.requesterEmail);
       return tgtEmail === cleanEmail || reqEmail === cleanEmail || (cleanNormCode && tgtCode === cleanNormCode);
     });
@@ -2704,12 +2811,12 @@ async function propagateWorkerIdentityUpdatesJs({
       matching.slice(i, i + 350).forEach((d) => {
         const data = d.data() || {};
         const tgtEmail = normalizeEmail(data.targetUserEmail);
-        const tgtCode = normalizeUserCode(data.targetUserCode);
+        const tgtCode = normalizeUserCode(data.userCode || data.targetUserCode);
         const reqEmail = normalizeEmail(data.requesterEmail);
         const updates = { updatedAt: serverTimestamp() };
         if (tgtEmail === cleanEmail || (cleanNormCode && tgtCode === cleanNormCode)) {
           updates.targetUserName = cleanName;
-          if (rawCode) updates.targetUserCode = rawCode;
+          if (rawCode) updates.userCode = rawCode;
         }
         if (reqEmail === cleanEmail) updates.requesterName = cleanName;
         batch.update(d.ref, updates);
@@ -2830,6 +2937,7 @@ export async function upsertWorkerProfile(
       oldEmail: cleanPrevEmail,
       newEmail: cleanEmail,
       newDisplayName: cleanName,
+      newUserCode: rawUserCode,
       oldProfileId: String(profile.id || ''),
       newProfileDocId: docId,
       eligibleAdminProjects: eligible,
@@ -2888,6 +2996,7 @@ export async function upsertWorkerProfile(
       oldEmail: cleanPrevEmail,
       newEmail: cleanEmail,
       newDisplayName: cleanName,
+      newUserCode: rawUserCode,
       projects: eligible,
     });
   } else {
@@ -3004,6 +3113,33 @@ export async function upsertWorkerProfile(
     } catch {}
   }
 
+  const savedFichaSnapshot = {
+    ...(profile || {}),
+    id: docId,
+    sourceProjectId: sourceProject.id,
+    adminEmails,
+    viewerEmails,
+    email: cleanEmail,
+    displayName: cleanName,
+    photoUrl: cleanPhoto,
+    role: targetRole,
+    adminTier: targetTier,
+    temporaryWarehouseKeeper: !!profile.temporaryWarehouseKeeper,
+    userCode: rawUserCode,
+    contractEndDate: cleanContractEndDate,
+    projectAssignments: cleanProjectAssignments,
+  };
+  const mergedFichasForAdminsSync = [
+    ...(knownFichas || []).filter(
+      (wp) =>
+        wp?.id !== docId &&
+        normalizeEmail(wp?.email) !== cleanEmail &&
+        !(isEmailMigration && cleanPrevEmail && normalizeEmail(wp?.email) === cleanPrevEmail)
+    ),
+    savedFichaSnapshot,
+  ];
+  await syncWorkspaceAdminsDocJs(uid, actorEmail, effectiveEligible, mergedFichasForAdminsSync);
+
   return docId;
 }
 
@@ -3028,6 +3164,66 @@ const cleanedProjectOrphanSignatureJs = new Map();
 
 let lastWorkspaceAdminsSig = '';
 
+async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas) {
+  if (!isDeviceOnline() || !uid || !actorEmail || !eligible || eligible.length === 0) return;
+  const platinumAdmins = collectWorkspacePlatinumAdmins(eligible, currentFichas);
+  const bodegueros = collectWorkspaceBodegueros(eligible, currentFichas);
+  const approverAdmins = collectWorkspaceApproverAdmins(eligible, currentFichas);
+  const actorIsApprover = eligible.some((p) => adminTierForEmail(p, actorEmail) !== 'CORPORATE');
+  if (!actorIsApprover || approverAdmins.length === 0) return;
+
+  const adminsSig = `${eligible[0].id}|${platinumAdmins.join(',')}|${approverAdmins.join(',')}|${bodegueros.join(',')}`;
+  if (adminsSig === lastWorkspaceAdminsSig) return;
+  try {
+    const adminsRef = doc(db, 'workspaceConfig', 'admins');
+    const snap = await getDocCacheFirst(adminsRef);
+    const existingApp = snap?.exists?.()
+      ? (snap.data()?.approverEmails || []).map(normalizeEmail).filter(Boolean)
+      : [];
+    const existingPlat = snap?.exists?.()
+      ? (snap.data()?.platinumEmails || []).map(normalizeEmail).filter(Boolean)
+      : [];
+    const existingBod = snap?.exists?.()
+      ? (snap.data()?.bodegueroEmails || []).map(normalizeEmail).filter(Boolean)
+      : [];
+    const sameApp =
+      existingApp.length === approverAdmins.length &&
+      approverAdmins.every((em) => existingApp.includes(em));
+    const samePlat =
+      existingPlat.length === platinumAdmins.length &&
+      platinumAdmins.every((em) => existingPlat.includes(em));
+    const sameBod =
+      existingBod.length === bodegueros.length &&
+      bodegueros.every((em) => existingBod.includes(em));
+    if (snap?.exists?.() !== true) {
+      await commitWriteQueued(
+        setDoc(adminsRef, {
+          ownerId: uid,
+          sourceProjectId: eligible[0].id,
+          approverEmails: approverAdmins,
+          platinumEmails: platinumAdmins,
+          bodegueroEmails: bodegueros,
+          updatedByEmail: actorEmail,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    } else if (!sameApp || !samePlat || !sameBod) {
+      await commitWriteQueued(
+        updateDoc(adminsRef, {
+          sourceProjectId: eligible[0].id,
+          approverEmails: approverAdmins,
+          platinumEmails: platinumAdmins,
+          bodegueroEmails: bodegueros,
+          updatedByEmail: actorEmail,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+    lastWorkspaceAdminsSig = adminsSig;
+  } catch {}
+}
+
 export async function syncAdminFichasAccess(adminProjects, currentFichas) {
   if (!isDeviceOnline()) return;
   const user = auth.currentUser;
@@ -3038,62 +3234,7 @@ export async function syncAdminFichasAccess(adminProjects, currentFichas) {
   if (eligible.length === 0) return;
 
   const platinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, currentFichas);
-  const bodegueros = collectWorkspaceBodegueros(adminProjects, currentFichas);
-  const approverAdmins = collectWorkspaceApproverAdmins(adminProjects, currentFichas);
-  const actorIsApprover = eligible.some((p) => adminTierForEmail(p, actorEmail) !== 'CORPORATE');
-  if (actorIsApprover && approverAdmins.length > 0) {
-    const adminsSig = `${eligible[0].id}|${platinumAdmins.join(',')}|${approverAdmins.join(',')}|${bodegueros.join(',')}`;
-    if (adminsSig !== lastWorkspaceAdminsSig) {
-      try {
-        const adminsRef = doc(db, 'workspaceConfig', 'admins');
-        const snap = await getDocCacheFirst(adminsRef);
-        const existingApp = snap?.exists?.()
-          ? (snap.data()?.approverEmails || []).map(normalizeEmail).filter(Boolean)
-          : [];
-        const existingPlat = snap?.exists?.()
-          ? (snap.data()?.platinumEmails || []).map(normalizeEmail).filter(Boolean)
-          : [];
-        const existingBod = snap?.exists?.()
-          ? (snap.data()?.bodegueroEmails || []).map(normalizeEmail).filter(Boolean)
-          : [];
-        const sameApp =
-          existingApp.length === approverAdmins.length &&
-          approverAdmins.every((em) => existingApp.includes(em));
-        const samePlat =
-          existingPlat.length === platinumAdmins.length &&
-          platinumAdmins.every((em) => existingPlat.includes(em));
-        const sameBod =
-          existingBod.length === bodegueros.length &&
-          bodegueros.every((em) => existingBod.includes(em));
-        if (snap?.exists?.() !== true) {
-          await commitWriteQueued(
-            setDoc(adminsRef, {
-              ownerId: user.uid,
-              sourceProjectId: eligible[0].id,
-              approverEmails: approverAdmins,
-              platinumEmails: platinumAdmins,
-              bodegueroEmails: bodegueros,
-              updatedByEmail: actorEmail,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            })
-          );
-        } else if (!sameApp || !samePlat || !sameBod) {
-          await commitWriteQueued(
-            updateDoc(adminsRef, {
-              sourceProjectId: eligible[0].id,
-              approverEmails: approverAdmins,
-              platinumEmails: platinumAdmins,
-              bodegueroEmails: bodegueros,
-              updatedByEmail: actorEmail,
-              updatedAt: serverTimestamp(),
-            })
-          );
-        }
-        lastWorkspaceAdminsSig = adminsSig;
-      } catch {}
-    }
-  }
+  await syncWorkspaceAdminsDocJs(user.uid, actorEmail, eligible, currentFichas);
 
   if (!currentFichas || currentFichas.length === 0) return;
   const expectedAdmins = [
@@ -3593,12 +3734,16 @@ export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
           existingTask = null;
         }
       }
-      const cleanStages = (task.stages || []).slice(0, 30).map((st, sIdx) => ({
-        stageId: String(st.stageId || `st_${sIdx}`).slice(0, 64),
-        name: String(st.name || 'Etapa').slice(0, 80),
-        completed: !!st.completed,
-        completedDate: st.completed ? String(st.completedDate || '').trim().slice(0, 32) : '',
-      }));
+      const cleanStages = normalizeStagesForSave(
+        (task.stages || []).slice(0, 30).map((st, sIdx) => ({
+          stageId: String(st.stageId || `st_${sIdx}`).slice(0, 64),
+          name: String(st.name || 'Etapa').slice(0, 80),
+          completed: !!st.completed,
+          completedDate: st.completed ? String(st.completedDate || '').trim().slice(0, 32) : '',
+          plannedDate: st.plannedDate || '',
+          workDays: Array.isArray(st.workDays) ? st.workDays : [],
+        }))
+      );
       if (!existingTask || !existingTask.exists()) {
         childOps.push((batch) => {
           const payload = {
@@ -4026,6 +4171,8 @@ export async function saveInventoryItem(item, actorName = '') {
   const cleanUnit = inventoryUnitMeta(item?.unit).id;
   const cleanBrand = String(item?.brand || '').trim().slice(0, 60);
   const cleanArea = inventoryAreaMeta(item?.area).id;
+  const cleanLocation = String(item?.location || '').trim().slice(0, 60);
+  const cleanGroupName = String(item?.groupName || '').trim().slice(0, 80);
   const cleanCondition = resolveConditionForCategoryJs(item?.condition, catMeta.id);
   const cleanControlType = inventoryControlTypeMeta(item?.controlType).id;
   const cleanControlReason = normalizeControlReasonJs(item?.controlReason);
@@ -4055,6 +4202,8 @@ export async function saveInventoryItem(item, actorName = '') {
           unit: cleanUnit,
           brand: cleanBrand,
           area: cleanArea,
+          location: cleanLocation,
+          groupName: cleanGroupName,
           condition: cleanCondition,
           controlType: cleanControlType,
           controlReason: cleanControlReason,
@@ -4086,6 +4235,8 @@ export async function saveInventoryItem(item, actorName = '') {
     unit: cleanUnit,
     brand: cleanBrand,
     area: cleanArea,
+    location: cleanLocation,
+    groupName: cleanGroupName,
     condition: cleanCondition,
     controlType: cleanControlType,
     controlReason: cleanControlReason,
@@ -4116,7 +4267,7 @@ export async function saveInventoryItem(item, actorName = '') {
       projectId: '',
       projectName: '',
       projectCode: '',
-      destinationDetail: cleanArea,
+      destinationDetail: (cleanLocation || cleanArea).slice(0, 120),
       returnToTarget: '',
       previousCondition: '',
       newCondition: cleanCondition,
@@ -4153,6 +4304,8 @@ export async function updateInventoryItemQuantity(itemId, nextQuantity) {
       unit: inventoryUnitMeta(prev.unit).id,
       brand: prev.brand || '',
       area: inventoryAreaMeta(prev.area).id,
+      location: String(prev.location || '').trim().slice(0, 60),
+      groupName: String(prev.groupName || '').trim().slice(0, 80),
       condition: resolveConditionForCategoryJs(prev.condition, prev.category),
       controlType: inventoryControlTypeMeta(prev.controlType).id,
       controlReason: normalizeControlReasonJs(prev.controlReason),
@@ -4376,6 +4529,8 @@ export async function registerWarehouseIngreso({
     unit: inventoryUnitMeta(prev.unit || item.unit).id,
     brand: prev.brand || item.brand || '',
     area: inventoryAreaMeta(prev.area || item.area).id,
+    location: String(prev.location || item.location || '').trim().slice(0, 60),
+    groupName: String(prev.groupName || item.groupName || '').trim().slice(0, 80),
     condition: nextCond,
     controlType: inventoryControlTypeMeta(prev.controlType || item.controlType).id,
     controlReason: normalizeControlReasonJs(prev.controlReason || item.controlReason),
@@ -4462,6 +4617,8 @@ export async function registerWarehouseEgreso({
     unit: unitId,
     brand: prev.brand || item.brand || '',
     area: inventoryAreaMeta(prev.area || item.area).id,
+    location: String(prev.location || item.location || '').trim().slice(0, 60),
+    groupName: String(prev.groupName || item.groupName || '').trim().slice(0, 80),
     condition: cleanCond,
     controlType: inventoryControlTypeMeta(prev.controlType || item.controlType).id,
     controlReason: normalizeControlReasonJs(prev.controlReason || item.controlReason),
@@ -4589,6 +4746,8 @@ export async function registerWarehouseDevolucion({
         unit: unitId,
         brand: prev.brand || itemBrand,
         area: inventoryAreaMeta(prev.area || item?.area).id,
+        location: String(prev.location || item?.location || '').trim().slice(0, 60),
+        groupName: String(prev.groupName || item?.groupName || '').trim().slice(0, 80),
         condition: resolvedNewCond,
         controlType: inventoryControlTypeMeta(prev.controlType || item?.controlType).id,
         controlReason: normalizeControlReasonJs(prev.controlReason || item?.controlReason),
@@ -4857,6 +5016,8 @@ export async function resolveInventoryCartRequest({
         unit: unitMeta.id,
         brand: String(line.brand || '').trim().slice(0, 60),
         area: 'Bodega',
+        location: '',
+        groupName: '',
         condition: cleanCond,
         controlType: 'NORMAL',
         controlReason: '',
@@ -4982,6 +5143,8 @@ export async function resolveInventoryCartRequest({
         unit: unitMeta.id,
         brand: prev.brand || line.brand || '',
         area: inventoryAreaMeta(prev.area).id,
+        location: String(prev.location || '').trim().slice(0, 60),
+        groupName: String(prev.groupName || '').trim().slice(0, 80),
         condition: cleanCond,
         controlType: inventoryControlTypeMeta(prev.controlType).id,
         controlReason: normalizeControlReasonJs(prev.controlReason),
@@ -5086,7 +5249,7 @@ function makeSubId(prefix = 'cl') {
   return `${prefix}_${Math.random().toString(36).slice(2, 14)}`;
 }
 
-export async function createConsumableList({ project, name, turbineNumber = '' }) {
+export async function createConsumableList({ project, name, turbineNumber = '', draft = false }) {
   const { uid, email } = requireUser();
   if (!project?.id) throw new Error('Selecciona un proyecto asignado.');
   const cleanName = String(name || '').trim().slice(0, 100);
@@ -5106,6 +5269,7 @@ export async function createConsumableList({ project, name, turbineNumber = '' }
     supervisorEmails: project.supervisorEmails || [],
     adminEmails: resolvedAdminEmails(project),
     items: [],
+    draft: !!draft,
     deleted: false,
     createdByEmail: email,
     updatedByEmail: email,
@@ -5166,6 +5330,34 @@ export async function addItemsToConsumableList(list, selectedInventoryItems) {
     });
   if (additions.length === 0) return;
   const merged = normalizeConsumableLineSequence([...currentItems, ...additions].slice(0, 120));
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: merged,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export async function addManualItemToConsumableList(list, { name, code = '', brand = '', unitId = 'UNID' }) {
+  const { email } = requireUser();
+  if (!list?.projectId || !list?.id) throw new Error('Lista inválida.');
+  const cleanName = String(name || '').trim().slice(0, 80);
+  if (!cleanName) throw new Error('Ingresa el nombre del material.');
+  const currentItems = Array.isArray(list.items) ? list.items : [];
+  const newLine = {
+    id: makeSubId('cli'),
+    seqOrder: currentItems.length + 1,
+    inventoryItemId: '',
+    name: cleanName,
+    code: String(code || '').trim().slice(0, 40),
+    brand: String(brand || '').trim().slice(0, 60),
+    photoUrl: '',
+    unit: inventoryUnitMeta(unitId).id,
+    logs: [],
+  };
+  const merged = normalizeConsumableLineSequence([...currentItems, newLine].slice(0, 120));
   const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
   await commitWriteQueued(
     updateDoc(ref, {
@@ -5288,7 +5480,7 @@ export async function recordConsumableUsage({
     })
   );
 
-  if (targetInvId && isValidFirestoreId(targetInvId)) {
+  if (!list?.draft && targetInvId && isValidFirestoreId(targetInvId)) {
     const projInvRef = doc(db, 'projects', list.projectId, 'projectInventory', targetInvId);
     const projSnap = await getDocCacheFirst(projInvRef);
     if (projSnap?.exists?.()) {
@@ -5357,7 +5549,7 @@ export async function deleteConsumableUsageLog({
       updatedAt: serverTimestamp(),
     })
   );
-  if (restoreInventoryStock && restoredQty > 0 && targetInvId && isValidFirestoreId(targetInvId)) {
+  if (!list?.draft && restoreInventoryStock && restoredQty > 0 && targetInvId && isValidFirestoreId(targetInvId)) {
     const projInvRef = doc(db, 'projects', list.projectId, 'projectInventory', targetInvId);
     const projSnap = await getDocCacheFirst(projInvRef);
     if (projSnap?.exists?.()) {
@@ -5388,6 +5580,637 @@ export async function deleteConsumableUsageLog({
       }
     }
   }
+}
+
+export async function promoteConsumableListToOriginal({ list, resolvedLinksByLineId = {}, inventoryById = new Map() }) {
+  const { email } = requireUser();
+  if (!list?.projectId || !list?.id) throw new Error('Lista inválida.');
+  if (!list.draft) throw new Error('Esta lista ya está en modo Original.');
+
+  let linkedLinesCount = 0;
+  let unlinkedLinesCount = 0;
+  const qtyByInvId = new Map();
+
+  const updatedItems = normalizeConsumableLineSequence(
+    (Array.isArray(list.items) ? list.items : []).map((line) => {
+      const chosenId = String(resolvedLinksByLineId[line.id] ?? line.inventoryItemId ?? '').trim();
+      const matchedInv = chosenId ? inventoryById.get(chosenId) || null : null;
+      const finalInvId = matchedInv ? matchedInv.id : chosenId;
+      const totalConsumed = roundQty2(
+        (Array.isArray(line.logs) ? line.logs : []).reduce((s, l) => s + Math.max(0, Number(l?.quantity) || 0), 0)
+      );
+      if (finalInvId && isValidFirestoreId(finalInvId)) {
+        linkedLinesCount += 1;
+        if (totalConsumed > 0) {
+          const prev = qtyByInvId.get(finalInvId);
+          const unitCode = inventoryUnitMeta(matchedInv?.unit || line.unit).id;
+          qtyByInvId.set(finalInvId, {
+            qty: roundQty2((prev?.qty || 0) + totalConsumed),
+            unitCode,
+          });
+        }
+      } else {
+        unlinkedLinesCount += 1;
+      }
+      let compactPhoto = String(line.photoUrl || '').trim();
+      if (!compactPhoto && matchedInv?.photoUrl) {
+        const raw = String(matchedInv.photoUrl).trim();
+        compactPhoto =
+          raw.startsWith('http://') || raw.startsWith('https://')
+            ? raw.slice(0, 500)
+            : raw.length <= 15000
+            ? raw
+            : '';
+      }
+      return {
+        ...line,
+        inventoryItemId: finalInvId,
+        code: String(line.code || matchedInv?.code || '').trim().slice(0, 40),
+        brand: String(line.brand || matchedInv?.brand || '').trim().slice(0, 60),
+        photoUrl: compactPhoto,
+      };
+    })
+  );
+
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      draft: false,
+      items: updatedItems,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  let deductedLinesCount = 0;
+  let totalUnitsDeducted = 0;
+  for (const [invId, { qty, unitCode }] of qtyByInvId.entries()) {
+    if (!(qty > 0)) continue;
+    const projInvRef = doc(db, 'projects', list.projectId, 'projectInventory', invId);
+    const projSnap = await getDocCacheFirst(projInvRef);
+    if (projSnap?.exists?.()) {
+      const prev = projSnap.data() || {};
+      const baseStock = Math.max(0, Number(prev.quantity) || 0);
+      const nextStock = roundQty2(Math.max(0, baseStock - qty));
+      try {
+        await commitWriteQueued(
+          updateDoc(projInvRef, {
+            quantity: nextStock,
+            unit: unitCode,
+            updatedByEmail: email,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        deductedLinesCount += 1;
+        totalUnitsDeducted = roundQty2(totalUnitsDeducted + qty);
+      } catch {}
+    } else {
+      const invRef = doc(db, 'inventoryItems', invId);
+      const snap = await getDocCacheFirst(invRef);
+      if (snap?.exists?.()) {
+        const prev = snap.data() || {};
+        const baseStock = Math.max(0, Number(prev.quantity) || 0);
+        const nextStock = roundQty2(Math.max(0, baseStock - qty));
+        try {
+          await commitWriteQueued(
+            updateDoc(invRef, {
+              quantity: nextStock,
+              unit: unitCode,
+              updatedByEmail: email,
+              updatedAt: serverTimestamp(),
+            })
+          );
+          deductedLinesCount += 1;
+          totalUnitsDeducted = roundQty2(totalUnitsDeducted + qty);
+        } catch {}
+      }
+    }
+  }
+
+  return { linkedLinesCount, deductedLinesCount, unlinkedLinesCount, totalUnitsDeducted };
+}
+
+function normalizeVoiceNoteMimeType(rawMime) {
+  const clean = String(rawMime || '').trim().toLowerCase();
+  if (clean === 'audio/webm;codecs=opus') return 'audio/webm;codecs=opus';
+  if (clean.startsWith('audio/mp4')) return 'audio/mp4';
+  if (clean.startsWith('audio/aac')) return 'audio/aac';
+  if (clean.startsWith('audio/ogg')) return 'audio/ogg';
+  return 'audio/webm';
+}
+
+export function observeTaskVoiceNotes(projectId, taskId, userEmail, onData, onError) {
+  const cleanEmail = normalizeEmail(userEmail);
+  if (!isValidFirestoreId(projectId) || !isValidFirestoreId(taskId) || !cleanEmail) {
+    onData([]);
+    return () => {};
+  }
+  const q = collection(db, 'projects', projectId, 'tasks', taskId, 'voiceNotes');
+  return onSnapshot(
+    q,
+    { includeMetadataChanges: true },
+    (snap) => {
+      const notes = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...d.data(),
+          _hasPendingWrites: d.metadata.hasPendingWrites,
+        }))
+        .filter((n) => !n.deleted && String(n.audioBase64 || '').length >= 16)
+        .sort((a, b) => Number(b.createdAtMillis || 0) - Number(a.createdAtMillis || 0));
+      onData(notes);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function addTaskVoiceNote({
+  project,
+  task,
+  mimeType,
+  audioBase64,
+  durationMs,
+  authorName = '',
+}) {
+  const { uid, email, displayName } = requireUser();
+  if (!project?.id || !task?.id) throw new Error('Turbina inválida.');
+  const rawB64 = String(audioBase64 || '').trim();
+  const cleanB64 = rawB64.includes('base64,') ? rawB64.split('base64,')[1].trim() : rawB64;
+  if (cleanB64.length < 16) throw new Error('La nota de voz está vacía.');
+  if (cleanB64.length > 700000) {
+    throw new Error('La nota de voz supera el tamaño máximo permitido (intenta un audio más corto).');
+  }
+  const safeMime = normalizeVoiceNoteMimeType(mimeType);
+  const safeDuration = Math.max(0, Math.min(180000, Math.round(Number(durationMs) || 0)));
+  const safeName = String(authorName || displayName || email.split('@')[0] || 'Usuario')
+    .trim()
+    .slice(0, 100);
+  const ref = doc(collection(db, 'projects', project.id, 'tasks', task.id, 'voiceNotes'));
+  const cleanEmail = normalizeEmail(email);
+  const memberEmails = [...new Set([cleanEmail, project.ownerEmail, ...(project.memberEmails || []), ...resolvedAdminEmails(project)].map(normalizeEmail).filter(Boolean))].slice(0, 30);
+  const editorEmailsList = [...new Set([...(project.editorEmails || []), project.ownerEmail].map(normalizeEmail).filter(Boolean))];
+  const editorEmails = (editorEmailsList.length ? editorEmailsList : [cleanEmail]).slice(0, 30);
+  const adminEmailsList = [...new Set([...resolvedAdminEmails(project), project.ownerEmail].map(normalizeEmail).filter(Boolean))];
+  const payload = {
+    ownerId: project.ownerId || uid,
+    projectId: project.id,
+    taskId: task.id,
+    memberEmails,
+    editorEmails,
+    bodegueroEmails: [...new Set((project.bodegueroEmails || []).map(normalizeEmail).filter(Boolean))].slice(0, 30),
+    supervisorEmails: [...new Set((project.supervisorEmails || []).map(normalizeEmail).filter(Boolean))].slice(0, 30),
+    adminEmails: (adminEmailsList.length ? adminEmailsList : [cleanEmail]).slice(0, 30),
+    authorEmail: cleanEmail,
+    authorName: safeName,
+    mimeType: safeMime,
+    audioBase64: cleanB64,
+    durationMs: safeDuration,
+    createdAtMillis: Date.now(),
+    deleted: false,
+    deletedAtMillis: 0,
+    deletedByEmail: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  await commitWriteQueued(setDoc(ref, payload));
+  return ref.id;
+}
+
+export async function deleteTaskVoiceNote({ projectId, taskId, noteId }) {
+  const { email } = requireUser();
+  if (!isValidFirestoreId(projectId) || !isValidFirestoreId(taskId) || !isValidFirestoreId(noteId)) {
+    throw new Error('Nota de voz inválida.');
+  }
+  const ref = doc(db, 'projects', projectId, 'tasks', taskId, 'voiceNotes', noteId);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      deleted: true,
+      deletedAtMillis: Date.now(),
+      deletedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export function observeInventoryBackups(onData, onError) {
+  return onSnapshot(
+    collection(db, 'inventoryBackups'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...d.data(),
+          _hasPendingWrites: !!d.metadata?.hasPendingWrites,
+        }))
+        .sort((a, b) => (Number(b.createdAtMillis) || 0) - (Number(a.createdAtMillis) || 0))
+        .slice(0, 15);
+      onData(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function assignInventoryItemsGroup(itemIds = [], groupName = '') {
+  const { email } = requireUser();
+  const cleanGroup = String(groupName || '').trim().slice(0, 80);
+  const uniqueIds = [...new Set((itemIds || []).map((id) => String(id || '').trim()).filter(isValidFirestoreId))];
+  if (uniqueIds.length === 0) throw new Error('Selecciona al menos un ítem para agrupar.');
+
+  let updated = 0;
+  for (let i = 0; i < uniqueIds.length; i += 350) {
+    const chunk = uniqueIds.slice(i, i + 350);
+    const batch = writeBatch(db);
+    chunk.forEach((id) => {
+      batch.update(doc(db, 'inventoryItems', id), {
+        groupName: cleanGroup,
+        updatedByEmail: email,
+        updatedAt: serverTimestamp(),
+      });
+    });
+    await commitWriteQueued(batch.commit());
+    updated += chunk.length;
+  }
+  return updated;
+}
+
+function serializeBackupItemJs(item) {
+  const catId = inventoryCategoryMeta(item?.category).id;
+  return {
+    id: String(item?.id || '').trim().slice(0, 128),
+    name: String(item?.name || '').trim().slice(0, 80),
+    code: String(item?.code || '').trim().slice(0, 40),
+    category: catId,
+    quantity: roundQty2(item?.quantity),
+    unit: inventoryUnitMeta(item?.unit).id,
+    brand: String(item?.brand || '').trim().slice(0, 60),
+    area: inventoryAreaMeta(item?.area).id,
+    location: String(item?.location || '').trim().slice(0, 60),
+    groupName: String(item?.groupName || '').trim().slice(0, 80),
+    condition: resolveConditionForCategoryJs(item?.condition, catId),
+    controlType: inventoryControlTypeMeta(item?.controlType).id,
+    controlReason: normalizeControlReasonJs(item?.controlReason),
+    minStock: roundQty2(item?.minStock),
+    manufacturingDate: sanitizeIsoDateKey(item?.manufacturingDate),
+    expiryDate: sanitizeIsoDateKey(item?.expiryDate),
+    expiryAlertDays: normalizeExpiryAlertDaysJs(item?.expiryAlertDays),
+    photoUrl: String(item?.photoUrl || '').trim().slice(0, 450000),
+    notes: String(item?.notes || '').trim().slice(0, 200),
+  };
+}
+
+function buildBackupItemChunksJs(items) {
+  if (!items || items.length === 0) return [[]];
+  const chunks = [];
+  let current = [];
+  let weight = 0;
+  for (const raw of items) {
+    const serialized = serializeBackupItemJs(raw);
+    const w = 600 + serialized.photoUrl.length + serialized.name.length + serialized.notes.length;
+    if (current.length > 0 && (current.length >= 35 || weight + w > 420000)) {
+      chunks.push(current);
+      current = [];
+      weight = 0;
+    }
+    current.push(serialized);
+    weight += w;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+async function createPreImportInventoryBackupJs({ sourceFileName, replaceExisting, actorName, uid, actorEmail }) {
+  const itemsSnap = await getDocs(collection(db, 'inventoryItems'));
+  const currentItems = itemsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const brandsSnap = await getDocs(collection(db, 'inventoryBrands'));
+  const currentBrands = brandsSnap.docs
+    .map((d) => String(d.data()?.name || '').trim().slice(0, 60))
+    .filter(Boolean)
+    .map((name) => ({ name, nameLower: name.toLowerCase() }));
+
+  const backupId = makeSubId('bkp');
+  const itemChunks = buildBackupItemChunksJs(currentItems);
+  const backupRef = doc(db, 'inventoryBackups', backupId);
+  const cleanActor = String(actorName || actorEmail.split('@')[0] || '').trim().slice(0, 100);
+
+  await commitWriteQueued(
+    setDoc(backupRef, {
+      ownerId: uid,
+      sourceFileName: String(sourceFileName || 'Inventario.xlsx').trim().slice(0, 160) || 'Inventario.xlsx',
+      itemCount: currentItems.length,
+      brandCount: currentBrands.length,
+      chunkCount: itemChunks.length,
+      replaceExisting: !!replaceExisting,
+      restoredAtMillis: 0,
+      createdByEmail: actorEmail.slice(0, 120),
+      createdByName: cleanActor,
+      createdAtMillis: Date.now(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  for (let idx = 0; idx < itemChunks.length; idx++) {
+    await commitWriteQueued(
+      setDoc(doc(db, 'inventoryBackups', backupId, 'chunks', `chunk_${idx}`), {
+        ownerId: uid,
+        backupId,
+        chunkIndex: idx,
+        items: itemChunks[idx],
+        brands: idx === 0 ? currentBrands.slice(0, 500) : [],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+
+  return { backupId, preImportItems: currentItems };
+}
+
+export async function importExcelInventoryWithBackup({ parseResult, replaceExisting = false, actorName = '' }) {
+  const { uid, email, displayName } = requireUser();
+  const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+  const parsedRows = Array.isArray(parseResult?.parsedRows) ? parseResult.parsedRows : [];
+  const rawIssues = Array.isArray(parseResult?.issues) ? parseResult.issues : [];
+
+  let backupInfo;
+  try {
+    backupInfo = await createPreImportInventoryBackupJs({
+      sourceFileName: parseResult?.fileName || 'Inventario.xlsx',
+      replaceExisting,
+      actorName: cleanActorName,
+      uid,
+      actorEmail: email,
+    });
+  } catch (err) {
+    return {
+      backupId: '',
+      sourceFileName: parseResult?.fileName || 'Inventario.xlsx',
+      totalDetectedRows: parsedRows.length + rawIssues.filter((i) => i.severity === 'ERROR').length,
+      importedCount: 0,
+      movementsCreated: 0,
+      brandsRegistered: 0,
+      replacedPreviousCount: 0,
+      failedRows: rawIssues.filter((i) => i.severity === 'ERROR'),
+      warnings: rawIssues.filter((i) => i.severity === 'WARN'),
+      fatalError: `No se pudo guardar el Backup previo, por lo que no se cargó ningún dato: ${err?.message || 'Error desconocido'}`,
+    };
+  }
+
+  let replacedPreviousCount = 0;
+  if (replaceExisting && backupInfo.preImportItems.length > 0) {
+    for (let i = 0; i < backupInfo.preImportItems.length; i += 350) {
+      const slice = backupInfo.preImportItems.slice(i, i + 350);
+      const delBatch = writeBatch(db);
+      slice.forEach((old) => {
+        if (old?.id && isValidFirestoreId(old.id)) {
+          delBatch.delete(doc(db, 'inventoryItems', old.id));
+        }
+      });
+      await commitWriteQueued(delBatch.commit());
+      replacedPreviousCount += slice.length;
+    }
+  }
+
+  let brandsRegistered = 0;
+  for (const brand of parseResult?.uniqueBrands || []) {
+    try {
+      await saveInventoryBrandInternal(brand, uid, email);
+      brandsRegistered += 1;
+    } catch {}
+  }
+
+  const failedRows = rawIssues.filter((i) => i.severity === 'ERROR').map((i) => ({ ...i }));
+  const warnings = rawIssues.filter((i) => i.severity === 'WARN').map((i) => ({ ...i }));
+  let importedCount = 0;
+  let movementsCreated = 0;
+  const nowMillis = Date.now();
+
+  const buildPair = (rowItem) => {
+    const itemId = makeSubId('imp');
+    const catId = inventoryCategoryMeta(rowItem?.category).id;
+    const cleanName = String(rowItem?.name || '').trim().slice(0, 80);
+    const cleanCode = String(rowItem?.code || '').trim().slice(0, 40);
+    const cleanUnit = inventoryUnitMeta(rowItem?.unit).id;
+    const cleanBrand = String(rowItem?.brand || '').trim().slice(0, 60);
+    const cleanArea = inventoryAreaMeta(rowItem?.area).id;
+    const cleanLocation = String(rowItem?.location || '').trim().slice(0, 60);
+    const cleanGroupName = String(rowItem?.groupName || '').trim().slice(0, 80);
+    const cleanCond = resolveConditionForCategoryJs(rowItem?.condition, catId);
+    const cleanQty = roundQty2(rowItem?.quantity);
+    const cleanMin = roundQty2(rowItem?.minStock);
+    const cleanNotes = String(rowItem?.notes || '').trim().slice(0, 200);
+
+    const itemPayload = {
+      ownerId: uid,
+      name: cleanName,
+      code: cleanCode,
+      category: catId,
+      quantity: cleanQty,
+      unit: cleanUnit,
+      brand: cleanBrand,
+      area: cleanArea,
+      location: cleanLocation,
+      groupName: cleanGroupName,
+      condition: cleanCond,
+      controlType: inventoryControlTypeMeta(rowItem?.controlType).id,
+      controlReason: normalizeControlReasonJs(rowItem?.controlReason),
+      minStock: cleanMin,
+      manufacturingDate: sanitizeIsoDateKey(rowItem?.manufacturingDate),
+      expiryDate: sanitizeIsoDateKey(rowItem?.expiryDate),
+      expiryAlertDays: normalizeExpiryAlertDaysJs(rowItem?.expiryAlertDays),
+      photoUrl: '',
+      notes: cleanNotes,
+      createdByEmail: email,
+      updatedByEmail: email,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    const movPayload =
+      cleanQty > 0
+        ? {
+            ownerId: uid,
+            movementType: 'INGRESO',
+            inventoryItemId: itemId,
+            itemName: cleanName,
+            itemCode: cleanCode,
+            itemCategory: catId,
+            unit: cleanUnit,
+            brand: cleanBrand,
+            quantity: cleanQty,
+            destinationType: 'BODEGA',
+            projectId: '',
+            projectName: '',
+            projectCode: '',
+            destinationDetail: (cleanLocation || cleanArea).slice(0, 120),
+            returnToTarget: '',
+            previousCondition: '',
+            newCondition: cleanCond,
+            relatedRequestId: '',
+            notes: `Carga Excel: ${String(parseResult?.fileName || '').trim()}`.slice(0, 240),
+            performedByEmail: email,
+            performedByName: cleanActorName,
+            createdAtMillis: nowMillis,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }
+        : null;
+    return { itemId, itemPayload, movPayload };
+  };
+
+  for (let i = 0; i < parsedRows.length; i += 120) {
+    const chunk = parsedRows.slice(i, i + 120);
+    const staged = chunk.map((parsed) => ({ parsed, pair: buildPair(parsed.item) }));
+    const batch = writeBatch(db);
+    staged.forEach(({ pair }) => {
+      batch.set(doc(db, 'inventoryItems', pair.itemId), pair.itemPayload);
+      if (pair.movPayload) {
+        batch.set(doc(db, 'inventoryMovements', makeSubId('mov')), pair.movPayload);
+      }
+    });
+    try {
+      await commitWriteQueued(batch.commit());
+      importedCount += staged.length;
+      movementsCreated += staged.filter((s) => s.pair.movPayload != null).length;
+    } catch {
+      for (const { parsed, pair } of staged) {
+        try {
+          const single = writeBatch(db);
+          single.set(doc(db, 'inventoryItems', pair.itemId), pair.itemPayload);
+          if (pair.movPayload) {
+            single.set(doc(db, 'inventoryMovements', makeSubId('mov')), pair.movPayload);
+          }
+          await commitWriteQueued(single.commit());
+          importedCount += 1;
+          if (pair.movPayload) movementsCreated += 1;
+        } catch (rowErr) {
+          failedRows.push({
+            rowNumber: parsed.rowNumber,
+            severity: 'ERROR',
+            itemName: parsed.item?.name || '(Ítem)',
+            message: rowErr?.message || 'Error al guardar en Firestore',
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    backupId: backupInfo.backupId,
+    sourceFileName: parseResult?.fileName || 'Inventario.xlsx',
+    totalDetectedRows: parsedRows.length + rawIssues.filter((x) => x.severity === 'ERROR').length,
+    importedCount,
+    movementsCreated,
+    brandsRegistered,
+    replacedPreviousCount,
+    failedRows,
+    warnings,
+    fatalError: null,
+  };
+}
+
+export async function restoreInventoryBackup(backupId) {
+  const { uid, email } = requireUser();
+  const cleanId = String(backupId || '').trim();
+  if (!isValidFirestoreId(cleanId)) throw new Error('Respaldo inválido.');
+
+  const backupRef = doc(db, 'inventoryBackups', cleanId);
+  const chunksSnap = await getDocs(collection(db, 'inventoryBackups', cleanId, 'chunks'));
+  const orderedChunks = chunksSnap.docs
+    .map((d) => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => (Number(a.chunkIndex) || 0) - (Number(b.chunkIndex) || 0));
+  if (orderedChunks.length === 0) {
+    throw new Error('El respaldo seleccionado no contiene datos de ítems.');
+  }
+
+  const restoredItems = [];
+  const restoredBrands = [];
+  for (const ch of orderedChunks) {
+    if (Array.isArray(ch.items)) restoredItems.push(...ch.items);
+    if (Array.isArray(ch.brands)) {
+      ch.brands.forEach((b) => {
+        const bName = String(b?.name || '').trim();
+        if (bName) restoredBrands.push(bName);
+      });
+    }
+  }
+
+  const restoredIds = new Set(restoredItems.map((it) => String(it?.id || '').trim()).filter(Boolean));
+  const currentSnap = await getDocs(collection(db, 'inventoryItems'));
+  const currentIds = new Set(currentSnap.docs.map((d) => d.id));
+
+  const toDeleteIds = [...currentIds].filter((id) => !restoredIds.has(id));
+  for (let i = 0; i < toDeleteIds.length; i += 350) {
+    const delBatch = writeBatch(db);
+    toDeleteIds.slice(i, i + 350).forEach((id) => delBatch.delete(doc(db, 'inventoryItems', id)));
+    await commitWriteQueued(delBatch.commit());
+  }
+
+  for (let i = 0; i < restoredItems.length; i += 180) {
+    const slice = restoredItems.slice(i, i + 180);
+    const batch = writeBatch(db);
+    for (const rawItem of slice) {
+      const rawId = String(rawItem?.id || '').trim();
+      const docId = isValidFirestoreId(rawId) ? rawId : makeSubId('rst');
+      const catId = inventoryCategoryMeta(rawItem?.category).id;
+      const basePayload = {
+        name: String(rawItem?.name || '').trim().slice(0, 80) || 'Ítem',
+        code: String(rawItem?.code || '').trim().slice(0, 40),
+        category: catId,
+        quantity: roundQty2(rawItem?.quantity),
+        unit: inventoryUnitMeta(rawItem?.unit).id,
+        brand: String(rawItem?.brand || '').trim().slice(0, 60),
+        area: inventoryAreaMeta(rawItem?.area).id,
+        location: String(rawItem?.location || '').trim().slice(0, 60),
+        groupName: String(rawItem?.groupName || '').trim().slice(0, 80),
+        condition: resolveConditionForCategoryJs(rawItem?.condition, catId),
+        controlType: inventoryControlTypeMeta(rawItem?.controlType).id,
+        controlReason: normalizeControlReasonJs(rawItem?.controlReason),
+        minStock: roundQty2(rawItem?.minStock),
+        manufacturingDate: sanitizeIsoDateKey(rawItem?.manufacturingDate),
+        expiryDate: sanitizeIsoDateKey(rawItem?.expiryDate),
+        expiryAlertDays: normalizeExpiryAlertDaysJs(rawItem?.expiryAlertDays),
+        photoUrl: String(rawItem?.photoUrl || '').trim().slice(0, 450000),
+        notes: String(rawItem?.notes || '').trim().slice(0, 200),
+        updatedByEmail: email,
+        updatedAt: serverTimestamp(),
+      };
+      const itemRef = doc(db, 'inventoryItems', docId);
+      if (currentIds.has(docId)) {
+        batch.update(itemRef, basePayload);
+      } else {
+        batch.set(itemRef, {
+          ...basePayload,
+          ownerId: uid,
+          createdByEmail: email,
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+    await commitWriteQueued(batch.commit());
+  }
+
+  for (const bName of [...new Set(restoredBrands)]) {
+    try {
+      await saveInventoryBrandInternal(bName, uid, email);
+    } catch {}
+  }
+
+  try {
+    await commitWriteQueued(
+      updateDoc(backupRef, {
+        restoredAtMillis: Date.now(),
+        restoredByEmail: email,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch {}
+
+  return restoredItems.length;
 }
 
 

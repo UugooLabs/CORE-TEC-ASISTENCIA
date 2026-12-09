@@ -90,6 +90,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.export.AttendanceExcelExporter
 import com.example.location.DeviceCoordinates
 import com.example.location.DeviceLocationHelper
+import com.example.model.ApprovalRequestType
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceCrew
@@ -203,7 +204,8 @@ fun AttendanceScreen(
     if (cleanEmail.isBlank()) emptyList()
     else allApprovalRequests.filter { req ->
       req.resolvedStatus == ApprovalStatus.PENDING &&
-        req.requesterEmail.equals(cleanEmail, ignoreCase = true)
+        (req.requesterEmail.equals(cleanEmail, ignoreCase = true) ||
+          req.targetUserEmail.equals(cleanEmail, ignoreCase = true))
     }.sortedByDescending { it.requestedAtMillis }
   }
 
@@ -375,7 +377,7 @@ fun AttendanceScreen(
     )
   }
 
-  val teamSummary = remember(allRecords, selectedMonth, overtimePolicy, overtimePolicyByProject) {
+  val teamSummary = remember(allRecords, selectedMonth, overtimePolicy, overtimePolicyByProject, workerProfiles) {
     computeMonthlyAttendanceSummary(
       records = allRecords,
       monthKey = selectedMonth,
@@ -383,6 +385,7 @@ fun AttendanceScreen(
       filterUserEmail = null,
       overtimePolicy = overtimePolicy,
       policyByProject = overtimePolicyByProject,
+      workerProfiles = workerProfiles,
     )
   }
 
@@ -417,9 +420,28 @@ fun AttendanceScreen(
   var collapsedDetailGroupIds by remember { mutableStateOf(emptySet<String>()) }
 
   val todayKey = remember { viewModel.todayDateKey() }
-  val todayRecordsForSelected = remember(allRecords, effectiveClockProject, todayKey) {
+  val todayRecordsForSelected = remember(allRecords, effectiveClockProject, todayKey, isSoloRestricted, currentUserId, currentUserEmail, workerProfiles) {
     effectiveClockProject?.let { proj ->
-      allRecords.filter { it.projectId == proj.id && it.dateKey == todayKey }
+      allRecords.filter {
+        it.projectId == proj.id &&
+          it.dateKey == todayKey &&
+          (!isSoloRestricted || it.belongsToUser(currentUserId, currentUserEmail, workerProfiles = workerProfiles))
+      }
+    } ?: emptyList()
+  }
+  val todayPendingForSelected = remember(allApprovalRequests, effectiveClockProject, todayKey, isSoloRestricted, currentUserEmail, workerProfiles) {
+    effectiveClockProject?.let { proj ->
+      val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+      allApprovalRequests.filter { req ->
+        req.projectId == proj.id &&
+          req.dateKey == todayKey &&
+          req.resolvedStatus == ApprovalStatus.PENDING &&
+          (
+            !isSoloRestricted ||
+              req.requesterEmail.equals(cleanEmail, ignoreCase = true) ||
+              req.targetUserEmail.equals(cleanEmail, ignoreCase = true)
+          )
+      }
     } ?: emptyList()
   }
   val pendingUploadCountToday = remember(todayRecordsForSelected, myPendingApprovalRequests, todayKey) {
@@ -554,6 +576,7 @@ fun AttendanceScreen(
               selectedCustomActivityId = selectedTodayCustomActivityId,
               selectedModality = if (isSoloRestricted) AttendanceModality.NORMAL else selectedTodayModality,
               todayRecordsForProject = todayRecordsForSelected,
+              todayPendingRequestsForSelected = todayPendingForSelected,
               isTodayHoliday = isTodayHoliday,
               isMutating = isMutating,
               pendingUploadCountToday = pendingUploadCountToday,
@@ -602,6 +625,12 @@ fun AttendanceScreen(
                     it.resolvedWorkType == selectedTodayWorkType &&
                       (selectedTodayWorkType != AttendanceWorkType.CUSTOM || it.customActivityId == selectedTodayCustomActivityId) &&
                       it.entryTime.isNotBlank()
+                  } ||
+                  todayPendingForSelected.any { req ->
+                    (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
+                      req.resolvedWorkType == selectedTodayWorkType &&
+                      (selectedTodayWorkType != AttendanceWorkType.CUSTOM || req.customActivityId == selectedTodayCustomActivityId) &&
+                      req.entryTime.isNotBlank()
                   }
                 if (!hasEntryToday) {
                   Toast.makeText(
@@ -621,6 +650,12 @@ fun AttendanceScreen(
                     it.resolvedWorkType == selectedTodayWorkType &&
                       (selectedTodayWorkType != AttendanceWorkType.CUSTOM || it.customActivityId == selectedTodayCustomActivityId) &&
                       it.entryTime.isNotBlank()
+                  } ||
+                  todayPendingForSelected.any { req ->
+                    (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
+                      req.resolvedWorkType == selectedTodayWorkType &&
+                      (selectedTodayWorkType != AttendanceWorkType.CUSTOM || req.customActivityId == selectedTodayCustomActivityId) &&
+                      req.entryTime.isNotBlank()
                   }
                 if (!hasEntryToday) {
                   Toast.makeText(
@@ -1268,8 +1303,10 @@ fun AttendanceScreen(
     if (proj != null) {
       val initialTime = if (target == TodayClockTarget.ENTRY) {
         todayRecordsForSelected.firstOrNull { it.entryTime.isNotBlank() }?.entryTime
+          ?: todayPendingForSelected.firstOrNull { it.entryTime.isNotBlank() }?.entryTime
       } else {
         todayRecordsForSelected.firstOrNull { it.exitTime.isNotBlank() }?.exitTime
+          ?: todayPendingForSelected.firstOrNull { it.exitTime.isNotBlank() }?.exitTime
       }
       ManualTimePickerDialog(
         title = if (target == TodayClockTarget.ENTRY) {
@@ -1442,6 +1479,7 @@ fun AttendanceScreen(
         activeCrew = activeCrew,
         isMutating = isMutating,
         todayRecordsForProject = todayRecordsForSelected,
+        pendingRequestsForProjectToday = todayPendingForSelected,
         hasLocationPermission = hasLocationPermission,
         isLocatingLocation = isLocatingLocation,
         isLocationServiceEnabled = isLocationServiceEnabled,
@@ -1683,6 +1721,11 @@ fun AttendanceScreen(
       workerProfiles,
     ) {
       val uid = if (targetEmail.equals(currentUserEmail, ignoreCase = true)) currentUserId else ""
+      val resolvedTargetFicha = com.example.model.resolveWorkerProfileForIdentity(
+        workerProfiles = workerProfiles,
+        email = targetEmail,
+        uid = uid,
+      )
       computeUserMonthlyProfileStats(
         allRecords = allRecords,
         monthKey = selectedMonth,
@@ -1693,6 +1736,7 @@ fun AttendanceScreen(
         policyByProject = overtimePolicyByProject,
         projects = activeProjects,
         workerProfiles = workerProfiles,
+        targetUserCode = resolvedTargetFicha?.userCode.orEmpty(),
       )
     }
     UserMonthlyProfileDialog(

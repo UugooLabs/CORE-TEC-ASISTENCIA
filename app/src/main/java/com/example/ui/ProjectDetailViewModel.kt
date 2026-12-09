@@ -13,6 +13,8 @@ import com.example.model.Project
 import com.example.model.ProjectTask
 import com.example.model.ProjectType
 import com.example.model.TaskStage
+import com.example.model.TaskStageWorkDay
+import com.example.model.TaskVoiceNote
 import com.example.model.TurbineRangeGenerator
 import com.example.model.WorkerProfile
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -32,6 +34,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -89,6 +92,28 @@ class ProjectDetailViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = emptyList(),
+      )
+
+  val voiceNotesByTaskId: StateFlow<Map<String, List<TaskVoiceNote>>> =
+    detailState
+      .map { state ->
+        val bundle = (state as? UiState.Success)?.data
+        val proj = bundle?.project
+        if (proj != null && !proj.deleted && proj.resolvedType == ProjectType.POLIPASTO) {
+          bundle.tasks.map { it.id } to bundle.tasks
+        } else {
+          emptyList<String>() to emptyList()
+        }
+      }
+      .distinctUntilChanged { old, new -> old.first == new.first }
+      .flatMapLatest { (ids, tasks) ->
+        if (ids.isEmpty()) flowOf(emptyMap())
+        else repository.observeProjectTaskVoiceNotes(currentUserId, currentUserEmail, projectId, tasks)
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyMap(),
       )
 
   private val _searchQuery = MutableStateFlow("")
@@ -292,6 +317,26 @@ class ProjectDetailViewModel(
     return true
   }
 
+  private fun ensurePlatinumOrGoldAdmin(
+    project: Project?,
+    actionLabel: String = "realizar esta acción",
+    isGoldOrPlatinumOverride: Boolean? = null,
+  ): Boolean {
+    if (project == null) return false
+    val realTier = project.adminTierForEmail(currentUserEmail)
+    val realAllowed = project.isAdmin(currentUserEmail, currentUserId) && realTier != AdminTier.CORPORATE
+    val allowed = (isGoldOrPlatinumOverride ?: realAllowed) && realAllowed
+    if (!allowed) {
+      _feedbackMessage.value = "Solo Administrativo Platinum o Gold puede $actionLabel"
+      return false
+    }
+    return true
+  }
+
+  fun showFeedback(message: String) {
+    _feedbackMessage.value = message
+  }
+
   fun addTurbineRange(
     prefix: String,
     start: Int,
@@ -424,6 +469,53 @@ class ProjectDetailViewModel(
     }
   }
 
+  fun notifyVoiceNoteFeedback(message: String) {
+    _feedbackMessage.value = message
+  }
+
+  fun addTaskVoiceNote(
+    task: ProjectTask,
+    mimeType: String,
+    audioBase64: String,
+    durationMs: Long,
+    onDone: () -> Unit = {},
+  ) {
+    val project = currentProject()
+    if (!ensureEditable(project) || project == null) return
+    viewModelScope.launch {
+      _isSaving.value = true
+      val result = repository.addTaskVoiceNote(
+        project = project,
+        task = task,
+        mimeType = mimeType,
+        audioBase64 = audioBase64,
+        durationMs = durationMs,
+        knownWorkerProfiles = workerProfilesState.value,
+      )
+      _isSaving.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Nota de voz guardada en ${task.title}"
+          onDone()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la nota de voz"
+        }
+    }
+  }
+
+  fun deleteTaskVoiceNote(taskId: String, noteId: String) {
+    val project = currentProject() ?: return
+    viewModelScope.launch {
+      val result = repository.deleteTaskVoiceNote(project.id, taskId, noteId)
+      result
+        .onSuccess { _feedbackMessage.value = "Nota de voz eliminada" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo eliminar la nota de voz"
+        }
+    }
+  }
+
   fun toggleStage(task: ProjectTask, stageId: String) {
     val project = currentProject()
     if (!ensureEditable(project) || project == null) return
@@ -445,6 +537,43 @@ class ProjectDetailViewModel(
       result.onFailure { error ->
         _feedbackMessage.value = error.localizedMessage ?: "Error al actualizar etapa"
       }
+    }
+  }
+
+  fun updateRepairStageSchedule(
+    task: ProjectTask,
+    stageId: String,
+    completed: Boolean,
+    completedDate: String,
+    plannedDate: String,
+    workDays: List<TaskStageWorkDay>,
+    isGoldOrPlatinumOverride: Boolean? = null,
+  ) {
+    val project = currentProject()
+    if (!ensurePlatinumOrGoldAdmin(project, "editar fechas y calendario de reparación", isGoldOrPlatinumOverride) || project == null) return
+    val tasks = currentTasks()
+    val today = todayFormatted()
+    val updatedStages = task.stages.map { stage ->
+      if (stage.stageId == stageId) {
+        stage.copy(
+          completed = completed,
+          completedDate = if (completed) completedDate.trim().ifBlank { today } else "",
+          plannedDate = if (!completed) plannedDate.trim() else "",
+          workDays = com.example.model.normalizeStageWorkDays(workDays),
+        )
+      } else {
+        stage
+      }
+    }
+    viewModelScope.launch {
+      _isSaving.value = true
+      val result = repository.updateTaskStages(project, task, updatedStages, tasks)
+      _isSaving.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Calendario y fechas guardados" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al guardar fechas"
+        }
     }
   }
 

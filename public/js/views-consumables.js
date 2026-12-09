@@ -1,6 +1,6 @@
 import {
   INVENTORY_UNITS,
-  canUserAccessConsumableLists,
+  autoMatchConsumableLineToInventory,
   currentTodayDateKey,
   eligibleConsumableProjectsForUser,
   formatDisplayDate,
@@ -9,13 +9,17 @@ import {
   inventoryCategoryMeta,
   inventoryUnitMeta,
   normalizeConsumableLineSequence,
+  resolveInventoryAccessProfile,
+  viewableConsumableProjectsForUser,
 } from './models.js';
 import {
   addItemsToConsumableList,
+  addManualItemToConsumableList,
   changeConsumableLineUnit,
   createConsumableList,
   deleteConsumableList,
   deleteConsumableUsageLog,
+  promoteConsumableListToOriginal,
   recordConsumableUsage,
   removeItemFromConsumableList,
   updateConsumableListMeta,
@@ -60,11 +64,13 @@ function renderThumbBox(photoUrl, name, fallbackIcon = '🧴', accent = '#0D9488
   return `<div class="cl-thumb is-fallback" style="background:${bg};color:${accent};"><span>${fallbackIcon}</span></div>`;
 }
 
-function renderConsumablesOverviewHtml(state, eligibleProjects, allLists) {
-  const eligibleIds = new Set(eligibleProjects.map((p) => p.id));
-  const visibleLists = allLists.filter((l) => eligibleIds.has(l.projectId));
+function renderConsumablesOverviewHtml(state, viewableProjects, editableProjects, allLists, isReadOnlyRole) {
+  const viewableIds = new Set(viewableProjects.map((p) => p.id));
+  const editableIds = new Set(editableProjects.map((p) => p.id));
+  const canCreate = !isReadOnlyRole && editableProjects.length > 0;
+  const visibleLists = allLists.filter((l) => viewableIds.has(l.projectId));
 
-  if (selectedConsumableProjectFilter && !eligibleIds.has(selectedConsumableProjectFilter)) {
+  if (selectedConsumableProjectFilter && !viewableIds.has(selectedConsumableProjectFilter)) {
     selectedConsumableProjectFilter = '';
   }
 
@@ -80,16 +86,26 @@ function renderConsumablesOverviewHtml(state, eligibleProjects, allLists) {
           <div style="font-size:15.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
             📋 Listas de consumibles
           </div>
-          <div class="muted" style="font-size:11px;">${visibleLists.length} lista${visibleLists.length === 1 ? '' : 's'} · ${eligibleProjects.length} proyecto${eligibleProjects.length === 1 ? '' : 's'}</div>
+          <div class="muted" style="font-size:11px;">${visibleLists.length} lista${visibleLists.length === 1 ? '' : 's'} · ${viewableProjects.length} proyecto${viewableProjects.length === 1 ? '' : 's'}</div>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" data-cl-action="new-list">+ Nueva</button>
+        ${
+          canCreate
+            ? `<button type="button" class="btn btn-primary btn-sm" data-cl-action="new-list">+ Nueva</button>`
+            : `<span style="width:68px;"></span>`
+        }
       </div>
 
       ${
-        eligibleProjects.length > 1
+        isReadOnlyRole
+          ? `<div class="notice-box notice-box-warn">🔒 <strong>Solo lectura (Bodeguero oficial):</strong> puedes consultar las listas y consumos registrados, pero solo el personal asignado al proyecto puede crear listas o registrar consumos.</div>`
+          : ''
+      }
+
+      ${
+        viewableProjects.length > 1
           ? `<div class="chips-scroll">
               <button type="button" class="chip ${!selectedConsumableProjectFilter ? 'selected' : ''}" data-cl-action="filter-project" data-pid="">Todos (${visibleLists.length})</button>
-              ${eligibleProjects
+              ${viewableProjects
                 .map((p) => {
                   const cnt = visibleLists.filter((l) => l.projectId === p.id).length;
                   const lbl = p.code ? `${p.code} · ${p.name}` : p.name;
@@ -97,9 +113,9 @@ function renderConsumablesOverviewHtml(state, eligibleProjects, allLists) {
                 })
                 .join('')}
             </div>`
-          : eligibleProjects.length === 1
+          : viewableProjects.length === 1
           ? `<div class="card-subtle" style="font-size:12px;">
-              <strong>Proyecto asignado:</strong> ${esc(eligibleProjects[0].code ? `${eligibleProjects[0].code} · ${eligibleProjects[0].name}` : eligibleProjects[0].name)}
+              <strong>Proyecto asignado:</strong> ${esc(viewableProjects[0].code ? `${viewableProjects[0].code} · ${viewableProjects[0].name}` : viewableProjects[0].name)}
             </div>`
           : ''
       }
@@ -109,12 +125,13 @@ function renderConsumablesOverviewHtml(state, eligibleProjects, allLists) {
           ? `<div class="card" style="text-align:center;padding:28px 16px;">
               <div style="font-size:34px;margin-bottom:6px;">📋</div>
               <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Sin listas de consumibles</div>
-              <div class="muted" style="margin-bottom:14px;">Crea listas por día o proceso para llevar el control exacto de insumos y descontar automáticamente del inventario de bodega.</div>
-              <button type="button" class="btn btn-primary" data-cl-action="new-list">+ Crear primera lista</button>
+              <div class="muted" style="margin-bottom:14px;">${canCreate ? 'Crea listas por día o proceso para llevar el control exacto de insumos y descontar automáticamente del inventario de bodega.' : 'Todavía no hay listas registradas en los proyectos visibles.'}</div>
+              ${canCreate ? `<button type="button" class="btn btn-primary" data-cl-action="new-list">+ Crear primera lista</button>` : ''}
             </div>`
           : filteredLists
               .map((list) => {
-                const proj = eligibleProjects.find((p) => p.id === list.projectId);
+                const proj = viewableProjects.find((p) => p.id === list.projectId);
+                const canEditList = !isReadOnlyRole && editableIds.has(list.projectId);
                 const projTitle = proj
                   ? proj.code
                     ? `${proj.code} · ${proj.name}`
@@ -134,12 +151,21 @@ function renderConsumablesOverviewHtml(state, eligibleProjects, allLists) {
                         <div style="font-size:15.5px;font-weight:800;line-height:1.25;">${esc(list.name)}</div>
                         <div class="muted" style="font-size:12px;margin-top:2px;">🏗️ ${esc(projTitle)}</div>
                       </div>
-                      <div style="display:flex;gap:6px;flex-shrink:0;">
-                        <button type="button" class="btn btn-tonal btn-sm" data-cl-action="edit-list" data-pid="${esc(list.projectId)}" data-lid="${esc(list.id)}" aria-label="Editar lista">✏️</button>
-                        <button type="button" class="btn btn-secondary btn-sm" data-cl-action="delete-list" data-pid="${esc(list.projectId)}" data-lid="${esc(list.id)}" aria-label="Eliminar lista">🗑️</button>
-                      </div>
+                      ${
+                        canEditList
+                          ? `<div style="display:flex;gap:6px;flex-shrink:0;">
+                              <button type="button" class="btn btn-tonal btn-sm" data-cl-action="edit-list" data-pid="${esc(list.projectId)}" data-lid="${esc(list.id)}" aria-label="Editar lista">✏️</button>
+                              <button type="button" class="btn btn-secondary btn-sm" data-cl-action="delete-list" data-pid="${esc(list.projectId)}" data-lid="${esc(list.id)}" aria-label="Eliminar lista">🗑️</button>
+                            </div>`
+                          : ''
+                      }
                     </div>
                     <div class="chips-row" style="margin-top:8px;">
+                      ${
+                        list.draft
+                          ? `<span class="badge badge-standby">📝 BORRADOR · Sin descuento</span>`
+                          : ''
+                      }
                       ${
                         list.turbineNumber
                           ? `<span class="badge badge-approved">🌀 Turbina ${esc(list.turbineNumber)}</span>`
@@ -157,13 +183,15 @@ function renderConsumablesOverviewHtml(state, eligibleProjects, allLists) {
   `;
 }
 
-function renderConsumablesDetailHtml(state, list, eligibleProjects) {
+function renderConsumablesDetailHtml(state, list, viewableProjects, editableProjects, isReadOnlyRole) {
+  const editableIds = new Set(editableProjects.map((p) => p.id));
+  const canEditList = !isReadOnlyRole && editableIds.has(list.projectId);
   const dark = isDarkThemeActive();
   const invItems = state.inventoryItems || [];
   const invById = new Map(invItems.map((it) => [it.id, it]));
   const projInvItems = state.projectInventoryByProject?.[list.projectId] || [];
   const projInvById = new Map(projInvItems.map((it) => [it.inventoryItemId || it.id, it]));
-  const proj = eligibleProjects.find((p) => p.id === list.projectId);
+  const proj = viewableProjects.find((p) => p.id === list.projectId);
   const projTitle = proj
     ? proj.code
       ? `${proj.code} · ${proj.name}`
@@ -186,19 +214,52 @@ function renderConsumablesDetailHtml(state, list, eligibleProjects) {
             ${esc(projTitle)}${list.turbineNumber ? ` · Turbina ${esc(list.turbineNumber)}` : ''}
           </div>
         </div>
-        <button type="button" class="btn btn-tonal btn-sm" data-cl-action="edit-list" data-pid="${esc(list.projectId)}" data-lid="${esc(list.id)}" aria-label="Editar datos de lista">✏️</button>
+        ${
+          canEditList
+            ? `<button type="button" class="btn btn-tonal btn-sm" data-cl-action="edit-list" data-pid="${esc(list.projectId)}" data-lid="${esc(list.id)}" aria-label="Editar datos de lista">✏️</button>`
+            : `<span style="width:40px;"></span>`
+        }
       </div>
 
-      <button type="button" class="btn btn-primary btn-block" data-cl-action="add-consumables" data-lid="${esc(list.id)}">
-        + Agregar consumibles desde Bodega
-      </button>
+      ${
+        list.draft
+          ? `<div class="notice-box notice-box-warn">
+              <div style="font-weight:800;margin-bottom:4px;">📝 BORRADOR PROVISIONAL · NO DESCUENTA STOCK</div>
+              <div style="font-size:12px;margin-bottom:${canEditList ? '10px' : '0'};">Registra tus consumos e ítems manuales aquí. Cuando cargues los ítems en Bodega, presiona "Pasar a Original" para vincularlos y descontar el inventario acumulado.</div>
+              ${
+                canEditList
+                  ? `<button type="button" class="btn btn-primary btn-block" data-cl-action="promote-draft" data-lid="${esc(list.id)}">
+                      ✓ Pasar a Original y descontar stock
+                    </button>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+
+      ${
+        !canEditList
+          ? `<div class="notice-box notice-box-warn">🔒 ${isReadOnlyRole ? 'Vista solo lectura (Bodeguero oficial): solo el personal asignado al proyecto puede registrar consumos o editar esta lista.' : 'Solo los miembros editores asignados a este proyecto pueden modificar esta lista.'}</div>`
+          : `<div class="list-stack" style="gap:8px;">
+              <button type="button" class="btn btn-primary btn-block" data-cl-action="add-consumables" data-lid="${esc(list.id)}">
+                + Agregar consumibles desde Bodega
+              </button>
+              ${
+                list.draft
+                  ? `<button type="button" class="btn btn-tonal btn-block" data-cl-action="add-manual-line" data-lid="${esc(list.id)}">
+                      + Ítem provisional (sin estar en Bodega)
+                    </button>`
+                  : ''
+              }
+            </div>`
+      }
 
       ${
         lines.length === 0
           ? `<div class="card" style="text-align:center;padding:28px 16px;">
               <div style="font-size:32px;margin-bottom:6px;">🧴</div>
               <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Lista sin consumibles todavía</div>
-              <div class="muted">Presiona "+ Agregar consumibles desde Bodega" para elegir los materiales a controlar.</div>
+              <div class="muted">${canEditList ? 'Agrega consumibles de Bodega o ítems provisionales en Borrador para comenzar a registrar consumos.' : 'El equipo del proyecto aún no ha agregado consumibles a esta lista.'}</div>
             </div>`
           : lines
               .map((line, idx) => {
@@ -240,15 +301,19 @@ function renderConsumablesDetailHtml(state, list, eligibleProjects) {
                     </div>
 
                     <div class="cl-meta-row">
-                      <button type="button" class="chip is-unit-chip" data-cl-action="change-unit" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">
-                        📏 Unidad: <strong>${esc(unitMeta.label)}</strong> ▾
-                      </button>
+                      ${
+                        canEditList
+                          ? `<button type="button" class="chip is-unit-chip" data-cl-action="change-unit" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">
+                              📏 Unidad: <strong>${esc(unitMeta.label)}</strong> ▾
+                            </button>`
+                          : `<span class="badge">📏 Unidad: <strong>${esc(unitMeta.label)}</strong></span>`
+                      }
                       ${
                         stockQty !== null
                           ? `<span class="badge ${stockQty <= 0 ? 'badge-rejected' : 'badge-approved'}">
                               ${stockOrigin}: ${formatInventoryQty(stockQty)} ${esc(unitMeta.shortLabel)}
                             </span>`
-                          : `<span class="badge">Sin vínculo en Bodega</span>`
+                          : `<span class="badge ${list.draft ? 'badge-standby' : ''}">${list.draft ? 'Provisional (sin vínculo)' : 'Sin vínculo en Bodega'}</span>`
                       }
                       ${
                         totalConsumed > 0
@@ -288,7 +353,11 @@ function renderConsumablesDetailHtml(state, list, eligibleProjects) {
                                                   : ''
                                               }
                                             </div>
-                                            <button type="button" class="cl-log-del-btn" data-cl-action="delete-log" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" data-log-id="${esc(entry.id)}" aria-label="Eliminar registro y devolver stock">✕</button>
+                                            ${
+                                              canEditList
+                                                ? `<button type="button" class="cl-log-del-btn" data-cl-action="delete-log" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" data-log-id="${esc(entry.id)}" aria-label="Eliminar registro y devolver stock">✕</button>`
+                                                : ''
+                                            }
                                           </div>
                                         `;
                                       })
@@ -301,14 +370,18 @@ function renderConsumablesDetailHtml(state, list, eligibleProjects) {
                       }
                     </div>
 
-                    <div class="row-between" style="gap:8px;margin-top:8px;">
-                      <button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-cl-action="record-usage" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">
-                        + Registrar consumo
-                      </button>
-                      <button type="button" class="btn btn-secondary btn-sm" data-cl-action="remove-line" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" aria-label="Quitar ítem de lista">
-                        Quitar
-                      </button>
-                    </div>
+                    ${
+                      canEditList
+                        ? `<div class="row-between" style="gap:8px;margin-top:8px;">
+                            <button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-cl-action="record-usage" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">
+                              + Registrar consumo${list.draft ? ' (Borrador)' : ''}
+                            </button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-cl-action="remove-line" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" aria-label="Quitar ítem de lista">
+                              Quitar
+                            </button>
+                          </div>`
+                        : ''
+                    }
                   </article>
                 `;
               })
@@ -319,20 +392,27 @@ function renderConsumablesDetailHtml(state, list, eligibleProjects) {
 }
 
 export function renderConsumableListsView(state) {
-  const eligibleProjects = eligibleConsumableProjectsForUser(
+  const access = resolveInventoryAccessProfile(
     state.projects,
     state.capabilities,
     state.userEmail,
     state.userUid
   );
-  const canAccess = canUserAccessConsumableLists(
+  const editableProjects = eligibleConsumableProjectsForUser(
     state.projects,
     state.capabilities,
     state.userEmail,
     state.userUid
   );
+  const viewableProjects = viewableConsumableProjectsForUser(
+    state.projects,
+    state.capabilities,
+    state.userEmail,
+    state.userUid
+  );
+  const isReadOnlyRole = !!access.isOfficialBodegueroOnly;
 
-  if (!canAccess || eligibleProjects.length === 0) {
+  if (!access.canAccessConsumableLists || viewableProjects.length === 0) {
     return `
       <div class="list-stack" id="cl-root" style="padding-bottom:64px;">
         <div class="row-between">
@@ -342,8 +422,8 @@ export function renderConsumableListsView(state) {
         </div>
         <div class="card" style="text-align:center;padding:28px 16px;">
           <div style="font-size:32px;margin-bottom:6px;">🔒</div>
-          <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Sin proyectos asignados</div>
-          <div class="muted">Esta sección está habilitada para Técnicos, Bodegueros, Supervisores y Administrativos Gold/Platinum asignados a proyectos activos.</div>
+          <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Sin proyectos disponibles</div>
+          <div class="muted">Para crear o registrar consumibles necesitas estar asignado a un proyecto activo. El Bodeguero oficial solo tiene acceso de lectura.</div>
         </div>
       </div>
     `;
@@ -355,9 +435,9 @@ export function renderConsumableListsView(state) {
     : null;
 
   if (selectedList) {
-    return renderConsumablesDetailHtml(state, selectedList, eligibleProjects);
+    return renderConsumablesDetailHtml(state, selectedList, viewableProjects, editableProjects, isReadOnlyRole);
   }
-  return renderConsumablesOverviewHtml(state, eligibleProjects, allLists);
+  return renderConsumablesOverviewHtml(state, viewableProjects, editableProjects, allLists, isReadOnlyRole);
 }
 
 function openConsumableListModal(eligibleProjects, existingList = null, { setState } = {}) {
@@ -393,6 +473,17 @@ function openConsumableListModal(eligibleProjects, existingList = null, { setSta
         <label>Número de turbina (Opcional)</label>
         <input class="input" id="cl-list-turbine" maxlength="60" value="${esc(existingList?.turbineNumber || '')}" placeholder="Ej. WTG-08" />
       </div>
+      ${
+        !isEdit
+          ? `<div class="field">
+              <label>Modo de lista</label>
+              <select class="select" id="cl-list-draft">
+                <option value="false">Original (descuenta stock al registrar consumo)</option>
+                <option value="true">Borrador provisional (no descuenta stock hasta pasarla a Original)</option>
+              </select>
+            </div>`
+          : ''
+      }
       <button type="submit" class="btn btn-primary btn-block" id="cl-list-submit">
         ${isEdit ? 'Guardar cambios' : 'Crear lista'}
       </button>
@@ -413,12 +504,13 @@ function openConsumableListModal(eligibleProjects, existingList = null, { setSta
           } else {
             const pid = body.querySelector('#cl-list-proj').value;
             const proj = eligibleProjects.find((p) => p.id === pid);
-            const newId = await createConsumableList({ project: proj, name, turbineNumber });
+            const draft = body.querySelector('#cl-list-draft')?.value === 'true';
+            const newId = await createConsumableList({ project: proj, name, turbineNumber, draft });
             close();
             if (setState && newId) {
               setState({ selectedConsumableListId: newId });
             }
-            showToast('Lista creada');
+            showToast(draft ? 'Borrador creado (sin descuento de stock)' : 'Lista creada');
           }
         } catch (err) {
           showToast(err.message || 'No se pudo guardar la lista');
@@ -634,10 +726,12 @@ function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
         </div>
       </div>
 
-      <div id="cl-stock-preview" class="notice-box notice-box-warn" style="display:none;"></div>
+      <div id="cl-stock-preview" class="notice-box notice-box-warn" style="${list.draft ? 'display:block;' : 'display:none;'}">
+        ${list.draft ? 'Modo Borrador: este consumo se guardará sin descontar stock hasta pasar la lista a Original.' : ''}
+      </div>
 
       <button type="submit" class="btn btn-primary btn-block" id="cl-use-submit">
-        Registrar y descontar de ${stockOrigin}
+        ${list.draft ? 'Guardar en Borrador (sin descontar)' : `Registrar y descontar de ${stockOrigin}`}
       </button>
     </form>`,
     (body, close) => {
@@ -647,6 +741,12 @@ function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
       const previewEl = body.querySelector('#cl-stock-preview');
 
       const updatePreview = () => {
+        if (list.draft) {
+          previewEl.style.display = 'block';
+          previewEl.className = 'notice-box notice-box-warn';
+          previewEl.textContent = 'Modo Borrador: este consumo se guardará sin descontar stock hasta pasar la lista a Original.';
+          return;
+        }
         if (currentStock === null) {
           previewEl.style.display = 'none';
           return;
@@ -694,11 +794,143 @@ function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
             currentInventoryQtyHint: currentStock,
           });
           close();
-          showToast('Consumo registrado y stock actualizado');
+          showToast(list.draft ? 'Consumo guardado en Borrador (sin descontar)' : 'Consumo registrado y stock actualizado');
         } catch (err) {
           showToast(err.message || 'No se pudo registrar consumo');
           btn.disabled = false;
-          btn.textContent = `Registrar y descontar de ${stockOrigin}`;
+          btn.textContent = list.draft ? 'Guardar en Borrador (sin descontar)' : `Registrar y descontar de ${stockOrigin}`;
+        }
+      };
+    }
+  );
+}
+
+function openManualConsumableModal(list) {
+  openModal(
+    'Agregar ítem provisional (Borrador)',
+    `<form id="cl-manual-form" class="list-stack">
+      <div class="muted" style="font-size:12.5px;">Úsalo mientras cargas este material en Bodega. Luego podrás vincularlo automáticamente al pasar a Original.</div>
+      <div class="field">
+        <label>Nombre del material *</label>
+        <input class="input" id="cl-man-name" required maxlength="80" placeholder="Ej. SikaForce 800 Red" />
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label>Marca (opcional)</label>
+          <input class="input" id="cl-man-brand" maxlength="60" placeholder="Ej. Sika" />
+        </div>
+        <div class="field">
+          <label>Código / Lote (opcional)</label>
+          <input class="input" id="cl-man-code" maxlength="40" placeholder="Ej. 523149" />
+        </div>
+      </div>
+      <div class="field">
+        <label>Unidad de medida</label>
+        <select class="select" id="cl-man-unit">
+          ${INVENTORY_UNITS.map((u) => `<option value="${esc(u.id)}">${esc(u.label)}</option>`).join('')}
+        </select>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block" id="cl-man-submit">Agregar al Borrador</button>
+    </form>`,
+    (body, close) => {
+      body.querySelector('#cl-manual-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const btn = body.querySelector('#cl-man-submit');
+        btn.disabled = true;
+        btn.textContent = 'Agregando...';
+        try {
+          await addManualItemToConsumableList(list, {
+            name: body.querySelector('#cl-man-name').value,
+            brand: body.querySelector('#cl-man-brand').value,
+            code: body.querySelector('#cl-man-code').value,
+            unitId: body.querySelector('#cl-man-unit').value,
+          });
+          close();
+          showToast('Ítem provisional agregado al Borrador');
+        } catch (err) {
+          showToast(err.message || 'No se pudo agregar');
+          btn.disabled = false;
+          btn.textContent = 'Agregar al Borrador';
+        }
+      };
+    }
+  );
+}
+
+function openPromoteDraftModal(list, inventoryItems = [], projectInventoryItems = []) {
+  const activeInv = (inventoryItems || [])
+    .filter((it) => it && !it.deleted && it.id)
+    .slice()
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  const invById = new Map(activeInv.map((it) => [it.id, it]));
+  const lines = Array.isArray(list.items) ? list.items : [];
+  const initialMap = {};
+  for (const line of lines) {
+    initialMap[line.id] = autoMatchConsumableLineToInventory(line, activeInv, projectInventoryItems);
+  }
+
+  openModal(
+    'Pasar Borrador a Original',
+    `<div class="list-stack">
+      <div class="muted" style="font-size:12.5px;">Vincula cada ítem con su registro real en Bodega / Inventario. Al confirmar, la lista pasará a Original y descontará el consumo acumulado de cada ítem vinculado.</div>
+      <div class="list-stack" style="max-height:330px;overflow-y:auto;">
+        ${lines
+          .map((line) => {
+            const total = Math.round(
+              (line.logs || []).reduce((s, l) => s + Math.max(0, Number(l?.quantity) || 0), 0) * 100
+            ) / 100;
+            const unitMeta = inventoryUnitMeta(line.unit);
+            const preId = initialMap[line.id] || '';
+            return `
+              <div class="card-subtle" style="padding:10px;">
+                <div style="font-weight:700;font-size:13.5px;">${esc(line.name)}</div>
+                <div class="muted" style="font-size:11.5px;margin-bottom:6px;">
+                  Consumo acumulado: <strong>${formatInventoryQty(total)} ${esc(unitMeta.shortLabel)}</strong>
+                  ${line.brand ? ` · ${esc(line.brand)}` : ''}${line.code ? ` · Cód. ${esc(line.code)}` : ''}
+                </div>
+                <select class="select" data-promote-select="${esc(line.id)}">
+                  <option value="">— Sin vínculo en Bodega (no descuenta stock) —</option>
+                  ${activeInv
+                    .map(
+                      (it) => `<option value="${esc(it.id)}" ${it.id === preId ? 'selected' : ''}>${esc(it.name)}${it.brand ? ` · ${esc(it.brand)}` : ''}${it.code ? ` (${esc(it.code)})` : ''} · Stock: ${formatInventoryQty(it.quantity)}</option>`
+                    )
+                    .join('')}
+                </select>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+      <div class="row-between" style="gap:8px;">
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="cl-prom-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" style="flex:1;" id="cl-prom-confirm">Confirmar y descontar</button>
+      </div>
+    </div>`,
+    (body, close) => {
+      body.querySelector('#cl-prom-cancel').onclick = close;
+      const btn = body.querySelector('#cl-prom-confirm');
+      btn.onclick = async () => {
+        btn.disabled = true;
+        btn.textContent = 'Procesando...';
+        const resolvedLinksByLineId = {};
+        body.querySelectorAll('[data-promote-select]').forEach((sel) => {
+          resolvedLinksByLineId[sel.dataset.promoteSelect] = sel.value || '';
+        });
+        try {
+          const summary = await promoteConsumableListToOriginal({
+            list,
+            resolvedLinksByLineId,
+            inventoryById: invById,
+          });
+          close();
+          showToast(
+            `Lista pasada a Original · ${summary.deductedLinesCount} descontado(s)` +
+              (summary.unlinkedLinesCount > 0 ? ` · ${summary.unlinkedLinesCount} sin vínculo` : '')
+          );
+        } catch (err) {
+          showToast(err.message || 'No se pudo convertir la lista');
+          btn.disabled = false;
+          btn.textContent = 'Confirmar y descontar';
         }
       };
     }
@@ -714,12 +946,31 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
     if (!btn) return;
     const act = btn.dataset.clAction;
     const state = getState();
+    const access = resolveInventoryAccessProfile(
+      state.projects,
+      state.capabilities,
+      state.userEmail,
+      state.userUid
+    );
+    const isReadOnlyRole = !!access.isOfficialBodegueroOnly;
     const eligibleProjects = eligibleConsumableProjectsForUser(
       state.projects,
       state.capabilities,
       state.userEmail,
       state.userUid
     );
+    const editableIds = new Set(eligibleProjects.map((p) => p.id));
+    const requireCanEditList = (list) => {
+      if (isReadOnlyRole || !list?.projectId || !editableIds.has(list.projectId)) {
+        showToast(
+          isReadOnlyRole
+            ? 'El Bodeguero oficial solo puede visualizar las listas de consumibles.'
+            : 'Solo puedes modificar listas de proyectos en los que estás asignado.'
+        );
+        return false;
+      }
+      return true;
+    };
     const allLists = collectAllConsumableLists(state);
     const invById = new Map((state.inventoryItems || []).map((it) => [it.id, it]));
 
@@ -731,18 +982,28 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
       selectedConsumableProjectFilter = btn.dataset.pid || '';
       setState({});
     } else if (act === 'new-list') {
+      if (isReadOnlyRole || eligibleProjects.length === 0) {
+        showToast(
+          isReadOnlyRole
+            ? 'El Bodeguero oficial solo tiene acceso de lectura en listas de consumibles.'
+            : 'Necesitas estar asignado a un proyecto activo para crear una lista.'
+        );
+        return;
+      }
       openConsumableListModal(eligibleProjects, null, { setState });
     } else if (act === 'edit-list') {
       e.stopPropagation();
       const target = allLists.find((l) => l.id === btn.dataset.lid);
-      if (target) openConsumableListModal(eligibleProjects, target, { setState });
+      if (target && requireCanEditList(target)) {
+        openConsumableListModal(eligibleProjects, target, { setState });
+      }
     } else if (act === 'open-list') {
       if (e.target.closest('button')) return;
       setState({ selectedConsumableListId: btn.dataset.lid || '' });
     } else if (act === 'delete-list') {
       e.stopPropagation();
       const target = allLists.find((l) => l.id === btn.dataset.lid);
-      if (!target) return;
+      if (!target || !requireCanEditList(target)) return;
       openModal(
         'Eliminar lista',
         `<div class="list-stack">
@@ -770,8 +1031,22 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
       );
     } else if (act === 'add-consumables') {
       const target = allLists.find((l) => l.id === btn.dataset.lid);
-      if (target) {
+      if (target && requireCanEditList(target)) {
         openPickConsumablesModal(
+          target,
+          state.inventoryItems || [],
+          state.projectInventoryByProject?.[target.projectId] || []
+        );
+      }
+    } else if (act === 'add-manual-line') {
+      const target = allLists.find((l) => l.id === btn.dataset.lid);
+      if (target && requireCanEditList(target)) {
+        openManualConsumableModal(target);
+      }
+    } else if (act === 'promote-draft') {
+      const target = allLists.find((l) => l.id === btn.dataset.lid);
+      if (target && target.draft && requireCanEditList(target)) {
+        openPromoteDraftModal(
           target,
           state.inventoryItems || [],
           state.projectInventoryByProject?.[target.projectId] || []
@@ -780,11 +1055,11 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
     } else if (act === 'change-unit') {
       const target = allLists.find((l) => l.id === btn.dataset.lid);
       const line = target?.items?.find((i) => i.id === btn.dataset.lineId);
-      if (target && line) openChangeUnitModal(target, line);
+      if (target && line && requireCanEditList(target)) openChangeUnitModal(target, line);
     } else if (act === 'record-usage') {
       const target = allLists.find((l) => l.id === btn.dataset.lid);
       const line = target?.items?.find((i) => i.id === btn.dataset.lineId);
-      if (target && line) {
+      if (target && line && requireCanEditList(target)) {
         const liveInv = invById.get(line.inventoryItemId) || null;
         const projInv =
           (state.projectInventoryByProject?.[target.projectId] || []).find(
@@ -795,7 +1070,7 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
     } else if (act === 'remove-line') {
       const target = allLists.find((l) => l.id === btn.dataset.lid);
       const line = target?.items?.find((i) => i.id === btn.dataset.lineId);
-      if (!target || !line) return;
+      if (!target || !line || !requireCanEditList(target)) return;
       openModal(
         'Quitar de la lista',
         `<div class="list-stack">
@@ -822,14 +1097,15 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
       const target = allLists.find((l) => l.id === btn.dataset.lid);
       const line = target?.items?.find((i) => i.id === btn.dataset.lineId);
       const logId = btn.dataset.logId;
-      if (!target || !line || !logId) return;
+      if (!target || !line || !logId || !requireCanEditList(target)) return;
+      const shouldRestore = !target.draft && !!line.inventoryItemId;
       openModal(
         'Eliminar registro de consumo',
         `<div class="list-stack">
-          <p style="margin:0;">¿Eliminar este registro de consumo y devolver la cantidad al stock de Bodega?</p>
+          <p style="margin:0;">${shouldRestore ? '¿Eliminar este registro de consumo y devolver la cantidad al stock de Bodega?' : '¿Eliminar este registro de consumo del Borrador?'}</p>
           <div class="row-between" style="gap:10px;">
             <button type="button" class="btn btn-secondary" style="flex:1;" id="cl-dl-cancel">Cancelar</button>
-            <button type="button" class="btn btn-danger" style="flex:1;" id="cl-dl-confirm">Eliminar y devolver</button>
+            <button type="button" class="btn btn-danger" style="flex:1;" id="cl-dl-confirm">${shouldRestore ? 'Eliminar y devolver' : 'Eliminar'}</button>
           </div>
         </div>`,
         (body, close) => {
@@ -840,10 +1116,10 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
                 list: target,
                 lineItemId: line.id,
                 logId,
-                restoreInventoryStock: true,
+                restoreInventoryStock: shouldRestore,
               });
               close();
-              showToast('Registro eliminado y stock devuelto');
+              showToast(shouldRestore ? 'Registro eliminado y stock devuelto' : 'Registro eliminado');
             } catch (err) {
               showToast(err.message || 'No se pudo eliminar registro');
             }

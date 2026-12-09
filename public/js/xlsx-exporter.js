@@ -655,7 +655,7 @@ function crc32(bytes) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function buildStoredZip(entries) {
+export function buildStoredZip(entries) {
   const encoder = new TextEncoder();
   const localParts = [];
   const centralParts = [];

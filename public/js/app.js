@@ -29,6 +29,7 @@ import {
 } from './models.js';
 import {
   observeBackups,
+  observeInventoryBackups,
   observeInventoryBrands,
   observeInventoryItems,
   observeInventoryMovements,
@@ -37,6 +38,7 @@ import {
   observeProjects,
   observeStandaloneApprovalRequests,
   observeStandaloneAttendance,
+  observeTaskVoiceNotes,
   observeWorkerProfiles,
   observeWorkspaceAdmins,
   observeWorkspaceAppRelease,
@@ -168,8 +170,13 @@ const state = {
   inventoryMovements: [],
   inventoryRequests: [],
   inventoryBrands: [],
+  inventoryBackups: [],
+  inventoryGroupSimilar: true,
+  expandedInventoryGroupKeys: [],
   inventoryCart: readStoredCart(),
+  voiceNotesByTask: {},
   showInventoryView: false,
+  dualInventoryMode: null,
   showConsumableListsView: false,
   selectedConsumableListId: '',
   selectedInventoryCategory: null,
@@ -203,6 +210,7 @@ const state = {
 let projectSubUnsubs = new Map();
 let projectInvUnsubs = new Map();
 let projectConsumableUnsubs = new Map();
+let taskVoiceNoteUnsubs = new Map();
 let unsubProjects = () => {};
 let unsubWorkers = () => {};
 let unsubBackups = () => {};
@@ -214,10 +222,12 @@ let unsubInventory = () => {};
 let unsubInventoryMovements = () => {};
 let unsubInventoryRequests = () => {};
 let unsubInventoryBrands = () => {};
+let unsubInventoryBackups = () => {};
 let unsubStandaloneAtt = () => {};
 let unsubStandaloneApp = () => {};
 let lastStandaloneAdminFlag = null;
 let lastWarehouseRequestFlag = null;
+let lastWarehouseBackupFlag = null;
 let lastProjectInvUnfilteredFlag = null;
 let lastConsumableUnfilteredFlag = null;
 
@@ -257,6 +267,9 @@ function setState(patch) {
   Object.assign(state, patch);
   if (patch && Object.prototype.hasOwnProperty.call(patch, 'inventoryCart')) {
     writeStoredCart(state.inventoryCart);
+  }
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'selectedProjectId')) {
+    syncTaskVoiceNoteListeners();
   }
   recomputeCapabilities();
   render();
@@ -382,6 +395,9 @@ function syncProjectListeners(projects) {
     };
     const u1 = observeProjectSubcollection(pid, 'tasks', (items) => {
       state.tasksByProject[pid] = items;
+      if (state.selectedProjectId === pid) {
+        syncTaskVoiceNoteListeners();
+      }
       render();
     }, onSubErr, state.userEmail);
     const u2 = observeProjectSubcollection(pid, 'attendance', (items) => {
@@ -405,7 +421,52 @@ function syncProjectListeners(projects) {
 
   syncAdminFichasAccess(projects.filter((p) => !p.deleted), state.workerProfiles).catch(() => {});
   syncProjectInventoryListeners(projects);
+  syncTaskVoiceNoteListeners();
   refreshStandaloneSubscriptions();
+}
+
+function syncTaskVoiceNoteListeners() {
+  const email = state.userEmail;
+  const selectedId = state.selectedProjectId;
+  const project = email && selectedId
+    ? (state.projects || []).find((p) => !p.deleted && p.id === selectedId)
+    : null;
+  const isHoistProject = !!project && (project.projectType || 'POLIPASTO') === 'POLIPASTO';
+  const activeTasks = isHoistProject
+    ? (state.tasksByProject[project.id] || []).filter((t) => !t.deleted)
+    : [];
+  const wantedKeys = new Set(activeTasks.map((t) => `${project.id}/${t.id}`));
+
+  for (const [key, unsub] of taskVoiceNoteUnsubs.entries()) {
+    if (!wantedKeys.has(key)) {
+      unsub();
+      taskVoiceNoteUnsubs.delete(key);
+      const taskId = key.split('/')[1];
+      if (taskId && Object.prototype.hasOwnProperty.call(state.voiceNotesByTask, taskId)) {
+        delete state.voiceNotesByTask[taskId];
+      }
+    }
+  }
+
+  if (!isHoistProject || !email) return;
+
+  for (const task of activeTasks) {
+    const key = `${project.id}/${task.id}`;
+    if (taskVoiceNoteUnsubs.has(key)) continue;
+    const unsub = observeTaskVoiceNotes(
+      project.id,
+      task.id,
+      email,
+      (notes) => {
+        state.voiceNotesByTask[task.id] = notes || [];
+        render();
+      },
+      (err) => {
+        console.warn('Firestore voiceNotes listener error', project.id, task.id, err);
+      }
+    );
+    taskVoiceNoteUnsubs.set(key, unsub);
+  }
 }
 
 function isRealWarehouseManagerNow() {
@@ -518,6 +579,22 @@ function refreshWarehouseSubscriptions() {
       () => {}
     );
   }
+  if (lastWarehouseBackupFlag !== includeAll) {
+    lastWarehouseBackupFlag = includeAll;
+    unsubInventoryBackups();
+    if (includeAll) {
+      unsubInventoryBackups = observeInventoryBackups(
+        (backups) => {
+          state.inventoryBackups = backups || [];
+          render();
+        },
+        () => {}
+      );
+    } else {
+      unsubInventoryBackups = () => {};
+      state.inventoryBackups = [];
+    }
+  }
   syncProjectInventoryListeners(state.projects);
 }
 
@@ -579,6 +656,7 @@ function clearSubscriptions() {
   unsubInventoryMovements();
   unsubInventoryRequests();
   unsubInventoryBrands();
+  unsubInventoryBackups();
   unsubStandaloneAtt();
   unsubStandaloneApp();
   for (const unsub of projectSubUnsubs.values()) unsub();
@@ -587,8 +665,11 @@ function clearSubscriptions() {
   projectInvUnsubs.clear();
   for (const unsub of projectConsumableUnsubs.values()) unsub();
   projectConsumableUnsubs.clear();
+  for (const unsub of taskVoiceNoteUnsubs.values()) unsub();
+  taskVoiceNoteUnsubs.clear();
   lastStandaloneAdminFlag = null;
   lastWarehouseRequestFlag = null;
+  lastWarehouseBackupFlag = null;
   lastProjectInvUnfilteredFlag = null;
   lastConsumableUnfilteredFlag = null;
 }
@@ -1187,7 +1268,11 @@ onAuthStateChanged(auth, (user) => {
       inventoryMovements: [],
       inventoryRequests: [],
       inventoryBrands: [],
+      inventoryBackups: [],
+      expandedInventoryGroupKeys: [],
+      voiceNotesByTask: {},
       showInventoryView: false,
+      dualInventoryMode: null,
       showConsumableListsView: false,
       selectedConsumableListId: '',
       selectedInventoryCategory: null,
@@ -1226,7 +1311,11 @@ onAuthStateChanged(auth, (user) => {
     inventoryMovements: [],
     inventoryRequests: [],
     inventoryBrands: [],
+    inventoryBackups: [],
+    expandedInventoryGroupKeys: [],
+    voiceNotesByTask: {},
     showInventoryView: false,
+    dualInventoryMode: null,
     showConsumableListsView: false,
     selectedConsumableListId: '',
     selectedInventoryCategory: null,

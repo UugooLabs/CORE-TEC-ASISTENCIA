@@ -7,11 +7,15 @@ import {
   PROJECT_TYPES,
   adminTierForEmail,
   computeProjectSummary,
+  ddMmYyyySortKey,
   effectiveRoleForProject,
   filterProjectTasksForUi,
   formatIsoDateShortDisplay,
+  normalizeDdMmYyyyOrEmpty,
   normalizeEmail,
+  normalizeStageWorkDays,
 } from './models.js';
+import { downloadRepairProgressExcelWorkbook } from './repair-excel.js';
 import {
   DEFAULT_REPORT_PROCEDURES,
   addDaysToDdMmYyyy,
@@ -36,8 +40,10 @@ import {
   todayDdMmYyyy,
 } from './hoist-report.js';
 import {
+  addTaskVoiceNote,
   addTasksBatch,
   createProject,
+  deleteTaskVoiceNote,
   inviteCollaborator,
   moveProjectToTrash,
   moveTaskToTrash,
@@ -76,6 +82,203 @@ function projectVisualMeta(projectType) {
     bg: 'var(--primary-container)',
     shortLabel: 'Polipasto',
   };
+}
+
+let activeVoiceRecorder = null;
+
+function formatVoiceDurationShort(durationMs) {
+  const totalSec = Math.max(0, Math.round(Number(durationMs || 0) / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatVoiceNoteTimestamp(millis) {
+  const ms = Number(millis || 0);
+  if (!ms) return '';
+  try {
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return '';
+  }
+}
+
+function pickSupportedAudioMimeType() {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return '';
+  }
+  const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'];
+  return candidates.find((mt) => {
+    try {
+      return MediaRecorder.isTypeSupported(mt);
+    } catch {
+      return false;
+    }
+  }) || '';
+}
+
+function stopMediaTracks(stream) {
+  try {
+    stream?.getTracks?.().forEach((t) => {
+      try { t.stop(); } catch {}
+    });
+  } catch {}
+}
+
+function cancelActiveVoiceRecorder(setState = null) {
+  const rec = activeVoiceRecorder;
+  if (!rec) return;
+  rec.cancelled = true;
+  if (rec.timerId) clearInterval(rec.timerId);
+  try {
+    if (rec.mediaRecorder && rec.mediaRecorder.state !== 'inactive') {
+      rec.mediaRecorder.stop();
+    }
+  } catch {}
+  stopMediaTracks(rec.stream);
+  activeVoiceRecorder = null;
+  if (setState) setState({});
+}
+
+async function startHoistVoiceRecording(project, task, state, setState) {
+  if (!navigator?.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    showToast('Tu navegador no soporta grabación de audio.');
+    return;
+  }
+  cancelActiveVoiceRecorder();
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    showToast('Se requiere permiso de micrófono para grabar notas de voz.');
+    return;
+  }
+  const preferredMime = pickSupportedAudioMimeType();
+  let mediaRecorder = null;
+  try {
+    mediaRecorder = preferredMime
+      ? new MediaRecorder(stream, { mimeType: preferredMime, audioBitsPerSecond: 24000 })
+      : new MediaRecorder(stream, { audioBitsPerSecond: 24000 });
+  } catch {
+    try {
+      mediaRecorder = new MediaRecorder(stream);
+    } catch {
+      stopMediaTracks(stream);
+      showToast('No se pudo iniciar la grabadora de audio.');
+      return;
+    }
+  }
+
+  const session = {
+    projectId: project.id,
+    taskId: task.id,
+    mediaRecorder,
+    stream,
+    chunks: [],
+    startedAt: Date.now(),
+    timerId: null,
+    mimeType: mediaRecorder.mimeType || preferredMime || 'audio/webm',
+    cancelled: false,
+    saving: false,
+  };
+  activeVoiceRecorder = session;
+
+  mediaRecorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0 && !session.cancelled) {
+      session.chunks.push(ev.data);
+    }
+  };
+
+  session.timerId = setInterval(() => {
+    if (activeVoiceRecorder !== session || session.cancelled) {
+      clearInterval(session.timerId);
+      return;
+    }
+    const elapsedMs = Date.now() - session.startedAt;
+    const timerEl = document.getElementById('voice-rec-timer');
+    if (timerEl) {
+      timerEl.textContent = `● ${formatVoiceDurationShort(elapsedMs)} / 1:30`;
+    }
+    if (elapsedMs >= 90000 && !session.saving) {
+      stopAndSaveHoistVoiceRecording(project, task, state, setState);
+    }
+  }, 500);
+
+  mediaRecorder.start(250);
+  setState({});
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('No se pudo leer el audio grabado.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function stopAndSaveHoistVoiceRecording(project, task, state, setState) {
+  const session = activeVoiceRecorder;
+  if (!session || session.saving) return;
+  session.saving = true;
+  if (session.timerId) clearInterval(session.timerId);
+  const durationMs = Math.max(0, Date.now() - session.startedAt);
+  setState({});
+
+  const finishBlob = () =>
+    new Promise((resolve) => {
+      if (!session.mediaRecorder || session.mediaRecorder.state === 'inactive') {
+        resolve(new Blob(session.chunks, { type: session.mimeType || 'audio/webm' }));
+        return;
+      }
+      session.mediaRecorder.onstop = () => {
+        resolve(new Blob(session.chunks, { type: session.mediaRecorder.mimeType || session.mimeType || 'audio/webm' }));
+      };
+      try {
+        session.mediaRecorder.stop();
+      } catch {
+        resolve(new Blob(session.chunks, { type: session.mimeType || 'audio/webm' }));
+      }
+    });
+
+  try {
+    const blob = await finishBlob();
+    stopMediaTracks(session.stream);
+    if (activeVoiceRecorder === session) activeVoiceRecorder = null;
+    if (session.cancelled || blob.size === 0) {
+      setState({});
+      return;
+    }
+    const dataUrl = await blobToDataUrl(blob);
+    const b64 = dataUrl.includes('base64,') ? dataUrl.split('base64,')[1] : dataUrl;
+    if (!b64 || b64.length < 16) {
+      setState({});
+      showToast('La grabación estaba vacía.');
+      return;
+    }
+    if (b64.length > 680000) {
+      setState({});
+      showToast('Audio demasiado largo; intenta grabar menos de 60 segundos.');
+      return;
+    }
+    await addTaskVoiceNote({
+      project,
+      task,
+      mimeType: blob.type || session.mimeType,
+      audioBase64: b64,
+      durationMs,
+      authorName: state.userDisplayName || state.userEmail,
+    });
+    setState({});
+    showToast('Nota de voz guardada');
+  } catch (err) {
+    stopMediaTracks(session.stream);
+    if (activeVoiceRecorder === session) activeVoiceRecorder = null;
+    setState({});
+    showToast(err?.message || 'No se pudo guardar la nota de voz');
+  }
 }
 
 function renderCircularGauge(percent, accentColor, sizePx = 58, strokeWidth = 6, fontSizePx = 12.5) {
@@ -418,6 +621,7 @@ function renderProjectDetail(state, project, actions) {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <span style="font-size:32px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.05;">${esc(displayPct)}</span>
               <button type="button" class="btn btn-tonal btn-sm" data-action="compose-hoist-email" data-id="${esc(project.id)}" title="Redactar correo de avance">✉️ Reporte</button>
+              ${pType === 'REPARACION' ? `<button type="button" class="btn btn-tonal btn-sm" data-action="open-repair-excel" data-id="${esc(project.id)}" title="Exportar Excel profesional de avance">📊 Excel Avance</button>` : ''}
             </div>
             <div class="muted" style="font-weight:600;">${esc(headerBreakdown)}</div>
             ${
@@ -490,6 +694,21 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
     const statusText = failed ? 'No certificado' : certified || pct >= 100 ? 'Certificado' : pct >= 50 || task.firstPartDate ? '50% (1ª parte)' : 'Pendiente';
     const p1Done = !!String(task.firstPartDate || '').trim();
     const p2Done = !!String(task.secondPartDate || '').trim();
+    const voiceNotes = state?.voiceNotesByTask?.[task.id] || [];
+    const role = state ? effectiveRoleForProject(project, state.capabilities, state.userEmail, state.userUid) : 'EDITOR';
+    const canModerateNotes = isPlatinum || role === 'ADMIN' || role === 'OWNER' || role === 'SUPERVISOR';
+    const currentEmail = normalizeEmail(state?.userEmail);
+    const isRecThis =
+      activeVoiceRecorder &&
+      activeVoiceRecorder.projectId === project.id &&
+      activeVoiceRecorder.taskId === task.id &&
+      !activeVoiceRecorder.saving;
+    const isSavingThis =
+      activeVoiceRecorder &&
+      activeVoiceRecorder.projectId === project.id &&
+      activeVoiceRecorder.taskId === task.id &&
+      !!activeVoiceRecorder.saving;
+    const showVoicePanel = canEdit || voiceNotes.length > 0;
     return `
       <div class="card" style="padding:12px;">
         <div class="row-between" style="gap:6px;">
@@ -524,6 +743,67 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
           <span>📝</span>
           <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(task.observation || (canEdit ? 'Observación (opcional)…' : 'Sin observación'))}</span>
         </button>
+        ${
+          showVoicePanel
+            ? `<div class="voice-notes-panel">
+                <div class="row-between" style="gap:6px;">
+                  <span class="voice-notes-title">🎙️ Notas de voz (${voiceNotes.length})</span>
+                  ${
+                    canEdit
+                      ? isSavingThis
+                        ? `<span class="badge badge-standby">Guardando audio…</span>`
+                        : isRecThis
+                        ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end;">
+                             <span class="badge badge-rejected" id="voice-rec-timer">● ${esc(formatVoiceDurationShort(Date.now() - activeVoiceRecorder.startedAt))} / 1:30</span>
+                             <button type="button" class="btn btn-primary btn-sm" data-action="voice-save" data-project="${esc(project.id)}" data-task="${esc(task.id)}">Guardar</button>
+                             <button type="button" class="btn btn-secondary btn-sm" data-action="voice-cancel" data-project="${esc(project.id)}" data-task="${esc(task.id)}" aria-label="Cancelar grabación">✕</button>
+                           </div>`
+                        : `<button type="button" class="btn btn-tonal btn-sm" data-action="voice-record" data-project="${esc(project.id)}" data-task="${esc(task.id)}">🎤 Grabar voz</button>`
+                      : ''
+                  }
+                </div>
+                ${
+                  voiceNotes.length === 0
+                    ? `<div class="muted" style="font-size:11.5px;margin-top:4px;">Sin notas de voz todavía.</div>`
+                    : `<div class="list-stack" style="gap:6px;margin-top:6px;">
+                        ${voiceNotes
+                          .map((note) => {
+                            const canDelete =
+                              canModerateNotes ||
+                              (currentEmail && normalizeEmail(note.authorEmail) === currentEmail);
+                            const safeMime = [
+                              'audio/mp4',
+                              'audio/webm',
+                              'audio/webm;codecs=opus',
+                              'audio/ogg',
+                              'audio/aac',
+                            ].includes(note.mimeType)
+                              ? note.mimeType
+                              : 'audio/mp4';
+                            return `
+                              <div class="voice-note-item">
+                                <div class="row-between" style="gap:6px;">
+                                  <div style="min-width:0;flex:1;font-size:11.5px;">
+                                    <strong>${esc(note.authorName || note.authorEmail || 'Equipo')}</strong>
+                                    <span class="muted"> · ${esc(formatVoiceDurationShort(note.durationMs))}${note.createdAtMillis ? ` · ${esc(formatVoiceNoteTimestamp(note.createdAtMillis))}` : ''}</span>
+                                    ${note._hasPendingWrites ? ` <span class="badge badge-standby">⏳</span>` : ''}
+                                  </div>
+                                  ${
+                                    canDelete
+                                      ? `<button type="button" class="cl-log-del-btn" data-action="voice-delete" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-note="${esc(note.id)}" aria-label="Eliminar nota de voz">🗑️</button>`
+                                      : ''
+                                  }
+                                </div>
+                                <audio class="voice-note-audio" controls preload="none" src="data:${esc(safeMime)};base64,${esc(note.audioBase64)}"></audio>
+                              </div>
+                            `;
+                          })
+                          .join('')}
+                      </div>`
+                }
+              </div>`
+            : ''
+        }
       </div>
     `;
   }
@@ -532,9 +812,14 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
   const pType = project.projectType || 'REPARACION';
   const visual = projectVisualMeta(pType);
   const isCleaning = pType === 'LIMPIEZA';
+  const isRepair = pType === 'REPARACION';
   const isExpanded = !isCleaning || (state?.expandedCleaningTaskIds || []).includes(task.id);
   const completedCount = stages.filter((s) => s.completed).length;
   const cardAccent = pct >= 100 ? 'var(--primary)' : visual.accent;
+  const roleForRepair = effectiveRoleForProject(project, state?.capabilities, state?.userEmail, state?.userUid);
+  const isAdminRepair = roleForRepair === 'OWNER' || roleForRepair === 'ADMIN';
+  const tierForRepair = state?.capabilities?.effectiveAdminTier || adminTierForEmail(project, state?.userEmail || '');
+  const canManageRepairDates = isRepair && isAdminRepair && tierForRepair !== 'CORPORATE';
 
   return `
     <div class="card" style="padding:13px;">
@@ -569,21 +854,38 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
           ? `<div style="margin-top:8px;border-top:1px solid var(--outline-variant);padding-top:6px;">
               <div class="chk-stage-list">
                 ${stages
-                  .map(
-                    (st, idx) => `
-                      <div style="display:flex;align-items:center;gap:4px;">
-                        <button type="button" class="chk-stage-row" style="flex:1;min-width:0;" ${!canEdit ? 'disabled' : ''} data-action="toggle-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}">
-                          <span class="chk-box ${st.completed ? 'checked' : ''}">${st.completed ? '✓' : ''}</span>
-                          <span class="chk-stage-name ${st.completed ? 'checked' : ''}">${esc(st.name)}</span>
-                          ${st.completed && st.completedDate ? `<span style="font-size:11px;font-weight:700;color:${cardAccent};font-variant-numeric:tabular-nums;flex-shrink:0;">${esc(st.completedDate.slice(0, 5))}</span>` : ''}
-                        </button>
+                  .map((st, idx) => {
+                    const wd = normalizeStageWorkDays(st.workDays);
+                    const notedWd = wd.filter((x) => !!x.note);
+                    const latestNote = notedWd[notedWd.length - 1];
+                    return `
+                      <div style="display:flex;flex-direction:column;">
+                        <div style="display:flex;align-items:center;gap:4px;">
+                          <button type="button" class="chk-stage-row" style="flex:1;min-width:0;" ${!canEdit ? 'disabled' : ''} data-action="toggle-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}">
+                            <span class="chk-box ${st.completed ? 'checked' : ''}">${st.completed ? '✓' : ''}</span>
+                            <span class="chk-stage-name ${st.completed ? 'checked' : ''}">${esc(st.name)}</span>
+                            ${wd.length > 0 ? `<span class="repair-stage-pill repair-pill-worked">${wd.length}d</span>` : ''}
+                            ${!st.completed && st.plannedDate ? `<span class="repair-stage-pill repair-pill-planned">${esc(st.plannedDate.slice(0, 5))}</span>` : ''}
+                            ${st.completed && st.completedDate ? `<span style="font-size:11px;font-weight:700;color:${cardAccent};font-variant-numeric:tabular-nums;flex-shrink:0;">${esc(st.completedDate.slice(0, 5))}</span>` : ''}
+                          </button>
+                          ${
+                            canManageRepairDates
+                              ? `<button type="button" class="icon-btn" style="min-width:38px;height:38px;padding:0;background:transparent;color:var(--primary);" data-action="open-repair-stage-calendar" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}" title="Calendario y fechas (Platinum/Gold)" aria-label="Calendario de ${esc(st.name)}">📅</button>`
+                              : ''
+                          }
+                          ${
+                            isPlatinum && stages.length > 1
+                              ? `<button type="button" class="icon-btn" style="min-width:34px;height:34px;padding:0;background:transparent;color:var(--text-muted);" data-action="remove-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}" aria-label="Quitar ${esc(st.name)}">✕</button>`
+                              : ''
+                          }
+                        </div>
                         ${
-                          isPlatinum && stages.length > 1
-                            ? `<button type="button" class="icon-btn" style="min-width:34px;height:34px;padding:0;background:transparent;color:var(--text-muted);" data-action="remove-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}" aria-label="Quitar ${esc(st.name)}">✕</button>`
+                          isRepair && latestNote
+                            ? `<div class="muted" style="font-size:11px;padding:0 8px 4px 36px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">📝 ${esc(latestNote.date)}: ${esc(latestNote.note)}${notedWd.length > 1 ? ` (+${notedWd.length - 1} más)` : ''}</div>`
                             : ''
                         }
-                      </div>`
-                  )
+                      </div>`;
+                  })
                   .join('')}
               </div>
               ${
@@ -668,6 +970,7 @@ export function bindProjectEvents(root, state, { setState }) {
         projectSortSecondDateDesc: false,
       });
     } else if (action === 'back-projects') {
+      cancelActiveVoiceRecorder();
       setState({
         selectedProjectId: null,
         expandedCleaningTaskIds: [],
@@ -757,6 +1060,61 @@ export function bindProjectEvents(root, state, { setState }) {
       const p = state.projects.find((x) => x.id === btn.dataset.project);
       const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
       if (p && t) openEditHoistObservationModal(p, t);
+    } else if (action === 'voice-record') {
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      if (p && t) startHoistVoiceRecording(p, t, state, setState);
+    } else if (action === 'voice-save') {
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      if (p && t) stopAndSaveHoistVoiceRecording(p, t, state, setState);
+    } else if (action === 'voice-cancel') {
+      cancelActiveVoiceRecorder(setState);
+    } else if (action === 'voice-delete') {
+      const pid = btn.dataset.project;
+      const tid = btn.dataset.task;
+      const nid = btn.dataset.note;
+      if (!pid || !tid || !nid) return;
+      openModal(
+        'Eliminar nota de voz',
+        `<div class="list-stack">
+          <p style="margin:0;">¿Eliminar esta nota de voz del polipasto?</p>
+          <div class="row-between" style="gap:10px;">
+            <button type="button" class="btn btn-secondary" style="flex:1;" id="vn-del-cancel">Cancelar</button>
+            <button type="button" class="btn btn-danger" style="flex:1;" id="vn-del-confirm">Eliminar</button>
+          </div>
+        </div>`,
+        (body, close) => {
+          body.querySelector('#vn-del-cancel').onclick = close;
+          body.querySelector('#vn-del-confirm').onclick = async () => {
+            try {
+              await deleteTaskVoiceNote({ projectId: pid, taskId: tid, noteId: nid });
+              close();
+              showToast('Nota de voz eliminada');
+            } catch (err) {
+              showToast(err.message || 'No se pudo eliminar la nota de voz');
+            }
+          };
+        }
+      );
+    } else if (action === 'open-repair-excel') {
+      const p = state.projects.find((x) => x.id === btn.dataset.id);
+      if (p) {
+        const pTasks = (state.tasksByProject[p.id] || []).filter((t) => !t.deleted);
+        openRepairProgressExcelModal(p, pTasks);
+      }
+    } else if (action === 'open-repair-stage-calendar') {
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      const idx = Number(btn.dataset.stage);
+      if (p && t && t.stages?.[idx]) {
+        const roleNow = effectiveRoleForProject(p, state.capabilities, state.userEmail, state.userUid);
+        const effTierNow = state.capabilities?.effectiveAdminTier || adminTierForEmail(p, state.userEmail || '');
+        if ((roleNow !== 'OWNER' && roleNow !== 'ADMIN') || effTierNow === 'CORPORATE') {
+          return showToast('Solo Administrativo Platinum o Gold puede editar fechas y calendario de reparación');
+        }
+        openRepairStageCalendarModal(p, t, idx);
+      }
     } else if (action === 'edit-stage-obs') {
       const p = state.projects.find((x) => x.id === btn.dataset.project);
       const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
@@ -1985,3 +2343,323 @@ function openHoistEmailModal(project, tasks, state = null) {
     }
   );
 }
+
+const REPAIR_CAL_MONTHS = [
+  'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+  'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
+];
+
+function parseDdMmYyyyParts(raw) {
+  const norm = normalizeDdMmYyyyOrEmpty(raw);
+  const m = norm.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!m) return null;
+  const day = Number(m[1]);
+  const month = Number(m[2]);
+  const year = Number(m[3]);
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return { year, month, day };
+}
+
+function fmtTripleDdMmYyyy(year, month, day) {
+  return `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${String(year).padStart(4, '0')}`;
+}
+
+function openRepairStageCalendarModal(project, task, stageIndex) {
+  const stage = task.stages?.[stageIndex];
+  if (!stage) return;
+  const todayStr = todayDdMmYyyy();
+  const initialWd = normalizeStageWorkDays(stage.workDays);
+  const seed = parseDdMmYyyyParts(stage.completedDate) ||
+    parseDdMmYyyyParts(initialWd[initialWd.length - 1]?.date) ||
+    parseDdMmYyyyParts(stage.plannedDate) ||
+    parseDdMmYyyyParts(todayStr) ||
+    { year: 2026, month: 12, day: 1 };
+
+  let displayYear = seed.year;
+  let displayMonth = seed.month;
+  let selectedDate = fmtTripleDdMmYyyy(seed.year, seed.month, seed.day);
+  let completed = !!stage.completed;
+  let completedDate = normalizeDdMmYyyyOrEmpty(stage.completedDate);
+  let enableFuture = !completed && !!normalizeDdMmYyyyOrEmpty(stage.plannedDate);
+  let plannedDate = normalizeDdMmYyyyOrEmpty(stage.plannedDate);
+  const workDaysMap = new Map(initialWd.map((x) => [x.date, x.note || '']));
+
+  openModal(
+    `📅 ${stage.name}`,
+    `
+      <div class="muted" style="margin-bottom:8px;">${esc(task.title)} · Calendario y fechas (Platinum / Gold)</div>
+      <div id="rc-root" class="list-stack" style="gap:10px;"></div>
+      <div class="modal-actions-2" style="margin-top:12px;">
+        <button type="button" class="btn btn-secondary" id="rc-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="rc-save">Guardar cambios</button>
+      </div>
+    `,
+    (body, close) => {
+      const rootEl = body.querySelector('#rc-root');
+
+      const renderCalendarUi = () => {
+        const isSelectedWorked = workDaysMap.has(selectedDate);
+        const selectedNote = workDaysMap.get(selectedDate) || '';
+        const daysInMonth = new Date(displayYear, displayMonth, 0).getDate();
+        const firstDow = (new Date(displayYear, displayMonth - 1, 1).getDay() + 6) % 7;
+        const cells = [];
+        for (let i = 0; i < firstDow; i++) cells.push('<div class="repair-cal-blank"></div>');
+        for (let d = 1; d <= daysInMonth; d++) {
+          const dStr = fmtTripleDdMmYyyy(displayYear, displayMonth, d);
+          const isSel = dStr === selectedDate;
+          const isWork = workDaysMap.has(dStr);
+          const hasNote = !!(workDaysMap.get(dStr) || '').trim();
+          const isDone = completed && completedDate === dStr;
+          const isPlan = !completed && enableFuture && plannedDate === dStr;
+          const isToday = dStr === todayStr;
+          const cls = [
+            'repair-cal-cell',
+            isSel ? 'is-selected' : '',
+            isDone ? 'is-done' : isWork ? 'is-worked' : isPlan ? 'is-planned' : '',
+            isToday ? 'is-today' : '',
+          ].filter(Boolean).join(' ');
+          cells.push(
+            `<button type="button" class="${cls}" data-cal-day="${esc(dStr)}">
+              <span>${d}</span>
+              ${(isDone || isWork || isPlan) ? `<span class="repair-cal-dot ${hasNote ? 'has-note' : ''}"></span>` : ''}
+            </button>`
+          );
+        }
+
+        const sortedDays = [...workDaysMap.entries()].sort((a, b) => ddMmYyyySortKey(a[0]).localeCompare(ddMmYyyySortKey(b[0])));
+
+        rootEl.innerHTML = `
+          <div class="card" style="padding:10px;background:var(--surface-variant);">
+            <div class="row-between" style="gap:8px;">
+              <div>
+                <div style="font-weight:700;font-size:13.5px;">Procedimiento cumplido</div>
+                <div class="muted">${completed ? `Cumplido el ${esc(completedDate || todayStr)}` : 'Aún pendiente de finalizar'}</div>
+              </div>
+              <input type="checkbox" id="rc-done-toggle" ${completed ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--primary);" />
+            </div>
+            ${
+              completed
+                ? `<div style="display:flex;gap:6px;margin-top:8px;">
+                     <button type="button" class="btn btn-secondary btn-sm" style="flex:1;" id="rc-use-sel-done">Usar ${esc(selectedDate)}</button>
+                     <button type="button" class="btn btn-secondary btn-sm" id="rc-use-today-done">Hoy</button>
+                   </div>`
+                : ''
+            }
+          </div>
+
+          <div class="card" style="padding:10px;">
+            <div class="row-between" style="margin-bottom:8px;">
+              <button type="button" class="icon-btn" id="rc-prev-month" aria-label="Mes anterior">◀</button>
+              <strong style="font-size:14px;">${esc(REPAIR_CAL_MONTHS[displayMonth - 1])} ${displayYear}</strong>
+              <button type="button" class="icon-btn" id="rc-next-month" aria-label="Mes siguiente">▶</button>
+            </div>
+            <div class="repair-cal-weekdays">
+              <span>L</span><span>M</span><span>X</span><span>J</span><span>V</span><span>S</span><span>D</span>
+            </div>
+            <div class="repair-cal-grid">${cells.join('')}</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;font-size:11px;">
+              <span class="repair-stage-pill repair-pill-worked">Día trabajado</span>
+              <span class="repair-stage-pill repair-pill-done">Cumplido</span>
+              <span class="repair-stage-pill repair-pill-planned">Tentativo futuro</span>
+            </div>
+          </div>
+
+          <div class="card" style="padding:10px;background:var(--surface-variant);">
+            <div class="row-between" style="gap:8px;margin-bottom:6px;">
+              <div>
+                <div style="font-weight:700;font-size:13.5px;">Día seleccionado: ${esc(selectedDate)}</div>
+                <div class="muted" style="font-size:11.5px;">Marca si se trabajó este procedimiento y anota observación</div>
+              </div>
+              <input type="checkbox" id="rc-day-worked" ${isSelectedWorked ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--primary);" />
+            </div>
+            <textarea class="input" id="rc-day-note" rows="2" maxlength="200" placeholder="Observación del ${esc(selectedDate)} (opcional)…">${esc(selectedNote)}</textarea>
+            <div style="display:flex;gap:6px;margin-top:8px;">
+              <button type="button" class="btn btn-tonal btn-sm" style="flex:1;" id="rc-mark-done-day">Cumplido este día</button>
+              ${!completed && enableFuture ? `<button type="button" class="btn btn-secondary btn-sm" style="flex:1;" id="rc-set-planned-day">Fijar tentativa</button>` : ''}
+            </div>
+          </div>
+
+          ${
+            sortedDays.length > 0
+              ? `<div style="display:flex;flex-direction:column;gap:4px;">
+                   <div style="font-size:12px;font-weight:700;">Días registrados (${sortedDays.length})</div>
+                   <div style="display:flex;flex-wrap:wrap;gap:5px;">
+                     ${sortedDays
+                       .map(([dk, note]) => `<button type="button" class="repair-stage-pill ${dk === selectedDate ? 'repair-pill-done' : 'repair-pill-worked'}" data-jump-day="${esc(dk)}">${esc(dk)}${note ? ` · ${esc(note.slice(0, 16))}` : ''}</button>`)
+                       .join('')}
+                   </div>
+                 </div>`
+              : ''
+          }
+
+          <div class="card" style="padding:10px;background:var(--tertiary-container);">
+            <div class="row-between" style="gap:8px;">
+              <div>
+                <div style="font-weight:700;font-size:13px;">Fecha tentativa futura (opcional)</div>
+                <div class="muted" style="font-size:11.5px;">
+                  ${completed ? 'Procedimiento ya cumplido.' : enableFuture ? `Tentativa: ${esc(plannedDate || selectedDate)} (no confirmada)` : 'Desactivado (sin fecha futura comprometida).'}
+                </div>
+              </div>
+              <input type="checkbox" id="rc-future-toggle" ${enableFuture && !completed ? 'checked' : ''} ${completed ? 'disabled' : ''} style="width:20px;height:20px;accent-color:var(--tertiary);" />
+            </div>
+          </div>
+        `;
+
+        rootEl.querySelector('#rc-prev-month').onclick = () => {
+          if (displayMonth === 1) { displayMonth = 12; displayYear -= 1; }
+          else displayMonth -= 1;
+          renderCalendarUi();
+        };
+        rootEl.querySelector('#rc-next-month').onclick = () => {
+          if (displayMonth === 12) { displayMonth = 1; displayYear += 1; }
+          else displayMonth += 1;
+          renderCalendarUi();
+        };
+        rootEl.querySelectorAll('[data-cal-day]').forEach((btn) => {
+          btn.onclick = () => {
+            selectedDate = btn.dataset.calDay;
+            renderCalendarUi();
+          };
+        });
+        rootEl.querySelectorAll('[data-jump-day]').forEach((btn) => {
+          btn.onclick = () => {
+            selectedDate = btn.dataset.jumpDay;
+            const p = parseDdMmYyyyParts(selectedDate);
+            if (p) { displayYear = p.year; displayMonth = p.month; }
+            renderCalendarUi();
+          };
+        });
+        rootEl.querySelector('#rc-done-toggle').onchange = (e) => {
+          completed = !!e.target.checked;
+          if (completed && !completedDate) completedDate = selectedDate;
+          if (!completed) completedDate = '';
+          renderCalendarUi();
+        };
+        const useSelDone = rootEl.querySelector('#rc-use-sel-done');
+        if (useSelDone) {
+          useSelDone.onclick = () => { completedDate = selectedDate; renderCalendarUi(); };
+        }
+        const useTodayDone = rootEl.querySelector('#rc-use-today-done');
+        if (useTodayDone) {
+          useTodayDone.onclick = () => { completedDate = todayStr; renderCalendarUi(); };
+        }
+        rootEl.querySelector('#rc-day-worked').onchange = (e) => {
+          if (e.target.checked) {
+            if (!workDaysMap.has(selectedDate)) workDaysMap.set(selectedDate, '');
+          } else {
+            workDaysMap.delete(selectedDate);
+          }
+          renderCalendarUi();
+        };
+        rootEl.querySelector('#rc-day-note').oninput = (e) => {
+          const val = String(e.target.value || '').slice(0, 200);
+          if (val || workDaysMap.has(selectedDate)) {
+            workDaysMap.set(selectedDate, val);
+            const workedChk = rootEl.querySelector('#rc-day-worked');
+            if (workedChk && val) workedChk.checked = true;
+          }
+        };
+        rootEl.querySelector('#rc-mark-done-day').onclick = () => {
+          completed = true;
+          completedDate = selectedDate;
+          renderCalendarUi();
+        };
+        const setPlanBtn = rootEl.querySelector('#rc-set-planned-day');
+        if (setPlanBtn) {
+          setPlanBtn.onclick = () => { plannedDate = selectedDate; renderCalendarUi(); };
+        }
+        rootEl.querySelector('#rc-future-toggle').onchange = (e) => {
+          enableFuture = !!e.target.checked;
+          if (enableFuture && !plannedDate) plannedDate = selectedDate;
+          if (!enableFuture) plannedDate = '';
+          renderCalendarUi();
+        };
+      };
+
+      renderCalendarUi();
+
+      body.querySelector('#rc-cancel').onclick = close;
+      body.querySelector('#rc-save').onclick = async () => {
+        const finalCompletedDate = completed ? (completedDate || todayStr) : '';
+        const finalPlannedDate = !completed && enableFuture ? (plannedDate || selectedDate) : '';
+        const finalWorkDays = normalizeStageWorkDays(
+          [...workDaysMap.entries()].map(([date, note]) => ({ date, note }))
+        );
+        const updatedStages = task.stages.map((s, i) =>
+          i === stageIndex
+            ? {
+                ...s,
+                completed,
+                completedDate: finalCompletedDate,
+                plannedDate: finalPlannedDate,
+                workDays: finalWorkDays,
+              }
+            : s
+        );
+        try {
+          await updateTaskStages(project, task, updatedStages, task.observation);
+          close();
+          showToast('Calendario y fechas guardados');
+        } catch (err) {
+          showToast(err.message || 'No se pudo guardar el calendario');
+        }
+      };
+    }
+  );
+}
+
+function openRepairProgressExcelModal(project, tasks) {
+  const totalStages = tasks.reduce((acc, t) => acc + (t.stages?.length || 0), 0);
+  const doneStages = tasks.reduce((acc, t) => acc + (t.stages || []).filter((s) => s.completed).length, 0);
+  const workedDaysCount = tasks.reduce(
+    (acc, t) => acc + (t.stages || []).reduce((sAcc, st) => sAcc + normalizeStageWorkDays(st.workDays).length, 0),
+    0
+  );
+  const futureCount = tasks.reduce(
+    (acc, t) => acc + (t.stages || []).filter((s) => !s.completed && !!s.plannedDate).length,
+    0
+  );
+
+  openModal(
+    '📊 Excel de Avance · Reparación',
+    `
+      <div class="list-stack" style="gap:10px;">
+        <div class="card" style="padding:10px;background:var(--surface-variant);">
+          <div style="font-weight:700;font-size:13px;margin-bottom:4px;">Reporte profesional (3 hojas)</div>
+          <div class="muted" style="font-size:12px;">• <strong>Resumen Ejecutivo</strong>: KPIs y avance por pala.</div>
+          <div class="muted" style="font-size:12px;">• <strong>Avance y Cronograma</strong>: procedimiento por procedimiento, fechas, % acumulado hasta cada punto, observaciones y siguientes pasos (${doneStages}/${totalStages}).</div>
+          <div class="muted" style="font-size:12px;">• <strong>Calendario y Notas</strong>: bitácora diaria con ${workedDaysCount} días registrados.</div>
+        </div>
+        <div class="card" style="padding:10px;">
+          <div class="row-between" style="gap:10px;">
+            <div>
+              <div style="font-weight:700;font-size:13px;">Incluir fechas tentativas de procedimientos futuros</div>
+              <div class="muted" style="font-size:11.5px;">
+                ${futureCount > 0 ? `Hay ${futureCount} etapas futuras con fecha tentativa.` : 'Opcional: proyecta fechas futuras asignadas sin comprometer el avance real.'}
+              </div>
+            </div>
+            <input type="checkbox" id="re-future-switch" style="width:20px;height:20px;accent-color:var(--primary);" />
+          </div>
+        </div>
+        <div class="modal-actions-2">
+          <button type="button" class="btn btn-secondary" id="re-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="re-download">Descargar Excel</button>
+        </div>
+      </div>
+    `,
+    (body, close) => {
+      body.querySelector('#re-cancel').onclick = close;
+      body.querySelector('#re-download').onclick = async () => {
+        const includeFutureDates = !!body.querySelector('#re-future-switch')?.checked;
+        try {
+          const name = await downloadRepairProgressExcelWorkbook({ project, tasks, includeFutureDates });
+          close();
+          showToast(`Excel generado: ${name}`);
+        } catch (err) {
+          showToast(err.message || 'No se pudo generar el Excel');
+        }
+      };
+    }
+  );
+}
+

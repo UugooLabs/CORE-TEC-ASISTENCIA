@@ -93,6 +93,7 @@ import com.example.model.Project
 import com.example.model.ProjectTask
 import com.example.model.ProjectType
 import com.example.model.TaskStage
+import com.example.model.TaskVoiceNote
 import com.example.model.computeProjectSummary
 import com.example.model.sortHoistTasksBySecondDateDesc
 import com.example.ui.components.AddBladeRepairSheet
@@ -100,9 +101,24 @@ import com.example.ui.components.AddTurbinesSheet
 import com.example.ui.components.CircularProgressGauge
 import com.example.ui.components.CollaboratorsSheet
 import com.example.ui.components.HoistEmailReportSheet
+import com.example.ui.components.HoistVoiceNotesSection
 import com.example.ui.components.LinearProgressBar
 import com.example.ui.components.ManualDatePickerDialog
 import com.example.ui.components.ProjectTypeBadge
+import com.example.ui.components.rememberVoiceNoteAudioController
+import android.content.Intent
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.TableView
+import androidx.compose.ui.platform.LocalContext
+import com.example.export.RepairProgressExcelExporter
+import com.example.model.normalizeStageWorkDays
+import com.example.ui.components.RepairProgressExcelDialog
+import com.example.ui.components.RepairStageScheduleDialog
+import java.io.File
 import com.example.ui.theme.CompleteGreenDark
 import com.example.ui.theme.CompleteGreenLight
 import com.example.ui.theme.ErrorRedDark
@@ -132,6 +148,7 @@ fun ProjectDetailScreen(
   onOpenProjectAttendance: (String) -> Unit,
   effectiveRoleOverride: CollaboratorRole? = null,
   isPlatinumOverride: Boolean? = null,
+  effectiveAdminTierOverride: AdminTier? = null,
 ) {
   val detailState by viewModel.detailState.collectAsStateWithLifecycle()
   val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -143,20 +160,52 @@ fun ProjectDetailScreen(
   val hoistReportDefaults by viewModel.hoistReportDefaults.collectAsStateWithLifecycle()
   val savedReportProcedures by viewModel.savedReportProcedures.collectAsStateWithLifecycle()
   val workerProfiles by viewModel.workerProfilesState.collectAsStateWithLifecycle()
+  val voiceNotesByTaskId by viewModel.voiceNotesByTaskId.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
   val isSaving by viewModel.isSaving.collectAsStateWithLifecycle()
 
+  val context = LocalContext.current
   val snackbarHostState = remember { SnackbarHostState() }
   val coroutineScope = rememberCoroutineScope()
   var showAddSheet by remember { mutableStateOf(false) }
   var showCollaboratorsSheet by remember { mutableStateOf(false) }
   var showHoistEmailSheet by remember { mutableStateOf(false) }
+  var showRepairExcelDialog by remember { mutableStateOf(false) }
+  var exportedRepairExcelFile by remember { mutableStateOf<File?>(null) }
   var taskToTrash by remember { mutableStateOf<ProjectTask?>(null) }
   var stageToDelete by remember { mutableStateOf<Pair<ProjectTask, TaskStage>?>(null) }
+  var repairStageScheduleTarget by remember { mutableStateOf<Pair<ProjectTask, TaskStage>?>(null) }
   var taskForNewStage by remember { mutableStateOf<ProjectTask?>(null) }
   var taskForObservation by remember { mutableStateOf<ProjectTask?>(null) }
   var manualDateTarget by remember { mutableStateOf<ManualHoistDateTarget?>(null) }
   var certificationPrompt by remember { mutableStateOf<CertificationPromptState?>(null) }
+  var voiceNotePendingDelete by remember { mutableStateOf<Pair<ProjectTask, TaskVoiceNote>?>(null) }
+
+  val saveRepairExcelLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument(RepairProgressExcelExporter.XLSX_MIME_TYPE),
+  ) { destUri ->
+    val srcFile = exportedRepairExcelFile ?: return@rememberLauncherForActivityResult
+    if (destUri != null) {
+      runCatching {
+        context.contentResolver.openOutputStream(destUri)?.use { out ->
+          srcFile.inputStream().use { input -> input.copyTo(out) }
+        } ?: error("No se pudo abrir la ubicación elegida")
+      }.onSuccess {
+        Toast.makeText(context, "Excel guardado correctamente", Toast.LENGTH_SHORT).show()
+      }.onFailure { err ->
+        Toast.makeText(context, err.localizedMessage ?: "No se pudo guardar el Excel", Toast.LENGTH_SHORT).show()
+      }
+    }
+  }
+
+  val voiceController = rememberVoiceNoteAudioController(
+    onSaveRecordedNote = { task, mime, base64, durationMs ->
+      viewModel.addTaskVoiceNote(task, mime, base64, durationMs)
+    },
+    onFeedback = { message ->
+      viewModel.notifyVoiceNoteFeedback(message)
+    },
+  )
 
   LaunchedEffect(feedback) {
     val msg = feedback ?: return@LaunchedEffect
@@ -174,6 +223,12 @@ fun ProjectDetailScreen(
   val isAdmin = if (effectiveRoleOverride != null) effectiveRole.isAdminRole else loadedBundle?.isAdmin == true
   val isSupervisor = effectiveRole == CollaboratorRole.SUPERVISOR
   val isPlatinum = isPlatinumOverride ?: (project?.adminTierForEmail(currentUserEmail) == AdminTier.PLATINUM)
+  val effectiveTier = effectiveAdminTierOverride
+    ?: project?.adminTierForEmail(currentUserEmail)
+    ?: AdminTier.NORMAL
+  val canManageRepairDates = project?.resolvedType == ProjectType.REPARACION &&
+    isAdmin &&
+    effectiveTier != AdminTier.CORPORATE
 
   LaunchedEffect(project, tasks) {
     if (project != null) {
@@ -358,6 +413,10 @@ fun ProjectDetailScreen(
                   tasks = tasks,
                   accentColor = visual.accent,
                   onComposeReportEmail = { showHoistEmailSheet = true },
+                  onOpenRepairExcel = {
+                    exportedRepairExcelFile = null
+                    showRepairExcelDialog = true
+                  },
                 )
               }
 
@@ -615,6 +674,13 @@ fun ProjectDetailScreen(
                         accentColor = visual.accent,
                         canEdit = canEdit,
                         canDelete = isPlatinum,
+                        voiceNotes = voiceNotesByTaskId[task.id].orEmpty(),
+                        currentUserEmail = currentUserEmail,
+                        canModerateVoiceNotes = isAdmin || isSupervisor,
+                        playingVoiceNoteId = voiceController.playingNoteId,
+                        isRecordingVoice = voiceController.recordingTask?.id == task.id,
+                        recordingVoiceElapsedSec = voiceController.recordingElapsedSec,
+                        isSavingVoice = isSaving,
                         onToggleFirstPart = { viewModel.toggleOrSetFirstPartDate(task) },
                         onLongPressFirstPart = {
                           manualDateTarget = ManualHoistDateTarget(task, isSecondPart = false)
@@ -635,6 +701,10 @@ fun ProjectDetailScreen(
                           }
                         },
                         onEditObservation = { taskForObservation = task },
+                        onToggleRecordVoice = { voiceController.onRecordRequested(task) },
+                        onCancelRecordVoice = { voiceController.cancelRecording() },
+                        onTogglePlayVoiceNote = { note -> voiceController.togglePlay(note) },
+                        onRequestDeleteVoiceNote = { note -> voiceNotePendingDelete = task to note },
                         onMoveToTrash = {
                           taskToTrash = task
                         },
@@ -647,6 +717,7 @@ fun ProjectDetailScreen(
                         accentColor = visual.accent,
                         canEdit = canEdit,
                         canManageStructure = isPlatinum,
+                        canManageRepairDates = canManageRepairDates,
                         isExpanded = if (type == ProjectType.LIMPIEZA) {
                           task.id in expandedCleaningTaskIds
                         } else {
@@ -654,6 +725,7 @@ fun ProjectDetailScreen(
                         },
                         onToggleExpand = { viewModel.toggleTaskExpanded(task.id) },
                         onToggleStage = { stageId -> viewModel.toggleStage(task, stageId) },
+                        onOpenStageCalendar = { stage -> repairStageScheduleTarget = task to stage },
                         onAddStageClick = { taskForNewStage = task },
                         onRemoveStage = { stage ->
                           stageToDelete = task to stage
@@ -785,6 +857,99 @@ fun ProjectDetailScreen(
       onSave = { obs ->
         viewModel.updateHoistObservation(targetTask.id, obs)
         taskForObservation = null
+      },
+    )
+  }
+
+  repairStageScheduleTarget?.let { (targetTask, targetStage) ->
+    RepairStageScheduleDialog(
+      task = targetTask,
+      stage = targetStage,
+      onDismiss = { repairStageScheduleTarget = null },
+      onSave = { completed, completedDate, plannedDate, workDays ->
+        viewModel.updateRepairStageSchedule(
+          task = targetTask,
+          stageId = targetStage.stageId,
+          completed = completed,
+          completedDate = completedDate,
+          plannedDate = plannedDate,
+          workDays = workDays,
+          isGoldOrPlatinumOverride = canManageRepairDates,
+        )
+        repairStageScheduleTarget = null
+      },
+    )
+  }
+
+  if (showRepairExcelDialog && project != null && project.resolvedType == ProjectType.REPARACION) {
+    RepairProgressExcelDialog(
+      project = project,
+      tasks = tasks,
+      generatedFile = exportedRepairExcelFile,
+      onDismiss = { showRepairExcelDialog = false },
+      onGenerate = { includeFuture ->
+        runCatching {
+          RepairProgressExcelExporter.writeWorkbookToCache(
+            context = context,
+            project = project,
+            tasks = tasks,
+            includeFutureDates = includeFuture,
+          )
+        }.onSuccess { file ->
+          exportedRepairExcelFile = file
+          viewModel.showFeedback("Excel generado: ${file.name}")
+        }.onFailure { err ->
+          Toast.makeText(
+            context,
+            err.localizedMessage ?: "No se pudo generar el Excel de avance",
+            Toast.LENGTH_SHORT,
+          ).show()
+        }
+      },
+      onShareFile = { file ->
+        runCatching {
+          val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            file,
+          )
+          val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = RepairProgressExcelExporter.XLSX_MIME_TYPE
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          }
+          context.startActivity(Intent.createChooser(shareIntent, "Compartir Excel de avance"))
+        }.onFailure {
+          Toast.makeText(context, "No se pudo compartir el archivo", Toast.LENGTH_SHORT).show()
+        }
+      },
+      onSaveFileToDevice = { file ->
+        saveRepairExcelLauncher.launch(file.name)
+      },
+    )
+  }
+
+  voiceNotePendingDelete?.let { (parentTask, targetNote) ->
+    AlertDialog(
+      onDismissRequest = { voiceNotePendingDelete = null },
+      title = { Text("Eliminar nota de voz") },
+      text = { Text("¿Eliminar esta nota de voz de ${parentTask.title}?") },
+      confirmButton = {
+        Button(
+          onClick = {
+            if (voiceController.playingNoteId == targetNote.id) {
+              voiceController.stopPlayback()
+            }
+            viewModel.deleteTaskVoiceNote(parentTask.id, targetNote.id)
+            voiceNotePendingDelete = null
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+          modifier = Modifier.testTag("confirm_delete_voice_note_btn"),
+        ) { Text("Eliminar") }
+      },
+      dismissButton = {
+        TextButton(onClick = { voiceNotePendingDelete = null }) { Text("Cancelar") }
       },
     )
   }
@@ -948,6 +1113,7 @@ private fun ProjectProgressHeaderCard(
   tasks: List<ProjectTask>,
   accentColor: Color,
   onComposeReportEmail: () -> Unit,
+  onOpenRepairExcel: () -> Unit = {},
 ) {
   val type = project.resolvedType
   val summary = computeProjectSummary(tasks, type)
@@ -1002,6 +1168,19 @@ private fun ProjectProgressHeaderCard(
                 contentDescription = "Redactar correo automático de avance",
               )
             }
+            if (type == ProjectType.REPARACION) {
+              androidx.compose.material3.FilledTonalIconButton(
+                onClick = onOpenRepairExcel,
+                modifier = Modifier
+                  .size(48.dp)
+                  .testTag("open_repair_excel_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.TableView,
+                  contentDescription = "Exportar Excel de avance de reparación",
+                )
+              }
+            }
           }
           val detailText = when (type) {
             ProjectType.POLIPASTO -> {
@@ -1054,12 +1233,23 @@ private fun HoistTaskCard(
   accentColor: Color,
   canEdit: Boolean,
   canDelete: Boolean,
+  voiceNotes: List<TaskVoiceNote>,
+  currentUserEmail: String,
+  canModerateVoiceNotes: Boolean,
+  playingVoiceNoteId: String?,
+  isRecordingVoice: Boolean,
+  recordingVoiceElapsedSec: Long,
+  isSavingVoice: Boolean,
   onToggleFirstPart: () -> Unit,
   onLongPressFirstPart: () -> Unit,
   onTapSecondPart: () -> Unit,
   onLongPressSecondPart: () -> Unit,
   onTapStatusBadge: () -> Unit,
   onEditObservation: () -> Unit,
+  onToggleRecordVoice: () -> Unit,
+  onCancelRecordVoice: () -> Unit,
+  onTogglePlayVoiceNote: (TaskVoiceNote) -> Unit,
+  onRequestDeleteVoiceNote: (TaskVoiceNote) -> Unit,
   onMoveToTrash: () -> Unit,
 ) {
   val isDark = LocalIsDarkTheme.current
@@ -1214,6 +1404,23 @@ private fun HoistTaskCard(
           )
         }
       }
+
+      HoistVoiceNotesSection(
+        task = task,
+        voiceNotes = voiceNotes,
+        canEdit = canEdit,
+        currentUserEmail = currentUserEmail,
+        canModerateNotes = canModerateVoiceNotes,
+        playingNoteId = playingVoiceNoteId,
+        isRecordingThisTask = isRecordingVoice,
+        recordingElapsedSec = recordingVoiceElapsedSec,
+        isSaving = isSavingVoice,
+        accentColor = accentColor,
+        onToggleRecord = onToggleRecordVoice,
+        onCancelRecord = onCancelRecordVoice,
+        onTogglePlay = onTogglePlayVoiceNote,
+        onRequestDeleteNote = onRequestDeleteVoiceNote,
+      )
     }
   }
 }
@@ -1292,9 +1499,11 @@ private fun ChecklistTaskCard(
   accentColor: Color,
   canEdit: Boolean,
   canManageStructure: Boolean,
+  canManageRepairDates: Boolean = false,
   isExpanded: Boolean,
   onToggleExpand: () -> Unit,
   onToggleStage: (String) -> Unit,
+  onOpenStageCalendar: (TaskStage) -> Unit = {},
   onAddStageClick: () -> Unit,
   onRemoveStage: (TaskStage) -> Unit,
   onEditObservation: () -> Unit,
@@ -1388,56 +1597,115 @@ private fun ChecklistTaskCard(
       AnimatedVisibility(visible = isExpanded) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
           task.stages.forEach { stage ->
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .then(if (canEdit) Modifier.clickable { onToggleStage(stage.stageId) } else Modifier)
-                .testTag("stage_row_${stage.stageId}"),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Checkbox(
-                checked = stage.completed,
-                onCheckedChange = if (canEdit) {
-                  { onToggleStage(stage.stageId) }
-                } else null,
-                enabled = canEdit,
-                colors = CheckboxDefaults.colors(checkedColor = cardAccent),
-              )
-              Text(
-                text = stage.name,
-                style = MaterialTheme.typography.bodyLarge.copy(
-                  textDecoration = if (stage.completed) TextDecoration.LineThrough else TextDecoration.None,
-                ),
-                color = if (stage.completed) {
-                  MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                  MaterialTheme.colorScheme.onSurface
-                },
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-              if (stage.completed && stage.completedDate.isNotBlank()) {
-                Text(
-                  text = stage.completedDate.take(5),
-                  style = MonoMetricStyle.copy(fontSize = 11.sp),
-                  color = cardAccent,
-                  modifier = Modifier.padding(end = 4.dp),
+            val workDays = normalizeStageWorkDays(stage.workDays)
+            val notedDays = workDays.filter { it.note.isNotBlank() }
+            Column(modifier = Modifier.fillMaxWidth()) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(48.dp)
+                  .then(if (canEdit) Modifier.clickable { onToggleStage(stage.stageId) } else Modifier)
+                  .testTag("stage_row_${stage.stageId}"),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Checkbox(
+                  checked = stage.completed,
+                  onCheckedChange = if (canEdit) {
+                    { onToggleStage(stage.stageId) }
+                  } else null,
+                  enabled = canEdit,
+                  colors = CheckboxDefaults.colors(checkedColor = cardAccent),
                 )
-              }
-              if (canManageStructure && task.stages.size > 1) {
-                IconButton(
-                  onClick = { onRemoveStage(stage) },
-                  modifier = Modifier.size(48.dp),
-                ) {
-                  Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Quitar ${stage.name}",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
+                Text(
+                  text = stage.name,
+                  style = MaterialTheme.typography.bodyLarge.copy(
+                    textDecoration = if (stage.completed) TextDecoration.LineThrough else TextDecoration.None,
+                  ),
+                  color = if (stage.completed) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                  } else {
+                    MaterialTheme.colorScheme.onSurface
+                  },
+                  modifier = Modifier.weight(1f),
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                if (workDays.isNotEmpty()) {
+                  Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.padding(end = 4.dp),
+                  ) {
+                    Text(
+                      text = "${workDays.size}d",
+                      style = MonoMetricStyle.copy(fontSize = 10.sp),
+                      color = MaterialTheme.colorScheme.onSecondaryContainer,
+                      modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+                if (!stage.completed && stage.plannedDate.isNotBlank()) {
+                  Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.padding(end = 4.dp),
+                  ) {
+                    Text(
+                      text = stage.plannedDate.take(5),
+                      style = MonoMetricStyle.copy(fontSize = 10.sp),
+                      color = MaterialTheme.colorScheme.onTertiaryContainer,
+                      modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+                if (stage.completed && stage.completedDate.isNotBlank()) {
+                  Text(
+                    text = stage.completedDate.take(5),
+                    style = MonoMetricStyle.copy(fontSize = 11.sp),
+                    color = cardAccent,
+                    modifier = Modifier.padding(end = 4.dp),
                   )
                 }
+                if (canManageRepairDates && projectType == ProjectType.REPARACION) {
+                  IconButton(
+                    onClick = { onOpenStageCalendar(stage) },
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("stage_calendar_btn_${stage.stageId}"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.CalendarMonth,
+                      contentDescription = "Calendario y fechas de ${stage.name}",
+                      tint = MaterialTheme.colorScheme.primary,
+                      modifier = Modifier.size(20.dp),
+                    )
+                  }
+                }
+                if (canManageStructure && task.stages.size > 1) {
+                  IconButton(
+                    onClick = { onRemoveStage(stage) },
+                    modifier = Modifier.size(48.dp),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.Close,
+                      contentDescription = "Quitar ${stage.name}",
+                      tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.size(18.dp),
+                    )
+                  }
+                }
+              }
+              if (projectType == ProjectType.REPARACION && notedDays.isNotEmpty()) {
+                val latest = notedDays.last()
+                Text(
+                  text = "📝 ${latest.date}: ${latest.note}" +
+                    if (notedDays.size > 1) " (+${notedDays.size - 1} más)" else "",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.padding(start = 48.dp, end = 12.dp, bottom = 4.dp),
+                )
               }
             }
           }

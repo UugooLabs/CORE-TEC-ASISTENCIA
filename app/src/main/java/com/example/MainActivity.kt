@@ -681,6 +681,7 @@ private fun AuthenticatedAppNav(
           },
           effectiveRoleOverride = capabilities.activePreview?.simulatedRole,
           isPlatinumOverride = capabilities.isPlatinumEffective,
+          effectiveAdminTierOverride = capabilities.effectiveAdminTier,
         )
       }
     }

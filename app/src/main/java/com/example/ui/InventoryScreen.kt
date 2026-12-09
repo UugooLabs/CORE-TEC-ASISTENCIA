@@ -3,6 +3,8 @@ package com.example.ui
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
@@ -31,15 +33,18 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.AssignmentReturn
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAddCheck
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LaptopMac
 import androidx.compose.material.icons.rounded.PrecisionManufacturing
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.ShoppingCart
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -72,6 +77,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,24 +86,34 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.SubcomposeAsyncImage
+import com.example.export.InventoryExcelImporter
 import com.example.model.InventoryCategory
 import com.example.model.InventoryControlType
+import com.example.model.InventoryExcelImportReport
+import com.example.model.InventoryExcelParseResult
 import com.example.model.InventoryItem
 import com.example.model.InventoryMovementType
 import com.example.model.InventoryRequest
 import com.example.model.InventoryRequestStatus
+import com.example.model.buildInventoryItemGroups
 import com.example.model.eligibleConsumableProjectsForUser
 import com.example.model.evaluateInventoryItemAlerts
 import com.example.model.formatInventoryQuantity
 import com.example.model.resolveInventoryAccessProfile
+import com.example.model.viewableConsumableProjectsForUser
 import com.example.ui.theme.LocalIsDarkTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 internal data class InventoryCategoryStyle(
@@ -172,6 +189,7 @@ fun InventoryScreen(
   val inventoryBrands by viewModel.inventoryBrandsState.collectAsStateWithLifecycle()
   val inventoryMovements by viewModel.inventoryMovementsState.collectAsStateWithLifecycle()
   val inventoryRequests by viewModel.inventoryRequestsState.collectAsStateWithLifecycle()
+  val inventoryBackups by viewModel.inventoryBackupsState.collectAsStateWithLifecycle()
   val projectInventoryItems by viewModel.projectInventoryState.collectAsStateWithLifecycle()
   val inventoryCartLines by viewModel.inventoryCartLines.collectAsStateWithLifecycle()
   val consumableLists by viewModel.consumableListsState.collectAsStateWithLifecycle()
@@ -181,11 +199,16 @@ fun InventoryScreen(
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
   val isDark = LocalIsDarkTheme.current
   val snackbarHostState = remember { SnackbarHostState() }
+  val context = LocalContext.current
+  val coroutineScope = rememberCoroutineScope()
 
   val allProjects = (rawProjectsState as? UiState.Success)?.data ?: emptyList()
   val activeProjects = remember(allProjects) { allProjects.filter { !it.deleted } }
   val eligibleProjects = remember(allProjects, capabilities, currentUserEmail, currentUserId) {
     eligibleConsumableProjectsForUser(allProjects, capabilities, currentUserEmail, currentUserId)
+  }
+  val viewableConsumableProjects = remember(allProjects, capabilities, currentUserEmail, currentUserId) {
+    viewableConsumableProjectsForUser(allProjects, capabilities, currentUserEmail, currentUserId)
   }
   val accessProfile = remember(allProjects, capabilities, currentUserEmail, currentUserId) {
     resolveInventoryAccessProfile(allProjects, capabilities, currentUserEmail, currentUserId)
@@ -196,11 +219,27 @@ fun InventoryScreen(
       .distinctBy { it.lowercase(Locale.ROOT) }
       .sortedBy { it.lowercase(Locale.ROOT) }
   }
+  val existingGroupNames = remember(inventoryItems) {
+    inventoryItems.map { it.groupName.trim() }
+      .filter { it.isNotBlank() }
+      .distinctBy { it.lowercase(Locale.ROOT) }
+      .sortedBy { it.lowercase(Locale.ROOT) }
+  }
   val catalogById = remember(inventoryItems) { inventoryItems.associateBy { it.id } }
+
+  var dualInventoryMode by rememberSaveable(accessProfile.hasSeparatedDualInventoryViews) {
+    mutableStateOf(if (eligibleProjects.isNotEmpty()) "PROJECT" else "WAREHOUSE")
+  }
+  val showWarehouseCentralView = when {
+    accessProfile.hasSeparatedDualInventoryViews -> dualInventoryMode == "WAREHOUSE"
+    else -> accessProfile.isWarehouseManager
+  }
 
   var showConsumableLists by remember { mutableStateOf(false) }
   var selectedCategory by remember { mutableStateOf<InventoryCategory?>(null) }
   var searchQuery by remember { mutableStateOf("") }
+  var groupSimilarItems by rememberSaveable { mutableStateOf(true) }
+  var expandedGroupKeys by remember { mutableStateOf(setOf<String>()) }
 
   // Warehouse Manager state
   var warehouseTab by remember { mutableStateOf(WarehouseTab.STOCK) }
@@ -214,6 +253,27 @@ fun InventoryScreen(
   var showDevolucionDialog by remember { mutableStateOf(false) }
   var devolucionInitialItem by remember { mutableStateOf<InventoryItem?>(null) }
   var resolveRequestTarget by remember { mutableStateOf<InventoryRequest?>(null) }
+  var excelParsePreview by remember { mutableStateOf<InventoryExcelParseResult?>(null) }
+  var excelImportReport by remember { mutableStateOf<InventoryExcelImportReport?>(null) }
+  var showBackupsDialog by remember { mutableStateOf(false) }
+  var showGroupAssignDialog by remember { mutableStateOf(false) }
+
+  val excelPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri != null) {
+      coroutineScope.launch {
+        val parsed = withContext(Dispatchers.IO) {
+          InventoryExcelImporter.parseFromUri(context.contentResolver, uri)
+        }
+        parsed
+          .onSuccess { res -> excelParsePreview = res }
+          .onFailure { err ->
+            snackbarHostState.showSnackbar(err.localizedMessage ?: "No se pudo leer el archivo Excel")
+          }
+      }
+    }
+  }
 
   // Project User state
   var projectTab by remember { mutableStateOf(ProjectInventoryTab.PROJECT) }
@@ -231,11 +291,13 @@ fun InventoryScreen(
       currentUserEmail = currentUserEmail,
       onNavigateBack = { showConsumableLists = false },
       modifier = modifier,
+      viewableProjects = viewableConsumableProjects,
+      isReadOnlyRole = accessProfile.isOfficialBodegueroOnly,
     )
     return
   }
 
-  BackHandler(enabled = selectedCategory != null && accessProfile.isWarehouseManager && warehouseTab == WarehouseTab.STOCK) {
+  BackHandler(enabled = selectedCategory != null && showWarehouseCentralView && warehouseTab == WarehouseTab.STOCK) {
     selectedCategory = null
   }
 
@@ -250,7 +312,7 @@ fun InventoryScreen(
     inventoryRequests.count { it.resolvedStatus == InventoryRequestStatus.PENDING }
   }
 
-  if (accessProfile.isWarehouseManager) {
+  if (showWarehouseCentralView) {
     val visibleItems = remember(inventoryItems, selectedCategory, normalizedQuery, warehouseStockFilter) {
       inventoryItems.filter { item ->
         val catMatch = selectedCategory == null || item.resolvedCategory == selectedCategory
@@ -258,6 +320,8 @@ fun InventoryScreen(
           item.name.lowercase(Locale.ROOT).contains(normalizedQuery) ||
           item.code.lowercase(Locale.ROOT).contains(normalizedQuery) ||
           item.brand.lowercase(Locale.ROOT).contains(normalizedQuery) ||
+          item.location.lowercase(Locale.ROOT).contains(normalizedQuery) ||
+          item.groupName.lowercase(Locale.ROOT).contains(normalizedQuery) ||
           item.resolvedArea.label.lowercase(Locale.ROOT).contains(normalizedQuery)
         val filterMatch = when (warehouseStockFilter) {
           WarehouseStockFilter.ALL -> true
@@ -348,6 +412,17 @@ fun InventoryScreen(
             .widthIn(max = 780.dp)
             .fillMaxSize(),
         ) {
+          if (accessProfile.hasSeparatedDualInventoryViews) {
+            InventoryModeToggleBar(
+              selectedMode = dualInventoryMode,
+              pendingRequestsCount = pendingRequestsCount,
+              cartCount = inventoryCartLines.size,
+              onSelectMode = { mode ->
+                selectedCategory = null
+                dualInventoryMode = mode
+              },
+            )
+          }
           TabRow(
             selectedTabIndex = warehouseTab.ordinal,
             containerColor = MaterialTheme.colorScheme.background,
@@ -380,7 +455,7 @@ fun InventoryScreen(
                   placeholder = {
                     Text(
                       if (warehouseTab == WarehouseTab.MOVEMENTS) "Buscar por ítem, proyecto o responsable…"
-                      else "Buscar por nombre, código, marca o área…",
+                      else "Buscar por nombre, código, marca, ubicación o grupo…",
                     )
                   },
                   leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
@@ -429,7 +504,33 @@ fun InventoryScreen(
                         modifier = Modifier.testTag("warehouse_filter_${f.name.lowercase(Locale.ROOT)}"),
                       )
                     }
+                    FilterChip(
+                      selected = groupSimilarItems,
+                      onClick = { groupSimilarItems = !groupSimilarItems },
+                      label = { Text(if (groupSimilarItems) "🗂️ Agrupados" else "Agrupar similares") },
+                      modifier = Modifier.testTag("warehouse_group_similar_chip"),
+                    )
                   }
+                }
+
+                item {
+                  WarehouseExcelAndGroupActionsRow(
+                    backupsCount = inventoryBackups.size,
+                    canGroup = inventoryItems.isNotEmpty(),
+                    onLoadExcel = {
+                      excelPickerLauncher.launch(
+                        arrayOf(
+                          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                          "application/vnd.ms-excel",
+                          "text/csv",
+                          "text/comma-separated-values",
+                          "*/*",
+                        )
+                      )
+                    },
+                    onOpenBackups = { showBackupsDialog = true },
+                    onOpenGroupAssign = { showGroupAssignDialog = true },
+                  )
                 }
 
                 if (!showSupermarketGrid) {
@@ -570,35 +671,69 @@ fun InventoryScreen(
                       }
                     }
                   } else {
-                    items(
-                      items = visibleItems.chunked(2),
-                      key = { row -> "wh_row_${row.joinToString("_") { it.id }}" },
-                    ) { rowItems ->
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                      ) {
-                        rowItems.forEach { item ->
-                          val alerts = evaluateInventoryItemAlerts(item)
-                          WarehouseSupermarketCard(
-                            item = item,
-                            alerts = alerts,
-                            isDark = isDark,
-                            onIngreso = { ingresoTarget = item },
-                            onEgreso = { egresoTarget = item },
-                            onDevolucion = {
-                              devolucionInitialItem = item
-                              showDevolucionDialog = true
-                            },
-                            onEdit = {
-                              editingItem = item
-                              showItemDialog = true
-                            },
-                            onDelete = { itemToDelete = item },
-                            modifier = Modifier.weight(1f),
-                          )
+                    val itemGroups = buildInventoryItemGroups(visibleItems, groupSimilarItems)
+                    val groupedBlocks = itemGroups.filter { it.isGrouped }
+                    val singleItems = itemGroups.filter { !it.isGrouped }.map { it.items.first() }
+
+                    if (groupedBlocks.isNotEmpty()) {
+                      items(
+                        items = groupedBlocks,
+                        key = { grp -> "wh_grp_${grp.key}" },
+                      ) { grp ->
+                        val isExpanded = grp.key in expandedGroupKeys
+                        WarehouseGroupedCard(
+                          group = grp,
+                          expanded = isExpanded,
+                          isDark = isDark,
+                          onToggleExpand = {
+                            expandedGroupKeys = if (isExpanded) expandedGroupKeys - grp.key else expandedGroupKeys + grp.key
+                          },
+                          onIngreso = { item -> ingresoTarget = item },
+                          onEgreso = { item -> egresoTarget = item },
+                          onDevolucion = { item ->
+                            devolucionInitialItem = item
+                            showDevolucionDialog = true
+                          },
+                          onEdit = { item ->
+                            editingItem = item
+                            showItemDialog = true
+                          },
+                          onDelete = { item -> itemToDelete = item },
+                        )
+                      }
+                    }
+
+                    if (singleItems.isNotEmpty()) {
+                      items(
+                        items = singleItems.chunked(2),
+                        key = { row -> "wh_row_${row.joinToString("_") { it.id }}" },
+                      ) { rowItems ->
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                          rowItems.forEach { item ->
+                            val alerts = evaluateInventoryItemAlerts(item)
+                            WarehouseSupermarketCard(
+                              item = item,
+                              alerts = alerts,
+                              isDark = isDark,
+                              onIngreso = { ingresoTarget = item },
+                              onEgreso = { egresoTarget = item },
+                              onDevolucion = {
+                                devolucionInitialItem = item
+                                showDevolucionDialog = true
+                              },
+                              onEdit = {
+                                editingItem = item
+                                showItemDialog = true
+                              },
+                              onDelete = { itemToDelete = item },
+                              modifier = Modifier.weight(1f),
+                            )
+                          }
+                          if (rowItems.size == 1) Spacer(modifier = Modifier.weight(1f))
                         }
-                        if (rowItems.size == 1) Spacer(modifier = Modifier.weight(1f))
                       }
                     }
                   }
@@ -724,6 +859,17 @@ fun InventoryScreen(
             .widthIn(max = 780.dp)
             .fillMaxSize(),
         ) {
+          if (accessProfile.hasSeparatedDualInventoryViews) {
+            InventoryModeToggleBar(
+              selectedMode = dualInventoryMode,
+              pendingRequestsCount = pendingRequestsCount,
+              cartCount = inventoryCartLines.size,
+              onSelectMode = { mode ->
+                selectedCategory = null
+                dualInventoryMode = mode
+              },
+            )
+          }
           TabRow(
             selectedTabIndex = projectTab.ordinal,
             containerColor = MaterialTheme.colorScheme.background,
@@ -785,7 +931,7 @@ fun InventoryScreen(
                 OutlinedTextField(
                   value = searchQuery,
                   onValueChange = { if (it.length <= 60) searchQuery = it },
-                  placeholder = { Text("Buscar por nombre, código o marca…") },
+                  placeholder = { Text("Buscar por nombre, código, marca o ubicación…") },
                   leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                   trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
@@ -813,8 +959,10 @@ fun InventoryScreen(
                     searchQuery = searchQuery,
                     isDark = isDark,
                     canRequestViaCart = accessProfile.canRequestViaCart,
+                    cartCount = inventoryCartLines.size,
                     onSelectCategory = { selectedCategory = it },
                     onOpenWarehouseTab = { projectTab = ProjectInventoryTab.WAREHOUSE },
+                    onOpenCart = { showCartDialog = true },
                   )
                 }
               }
@@ -824,10 +972,15 @@ fun InventoryScreen(
                     items = inventoryItems,
                     selectedCategory = selectedCategory,
                     searchQuery = searchQuery,
+                    groupSimilar = groupSimilarItems,
                     isDark = isDark,
                     canRequestViaCart = accessProfile.canRequestViaCart,
+                    cartLines = inventoryCartLines,
                     onSelectCategory = { selectedCategory = it },
+                    onToggleGroupSimilar = { groupSimilarItems = !groupSimilarItems },
                     onAddToCart = { item -> viewModel.addCatalogItemToCart(item, 1.0) },
+                    onUpdateCartQty = { lineId, nextQty -> viewModel.updateCartLineQuantity(lineId, nextQty) },
+                    onOpenCart = { showCartDialog = true },
                     onSuggestNewItem = { showSuggestNewItemDialog = true },
                   )
                 }
@@ -838,6 +991,10 @@ fun InventoryScreen(
                     requests = inventoryRequests,
                     currentUserEmail = currentUserEmail,
                     isMutating = isMutating,
+                    canRequestViaCart = accessProfile.canRequestViaCart,
+                    cartCount = inventoryCartLines.size,
+                    onOpenWarehouseTab = { projectTab = ProjectInventoryTab.WAREHOUSE },
+                    onOpenCart = { showCartDialog = true },
                     onCancelRequest = { reqId -> viewModel.cancelInventoryCartRequest(reqId) },
                   )
                 }
@@ -855,6 +1012,7 @@ fun InventoryScreen(
       initialItem = editingItem,
       defaultCategory = selectedCategory ?: InventoryCategory.CONSUMIBLES,
       savedBrands = savedBrandNames,
+      existingGroups = existingGroupNames,
       isMutating = isMutating,
       onDismiss = {
         showItemDialog = false
@@ -991,6 +1149,8 @@ fun InventoryScreen(
           projectTab = ProjectInventoryTab.REQUESTS
         }
       },
+      onBrowseCatalog = { projectTab = ProjectInventoryTab.WAREHOUSE },
+      onSuggestNewItem = { showSuggestNewItemDialog = true },
       onDismiss = { showCartDialog = false },
     )
   }
@@ -1004,6 +1164,171 @@ fun InventoryScreen(
         showSuggestNewItemDialog = false
       },
       onDismiss = { showSuggestNewItemDialog = false },
+    )
+  }
+
+  if (accessProfile.canEditWarehouse) {
+    excelParsePreview?.let { parsed ->
+      WarehouseExcelPreviewDialog(
+        parseResult = parsed,
+        currentWarehouseCount = inventoryItems.size,
+        isMutating = isMutating,
+        onConfirmImport = { replaceExisting ->
+          viewModel.importExcelInventory(parsed, replaceExisting) { report ->
+            excelParsePreview = null
+            excelImportReport = report
+          }
+        },
+        onDismiss = { excelParsePreview = null },
+      )
+    }
+
+    excelImportReport?.let { report ->
+      WarehouseExcelImportReportDialog(
+        report = report,
+        isMutating = isMutating,
+        onRestoreBackup = { backupId ->
+          viewModel.restoreInventoryBackup(backupId) {
+            excelImportReport = null
+          }
+        },
+        onDismiss = { excelImportReport = null },
+      )
+    }
+
+    if (showBackupsDialog) {
+      WarehouseBackupsDialog(
+        backups = inventoryBackups,
+        isMutating = isMutating,
+        onRestoreBackup = { backup ->
+          viewModel.restoreInventoryBackup(backup.id) {
+            showBackupsDialog = false
+          }
+        },
+        onDismiss = { showBackupsDialog = false },
+      )
+    }
+
+    if (showGroupAssignDialog) {
+      WarehouseGroupAssignDialog(
+        items = inventoryItems,
+        existingGroups = existingGroupNames,
+        isMutating = isMutating,
+        onSaveGroup = { ids, grpName ->
+          viewModel.assignInventoryItemsGroup(ids, grpName) {
+            showGroupAssignDialog = false
+            groupSimilarItems = true
+          }
+        },
+        onDismiss = { showGroupAssignDialog = false },
+      )
+    }
+  }
+}
+
+@Composable
+private fun WarehouseExcelAndGroupActionsRow(
+  backupsCount: Int,
+  canGroup: Boolean,
+  onLoadExcel: () -> Unit,
+  onOpenBackups: () -> Unit,
+  onOpenGroupAssign: () -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .horizontalScroll(rememberScrollState()),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    FilledTonalButton(
+      onClick = onLoadExcel,
+      modifier = Modifier
+        .height(42.dp)
+        .testTag("warehouse_upload_excel_btn"),
+      shape = RoundedCornerShape(12.dp),
+      contentPadding = PaddingValues(horizontal = 12.dp),
+    ) {
+      Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+      Spacer(modifier = Modifier.width(6.dp))
+      Text("Cargar Excel", maxLines = 1)
+    }
+    FilledTonalButton(
+      onClick = onOpenBackups,
+      modifier = Modifier
+        .height(42.dp)
+        .testTag("warehouse_open_backups_btn"),
+      shape = RoundedCornerShape(12.dp),
+      contentPadding = PaddingValues(horizontal = 12.dp),
+    ) {
+      Icon(Icons.Rounded.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
+      Spacer(modifier = Modifier.width(6.dp))
+      Text("Backups ($backupsCount)", maxLines = 1)
+    }
+    if (canGroup) {
+      FilledTonalButton(
+        onClick = onOpenGroupAssign,
+        modifier = Modifier
+          .height(42.dp)
+          .testTag("warehouse_open_group_assign_btn"),
+        shape = RoundedCornerShape(12.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+      ) {
+        Icon(Icons.Rounded.FolderCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Agrupar", maxLines = 1)
+      }
+    }
+  }
+}
+
+@Composable
+private fun InventoryModeToggleBar(
+  selectedMode: String,
+  pendingRequestsCount: Int,
+  cartCount: Int,
+  onSelectMode: (String) -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 16.dp, vertical = 6.dp),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    val isProj = selectedMode == "PROJECT"
+    val projLabel = if (cartCount > 0) "Inventario Proyecto ($cartCount)" else "Inventario Proyecto"
+    val whLabel = if (pendingRequestsCount > 0) "Bodega Central ($pendingRequestsCount)" else "Bodega Central"
+
+    FilterChip(
+      selected = isProj,
+      onClick = { onSelectMode("PROJECT") },
+      label = {
+        Text(
+          text = projLabel,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          fontWeight = if (isProj) FontWeight.Bold else FontWeight.Medium,
+        )
+      },
+      leadingIcon = { Icon(Icons.Rounded.ShoppingCart, contentDescription = null, modifier = Modifier.size(16.dp)) },
+      modifier = Modifier
+        .weight(1f)
+        .testTag("dual_mode_project_btn"),
+    )
+    FilterChip(
+      selected = !isProj,
+      onClick = { onSelectMode("WAREHOUSE") },
+      label = {
+        Text(
+          text = whLabel,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          fontWeight = if (!isProj) FontWeight.Bold else FontWeight.Medium,
+        )
+      },
+      leadingIcon = { Icon(Icons.Rounded.Inventory2, contentDescription = null, modifier = Modifier.size(16.dp)) },
+      modifier = Modifier
+        .weight(1f)
+        .testTag("dual_mode_warehouse_btn"),
     )
   }
 }

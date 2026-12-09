@@ -365,6 +365,21 @@ internal fun WarehouseSupermarketCard(
               overflow = TextOverflow.Ellipsis,
             )
           }
+          if (item.location.isNotBlank()) {
+            Surface(
+              color = Color(0xFFE0F2FE),
+              shape = RoundedCornerShape(6.dp),
+            ) {
+              Text(
+                text = "📍 ${item.location}",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
+                color = Color(0xFF075985),
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
         }
 
         Text(
@@ -882,6 +897,7 @@ internal fun WarehouseItemEditorDialog(
   initialItem: InventoryItem?,
   defaultCategory: InventoryCategory,
   savedBrands: List<String>,
+  existingGroups: List<String> = emptyList(),
   isMutating: Boolean,
   onDismiss: () -> Unit,
   onSave: (InventoryItem) -> Unit,
@@ -910,6 +926,12 @@ internal fun WarehouseItemEditorDialog(
   }
   var area by remember(initialItem?.id) {
     mutableStateOf(initialItem?.resolvedArea ?: InventoryArea.BODEGA)
+  }
+  var location by remember(initialItem?.id) {
+    mutableStateOf(initialItem?.location.orEmpty())
+  }
+  var groupName by remember(initialItem?.id) {
+    mutableStateOf(initialItem?.groupName.orEmpty())
   }
   var condition by remember(initialItem?.id) {
     mutableStateOf(
@@ -1238,6 +1260,44 @@ internal fun WarehouseItemEditorDialog(
           }
         }
 
+        OutlinedTextField(
+          value = location,
+          onValueChange = { if (it.length <= 60) location = it },
+          label = { Text("Ubicación en Bodega (opcional)") },
+          placeholder = { Text("Ej. 2A, Rack B3, Pasillo C...") },
+          singleLine = true,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("inventory_location_input"),
+        )
+
+        OutlinedTextField(
+          value = groupName,
+          onValueChange = { if (it.length <= 80) groupName = it },
+          label = { Text("Grupo similar (opcional)") },
+          placeholder = { Text("Ej. Mosquetones (agrupa variantes)") },
+          singleLine = true,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("inventory_group_input"),
+        )
+        if (existingGroups.isNotEmpty()) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            existingGroups.forEach { grp ->
+              FilterChip(
+                selected = groupName.trim().equals(grp, ignoreCase = true),
+                onClick = { groupName = if (groupName.trim().equals(grp, ignoreCase = true)) "" else grp },
+                label = { Text(grp) },
+              )
+            }
+          }
+        }
+
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1306,6 +1366,8 @@ internal fun WarehouseItemEditorDialog(
               unit = unit.code,
               brand = brand.trim(),
               area = area.rawValue,
+              location = location.trim(),
+              groupName = groupName.trim(),
               condition = if (supportsCondition) condition.rawValue else "",
               controlType = controlType.rawValue,
               controlReason = if (controlType == InventoryControlType.CONTROLADO) controlReason.rawValue else "",

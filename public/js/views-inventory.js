@@ -2,6 +2,7 @@ import {
   INVENTORY_CATEGORIES,
   INVENTORY_MOVEMENT_TYPES,
   INVENTORY_REQUEST_STATUSES,
+  buildInventoryItemGroups,
   eligibleConsumableProjectsForUser,
   evaluateInventoryItemAlerts,
   formatDisplayDate,
@@ -15,6 +16,7 @@ import {
   inventoryUnitMeta,
   normalizeEmail,
   resolveInventoryAccessProfile,
+  viewableConsumableProjectsForUser,
 } from './models.js';
 import {
   cancelInventoryCartRequest,
@@ -27,6 +29,9 @@ import {
   renderConsumableListsView,
 } from './views-consumables.js';
 import {
+  openExcelImportFlow,
+  openGroupAssignModal,
+  openInventoryBackupsModal,
   openInventoryCartModal,
   openResolveInventoryRequestModal,
   openSuggestNewItemModal,
@@ -53,6 +58,49 @@ function collectSavedBrandNames(state) {
   return [...seen.values()].sort((a, b) => a.localeCompare(b));
 }
 
+function collectSavedGroupNames(state) {
+  const seen = new Map();
+  for (const it of state?.inventoryItems || []) {
+    const clean = String(it?.groupName || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) seen.set(key, clean);
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b));
+}
+
+function renderInventoryGroupCardHtml(group, isExpanded, childrenCardsHtml) {
+  const brandsText =
+    group.distinctBrands.length > 0
+      ? group.distinctBrands.slice(0, 3).join(', ') + (group.distinctBrands.length > 3 ? '…' : '')
+      : '';
+  const locsText =
+    group.distinctLocations.length > 0
+      ? group.distinctLocations.slice(0, 3).join(', ') + (group.distinctLocations.length > 3 ? '…' : '')
+      : '';
+  return `
+    <article class="inv-group-card ${group.hasAnyAlert ? 'is-alert' : ''}">
+      <button type="button" class="inv-group-header" data-inv-action="toggle-inv-group" data-group-key="${esc(group.key)}">
+        <div style="min-width:0;flex:1;">
+          <div class="inv-group-title">🗂️ ${esc(group.title)}</div>
+          <div class="inv-group-meta">
+            <span class="badge badge-approved">${group.items.length} ítems · ${esc(group.unitSummary)}</span>
+            ${brandsText ? `<span class="inv-brand-tag">${esc(brandsText)}</span>` : ''}
+            ${locsText ? `<span class="inv-loc-tag">📍 ${esc(locsText)}</span>` : ''}
+            ${group.hasAnyAlert ? `<span class="badge badge-standby">🔔 Alerta</span>` : ''}
+          </div>
+        </div>
+        <span class="inv-group-chevron">${isExpanded ? '▼' : '▶'}</span>
+      </button>
+      ${
+        isExpanded
+          ? `<div class="inv-group-children"><div class="inv-product-grid">${childrenCardsHtml}</div></div>`
+          : ''
+      }
+    </article>
+  `;
+}
+
 function resolveSelectedProjectId(state, eligibleProjects, activeProjects) {
   const pool = eligibleProjects.length > 0 ? eligibleProjects : activeProjects;
   const current = state.warehouseSelectedProjectId;
@@ -61,6 +109,29 @@ function resolveSelectedProjectId(state, eligibleProjects, activeProjects) {
     return state.selectedProjectId;
   }
   return pool[0]?.id || '';
+}
+
+function resolveShowWarehouseCentralView(state, access, eligibleConsumableProjs) {
+  if (access?.hasSeparatedDualInventoryViews) {
+    const mode =
+      state.dualInventoryMode === 'warehouse' || state.dualInventoryMode === 'project'
+        ? state.dualInventoryMode
+        : eligibleConsumableProjs.length > 0
+        ? 'project'
+        : 'warehouse';
+    return mode === 'warehouse';
+  }
+  return !!access?.isWarehouseManager;
+}
+
+function renderDualModeToggleHtml(access, showWarehouseCentralView) {
+  if (!access?.hasSeparatedDualInventoryViews) return '';
+  return `
+    <div class="inv-mode-toggle" role="tablist" aria-label="Cambiar entre Inventario de Proyecto y Bodega Central">
+      <button type="button" class="inv-tab-btn ${!showWarehouseCentralView ? 'active' : ''}" data-inv-action="set-dual-mode" data-mode="project">🛠️ Inventario Proyecto</button>
+      <button type="button" class="inv-tab-btn ${showWarehouseCentralView ? 'active' : ''}" data-inv-action="set-dual-mode" data-mode="warehouse">📦 Bodega Central</button>
+    </div>
+  `;
 }
 
 function formatMovementTimestamp(millis) {
@@ -153,7 +224,16 @@ function renderWarehouseAlertStripHtml(items, pendingRequestsCount) {
   `;
 }
 
-function renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, stockFilter, access, dark, state }) {
+function renderWarehouseCatalogCardsHtml({
+  items,
+  selectedCatId,
+  cleanSearch,
+  stockFilter,
+  access,
+  showWarehouseCentralView,
+  dark,
+  state,
+}) {
   const filtered = items
     .filter((it) => {
       if (selectedCatId && it.category !== selectedCatId) return false;
@@ -167,6 +247,8 @@ function renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, st
         String(it.name || '').toLowerCase().includes(cleanSearch) ||
         String(it.code || '').toLowerCase().includes(cleanSearch) ||
         String(it.brand || '').toLowerCase().includes(cleanSearch) ||
+        String(it.location || '').toLowerCase().includes(cleanSearch) ||
+        String(it.groupName || '').toLowerCase().includes(cleanSearch) ||
         String(it.area || '').toLowerCase().includes(cleanSearch) ||
         String(it.notes || '').toLowerCase().includes(cleanSearch)
       );
@@ -179,7 +261,7 @@ function renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, st
       <div class="card" style="text-align:center;padding:28px 16px;">
         <div style="font-size:32px;margin-bottom:6px;">${activeCatMeta ? activeCatMeta.icon : '📦'}</div>
         <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">${cleanSearch ? 'Sin coincidencias en Bodega' : 'Sin artículos en esta vista'}</div>
-        <div class="muted">${cleanSearch ? 'Prueba con otro nombre, marca o código.' : 'Ajusta el filtro o registra un nuevo ingreso a Bodega.'}</div>
+        <div class="muted">${cleanSearch ? 'Prueba con otro nombre, marca, ubicación o código.' : 'Ajusta el filtro o registra un nuevo ingreso a Bodega.'}</div>
       </div>
     `;
   }
@@ -194,10 +276,7 @@ function renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, st
     }
   }
 
-  return `
-    <div class="inv-product-grid">
-      ${filtered
-        .map((item) => {
+  const renderCard = (item) => {
           const cat = inventoryCategoryMeta(item.category);
           const unitMeta = inventoryUnitMeta(item.unit);
           const areaMeta = inventoryAreaMeta(item.area);
@@ -226,6 +305,7 @@ function renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, st
                 <div class="inv-product-name" title="${esc(item.name)}">${esc(item.name)}</div>
                 <div class="inv-meta-chips">
                   <span class="inv-area-tag">${esc(areaMeta.label)}</span>
+                  ${item.location ? `<span class="inv-loc-tag">📍 ${esc(item.location)}</span>` : ''}
                   ${item.brand ? `<span class="inv-brand-tag">${esc(item.brand)}</span>` : ''}
                   ${
                     condMeta
@@ -249,7 +329,7 @@ function renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, st
               </div>
               <div class="inv-product-footer">
                 ${
-                  access.canEditWarehouse
+                  showWarehouseCentralView && access.canEditWarehouse
                     ? `<div class="inv-mov-actions-3">
                         <button type="button" class="btn btn-tonal btn-sm" data-inv-action="wh-ingreso" data-id="${esc(item.id)}" title="Registrar ingreso">+Ing</button>
                         <button type="button" class="btn btn-tonal btn-sm" data-inv-action="wh-egreso" data-id="${esc(item.id)}" ${qty <= 0 ? 'disabled' : ''} title="Registrar egreso">-Egr</button>
@@ -260,17 +340,43 @@ function renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, st
                         <button type="button" class="btn btn-secondary btn-sm" data-inv-action="delete-item" data-id="${esc(item.id)}" aria-label="Eliminar artículo">🗑️</button>
                       </div>`
                     : access.canRequestViaCart
-                    ? `<button type="button" class="btn btn-primary btn-sm btn-block" data-inv-action="add-to-cart" data-id="${esc(item.id)}">
-                        ${inCartQty > 0 ? `+ Al carrito (${formatInventoryQty(inCartQty)})` : '+ Al carrito'}
-                      </button>`
+                    ? inCartQty > 0
+                      ? `<div class="inv-stepper-row">
+                          <button type="button" class="inv-step-btn" data-inv-action="cart-step" data-delta="-1" data-id="${esc(item.id)}" aria-label="Quitar uno">−</button>
+                          <button type="button" class="inv-stepper-count" data-inv-action="open-cart">${formatInventoryQty(inCartQty)} en carrito</button>
+                          <button type="button" class="inv-step-btn" data-inv-action="cart-step" data-delta="1" data-id="${esc(item.id)}" aria-label="Sumar uno">+</button>
+                        </div>`
+                      : `<button type="button" class="btn btn-primary btn-sm btn-block" data-inv-action="add-to-cart" data-id="${esc(item.id)}">
+                          🛒 Agregar al carrito
+                        </button>`
                     : `<div class="muted" style="font-size:11px;text-align:center;">Solo lectura</div>`
                 }
               </div>
             </article>
           `;
-        })
-        .join('')}
-    </div>
+  };
+
+  const groups = buildInventoryItemGroups(filtered, state.inventoryGroupSimilar !== false);
+  const expandedKeys = new Set(state.expandedInventoryGroupKeys || []);
+  const groupedCards = groups
+    .filter((g) => g.isGrouped)
+    .map((g) => {
+      const isExpanded = expandedKeys.has(g.key);
+      return renderInventoryGroupCardHtml(
+        g,
+        isExpanded,
+        isExpanded ? g.items.map(renderCard).join('') : ''
+      );
+    })
+    .join('');
+  const ungroupedCards = groups
+    .filter((g) => !g.isGrouped)
+    .map((g) => renderCard(g.items[0]))
+    .join('');
+
+  return `
+    ${groupedCards ? `<div class="list-stack">${groupedCards}</div>` : ''}
+    ${ungroupedCards ? `<div class="inv-product-grid">${ungroupedCards}</div>` : ''}
   `;
 }
 
@@ -370,9 +476,10 @@ function renderWarehouseMovementsHtml(state) {
   `;
 }
 
-function renderWarehouseRequestsHtml(state, access) {
+function renderWarehouseRequestsHtml(state, access, showWarehouseCentralView = true) {
   const cleanSearch = String(state.inventorySearch || '').trim().toLowerCase();
-  const isManager = access.isWarehouseManager;
+  const isManager = showWarehouseCentralView && access.isWarehouseManager;
+  const cartCount = (state.inventoryCart || []).length;
   const requests = (state.inventoryRequests || [])
     .filter((r) => {
       if (!isManager && normalizeEmail(r.requesterEmail) !== state.userEmail) {
@@ -398,8 +505,17 @@ function renderWarehouseRequestsHtml(state, access) {
       return Number(b.createdAtMillis || 0) - Number(a.createdAtMillis || 0);
     });
 
+  const projectCtaHtml =
+    !isManager && access.canRequestViaCart
+      ? `<div class="modal-actions-2">
+          <button type="button" class="btn btn-primary btn-sm" data-inv-action="set-proj-tab" data-tab="warehouse">🛒 Hacer solicitud</button>
+          <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-cart">Ver carrito (${cartCount})</button>
+        </div>`
+      : '';
+
   if (requests.length === 0) {
     return `
+      ${projectCtaHtml}
       <div class="card" style="text-align:center;padding:28px 16px;">
         <div style="font-size:32px;margin-bottom:6px;">🛒</div>
         <div style="font-weight:800;font-size:15px;margin-bottom:4px;">Sin solicitudes de pedido</div>
@@ -408,7 +524,7 @@ function renderWarehouseRequestsHtml(state, access) {
     `;
   }
 
-  return requests
+  return `${projectCtaHtml}${requests
     .map((req) => {
       const stMeta = inventoryRequestStatusMeta(req.status);
       const badgeCls =
@@ -449,7 +565,7 @@ function renderWarehouseRequestsHtml(state, access) {
           ${req.notes ? `<div class="muted" style="font-size:12px;">📝 ${esc(req.notes)}</div>` : ''}
           ${req.resolutionNote ? `<div class="notice-box notice-box-warn" style="font-size:12px;">Respuesta: ${esc(req.resolutionNote)}</div>` : ''}
           ${
-            isPending && access.canApproveRequests
+            isPending && isManager && access.canApproveRequests
               ? `<button type="button" class="btn btn-primary btn-sm btn-block" data-inv-action="resolve-request" data-req-id="${esc(req.id)}">
                   Revisar y despachar
                 </button>`
@@ -462,7 +578,7 @@ function renderWarehouseRequestsHtml(state, access) {
         </article>
       `;
     })
-    .join('');
+    .join('')}`;
 }
 
 function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
@@ -470,6 +586,7 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
   const cleanSearch = String(state.inventorySearch || '').trim().toLowerCase();
   const selectedCatId = state.selectedInventoryCategory || null;
   const items = selectedProjectId ? state.projectInventoryByProject?.[selectedProjectId] || [] : [];
+  const cartCount = (state.inventoryCart || []).length;
 
   const filtered = items
     .filter((it) => {
@@ -479,14 +596,94 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
         String(it.name || '').toLowerCase().includes(cleanSearch) ||
         String(it.code || '').toLowerCase().includes(cleanSearch) ||
         String(it.brand || '').toLowerCase().includes(cleanSearch) ||
+        String(it.location || '').toLowerCase().includes(cleanSearch) ||
+        String(it.groupName || '').toLowerCase().includes(cleanSearch) ||
         String(it.notes || '').toLowerCase().includes(cleanSearch)
       );
     })
     .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
 
+  const renderProjCard = (item) => {
+    const cat = inventoryCategoryMeta(item.category);
+    const unitMeta = inventoryUnitMeta(item.unit);
+    const bg = dark ? cat.bgDark : cat.bgLight;
+    const qty = Math.max(0, Number(item.quantity) || 0);
+    const isControlled = inventoryControlTypeMeta(item.controlType).id === 'CONTROLADO';
+    const condMeta = inventoryCategorySupportsCondition(item.category)
+      ? inventoryConditionMeta(item.condition, item.category)
+      : null;
+    const alerts = evaluateInventoryItemAlerts(item);
+
+    return `
+      <article class="inv-product-card">
+        <div class="inv-product-media" style="background:${bg};">
+          ${
+            item.photoUrl
+              ? `<img src="${esc(item.photoUrl)}" alt="${esc(item.name)}" loading="lazy" />`
+              : `<span class="inv-product-fallback" style="color:${cat.color};">${cat.icon}</span>`
+          }
+          ${isControlled ? `<span class="inv-controlled-pill">🛡️ Controlado</span>` : ''}
+          <span class="inv-stock-pill ${qty <= 0 ? 'is-empty' : ''}">${formatInventoryQty(qty)} ${esc(unitMeta.shortLabel)}</span>
+        </div>
+        <div class="inv-product-body">
+          <div class="inv-product-name" title="${esc(item.name)}">${esc(item.name)}</div>
+          <div class="inv-meta-chips">
+            <span class="inv-area-tag">En Proyecto</span>
+            ${item.location ? `<span class="inv-loc-tag">📍 ${esc(item.location)}</span>` : ''}
+            ${item.brand ? `<span class="inv-brand-tag">${esc(item.brand)}</span>` : ''}
+            ${
+              condMeta
+                ? `<span class="inv-cond-pill inv-cond-${esc(condMeta.tone)}">${esc(condMeta.label)}</span>`
+                : ''
+            }
+          </div>
+          ${renderAlertBadgesForItem(item, alerts)}
+          ${
+            item.code
+              ? `<div class="inv-product-code">Cód. ${esc(item.code)}</div>`
+              : `<div class="inv-product-code is-muted">${esc(cat.shortLabel)}</div>`
+          }
+          ${item.notes ? `<div class="inv-product-notes">${esc(item.notes)}</div>` : ''}
+        </div>
+      </article>
+    `;
+  };
+
+  const projGroups = buildInventoryItemGroups(filtered, state.inventoryGroupSimilar !== false);
+  const expandedKeys = new Set(state.expandedInventoryGroupKeys || []);
+  const groupedProjHtml = projGroups
+    .filter((g) => g.isGrouped)
+    .map((g) => {
+      const isExpanded = expandedKeys.has(g.key);
+      return renderInventoryGroupCardHtml(
+        g,
+        isExpanded,
+        isExpanded ? g.items.map(renderProjCard).join('') : ''
+      );
+    })
+    .join('');
+  const ungroupedProjHtml = projGroups
+    .filter((g) => !g.isGrouped)
+    .map((g) => renderProjCard(g.items[0]))
+    .join('');
+
   return `
+    ${
+      access.canRequestViaCart
+        ? `<div class="card-subtle row-between" style="gap:10px;border-color:var(--primary);">
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:13.5px;font-weight:800;">🛒 Hacer solicitud a Bodega</div>
+              <div class="muted" style="font-size:11.5px;">Arma tu carrito con materiales del catálogo para enviar a tu proyecto.</div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" data-inv-action="${cartCount > 0 ? 'open-cart' : 'set-proj-tab'}" data-tab="warehouse">
+              ${cartCount > 0 ? `Ver carrito (${cartCount})` : 'Armar carrito'}
+            </button>
+          </div>`
+        : ''
+    }
     <div class="chips-scroll" style="margin-bottom:4px;">
       <button type="button" class="chip ${!selectedCatId ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="">Todas (${items.length})</button>
+      <button type="button" class="chip ${state.inventoryGroupSimilar !== false ? 'selected' : ''}" data-inv-action="toggle-group-similar">🗂️ Agrupados</button>
       ${INVENTORY_CATEGORIES.map((cat) => {
         const cnt = items.filter((x) => x.category === cat.id).length;
         return `<button type="button" class="chip ${selectedCatId === cat.id ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="${esc(cat.id)}">${cat.icon} ${esc(cat.shortLabel)} (${cnt})</button>`;
@@ -505,54 +702,7 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
                 : ''
             }
           </div>`
-        : `<div class="inv-product-grid">
-            ${filtered
-              .map((item) => {
-                const cat = inventoryCategoryMeta(item.category);
-                const unitMeta = inventoryUnitMeta(item.unit);
-                const bg = dark ? cat.bgDark : cat.bgLight;
-                const qty = Math.max(0, Number(item.quantity) || 0);
-                const isControlled = inventoryControlTypeMeta(item.controlType).id === 'CONTROLADO';
-                const condMeta = inventoryCategorySupportsCondition(item.category)
-                  ? inventoryConditionMeta(item.condition, item.category)
-                  : null;
-                const alerts = evaluateInventoryItemAlerts(item);
-
-                return `
-                  <article class="inv-product-card">
-                    <div class="inv-product-media" style="background:${bg};">
-                      ${
-                        item.photoUrl
-                          ? `<img src="${esc(item.photoUrl)}" alt="${esc(item.name)}" loading="lazy" />`
-                          : `<span class="inv-product-fallback" style="color:${cat.color};">${cat.icon}</span>`
-                      }
-                      ${isControlled ? `<span class="inv-controlled-pill">🛡️ Controlado</span>` : ''}
-                      <span class="inv-stock-pill ${qty <= 0 ? 'is-empty' : ''}">${formatInventoryQty(qty)} ${esc(unitMeta.shortLabel)}</span>
-                    </div>
-                    <div class="inv-product-body">
-                      <div class="inv-product-name" title="${esc(item.name)}">${esc(item.name)}</div>
-                      <div class="inv-meta-chips">
-                        <span class="inv-area-tag">En Proyecto</span>
-                        ${item.brand ? `<span class="inv-brand-tag">${esc(item.brand)}</span>` : ''}
-                        ${
-                          condMeta
-                            ? `<span class="inv-cond-pill inv-cond-${esc(condMeta.tone)}">${esc(condMeta.label)}</span>`
-                            : ''
-                        }
-                      </div>
-                      ${renderAlertBadgesForItem(item, alerts)}
-                      ${
-                        item.code
-                          ? `<div class="inv-product-code">Cód. ${esc(item.code)}</div>`
-                          : `<div class="inv-product-code is-muted">${esc(cat.shortLabel)}</div>`
-                      }
-                      ${item.notes ? `<div class="inv-product-notes">${esc(item.notes)}</div>` : ''}
-                    </div>
-                  </article>
-                `;
-              })
-              .join('')}
-          </div>`
+        : `${groupedProjHtml ? `<div class="list-stack">${groupedProjHtml}</div>` : ''}${ungroupedProjHtml ? `<div class="inv-product-grid">${ungroupedProjHtml}</div>` : ''}`
     }
   `;
 }
@@ -576,29 +726,45 @@ function renderInventoryDynamicContentHtml(state) {
     state.userEmail,
     state.userUid
   );
+  const viewableConsumableProjs = viewableConsumableProjectsForUser(
+    state.projects,
+    state.capabilities,
+    state.userEmail,
+    state.userUid
+  );
+  const showWarehouseCentralView = resolveShowWarehouseCentralView(state, access, eligibleConsumableProjs);
   const visibleListsCount = collectAllConsumableLists(state).filter((l) =>
-    eligibleConsumableProjs.some((p) => p.id === l.projectId)
+    viewableConsumableProjs.some((p) => p.id === l.projectId)
   ).length;
   const pendingRequestsCount = (state.inventoryRequests || []).filter((r) => r.status === 'PENDING').length;
 
-  if (access.isWarehouseManager) {
+  if (showWarehouseCentralView) {
     const subTab = state.warehouseSubTab || 'stock';
     if (subTab === 'movements') {
       return renderWarehouseMovementsHtml(state);
     }
     if (subTab === 'requests') {
-      return renderWarehouseRequestsHtml(state, access);
+      return renderWarehouseRequestsHtml(state, access, true);
     }
 
     const alertStrip = renderAlertStripWrapper(items, pendingRequestsCount);
+    const warehouseToolsRow = access.canEditWarehouse
+      ? `<div class="inv-actions-3">
+          <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-excel-import">📊 Cargar Excel</button>
+          <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-inv-backups">🕒 Backups (${(state.inventoryBackups || []).length})</button>
+          <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-group-assign">🗂️ Agrupar</button>
+        </div>`
+      : '';
 
     if (!selectedCatId && !cleanSearch && stockFilter === 'ALL') {
       return `
         ${alertStrip}
+        ${warehouseToolsRow}
         <div class="chips-scroll">
           <button type="button" class="chip selected" data-inv-action="set-stock-filter" data-filter="ALL">Todos (${items.length})</button>
           <button type="button" class="chip" data-inv-action="set-stock-filter" data-filter="CONTROLADO">🛡️ Controlados</button>
           <button type="button" class="chip" data-inv-action="set-stock-filter" data-filter="ALERTS">🔔 Con alertas</button>
+          <button type="button" class="chip ${state.inventoryGroupSimilar !== false ? 'selected' : ''}" data-inv-action="toggle-group-similar">🗂️ Agrupados</button>
         </div>
         <div class="inv-cat-grid" id="inv-category-grid">
           ${INVENTORY_CATEGORIES.map((cat) => {
@@ -620,8 +786,8 @@ function renderInventoryDynamicContentHtml(state) {
                   <div class="inv-cat-circle" style="background:${dark ? '#14532D' : '#DCFCE7'};border-color:#15803D;color:#15803D;">
                     <span>📋</span>
                   </div>
-                  <div class="inv-cat-title">Lista de consumibles</div>
-                  <div class="inv-cat-stats">${visibleListsCount} lista${visibleListsCount === 1 ? '' : 's'} · ${eligibleConsumableProjs.length} proy.</div>
+                  <div class="inv-cat-title">Lista de consumibles${access.isOfficialBodegueroOnly ? ' (Lectura)' : ''}</div>
+                  <div class="inv-cat-stats">${visibleListsCount} lista${visibleListsCount === 1 ? '' : 's'} · ${viewableConsumableProjs.length} proy.</div>
                 </button>`
               : ''
           }
@@ -636,10 +802,12 @@ function renderInventoryDynamicContentHtml(state) {
     const activeCatMeta = selectedCatId ? inventoryCategoryMeta(selectedCatId) : null;
     return `
       ${alertStrip}
+      ${warehouseToolsRow}
       <div class="chips-scroll">
         <button type="button" class="chip ${stockFilter === 'ALL' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="ALL">Todos</button>
         <button type="button" class="chip ${stockFilter === 'CONTROLADO' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="CONTROLADO">🛡️ Controlados</button>
         <button type="button" class="chip ${stockFilter === 'ALERTS' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="ALERTS">🔔 Con alertas</button>
+        <button type="button" class="chip ${state.inventoryGroupSimilar !== false ? 'selected' : ''}" data-inv-action="toggle-group-similar">🗂️ Agrupados</button>
       </div>
       <div class="chips-scroll" style="margin-bottom:2px;">
         <button type="button" class="chip ${!selectedCatId ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="">Todas (${items.length})</button>
@@ -652,31 +820,42 @@ function renderInventoryDynamicContentHtml(state) {
         <button type="button" class="btn btn-primary" data-inv-action="add-item">+ Ingreso ${activeCatMeta ? esc(activeCatMeta.shortLabel) : 'nuevo'}</button>
         <button type="button" class="btn btn-tonal" data-inv-action="wh-devolucion-general">↩️ Devolución</button>
       </div>
-      ${renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, stockFilter, access, dark, state })}
+      ${renderWarehouseCatalogCardsHtml({
+        items,
+        selectedCatId,
+        cleanSearch,
+        stockFilter,
+        access,
+        showWarehouseCentralView: true,
+        dark,
+        state,
+      })}
     `;
   }
 
-  // Project user (Técnico / Supervisor / Gold / Read-Only)
+  // Project user (Técnico / Supervisor / Gold / Separated Platinum or Bodeguero Temporal)
   const projSubTab = state.projectInvSubTab || 'project';
   const selectedProjectId = resolveSelectedProjectId(state, eligibleConsumableProjs, activeProjects);
+  const cartCount = (state.inventoryCart || []).length;
 
   if (projSubTab === 'requests') {
-    return renderWarehouseRequestsHtml(state, access);
+    return renderWarehouseRequestsHtml(state, access, false);
   }
   if (projSubTab === 'project') {
     return renderProjectInventoryTabHtml(state, selectedProjectId, access);
   }
 
+  const cartCtaBar = access.canRequestViaCart
+    ? `<div class="modal-actions-2">
+        <button type="button" class="btn btn-tonal btn-sm" data-inv-action="suggest-new-item">🆕 Ítem nuevo</button>
+        <button type="button" class="btn ${cartCount > 0 ? 'btn-primary' : 'btn-tonal'} btn-sm" data-inv-action="open-cart">🛒 ${cartCount > 0 ? `Ver carrito (${cartCount})` : 'Carrito (0)'}</button>
+      </div>`
+    : '';
+
   // 'warehouse' tab for Project User: read-only Bodega Central catalog + cart requests
   if (!selectedCatId && !cleanSearch && stockFilter === 'ALL') {
     return `
-      ${
-        access.canRequestViaCart
-          ? `<button type="button" class="btn btn-tonal btn-block" data-inv-action="suggest-new-item">
-              🆕 Solicitar ítem nuevo que no está en Bodega
-            </button>`
-          : ''
-      }
+      ${cartCtaBar}
       <div class="inv-cat-grid" id="inv-category-grid">
         ${INVENTORY_CATEGORIES.map((cat) => {
           const catItems = items.filter((it) => it.category === cat.id);
@@ -698,7 +877,7 @@ function renderInventoryDynamicContentHtml(state) {
                   <span>📋</span>
                 </div>
                 <div class="inv-cat-title">Lista de consumibles</div>
-                <div class="inv-cat-stats">${visibleListsCount} lista${visibleListsCount === 1 ? '' : 's'} · ${eligibleConsumableProjs.length} proy.</div>
+                <div class="inv-cat-stats">${visibleListsCount} lista${visibleListsCount === 1 ? '' : 's'} · ${viewableConsumableProjs.length} proy.</div>
               </button>`
             : ''
         }
@@ -707,17 +886,12 @@ function renderInventoryDynamicContentHtml(state) {
   }
 
   return `
-    ${
-      access.canRequestViaCart
-        ? `<button type="button" class="btn btn-tonal btn-block" data-inv-action="suggest-new-item">
-            🆕 Solicitar ítem nuevo que no está en Bodega
-          </button>`
-        : ''
-    }
+    ${cartCtaBar}
     <div class="chips-scroll">
       <button type="button" class="chip ${stockFilter === 'ALL' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="ALL">Todos</button>
       <button type="button" class="chip ${stockFilter === 'CONTROLADO' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="CONTROLADO">🛡️ Controlados</button>
       <button type="button" class="chip ${stockFilter === 'ALERTS' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="ALERTS">🔔 Con alertas</button>
+      <button type="button" class="chip ${state.inventoryGroupSimilar !== false ? 'selected' : ''}" data-inv-action="toggle-group-similar">🗂️ Agrupados</button>
     </div>
     <div class="chips-scroll" style="margin-bottom:2px;">
       <button type="button" class="chip ${!selectedCatId ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="">Todas (${items.length})</button>
@@ -726,7 +900,16 @@ function renderInventoryDynamicContentHtml(state) {
         return `<button type="button" class="chip ${selectedCatId === cat.id ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="${esc(cat.id)}">${cat.icon} ${esc(cat.shortLabel)} (${count})</button>`;
       }).join('')}
     </div>
-    ${renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, stockFilter, access, dark, state })}
+    ${renderWarehouseCatalogCardsHtml({
+      items,
+      selectedCatId,
+      cleanSearch,
+      stockFilter,
+      access,
+      showWarehouseCentralView: false,
+      dark,
+      state,
+    })}
   `;
 }
 
@@ -745,13 +928,20 @@ export function renderInventoryView(state) {
     state.userEmail,
     state.userUid
   );
+  const eligibleProjs = eligibleConsumableProjectsForUser(
+    state.projects,
+    state.capabilities,
+    state.userEmail,
+    state.userUid
+  );
+  const showWarehouseCentralView = resolveShowWarehouseCentralView(state, access, eligibleProjs);
   const selectedCat = state.selectedInventoryCategory
     ? inventoryCategoryMeta(state.selectedInventoryCategory)
     : null;
   const totalItems = (state.inventoryItems || []).length;
   const pendingRequestsCount = (state.inventoryRequests || []).filter((r) => r.status === 'PENDING').length;
 
-  if (access.isWarehouseManager) {
+  if (showWarehouseCentralView) {
     const whTab = state.warehouseSubTab || 'stock';
     const isCatOpen = whTab === 'stock' && !!selectedCat;
     const isRootNav = !!state.capabilities?.hasBodegaNavTab;
@@ -774,6 +964,8 @@ export function renderInventoryView(state) {
           <button type="button" class="btn btn-primary btn-sm" data-inv-action="add-item">+ Ingreso</button>
         </div>
 
+        ${renderDualModeToggleHtml(access, true)}
+
         <div class="inv-tabs-3" role="tablist">
           <button type="button" class="inv-tab-btn ${whTab === 'stock' ? 'active' : ''}" data-inv-action="set-wh-tab" data-tab="stock">Stock</button>
           <button type="button" class="inv-tab-btn ${whTab === 'movements' ? 'active' : ''}" data-inv-action="set-wh-tab" data-tab="movements">Movimientos</button>
@@ -794,12 +986,6 @@ export function renderInventoryView(state) {
   }
 
   const activeProjects = (state.projects || []).filter((p) => !p.deleted);
-  const eligibleProjs = eligibleConsumableProjectsForUser(
-    state.projects,
-    state.capabilities,
-    state.userEmail,
-    state.userUid
-  );
   const projectPool = eligibleProjs.length > 0 ? eligibleProjs : activeProjects;
   const selectedProjectId = resolveSelectedProjectId(state, eligibleProjs, activeProjects);
   const projTab = state.projectInvSubTab || 'project';
@@ -830,6 +1016,8 @@ export function renderInventoryView(state) {
             : `<span style="width:44px;"></span>`
         }
       </div>
+
+      ${renderDualModeToggleHtml(access, false)}
 
       ${
         projectPool.length > 0 || access.canAccessConsumableLists
@@ -928,6 +1116,12 @@ export function bindInventoryEvents(root, getState, { setState }) {
       });
     } else if (act === 'open-consumable-lists') {
       setState({ showConsumableListsView: true, selectedConsumableListId: '' });
+    } else if (act === 'set-dual-mode') {
+      setState({
+        dualInventoryMode: btn.dataset.mode === 'warehouse' ? 'warehouse' : 'project',
+        selectedInventoryCategory: null,
+        inventorySearch: '',
+      });
     } else if (act === 'set-wh-tab') {
       setState({ warehouseSubTab: btn.dataset.tab || 'stock' });
     } else if (act === 'set-proj-tab') {
@@ -939,18 +1133,47 @@ export function bindInventoryEvents(root, getState, { setState }) {
     } else if (act === 'pick-category') {
       const catId = btn.dataset.catId || null;
       setState({ selectedInventoryCategory: catId });
+    } else if (act === 'toggle-group-similar') {
+      setState({ inventoryGroupSimilar: state.inventoryGroupSimilar === false });
+    } else if (act === 'toggle-inv-group') {
+      const key = btn.dataset.groupKey || '';
+      if (!key) return;
+      const cur = Array.isArray(state.expandedInventoryGroupKeys) ? state.expandedInventoryGroupKeys : [];
+      const next = cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key];
+      setState({ expandedInventoryGroupKeys: next });
+    } else if (act === 'open-excel-import') {
+      if (!access.canEditWarehouse) return;
+      openExcelImportFlow({
+        actorName,
+        existingItemCount: (state.inventoryItems || []).length,
+      });
+    } else if (act === 'open-inv-backups') {
+      if (!access.canEditWarehouse) return;
+      openInventoryBackupsModal(state.inventoryBackups || []);
+    } else if (act === 'open-group-assign') {
+      if (!access.canEditWarehouse) return;
+      openGroupAssignModal(state.inventoryItems || [], collectSavedGroupNames(state));
     } else if (act === 'add-item') {
       if (!access.canEditWarehouse) return;
       openWarehouseItemModal(
         null,
         state.selectedInventoryCategory || 'CONSUMIBLES',
         collectSavedBrandNames(state),
-        actorName
+        actorName,
+        collectSavedGroupNames(state)
       );
     } else if (act === 'edit-item') {
       if (!access.canEditWarehouse) return;
       const item = (state.inventoryItems || []).find((x) => x.id === btn.dataset.id);
-      if (item) openWarehouseItemModal(item, item.category, collectSavedBrandNames(state), actorName);
+      if (item) {
+        openWarehouseItemModal(
+          item,
+          item.category,
+          collectSavedBrandNames(state),
+          actorName,
+          collectSavedGroupNames(state)
+        );
+      }
     } else if (act === 'wh-ingreso') {
       if (!access.canRegisterMovements) return;
       const item = (state.inventoryItems || []).find((x) => x.id === btn.dataset.id);
@@ -1003,6 +1226,7 @@ export function bindInventoryEvents(root, getState, { setState }) {
         eligibleProjects: eligibleProjs.length > 0 ? eligibleProjs : activeProjects,
         defaultProjectId: defaultPid,
         setState,
+        savedBrands: collectSavedBrandNames(state),
       });
     } else if (act === 'suggest-new-item') {
       if (!access.canRequestViaCart) return;
@@ -1012,6 +1236,20 @@ export function bindInventoryEvents(root, getState, { setState }) {
         state,
         setState,
       });
+    } else if (act === 'cart-step') {
+      if (!access.canRequestViaCart) return;
+      const itemId = btn.dataset.id;
+      const delta = Number(btn.dataset.delta || 0);
+      if (!itemId || !delta) return;
+      const currentCart = Array.isArray(state.inventoryCart) ? [...state.inventoryCart] : [];
+      const nextCart = currentCart
+        .map((l) =>
+          !l.isNewItemRequest && l.inventoryItemId === itemId
+            ? { ...l, requestedQty: Math.round(((Number(l.requestedQty) || 0) + delta) * 100) / 100 }
+            : l
+        )
+        .filter((l) => l.requestedQty > 0);
+      setState({ inventoryCart: nextCart });
     } else if (act === 'add-to-cart') {
       if (!access.canRequestViaCart) return;
       const item = (state.inventoryItems || []).find((x) => x.id === btn.dataset.id);

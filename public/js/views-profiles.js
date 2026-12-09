@@ -1640,6 +1640,7 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
         monthKey,
         targetUserEmail: cleanEmail,
         targetDisplayName: displayName,
+        targetUserCode: ficha?.userCode || '',
         defaultPolicy: defaultOvertimePolicy(),
         policyByProject,
         projects: activeProjects,
@@ -1960,7 +1961,7 @@ function openEditFichaModal(ficha, state, activeProjects) {
       </div>
       <div class="field"><label>Licencia de conducir</label><input class="input" id="ff-lic" value="${esc(ficha?.driverLicense || '')}" /></div>
       <div class="field"><label>Notas</label><textarea class="textarea" id="ff-notes">${esc(ficha?.notes || '')}</textarea></div>
-      <div style="display:flex;gap:8px;">
+      <div class="modal-sticky-actions">
         <button class="btn btn-primary btn-block" type="submit">Guardar ficha</button>
         ${!isNew ? `<button class="btn btn-danger" type="button" id="ff-delete">Eliminar</button>` : ''}
       </div>

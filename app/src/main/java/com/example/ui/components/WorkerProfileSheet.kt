@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,9 +22,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -703,21 +708,32 @@ fun WorkerProfileDetailDialog(
 
   Dialog(
     onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false),
+    properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
   ) {
-    Surface(
-      shape = RoundedCornerShape(26.dp),
-      color = MaterialTheme.colorScheme.background,
-      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    BoxWithConstraints(
       modifier = Modifier
-        .fillMaxWidth(0.95f)
-        .padding(vertical = 14.dp),
+        .fillMaxWidth()
+        .systemBarsPadding()
+        .imePadding()
+        .padding(horizontal = 10.dp, vertical = 10.dp),
+      contentAlignment = Alignment.Center,
     ) {
-      Column(
+      Surface(
+        shape = RoundedCornerShape(26.dp),
+        color = MaterialTheme.colorScheme.background,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
           .fillMaxWidth()
-          .verticalScroll(rememberScrollState()),
+          .widthIn(max = 580.dp)
+          .heightIn(max = maxHeight),
       ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .weight(1f, fill = false)
+              .verticalScroll(rememberScrollState()),
+          ) {
         // Premium Hero Banner Header
         Box(
           modifier = Modifier
@@ -1253,6 +1269,40 @@ fun WorkerProfileDetailDialog(
               }
             }
           }
+          }
+          }
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (isAnyAdmin) {
+              FilledTonalButton(
+                onClick = onEdit,
+                enabled = !isMutating,
+                modifier = Modifier
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("footer_edit_worker_profile_button"),
+              ) {
+                Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Editar ficha")
+              }
+            }
+            OutlinedButton(
+              onClick = onDismiss,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("footer_close_worker_profile_button"),
+            ) {
+              Text("Cerrar")
+            }
+          }
         }
       }
     }
@@ -1378,45 +1428,55 @@ fun EditWorkerProfileDialog(
 
   Dialog(
     onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false),
+    properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
   ) {
-    Surface(
-      shape = RoundedCornerShape(24.dp),
-      color = MaterialTheme.colorScheme.background,
-      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    BoxWithConstraints(
       modifier = Modifier
-        .fillMaxWidth(0.95f)
-        .padding(vertical = 12.dp),
+        .fillMaxWidth()
+        .systemBarsPadding()
+        .imePadding()
+        .padding(horizontal = 10.dp, vertical = 10.dp),
+      contentAlignment = Alignment.Center,
     ) {
-      Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-          Text(
-            text = if (isEditing) "Editar Ficha de Perfil" else "Nueva Ficha de Perfil",
-            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-          )
-          IconButton(
-            onClick = onDismiss,
-            modifier = Modifier.size(48.dp),
+      Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.background,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 580.dp)
+          .heightIn(max = maxHeight),
+      ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
           ) {
-            Icon(Icons.Rounded.Close, contentDescription = "Cerrar")
+            Text(
+              text = if (isEditing) "Editar Ficha de Perfil" else "Nueva Ficha de Perfil",
+              style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+            )
+            IconButton(
+              onClick = onDismiss,
+              modifier = Modifier.size(48.dp),
+            ) {
+              Icon(Icons.Rounded.Close, contentDescription = "Cerrar")
+            }
           }
-        }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .weight(1f, fill = false)
+              .verticalScroll(rememberScrollState())
+              .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
           // Photo Picker Row
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1953,6 +2013,16 @@ fun EditWorkerProfileDialog(
             modifier = Modifier.fillMaxWidth(),
           )
 
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
           if (!validationError.isNullOrBlank()) {
             Text(
               text = validationError.orEmpty(),
@@ -1977,12 +2047,27 @@ fun EditWorkerProfileDialog(
               onClick = {
                 val cleanEmail = email.trim().lowercase(Locale.ROOT)
                 val cleanName = displayName.trim()
+                val cleanCodeNorm = com.example.model.normalizeUserCode(userCode)
+                val prevEmailNorm = initialProfile?.normalizedEmail.orEmpty()
+                val collidingFicha = if (cleanCodeNorm.isNotBlank()) {
+                  existingFichas.firstOrNull { f ->
+                    com.example.model.normalizeUserCode(f.userCode) == cleanCodeNorm &&
+                      f.normalizedEmail != cleanEmail &&
+                      (prevEmailNorm.isBlank() || f.normalizedEmail != prevEmailNorm) &&
+                      (initialProfile?.id.isNullOrBlank() || f.id != initialProfile?.id)
+                  }
+                } else {
+                  null
+                }
                 when {
                   !cleanEmail.contains("@") || cleanEmail.length < 5 -> {
                     validationError = "Ingresa un correo de Google válido para acoplar la ficha."
                   }
                   cleanName.isEmpty() -> {
                     validationError = "Ingresa el nombre completo del integrante."
+                  }
+                  collidingFicha != null -> {
+                    validationError = "El código \"${userCode.trim()}\" ya pertenece a ${collidingFicha.bestDisplayName()}."
                   }
                   else -> {
                     val base = initialProfile ?: WorkerProfile()
@@ -2034,6 +2119,7 @@ fun EditWorkerProfileDialog(
           }
         }
       }
+    }
     }
   }
 
@@ -2129,52 +2215,62 @@ fun EditSelfCertificationsDialog(
 
   Dialog(
     onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false),
+    properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
   ) {
-    Surface(
-      shape = RoundedCornerShape(24.dp),
-      color = MaterialTheme.colorScheme.background,
-      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    BoxWithConstraints(
       modifier = Modifier
-        .fillMaxWidth(0.95f)
-        .padding(vertical = 12.dp),
+        .fillMaxWidth()
+        .systemBarsPadding()
+        .imePadding()
+        .padding(horizontal = 10.dp, vertical = 10.dp),
+      contentAlignment = Alignment.Center,
     ) {
-      Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = "Mis Certificaciones y Licencia",
-              style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-            )
-            Text(
-              text = "Actualiza tus datos de IRATA, GWO y licencia de conducir",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-          IconButton(
-            onClick = onDismiss,
-            modifier = Modifier.size(48.dp),
+      Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.background,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 580.dp)
+          .heightIn(max = maxHeight),
+      ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
           ) {
-            Icon(Icons.Rounded.Close, contentDescription = "Cerrar")
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Mis Certificaciones y Licencia",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+              )
+              Text(
+                text = "Actualiza tus datos de IRATA, GWO y licencia de conducir",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            IconButton(
+              onClick = onDismiss,
+              modifier = Modifier.size(48.dp),
+            ) {
+              Icon(Icons.Rounded.Close, contentDescription = "Cerrar")
+            }
           }
-        }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .weight(1f, fill = false)
+              .verticalScroll(rememberScrollState())
+              .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
               text = "Certificación IRATA y Renovación",
@@ -2321,9 +2417,14 @@ fun EditSelfCertificationsDialog(
                 .testTag("self_cert_license_input"),
             )
           }
+          }
+
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
           Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             OutlinedButton(

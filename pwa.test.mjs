@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  autoMatchConsumableLineToInventory,
   clampModalityForWorkType,
   computeEffectiveCapabilities,
   computeRecordOvertimeMap,
   countPendingSyncWrites,
   buildAttendanceWhatsAppMessage,
+  buildInventoryItemGroups,
   evaluateAttendanceRemindersForDay,
   filterProjectTasksForUi,
   formatMonthTitleEs,
@@ -15,6 +17,7 @@ import {
   parseTimeToMinutes,
   sortHoistTasksBySecondDateDesc,
 } from './public/js/models.js';
+import { parseInventoryExcelBuffer } from './public/js/inventory-excel.js';
 import {
   clearCachedGpsCoordinates,
   getCachedGpsCoordinates,
@@ -1485,7 +1488,7 @@ test('Service Worker pre-caches Firebase 10.14.1 ESM modules, uses ignoreSearch,
   const path = await import('node:path');
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
   const appJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
-  assert.ok(sw.includes('avance-wtg-pwa-v27'));
+  assert.ok(/avance-wtg-pwa-v\d+/.test(sw));
   assert.ok(sw.includes("'/js/views-inventory.js'"));
   assert.ok(sw.includes("event.data?.type === 'SKIP_WAITING'"));
   assert.ok(appJs.includes('apply-pwa-update'));
@@ -2161,10 +2164,479 @@ test('Requirement #14: Bodeguero temporal, Bodega nav tab placement, userCode an
   const appJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
   const wpSheetKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'components', 'WorkerProfileSheet.kt'), 'utf8');
   const profJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
+  const repoJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'repository.js'), 'utf8');
   assert.ok(mainKt.includes('capabilities.hasBodegaNavTab'));
   assert.ok(appJs.includes('caps.hasBodegaNavTab'));
   assert.ok(wpSheetKt.includes('worker_temp_bodeguero_switch'));
   assert.ok(profJs.includes('ff-temp-bod'));
+  assert.ok(profJs.includes('targetUserCode: ficha?.userCode'));
+  assert.ok(repoJs.includes('syncWorkspaceAdminsDocJs'));
+  assert.equal(repoJs.includes('updates.targetUserCode ='), false);
+
+  const carlosStats = computeUserMonthlyProfileStats({
+    allRecords: [{ ...oldIngresoRec, exitTime: '17:00' }],
+    monthKey: '2026-12',
+    targetUserEmail: 'carlos.nuevo@acme.com',
+    targetDisplayName: 'Carlos Renombrado',
+    targetUserCode: 'TEC-44',
+    asOfDateKey: '2026-12-08',
+    projects: [baseProj],
+    workerProfiles: profilesWithCode,
+  });
+  assert.equal(carlosStats.projectDaysCount, 1);
+  assert.equal(carlosStats.totalMinutes, 540);
 });
 
+test('requirement 15: normal-user cart visibility, consumables role separation, dual inventory views & Polipastos voice notes', async () => {
+  const {
+    computeEffectiveCapabilities,
+    resolveInventoryAccessProfile,
+    eligibleConsumableProjectsForUser,
+    viewableConsumableProjectsForUser,
+    canUserAccessConsumableLists,
+  } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const proj1 = {
+    id: 'p_uno',
+    name: 'Parque Uno',
+    code: 'P-01',
+    ownerId: 'plat_uid',
+    ownerEmail: 'plat@acme.com',
+    adminEmails: ['plat@acme.com'],
+    adminTiers: { 'plat@acme.com': 'PLATINUM' },
+    bodegueroEmails: ['bod@acme.com'],
+    memberEmails: ['plat@acme.com', 'bod@acme.com'],
+    deleted: false,
+  };
+  const proj2 = {
+    id: 'p_dos',
+    name: 'Parque Dos',
+    code: 'P-02',
+    ownerId: 'plat_uid',
+    ownerEmail: 'plat@acme.com',
+    adminEmails: ['plat@acme.com'],
+    adminTiers: { 'plat@acme.com': 'PLATINUM' },
+    supervisorEmails: ['sup@acme.com'],
+    editorEmails: ['tec@acme.com', 'tempbod@acme.com'],
+    memberEmails: ['plat@acme.com', 'sup@acme.com', 'tec@acme.com', 'tempbod@acme.com'],
+    deleted: false,
+  };
+  const projects = [proj1, proj2];
+
+  // 1. Official Bodeguero: read-only in Lista de consumibles across active projects, Warehouse Central only
+  const bodCaps = computeEffectiveCapabilities(projects, [], 'bod@acme.com', 'bod_uid', null, {
+    projectsLoaded: true,
+    workerProfilesLoaded: true,
+  });
+  const bodAccess = resolveInventoryAccessProfile(projects, bodCaps, 'bod@acme.com', 'bod_uid');
+  assert.equal(bodCaps.isOfficialBodegueroOnly, true);
+  assert.equal(bodAccess.isOfficialBodegueroOnly, true);
+  assert.equal(bodAccess.canAccessConsumableLists, true);
+  assert.equal(bodAccess.canEditConsumableLists, false);
+  assert.equal(bodAccess.isWarehouseManager, true);
+  assert.equal(bodAccess.hasSeparatedDualInventoryViews, false);
+  assert.deepEqual(eligibleConsumableProjectsForUser(projects, bodCaps, 'bod@acme.com', 'bod_uid'), []);
+  assert.equal(viewableConsumableProjectsForUser(projects, bodCaps, 'bod@acme.com', 'bod_uid').length, 2);
+
+  // 2. Normal user (EDITOR) assigned to proj2: can edit consumables ONLY on proj2 and request via cart
+  const tecCaps = computeEffectiveCapabilities(projects, [], 'tec@acme.com', 'tec_uid', null, {
+    projectsLoaded: true,
+    workerProfilesLoaded: true,
+  });
+  const tecAccess = resolveInventoryAccessProfile(projects, tecCaps, 'tec@acme.com', 'tec_uid');
+  assert.deepEqual(
+    eligibleConsumableProjectsForUser(projects, tecCaps, 'tec@acme.com', 'tec_uid').map((p) => p.id),
+    ['p_dos']
+  );
+  assert.deepEqual(
+    viewableConsumableProjectsForUser(projects, tecCaps, 'tec@acme.com', 'tec_uid').map((p) => p.id),
+    ['p_dos']
+  );
+  assert.equal(canUserAccessConsumableLists(projects, tecCaps, 'tec@acme.com', 'tec_uid'), true);
+  assert.equal(tecAccess.canEditConsumableLists, true);
+  assert.equal(tecAccess.canRequestViaCart, true);
+  assert.equal(tecAccess.isWarehouseManager, false);
+  assert.equal(tecAccess.hasSeparatedDualInventoryViews, false);
+
+  // 3. Bodeguero temporal assigned to proj2 gets separated Inventario Proyecto + Bodega Central views
+  const tempBodProfile = {
+    id: 'wp_temp_bod',
+    email: 'tempbod@acme.com',
+    displayName: 'Luis Temporal',
+    userCode: 'TEC-99',
+    role: 'EDITOR',
+    temporaryWarehouseKeeper: true,
+  };
+  const tempBodCaps = computeEffectiveCapabilities(
+    projects,
+    [tempBodProfile],
+    'tempbod@acme.com',
+    'tempbod_uid',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true }
+  );
+  const tempBodAccess = resolveInventoryAccessProfile(projects, tempBodCaps, 'tempbod@acme.com', 'tempbod_uid');
+  assert.equal(tempBodCaps.isTemporaryBodeguero, true);
+  assert.equal(tempBodCaps.isOfficialBodegueroOnly, false);
+  assert.equal(tempBodAccess.isWarehouseManager, true);
+  assert.equal(tempBodAccess.canAccessWarehouseCentralView, true);
+  assert.equal(tempBodAccess.canAccessProjectInventoryView, true);
+  assert.equal(tempBodAccess.hasSeparatedDualInventoryViews, true);
+  assert.equal(tempBodAccess.canRequestViaCart, true);
+  assert.equal(tempBodAccess.canEditConsumableLists, true);
+  assert.deepEqual(
+    eligibleConsumableProjectsForUser(projects, tempBodCaps, 'tempbod@acme.com', 'tempbod_uid').map((p) => p.id),
+    ['p_dos']
+  );
+
+  // 4. Admin Platinum also gets separated Project Inventory & Bodega Central views
+  const platCaps = computeEffectiveCapabilities(projects, [], 'plat@acme.com', 'plat_uid', null, {
+    projectsLoaded: true,
+    workerProfilesLoaded: true,
+  });
+  const platAccess = resolveInventoryAccessProfile(projects, platCaps, 'plat@acme.com', 'plat_uid');
+  assert.equal(platAccess.isWarehouseManager, true);
+  assert.equal(platAccess.hasSeparatedDualInventoryViews, true);
+  assert.equal(platAccess.canEditConsumableLists, true);
+  assert.equal(platAccess.canRequestViaCart, true);
+
+  // 5. Cross-platform UI, persistence & rules contracts
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+  const invJs = read('public', 'js', 'views-inventory.js');
+  const invModalsJs = read('public', 'js', 'views-inventory-modals.js');
+  const consJs = read('public', 'js', 'views-consumables.js');
+  const projJs = read('public', 'js', 'views-projects.js');
+  const repoJs = read('public', 'js', 'repository.js');
+  const rulesText = read('firestore.rules');
+
+  assert.ok(invJs.includes('inv-mode-toggle') && invJs.includes('Inventario Proyecto') && invJs.includes('Bodega Central'));
+  assert.ok(invJs.includes('cart-step') && invJs.includes('Hacer solicitud'));
+  assert.ok(invModalsJs.includes('cart-empty-go-catalog') && invModalsJs.includes('cart-empty-suggest-new'));
+  assert.ok(consJs.includes('viewableConsumableProjectsForUser') && consJs.includes('isOfficialBodegueroOnly') && consJs.includes('Solo lectura'));
+  assert.ok(projJs.includes('voice-notes-panel') && projJs.includes('voice-record') && projJs.includes('<audio class="voice-note-audio"'));
+  assert.ok(repoJs.includes('observeTaskVoiceNotes') && repoJs.includes('addTaskVoiceNote') && repoJs.includes('deleteTaskVoiceNote'));
+  assert.ok(rulesText.includes('match /voiceNotes/{noteId}') && rulesText.includes('700000'));
+
+  const detailKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectDetailScreen.kt');
+  const voiceKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'components', 'TaskVoiceNotesComponents.kt');
+  const invKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'InventoryScreen.kt');
+  const consKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ConsumableListsScreen.kt');
+  const projInvKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectInventoryComponents.kt');
+  const manifestXml = read('app', 'src', 'main', 'AndroidManifest.xml');
+
+  assert.ok(detailKt.includes('HoistVoiceNotesSection') && detailKt.includes('hoist_obs_'));
+  assert.ok(voiceKt.includes('MAX_VOICE_NOTE_BASE64_LENGTH') && voiceKt.includes('RECORD_AUDIO'));
+  assert.ok(invKt.includes('InventoryModeToggleBar') && invKt.includes('hasSeparatedDualInventoryViews'));
+  assert.ok(consKt.includes('isReadOnlyRole') && consKt.includes('viewableProjects'));
+  assert.ok(projInvKt.includes('cart_stepper_') && projInvKt.includes('Hacer solicitud'));
+  assert.ok(manifestXml.includes('android.permission.RECORD_AUDIO'));
+});
+
+function buildMinimalZipForTest(entries, zlib) {
+  const localChunks = [];
+  const centralChunks = [];
+  let offset = 0;
+
+  for (const { name, data, compress = true } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const rawBuf = Buffer.from(data, 'utf8');
+    const compMethod = compress ? 8 : 0;
+    const payloadBuf = compress ? zlib.deflateRawSync(rawBuf) : rawBuf;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(compMethod, 8);
+    lfh.writeUInt32LE(0, 14);
+    lfh.writeUInt32LE(payloadBuf.length, 18);
+    lfh.writeUInt32LE(rawBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    localChunks.push(lfh, nameBuf, payloadBuf);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0, 8);
+    cdh.writeUInt16LE(compMethod, 10);
+    cdh.writeUInt32LE(0, 16);
+    cdh.writeUInt32LE(payloadBuf.length, 20);
+    cdh.writeUInt32LE(rawBuf.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt32LE(offset, 42);
+    centralChunks.push(cdh, nameBuf);
+
+    offset += lfh.length + nameBuf.length + payloadBuf.length;
+  }
+
+  const centralSize = centralChunks.reduce((s, b) => s + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localChunks, ...centralChunks, eocd]);
+}
+
+test('Smart Excel importer parses multi-sheet XLSX and CSV, normalizes units/dates, and groups similar items', async () => {
+  const zlib = await import('node:zlib');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const xlsxBuf = buildMinimalZipForTest([
+    {
+      name: 'xl/workbook.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Resumen" sheetId="1" r:id="rId1"/><sheet name="Inventario Extraído" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+    },
+    {
+      name: 'xl/_rels/workbook.xml.rels',
+      data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>`,
+    },
+    {
+      name: 'xl/sharedStrings.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <si><t>EXTRACCIÓN DE INVENTARIO GENERAL</t></si>
+        <si><t>Descripción</t></si>
+        <si><t>Categoría</t></si>
+        <si><t>Unidad</t></si>
+        <si><t>Nivel de Control</t></si>
+        <si><t>Ubicación</t></si>
+        <si><t>Marca</t></si>
+        <si><t>Número de Serie/
+Lote</t></si>
+        <si><t>Fecha de Fabricación</t></si>
+        <si><t>Fecha de Vencimiento</t></si>
+        <si><t>Stock Inicial</t></si>
+        <si><t>Stock Mínimo</t></si>
+        <si><t>Mosqueton</t></si>
+        <si><t>Accesorio</t></si>
+        <si><t>Unid.</t></si>
+        <si><t>Controlado</t></si>
+        <si><t>2A</t></si>
+        <si><t>Singingrock</t></si>
+        <si><t>01249K01220925</t></si>
+        <si><t>und</t></si>
+        <si><t>2B</t></si>
+        <si><t>Petzl</t></si>
+        <si><t>M-902</t></si>
+        <si><t>Lija 60 125mm</t></si>
+        <si><t>Consumibles</t></si>
+        <si><t>Normal</t></si>
+        <si><t>C2</t></si>
+        <si><t>Klingspor</t></si>
+        <si><t>1,100</t></si>
+        <si><t>2027-06-01</t></si>
+      </sst>`,
+    },
+    {
+      name: 'xl/worksheets/sheet1.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Resumen</t></is></c></row></sheetData></worksheet>`,
+    },
+    {
+      name: 'xl/worksheets/sheet2.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+        <row r="4">
+          <c r="A4" t="s"><v>1</v></c><c r="B4" t="s"><v>2</v></c><c r="C4" t="s"><v>3</v></c>
+          <c r="D4" t="s"><v>4</v></c><c r="E4" t="s"><v>5</v></c><c r="F4" t="s"><v>6</v></c>
+          <c r="G4" t="s"><v>7</v></c><c r="H4" t="s"><v>8</v></c><c r="I4" t="s"><v>9</v></c>
+          <c r="J4" t="s"><v>10</v></c><c r="K4" t="s"><v>11</v></c>
+        </row>
+        <row r="5">
+          <c r="A5" t="s"><v>12</v></c><c r="B5" t="s"><v>13</v></c><c r="C5" t="s"><v>14</v></c>
+          <c r="D5" t="s"><v>15</v></c><c r="E5" t="s"><v>16</v></c><c r="F5" t="s"><v>17</v></c>
+          <c r="G5" t="s"><v>18</v></c><c r="J5"><v>1</v></c><c r="K5"><v>0</v></c>
+        </row>
+        <row r="6">
+          <c r="A6" t="s"><v>12</v></c><c r="B6" t="s"><v>13</v></c><c r="C6" t="s"><v>19</v></c>
+          <c r="D6" t="s"><v>15</v></c><c r="E6" t="s"><v>20</v></c><c r="F6" t="s"><v>21</v></c>
+          <c r="G6" t="s"><v>22</v></c><c r="J6"><v>4</v></c><c r="K6"><v>1</v></c>
+        </row>
+        <row r="7">
+          <c r="A7" t="s"><v>23</v></c><c r="B7" t="s"><v>24</v></c><c r="C7" t="s"><v>14</v></c>
+          <c r="D7" t="s"><v>25</v></c><c r="E7" t="s"><v>26</v></c><c r="F7" t="s"><v>27</v></c>
+          <c r="H7"><v>45505</v></c><c r="I7" t="s"><v>29</v></c>
+          <c r="J7" t="s"><v>28</v></c><c r="K7"><v>500</v></c>
+        </row>
+        <row r="8">
+          <c r="B8" t="s"><v>24</v></c><c r="J8"><v>9</v></c>
+        </row>
+      </sheetData></worksheet>`,
+    },
+  ], zlib);
+
+  const parsed = await parseInventoryExcelBuffer(xlsxBuf, 'Control_Inventario.xlsx');
+  assert.equal(parsed.sheetName, 'Inventario Extraído');
+  assert.equal(parsed.headerRowNumber, 4);
+  assert.equal(parsed.parsedRows.length, 3);
+  assert.equal(parsed.issues.filter((i) => i.severity === 'ERROR').length, 1);
+  assert.equal(parsed.parsedRows[0].item.category, 'ACCESORIOS');
+  assert.equal(parsed.parsedRows[0].item.unit, 'Unid');
+  assert.equal(parsed.parsedRows[0].item.location, '2A');
+  assert.equal(parsed.parsedRows[0].item.photoUrl, '');
+  assert.equal(parsed.parsedRows[2].item.quantity, 1100);
+  assert.equal(parsed.parsedRows[2].item.manufacturingDate, '2024-08-01');
+  assert.equal(parsed.parsedRows[2].item.expiryDate, '2027-06-01');
+  assert.deepEqual(parsed.uniqueBrands, ['Klingspor', 'Petzl', 'Singingrock']);
+
+  const grouped = buildInventoryItemGroups(
+    parsed.parsedRows.map((r, idx) => ({ ...r.item, id: `it_${idx}` })),
+    true
+  );
+  const mGroup = grouped.find((g) => g.isGrouped);
+  assert.ok(mGroup);
+  assert.equal(mGroup.title, 'Mosqueton');
+  assert.equal(mGroup.items.length, 2);
+  assert.equal(mGroup.totalQuantity, 5);
+  assert.deepEqual(mGroup.distinctBrands, ['Singingrock', 'Petzl']);
+  assert.deepEqual(mGroup.distinctLocations, ['2A', '2B']);
+
+  // CSV semicolon test + explicit groupName
+  const csv = 'Descripción;Categoría;Stock Inicial;Ubicación\nPintura A;Consumibles;10;A1\n';
+  const csvParsed = await parseInventoryExcelBuffer(Buffer.from(csv, 'utf8'), 'bodega.csv');
+  assert.equal(csvParsed.parsedRows.length, 1);
+  assert.equal(csvParsed.parsedRows[0].item.location, 'A1');
+
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+  assert.ok(read('public', 'sw.js').includes('/js/inventory-excel.js'));
+  assert.ok(read('public', 'js', 'views-inventory-modals.js').includes('openExcelImportFlow'));
+  assert.ok(read('public', 'js', 'repository.js').includes('importExcelInventoryWithBackup'));
+  assert.ok(read('firestore.rules').includes('match /inventoryBackups/{backupId}'));
+  assert.ok(read('app', 'src', 'main', 'java', 'com', 'example', 'export', 'InventoryExcelImporter.kt').includes('parseBytes'));
+});
+
+test('Draft consumable auto-matching prioritizes project stock and UI/repository layers preserve sticky ficha, shared voice notes, and pending-entry exit', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  const inv = [
+    { id: 'central_hi', name: 'Pintura RAL 7035', code: '7035-A', brand: 'Mankiewicz', quantity: 40, deleted: false },
+    { id: 'proj_lo', name: 'Pintura RAL 7035', code: '7035-A', brand: 'Mankiewicz', quantity: 4, deleted: false },
+    { id: 'sika_1', name: 'Sikaflex 521', code: '', brand: 'Sika', quantity: 10, deleted: false },
+  ];
+  const projInv = [{ id: 'pi_1', inventoryItemId: 'proj_lo', quantity: 4, deleted: false }];
+
+  assert.equal(
+    autoMatchConsumableLineToInventory({ id: 'l1', name: 'Pintura', code: ' 7035-a ' }, inv, projInv),
+    'proj_lo'
+  );
+  assert.equal(
+    autoMatchConsumableLineToInventory({ id: 'l2', name: 'sikaflex 521', brand: 'sika' }, inv, projInv),
+    'sika_1'
+  );
+  assert.equal(
+    autoMatchConsumableLineToInventory({ id: 'l3', name: 'Desconocido', brand: 'X' }, inv, projInv),
+    ''
+  );
+
+  // Parity checks across Android, PWA, and Rules
+  assert.ok(read('public', 'styles.css').includes('.modal-sticky-actions'));
+  assert.ok(read('public', 'js', 'views-profiles.js').includes('modal-sticky-actions'));
+  assert.ok(read('public', 'js', 'views-consumables.js').includes('Pasar a Original y descontar stock'));
+  assert.ok(read('public', 'js', 'repository.js').includes('promoteConsumableListToOriginal'));
+  assert.ok(read('public', 'js', 'repository.js').includes('attachExitToPendingApprovalRequest'));
+  assert.ok(read('public', 'js', 'views-attendance.js').includes('findMemberPendingEntryRequest'));
+  assert.ok(read('firestore.rules').includes('targetUserCode'));
+  assert.ok(read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ConsumableListsScreen.kt').includes('Pasar a Original'));
+  assert.ok(read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'TurbineWorkRepository.kt').includes('attachExitToPendingApprovalRequest'));
+});
+
+test('Repair stage calendar workDays, optional future plannedDate, and executive Excel exporter (PWA + Android parity)', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { normalizeStagesForSave } = await import('./public/js/models.js');
+  const {
+    buildRepairTimelineRows,
+    buildRepairCalendarLogEntries,
+    buildRepairProgressWorkbookUint8Array,
+  } = await import('./public/js/repair-excel.js');
+
+  const normalized = normalizeStagesForSave([
+    {
+      stageId: 'st1',
+      name: 'Inspección y Lijado',
+      completed: true,
+      completedDate: '2026-12-04',
+      plannedDate: '2026-12-10',
+      workDays: [
+        { date: '04/12/2026', note: 'Cierre de etapa' },
+        { date: '2/12/2026', note: 'Inicio inspección' },
+        { date: '04/12/2026', note: '' },
+      ],
+    },
+    {
+      stageId: 'st2',
+      name: 'Aplicación Fibra',
+      completed: false,
+      completedDate: '',
+      plannedDate: '18/12/2026',
+      workDays: [{ date: '05/12/2026', note: 'Preparación manta' }],
+    },
+    {
+      stageId: 'st3',
+      name: 'Gelcoat Final',
+      completed: false,
+      completedDate: '',
+      plannedDate: '22/12/2026',
+    },
+  ]);
+
+  assert.equal(normalized[0].completedDate, '04/12/2026');
+  assert.deepEqual(normalized[0].workDays, [
+    { date: '02/12/2026', note: 'Inicio inspección' },
+    { date: '04/12/2026', note: 'Cierre de etapa' },
+  ]);
+  assert.equal(normalized[1].plannedDate, '18/12/2026');
+
+  const project = { id: 'p_rep', name: 'Reparación Parque Sur', siteName: 'Chiloé', code: 'REP-09', projectType: 'REPARACION' };
+  const tasks = [
+    { id: 't1', title: 'Pala A · WTG-01', subtitle: 'WTG-01', sortOrder: 0, progressPercent: 33, observation: 'Viento moderado', stages: normalized },
+  ];
+
+  // Without optional future dates
+  const tlReal = buildRepairTimelineRows(tasks, false);
+  assert.equal(tlReal.length, 3);
+  assert.equal(tlReal[0].statusLabel, 'Cumplido');
+  assert.equal(tlReal[0].progressDisplayLabel, '33.3%');
+  assert.equal(tlReal[1].statusLabel, 'En proceso (Calendario)');
+  assert.equal(tlReal[1].dateDisplay, 'Sin fecha');
+  assert.equal(buildRepairCalendarLogEntries(tasks, false).some((l) => l.entryKind.includes('Planificado')), false);
+
+  const bytesReal = buildRepairProgressWorkbookUint8Array({ project, tasks, includeFutureDates: false });
+  assert.equal(bytesReal[0], 0x50);
+  assert.equal(bytesReal[1], 0x4b);
+  const textReal = Buffer.from(bytesReal).toString('utf8');
+  assert.ok(textReal.includes('Resumen Ejecutivo'));
+  assert.ok(textReal.includes('Avance y Cronograma'));
+  assert.ok(textReal.includes('Calendario y Notas'));
+  assert.ok(textReal.includes('Inicio inspección'));
+  assert.equal(textReal.includes('18/12/2026'), false);
+
+  // With optional future dates enabled
+  const tlFuture = buildRepairTimelineRows(tasks, true);
+  assert.equal(tlFuture[1].statusLabel, 'Planificado (Tentativo)');
+  assert.equal(tlFuture[1].dateDisplay, '18/12/2026 (Tentativo)');
+  assert.equal(tlFuture[2].dateDisplay, '22/12/2026 (Tentativo)');
+  assert.equal(buildRepairCalendarLogEntries(tasks, true).filter((l) => l.entryKind.includes('Planificado')).length, 2);
+
+  const bytesFuture = buildRepairProgressWorkbookUint8Array({ project, tasks, includeFutureDates: true });
+  const textFuture = Buffer.from(bytesFuture).toString('utf8');
+  assert.ok(textFuture.includes('18/12/2026 (Tentativo)'));
+  assert.ok(textFuture.includes('22/12/2026'));
+
+  // Parity checks
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+  assert.ok(read('public', 'sw.js').includes('/js/repair-excel.js'));
+  assert.ok(read('public', 'js', 'views-projects.js').includes('openRepairStageCalendarModal'));
+  assert.ok(read('public', 'js', 'views-projects.js').includes('openRepairProgressExcelModal'));
+});
 

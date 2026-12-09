@@ -70,7 +70,7 @@
         "subtitle": { "type": "string" },
         "sortOrder": { "type": "integer" },
         "progressPercent": { "type": "integer" },
-        "stages": { "type": "array" },
+        "stages": { "type": "array", "description": "Etapas/procedimientos con completedDate, plannedDate opcional y workDays (fechas calendario y notas diarias)." },
         "firstPartDate": { "type": "string" },
         "secondPartDate": { "type": "string" },
         "hoistResult": { "type": "string", "enum": ["", "CERTIFICADO", "NO_CERTIFICADO"] },

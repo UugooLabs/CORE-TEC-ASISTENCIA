@@ -3068,3 +3068,623 @@ test("temporaryWarehouseKeeper grants Central Bodega & dispatch powers to Corpor
   );
 });
 
+test("Bodeguero is strictly read-only in consumableLists, Platinum/Gold/Tech edit only assigned projects, and Polipastos task voiceNotes preserve DB integrity", async () => {
+  const BOD_UID = "bod_ro_uid";
+  const BOD_EMAIL = "bodro@example.com";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bodDb = testEnv.authenticatedContext(BOD_UID, { email: BOD_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const outsiderDb = testEnv.authenticatedContext("outsider_uid", { email: "outsider@example.com", email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, BOD_EMAIL, CAROL_EMAIL, DAVE_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL, BOD_EMAIL, DAVE_EMAIL];
+  const bodegueros = [BOD_EMAIL];
+  const admins = [ALICE_EMAIL, BOB_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [BOB_EMAIL]: "NORMAL" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_hoist_vn").set({
+      ...validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers, bodegueros),
+      projectType: "POLIPASTO",
+    })
+  );
+  // Secondary unassigned project where neither Alice (Platinum? No, Bob owns proj_unassigned) is member
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_other_owner").set(
+      validSharedProjectPayload(BOB_UID, BOB_EMAIL, [BOB_EMAIL, DAVE_EMAIL], [BOB_EMAIL, DAVE_EMAIL], [BOB_EMAIL], ts, [], { [BOB_EMAIL]: "PLATINUM" })
+    )
+  );
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_hoist_vn",
+      approverEmails: [ALICE_EMAIL, BOB_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      bodegueroEmails: [BOD_EMAIL],
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 1. Official Bodeguero CANNOT create, update, or delete consumableLists (even if listed in bodegueroEmails or workspaceConfig/admins),
+  //    whereas assigned Technician (Dave) CAN create & log daily usage, and Bodeguero CAN view read-only.
+  const makeListPayload = (creatorEmail, items = []) => ({
+    ownerId: ALICE_UID,
+    projectId: "proj_hoist_vn",
+    projectName: "San Pedro II",
+    projectCode: "PRJ-042",
+    turbineNumber: "WTG-01",
+    name: "Insumos Pala",
+    memberEmails: members,
+    editorEmails: editors,
+    bodegueroEmails: bodegueros,
+    supervisorEmails: [],
+    adminEmails: admins,
+    items,
+    deleted: false,
+    createdByEmail: creatorEmail,
+    updatedByEmail: creatorEmail,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  await assertFails(
+    bodDb.collection("projects").doc("proj_hoist_vn").collection("consumableLists").doc("cl_bod_denied").set(
+      makeListPayload(BOD_EMAIL)
+    )
+  );
+  const daveListRef = daveDb.collection("projects").doc("proj_hoist_vn").collection("consumableLists").doc("cl_dave_ok");
+  await assertSucceeds(daveListRef.set(makeListPayload(DAVE_EMAIL)));
+
+  // Bodeguero CAN read it, CANNOT log consumption or delete it
+  await assertSucceeds(bodDb.collection("projects").doc("proj_hoist_vn").collection("consumableLists").doc("cl_dave_ok").get());
+  await assertFails(
+    bodDb.collection("projects").doc("proj_hoist_vn").collection("consumableLists").doc("cl_dave_ok").update({
+      name: "Modificado por Bodeguero",
+      updatedByEmail: BOD_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(bodDb.collection("projects").doc("proj_hoist_vn").collection("consumableLists").doc("cl_dave_ok").delete());
+
+  // Unassigned user (Alice is Platinum globally, NOT assigned to proj_other_owner) CANNOT create consumableLists in proj_other_owner
+  await assertFails(
+    aliceDb.collection("projects").doc("proj_other_owner").collection("consumableLists").doc("cl_unassigned").set({
+      ...makeListPayload(ALICE_EMAIL),
+      ownerId: BOB_UID,
+      projectId: "proj_other_owner",
+      memberEmails: [BOB_EMAIL, DAVE_EMAIL],
+      editorEmails: [BOB_EMAIL, DAVE_EMAIL],
+      bodegueroEmails: [],
+      adminEmails: [BOB_EMAIL],
+    })
+  );
+
+  // 2. Polipastos task voiceNotes subcollection
+  const taskRef = aliceDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01");
+  await assertSucceeds(
+    taskRef.set({
+      ...validSharedTaskPayload(ALICE_UID, "proj_hoist_vn", members, editors, admins, ts),
+      bodegueroEmails: bodegueros,
+    })
+  );
+
+  const validVoiceNote = (email, name = "Dave") => ({
+    ownerId: ALICE_UID,
+    projectId: "proj_hoist_vn",
+    taskId: "wtg_01",
+    memberEmails: members,
+    editorEmails: editors,
+    bodegueroEmails: bodegueros,
+    supervisorEmails: [],
+    adminEmails: admins,
+    authorEmail: email,
+    authorName: name,
+    mimeType: "audio/mp4",
+    audioBase64: "AAAAIGZ0eXBtcDQyAAAAAGlzb21tcDQy",
+    durationMs: 4200,
+    createdAtMillis: Date.now(),
+    deleted: false,
+    deletedAtMillis: 0,
+    deletedByEmail: "",
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  // Viewer (Carol) & outsider CANNOT create voice note
+  await assertFails(carolDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01").collection("voiceNotes").doc("vn_carol").set(validVoiceNote(CAROL_EMAIL, "Carol")));
+  await assertFails(outsiderDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01").collection("voiceNotes").doc("vn_out").set(validVoiceNote("outsider@example.com", "Out")));
+
+  // Assigned editor (Dave) creates voice note
+  const daveVoiceRef = daveDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01").collection("voiceNotes").doc("vn_1");
+  await assertSucceeds(daveVoiceRef.set(validVoiceNote(DAVE_EMAIL, "Dave")));
+
+  // ALL assigned members (including Viewer Carol, Bodeguero, Gold Bob, Platinum Alice) CAN listen/read; outsider CANNOT
+  await assertSucceeds(carolDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01").collection("voiceNotes").doc("vn_1").get());
+  await assertSucceeds(carolDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01").collection("voiceNotes").where("memberEmails", "array-contains", CAROL_EMAIL).get());
+  await assertSucceeds(bodDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01").collection("voiceNotes").doc("vn_1").get());
+  await assertFails(outsiderDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01").collection("voiceNotes").doc("vn_1").get());
+
+  // Task progress/observation update does NOT touch or destroy voiceNotes
+  await assertSucceeds(
+    daveDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01").update({
+      firstPartDate: "2026-12-09",
+      observation: "Revisado cableado",
+      progressPercent: 50,
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+  const persistedVn = await assertSucceeds(daveVoiceRef.get());
+  if (!persistedVn.exists || persistedVn.data().audioBase64 !== "AAAAIGZ0eXBtcDQyAAAAAGlzb21tcDQy") {
+    throw new Error("Voice note integrity failed after task update");
+  }
+
+  // Viewer (Carol) CANNOT soft-delete or hard-delete Dave's voice note; author Dave CAN soft-delete
+  await assertFails(
+    carolDb.collection("projects").doc("proj_hoist_vn").collection("tasks").doc("wtg_01").collection("voiceNotes").doc("vn_1").update({
+      deleted: true,
+      deletedAtMillis: Date.now(),
+      deletedByEmail: CAROL_EMAIL,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(
+    daveVoiceRef.update({
+      deleted: true,
+      deletedAtMillis: Date.now(),
+      deletedByEmail: DAVE_EMAIL,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
+test("inventoryItems location & groupName and inventoryBackups chunks enforce Central Warehouse permissions", async () => {
+  const BOD_UID = "bod_excel_uid";
+  const BOD_EMAIL = "bodexcel@example.com";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bodDb = testEnv.authenticatedContext(BOD_UID, { email: BOD_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_wh_excel").set(
+      validSharedProjectPayload(
+        ALICE_UID,
+        ALICE_EMAIL,
+        [ALICE_EMAIL, BOD_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL, BOD_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL],
+        ts,
+        [],
+        { [ALICE_EMAIL]: "PLATINUM" },
+        [BOD_EMAIL]
+      )
+    )
+  );
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_wh_excel",
+      approverEmails: [ALICE_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      bodegueroEmails: [BOD_EMAIL],
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Valid location + groupName on inventoryItems
+  const itemRef = bodDb.collection("inventoryItems").doc("inv_mosq_1");
+  await assertSucceeds(
+    itemRef.set({
+      ownerId: BOD_UID,
+      name: "Mosqueton Acero",
+      code: "01249K01220925",
+      category: "ACCESORIOS",
+      quantity: 1,
+      unit: "Unid",
+      brand: "Singingrock",
+      area: "Bodega",
+      location: "2A",
+      groupName: "Mosquetones",
+      condition: "NUEVO",
+      controlType: "CONTROLADO",
+      controlReason: "STOCK",
+      minStock: 0,
+      manufacturingDate: "",
+      expiryDate: "",
+      expiryAlertDays: 30,
+      photoUrl: "",
+      notes: "",
+      createdByEmail: BOD_EMAIL,
+      updatedByEmail: BOD_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Oversized location (> 60) fails
+  await assertFails(
+    itemRef.update({
+      location: "X".repeat(61),
+      updatedByEmail: BOD_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Technician CANNOT group items or read/create warehouse backups
+  await assertFails(
+    daveDb.collection("inventoryItems").doc("inv_mosq_1").update({
+      groupName: "OtroGrupo",
+      updatedByEmail: DAVE_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(daveDb.collection("inventoryBackups").get());
+  await assertFails(
+    daveDb.collection("inventoryBackups").doc("bkp_bad").set({
+      ownerId: DAVE_UID,
+      sourceFileName: "Inventario.xlsx",
+      itemCount: 1,
+      brandCount: 1,
+      chunkCount: 1,
+      replaceExisting: false,
+      restoredAtMillis: 0,
+      createdByEmail: DAVE_EMAIL,
+      createdByName: "Dave",
+      createdAtMillis: Date.now(),
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Bodeguero CAN create atomic backup header + chunk, read, stamp restore, and delete
+  const backupRef = bodDb.collection("inventoryBackups").doc("bkp_wh_1");
+  const chunkRef = backupRef.collection("chunks").doc("chunk_0");
+  await assertSucceeds(
+    backupRef.set({
+      ownerId: BOD_UID,
+      sourceFileName: "Control_Inventario_Aerogeneradores.xlsx",
+      itemCount: 1,
+      brandCount: 1,
+      chunkCount: 1,
+      replaceExisting: false,
+      restoredAtMillis: 0,
+      createdByEmail: BOD_EMAIL,
+      createdByName: "Bodeguero",
+      createdAtMillis: Date.now(),
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    chunkRef.set({
+      ownerId: BOD_UID,
+      backupId: "bkp_wh_1",
+      chunkIndex: 0,
+      items: [{ id: "inv_mosq_1", name: "Mosqueton Acero", location: "2A" }],
+      brands: [{ name: "Singingrock", nameLower: "singingrock" }],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(aliceDb.collection("inventoryBackups").get());
+  await assertSucceeds(aliceDb.collection("inventoryBackups").doc("bkp_wh_1").collection("chunks").get());
+  await assertSucceeds(
+    aliceDb.collection("inventoryBackups").doc("bkp_wh_1").update({
+      restoredAtMillis: Date.now(),
+      restoredByEmail: ALICE_EMAIL,
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+  await assertSucceeds(chunkRef.delete());
+  await assertSucceeds(backupRef.delete());
+});
+
+test("Voice notes allow newly added project members to list, draft consumable lists promote to original, and pending ENTRY accepts exitTime", async () => {
+  const NEW_MEMBER_UID = "new_mem_uid";
+  const NEW_MEMBER_EMAIL = "newmember@example.com";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const newMemberDb = testEnv.authenticatedContext(NEW_MEMBER_UID, { email: NEW_MEMBER_EMAIL, email_verified: true }).firestore();
+  const outsiderDb = testEnv.authenticatedContext("out_uid_2", { email: "outsider2@example.com", email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  // Project starts with Alice + Dave (not NEW_MEMBER yet)
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_vn_draft").set(
+      validSharedProjectPayload(
+        ALICE_UID,
+        ALICE_EMAIL,
+        [ALICE_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL],
+        ts
+      )
+    )
+  );
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_vn_draft").collection("tasks").doc("wtg_01").set(
+      validSharedTaskPayload(
+        ALICE_UID,
+        "proj_vn_draft",
+        [ALICE_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL],
+        ts
+      )
+    )
+  );
+
+  // Dave creates a voice note when only Alice & Dave were members
+  await assertSucceeds(
+    daveDb.collection("projects").doc("proj_vn_draft").collection("tasks").doc("wtg_01").collection("voiceNotes").doc("vn_pre").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_vn_draft",
+      taskId: "wtg_01",
+      memberEmails: [ALICE_EMAIL, DAVE_EMAIL],
+      editorEmails: [ALICE_EMAIL, DAVE_EMAIL],
+      bodegueroEmails: [],
+      supervisorEmails: [],
+      adminEmails: [ALICE_EMAIL],
+      authorEmail: DAVE_EMAIL,
+      authorName: "Dave",
+      mimeType: "audio/mp4",
+      audioBase64: "AAAAIGZ0eXBtcDQyAAAAAGlzb21tcDQy",
+      durationMs: 3200,
+      createdAtMillis: Date.now(),
+      deleted: false,
+      deletedAtMillis: 0,
+      deletedByEmail: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Alice adds NEW_MEMBER to the project document (even before syncing subcollection voiceNotes)
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_vn_draft").update({
+      memberEmails: [ALICE_EMAIL, DAVE_EMAIL, NEW_MEMBER_EMAIL],
+      editorEmails: [ALICE_EMAIL, DAVE_EMAIL, NEW_MEMBER_EMAIL],
+      updatedAt: new Date(Date.now() - 2000),
+    })
+  );
+
+  // Newly added member CAN list and read pre-existing voiceNotes directly; outsider CANNOT
+  await assertSucceeds(
+    newMemberDb.collection("projects").doc("proj_vn_draft").collection("tasks").doc("wtg_01").collection("voiceNotes").get()
+  );
+  await assertFails(
+    outsiderDb.collection("projects").doc("proj_vn_draft").collection("tasks").doc("wtg_01").collection("voiceNotes").get()
+  );
+
+  // Dave creates a draft consumable list (draft: true) and promotes it to Original (draft: false)
+  const draftListRef = daveDb.collection("projects").doc("proj_vn_draft").collection("consumableLists").doc("cl_draft_1");
+  await assertSucceeds(
+    draftListRef.set({
+      ownerId: ALICE_UID,
+      projectId: "proj_vn_draft",
+      projectName: "Parque Norte",
+      projectCode: "PRJ-042",
+      turbineNumber: "WTG-03",
+      name: "Borrador Pintura",
+      draft: true,
+      memberEmails: [ALICE_EMAIL, DAVE_EMAIL, NEW_MEMBER_EMAIL],
+      editorEmails: [ALICE_EMAIL, DAVE_EMAIL, NEW_MEMBER_EMAIL],
+      bodegueroEmails: [],
+      supervisorEmails: [],
+      adminEmails: [ALICE_EMAIL],
+      items: [],
+      deleted: false,
+      createdByEmail: DAVE_EMAIL,
+      updatedByEmail: DAVE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  // Promote draft -> original (updates draft: false + linked items)
+  await assertSucceeds(
+    draftListRef.update({
+      draft: false,
+      items: [
+        {
+          id: "cli_1",
+          seqOrder: 1,
+          inventoryItemId: "inv_item_1",
+          name: "Pintura RAL 7035",
+          code: "7035",
+          brand: "Mankiewicz",
+          photoUrl: "",
+          unit: "Unid",
+          logs: [],
+        },
+      ],
+      updatedByEmail: DAVE_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Pending ENTRY approval request accepts attaching exitTime by requester/target, but NOT self-approving status
+  const reqRef = daveDb.collection("projects").doc("proj_vn_draft").collection("approvalRequests").doc("req_entry_1");
+  await assertSucceeds(
+    reqRef.set({
+      ownerId: ALICE_UID,
+      projectId: "proj_vn_draft",
+      projectName: "Parque Norte",
+      projectCode: "PRJ-042",
+      memberEmails: [ALICE_EMAIL, DAVE_EMAIL, NEW_MEMBER_EMAIL],
+      editorEmails: [ALICE_EMAIL, DAVE_EMAIL, NEW_MEMBER_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: DAVE_EMAIL,
+      requesterName: "Dave",
+      targetUserEmail: DAVE_EMAIL,
+      targetUserName: "Dave",
+      targetUserCode: "COD-DAVE",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      dateKey: "2026-12-09",
+      displayDate: "09/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    reqRef.update({
+      exitTime: "18:00",
+      manualTime: false,
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+  await assertFails(
+    reqRef.update({
+      status: "APPROVED",
+      resolvedByEmail: DAVE_EMAIL,
+      resolvedByName: "Dave",
+      resolvedByRole: "EDITOR",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Standalone approval request with targetUserCode + attach exitTime
+  const saReqRef = daveDb.collection("standaloneApprovals").doc("sa_req_entry_1");
+  await assertSucceeds(
+    saReqRef.set({
+      ownerId: DAVE_UID,
+      projectId: "standalone_bodega",
+      projectName: "Bodega Central",
+      projectCode: "",
+      memberEmails: [DAVE_EMAIL],
+      editorEmails: [DAVE_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: DAVE_EMAIL,
+      requesterName: "Dave",
+      targetUserEmail: DAVE_EMAIL,
+      targetUserName: "Dave",
+      targetUserCode: "COD-DAVE",
+      workType: "BODEGA",
+      modality: "NORMAL",
+      dateKey: "2026-12-09",
+      displayDate: "09/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:15",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    saReqRef.update({
+      exitTime: "17:45",
+      manualTime: false,
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+});
+
+test("Repair TaskStage rules allow plannedDate and calendar workDays while preserving technician progress updates", async () => {
+  const adminDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const techDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 2000);
+  const members = [ALICE_EMAIL, BOB_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL];
+  const admins = [ALICE_EMAIL];
+
+  await adminDb.collection("projects").doc("proj_rep_cal").set(
+    validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts)
+  );
+  const taskRef = adminDb.collection("projects").doc("proj_rep_cal").collection("tasks").doc("pala_1");
+  await assertSucceeds(
+    taskRef.set({
+      ...validSharedTaskPayload(ALICE_UID, "proj_rep_cal", members, editors, admins, ts),
+      title: "Pala A",
+      stages: [
+        {
+          stageId: "st_1",
+          name: "Lijado",
+          completed: true,
+          completedDate: "04/12/2026",
+          workDays: [
+            { date: "03/12/2026", note: "Inicio lijado borde ataque" },
+            { date: "04/12/2026", note: "Terminación grano fino" },
+          ],
+        },
+        {
+          stageId: "st_2",
+          name: "Gelcoat",
+          completed: false,
+          completedDate: "",
+          plannedDate: "15/12/2026",
+          workDays: [{ date: "05/12/2026", note: "Preparación ambiente" }],
+        },
+      ],
+      progressPercent: 50,
+    })
+  );
+
+  // Tech toggles completion while preserving existing plannedDate / workDays
+  await assertSucceeds(
+    techDb.collection("projects").doc("proj_rep_cal").collection("tasks").doc("pala_1").update({
+      stages: [
+        {
+          stageId: "st_1",
+          name: "Lijado",
+          completed: true,
+          completedDate: "04/12/2026",
+          workDays: [
+            { date: "03/12/2026", note: "Inicio lijado borde ataque" },
+            { date: "04/12/2026", note: "Terminación grano fino" },
+          ],
+        },
+        {
+          stageId: "st_2",
+          name: "Gelcoat",
+          completed: true,
+          completedDate: "09/12/2026",
+          workDays: [{ date: "05/12/2026", note: "Preparación ambiente" }],
+        },
+      ],
+      progressPercent: 100,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Invalid workDays entry missing required 'date' fails validation
+  await assertFails(
+    adminDb.collection("projects").doc("proj_rep_cal").collection("tasks").doc("pala_1").update({
+      stages: [
+        {
+          stageId: "st_1",
+          name: "Lijado",
+          completed: true,
+          completedDate: "04/12/2026",
+          workDays: [{ note: "Sin fecha" }],
+        },
+      ],
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+});

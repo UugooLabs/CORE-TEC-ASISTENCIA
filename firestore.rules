@@ -196,14 +196,29 @@ service cloud.firestore {
              data.notes is string && data.notes.size() <= 200;
     }
 
+    function isValidStageWorkDay(entry) {
+      return entry is map &&
+             entry.keys().hasAll(['date']) &&
+             entry.keys().hasOnly(['date', 'note']) &&
+             entry.date is string && entry.date.size() >= 1 && entry.date.size() <= 32 &&
+             (!('note' in entry) || (entry.note is string && entry.note.size() <= 200));
+    }
+
     function isValidStageEntry(stage) {
       return stage is map &&
              stage.keys().hasAll(['stageId', 'name', 'completed']) &&
-             stage.keys().hasOnly(['stageId', 'name', 'completed', 'completedDate']) &&
+             stage.keys().hasOnly(['stageId', 'name', 'completed', 'completedDate', 'plannedDate', 'workDays']) &&
              stage.stageId is string && stage.stageId.size() >= 1 && stage.stageId.size() <= 64 &&
              stage.name is string && stage.name.size() >= 1 && stage.name.size() <= 80 &&
              stage.completed is bool &&
-             (!('completedDate' in stage) || (stage.completedDate is string && stage.completedDate.size() <= 32));
+             (!('completedDate' in stage) || (stage.completedDate is string && stage.completedDate.size() <= 32)) &&
+             (!('plannedDate' in stage) || (stage.plannedDate is string && stage.plannedDate.size() <= 32)) &&
+             (!('workDays' in stage) || (
+               stage.workDays is list &&
+               stage.workDays.size() <= 60 &&
+               (stage.workDays.size() == 0 || isValidStageWorkDay(stage.workDays[0])) &&
+               (stage.workDays.size() <= 1 || isValidStageWorkDay(stage.workDays[stage.workDays.size() - 1]))
+             ));
     }
 
     function isValidSharedTask(data, projectId) {
@@ -226,6 +241,28 @@ service cloud.firestore {
              data.observation is string && data.observation.size() <= 150 &&
              data.stages is list && data.stages.size() <= 30 &&
              (data.stages.size() == 0 || isValidStageEntry(data.stages[0])) &&
+             data.deleted is bool &&
+             data.deletedAtMillis is int && data.deletedAtMillis >= 0 &&
+             data.deletedByEmail is string && data.deletedByEmail.size() <= 120;
+    }
+
+    function isValidTaskVoiceNote(data, projectId, taskId) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.projectId is string && data.projectId == projectId &&
+             data.taskId is string && data.taskId == taskId &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.memberEmails[0] is string &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.editorEmails[0] is string &&
+             isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
+             isValidOptionalEmailList(data, 'adminEmails') &&
+             data.authorEmail is string && data.authorEmail.size() >= 3 && data.authorEmail.size() <= 120 &&
+             data.authorName is string && data.authorName.size() <= 100 &&
+             data.mimeType is string && data.mimeType in ['audio/mp4', 'audio/webm', 'audio/webm;codecs=opus', 'audio/ogg', 'audio/aac'] &&
+             data.audioBase64 is string && data.audioBase64.size() >= 16 && data.audioBase64.size() <= 700000 &&
+             data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 180000 &&
+             data.createdAtMillis is int && data.createdAtMillis >= 0 &&
              data.deleted is bool &&
              data.deletedAtMillis is int && data.deletedAtMillis >= 0 &&
              data.deletedByEmail is string && data.deletedByEmail.size() <= 120;
@@ -344,6 +381,7 @@ service cloud.firestore {
              (!('requesterRole' in data) || (data.requesterRole is string && data.requesterRole in ['OWNER', 'ADMIN', 'SUPERVISOR', 'EDITOR', 'BODEGUERO', 'VIEWER'])) &&
              data.targetUserEmail is string && data.targetUserEmail.size() >= 1 && data.targetUserEmail.size() <= 120 &&
              (!('userCode' in data) || (data.userCode is string && data.userCode.size() <= 30)) &&
+             (!('targetUserCode' in data) || (data.targetUserCode is string && data.targetUserCode.size() <= 30)) &&
              (!('customActivityId' in data) || (data.customActivityId is string && data.customActivityId.size() <= 64)) &&
              data.workType in ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'] &&
              data.modality in ['NORMAL', 'STANDBY'] &&
@@ -433,6 +471,15 @@ service cloud.firestore {
              ('supervisorEmails' in data) &&
              data.supervisorEmails is list &&
              userEmail() in data.supervisorEmails;
+    }
+
+    function isProjectBodegueroOnly(data, em) {
+      return ('bodegueroEmails' in data) &&
+             data.bodegueroEmails is list &&
+             em in data.bodegueroEmails &&
+             !(('adminEmails' in data) && data.adminEmails is list && em in data.adminEmails) &&
+             !(('supervisorEmails' in data) && data.supervisorEmails is list && em in data.supervisorEmails) &&
+             (!('ownerEmail' in data) || data.ownerEmail != em);
     }
 
     function isVerifiedProjectEditor(data, em) {
@@ -574,6 +621,75 @@ service cloud.firestore {
                          isValidId(taskId) &&
                          exists(/databases/$(database)/documents/projects/$(projectId)) &&
                          isProjectPlatinumAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data);
+
+        match /voiceNotes/{noteId} {
+          allow get: if isValidId(projectId) && isValidId(taskId) && isValidId(noteId) && (
+            (resource != null && (
+              isProjectMember(existing()) ||
+              (hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
+            )) ||
+            (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
+          );
+          allow list: if isValidId(projectId) && isValidId(taskId) && hasVerifiedEmail() && (
+            userEmail() in existing().memberEmails ||
+            (exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
+          );
+
+          allow create: if isValidId(projectId) &&
+                           isValidId(taskId) &&
+                           isValidId(noteId) &&
+                           hasVerifiedEmail() &&
+                           incoming().keys().hasAll(['ownerId', 'projectId', 'taskId', 'memberEmails', 'editorEmails', 'authorEmail', 'authorName', 'mimeType', 'audioBase64', 'durationMs', 'createdAtMillis', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'projectId', 'taskId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'authorEmail', 'authorName', 'mimeType', 'audioBase64', 'durationMs', 'createdAtMillis', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().authorEmail == userEmail() &&
+                           incoming().deleted == false &&
+                           isValidTaskVoiceNote(incoming(), projectId, taskId) &&
+                           isValidTimestamp(incoming().createdAt) &&
+                           isValidTimestamp(incoming().updatedAt) &&
+                           existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
+                           existsAfter(/databases/$(database)/documents/projects/$(projectId)/tasks/$(taskId)) &&
+                           !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
+                           isProjectEditor(getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
+                           incoming().ownerId == getAfter(/databases/$(database)/documents/projects/$(projectId)).data.ownerId &&
+                           userEmail() in incoming().memberEmails;
+
+          allow update: if isValidId(projectId) &&
+                           isValidId(taskId) &&
+                           isValidId(noteId) &&
+                           request.resource.data.ownerId == resource.data.ownerId &&
+                           request.resource.data.projectId == resource.data.projectId &&
+                           request.resource.data.taskId == resource.data.taskId &&
+                           request.resource.data.createdAt == resource.data.createdAt &&
+                           request.resource.data.audioBase64 == resource.data.audioBase64 &&
+                           request.resource.data.mimeType == resource.data.mimeType &&
+                           request.resource.data.durationMs == resource.data.durationMs &&
+                           isValidTimestamp(request.resource.data.updatedAt) &&
+                           (
+                             (
+                               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deleted', 'deletedAtMillis', 'deletedByEmail', 'updatedAt']) &&
+                               request.resource.data.authorEmail == resource.data.authorEmail &&
+                               hasVerifiedEmail() &&
+                               (
+                                 resource.data.authorEmail == userEmail() ||
+                                 isProjectAdmin(resource.data) ||
+                                 isProjectSupervisor(resource.data)
+                               )
+                             ) ||
+                             (
+                               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'authorEmail', 'authorName', 'updatedAt']) &&
+                               isProjectAdmin(resource.data)
+                             )
+                           ) &&
+                           isValidTaskVoiceNote(request.resource.data, projectId, taskId);
+
+          allow delete: if isValidId(projectId) &&
+                           isValidId(taskId) &&
+                           isValidId(noteId) &&
+                           (
+                             (exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectPlatinumAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data)) ||
+                             (hasVerifiedEmail() && existing().authorEmail == userEmail())
+                           );
+        }
       }
 
       match /attendance/{attendanceId} {
@@ -696,7 +812,7 @@ service cloud.firestore {
                          isValidId(requestId) &&
                          hasVerifiedEmail() &&
                          incoming().keys().hasAll(['ownerId', 'projectId', 'projectName', 'memberEmails', 'editorEmails', 'requestType', 'status', 'requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'holiday', 'note', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['ownerId', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'requestType', 'status', 'requesterEmail', 'requesterName', 'requesterRole', 'targetRecordId', 'targetUserEmail', 'targetUserName', 'userCode', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'originalSummary', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['ownerId', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'requestType', 'status', 'requesterEmail', 'requesterName', 'requesterRole', 'targetRecordId', 'targetUserEmail', 'targetUserName', 'userCode', 'targetUserCode', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'originalSummary', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
                          incoming().requesterEmail == userEmail() &&
                          incoming().status == 'PENDING' &&
                          isValidApprovalRequest(incoming(), projectId) &&
@@ -733,9 +849,17 @@ service cloud.firestore {
                              isProjectAdmin(resource.data)
                            ) ||
                            (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'userCode', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'userCode', 'targetUserCode', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
                              request.resource.data.status == resource.data.status &&
                              isProjectApproverAdmin(projectId, resource.data)
+                           ) ||
+                           (
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['exitTime', 'lunchTime', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'updatedAt']) &&
+                             resource.data.status == 'PENDING' &&
+                             request.resource.data.status == 'PENDING' &&
+                             resource.data.requestType in ['ENTRY', 'MANUAL_ENTRY'] &&
+                             hasVerifiedEmail() &&
+                             (resource.data.requesterEmail == userEmail() || resource.data.targetUserEmail == userEmail())
                            )
                          ) &&
                          isValidApprovalRequest(request.resource.data, projectId);
@@ -762,25 +886,16 @@ service cloud.firestore {
                          isValidId(listId) &&
                          hasVerifiedEmail() &&
                          incoming().keys().hasAll(['ownerId', 'projectId', 'projectName', 'name', 'memberEmails', 'editorEmails', 'items', 'deleted', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['ownerId', 'projectId', 'projectName', 'projectCode', 'turbineNumber', 'name', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'items', 'deleted', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['ownerId', 'projectId', 'projectName', 'projectCode', 'turbineNumber', 'name', 'draft', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'items', 'deleted', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
                          incoming().createdByEmail == userEmail() &&
                          incoming().updatedByEmail == userEmail() &&
                          isValidConsumableList(incoming(), projectId) &&
                          isValidTimestamp(incoming().createdAt) &&
                          isValidTimestamp(incoming().updatedAt) &&
                          existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
-                         (
-                           (
-                             !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
-                             matchesParentEditor(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data)
-                           ) ||
-                           (
-                             canManageCentralWarehouse() &&
-                             incoming().ownerId == getAfter(/databases/$(database)/documents/projects/$(projectId)).data.ownerId &&
-                             incoming().memberEmails == getAfter(/databases/$(database)/documents/projects/$(projectId)).data.memberEmails &&
-                             incoming().editorEmails == getAfter(/databases/$(database)/documents/projects/$(projectId)).data.editorEmails
-                           )
-                         );
+                         !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
+                         !isProjectBodegueroOnly(getAfter(/databases/$(database)/documents/projects/$(projectId)).data, userEmail()) &&
+                         matchesParentEditor(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data);
 
         allow update: if isValidId(projectId) &&
                          isValidId(listId) &&
@@ -790,19 +905,16 @@ service cloud.firestore {
                          isValidTimestamp(request.resource.data.updatedAt) &&
                          (
                            (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['projectName', 'projectCode', 'turbineNumber', 'name', 'items', 'deleted', 'updatedByEmail', 'updatedAt']) &&
+                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['projectName', 'projectCode', 'turbineNumber', 'name', 'draft', 'items', 'deleted', 'updatedByEmail', 'updatedAt']) &&
                              request.resource.data.createdByEmail == resource.data.createdByEmail &&
                              hasVerifiedEmail() &&
                              request.resource.data.updatedByEmail == userEmail() &&
-                             (
-                               canManageCentralWarehouse() ||
-                               (
-                                 isProjectEditor(resource.data) &&
-                                 exists(/databases/$(database)/documents/projects/$(projectId)) &&
-                                 !isProjectCorporateAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data)
-                               )
-                             ) &&
-                             (canManageCentralWarehouse() || request.resource.data.deleted == resource.data.deleted || isProjectAdmin(resource.data) || resource.data.createdByEmail == userEmail())
+                             isProjectEditor(resource.data) &&
+                             !isProjectBodegueroOnly(resource.data, userEmail()) &&
+                             exists(/databases/$(database)/documents/projects/$(projectId)) &&
+                             !isProjectCorporateAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data) &&
+                             !isProjectBodegueroOnly(get(/databases/$(database)/documents/projects/$(projectId)).data, userEmail()) &&
+                             (request.resource.data.deleted == resource.data.deleted || isProjectAdmin(resource.data) || resource.data.createdByEmail == userEmail())
                            ) ||
                            (
                              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'createdByEmail', 'updatedByEmail', 'updatedAt']) &&
@@ -813,13 +925,11 @@ service cloud.firestore {
 
         allow delete: if isValidId(projectId) &&
                          isValidId(listId) &&
-                         (
-                           canManageCentralWarehouse() ||
-                           (
-                             (isProjectAdmin(existing()) || (hasVerifiedEmail() && existing().createdByEmail == userEmail())) &&
-                             (!exists(/databases/$(database)/documents/projects/$(projectId)) || !isProjectCorporateAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data))
-                           )
-                         );
+                         (isProjectAdmin(existing()) || (hasVerifiedEmail() && existing().createdByEmail == userEmail())) &&
+                         (!exists(/databases/$(database)/documents/projects/$(projectId)) || (
+                           !isProjectCorporateAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data) &&
+                           !isProjectBodegueroOnly(get(/databases/$(database)/documents/projects/$(projectId)).data, userEmail())
+                         ));
       }
 
       match /projectInventory/{itemId} {
@@ -1216,6 +1326,7 @@ service cloud.firestore {
              (!('projectCode' in data) || (data.projectCode is string && data.projectCode.size() <= 30)) &&
              (!('turbineNumber' in data) || (data.turbineNumber is string && data.turbineNumber.size() <= 60)) &&
              data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             (!('draft' in data) || data.draft is bool) &&
              data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
              data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
@@ -1274,6 +1385,8 @@ service cloud.firestore {
              (!('unit' in data) || (data.unit is string && isValidInventoryUnit(data.unit))) &&
              (!('brand' in data) || (data.brand is string && data.brand.size() <= 60)) &&
              (!('area' in data) || (data.area is string && isValidInventoryArea(data.area))) &&
+             (!('location' in data) || (data.location is string && data.location.size() <= 60)) &&
+             (!('groupName' in data) || (data.groupName is string && data.groupName.size() <= 80)) &&
              (!('condition' in data) || (data.condition is string && isValidInventoryCondition(data.condition, data.category))) &&
              (!('controlType' in data) || (data.controlType is string && isValidInventoryControlType(data.controlType))) &&
              (!('controlReason' in data) || (data.controlReason is string && isValidInventoryControlReason(data.controlReason))) &&
@@ -1295,7 +1408,7 @@ service cloud.firestore {
                        isValidId(itemId) &&
                        canManageCentralWarehouseOrBootstrap() &&
                        incoming().keys().hasAll(['ownerId', 'name', 'code', 'category', 'quantity', 'photoUrl', 'notes', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['ownerId', 'name', 'code', 'category', 'quantity', 'unit', 'brand', 'area', 'condition', 'controlType', 'controlReason', 'minStock', 'manufacturingDate', 'expiryDate', 'expiryAlertDays', 'photoUrl', 'notes', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'name', 'code', 'category', 'quantity', 'unit', 'brand', 'area', 'location', 'groupName', 'condition', 'controlType', 'controlReason', 'minStock', 'manufacturingDate', 'expiryDate', 'expiryAlertDays', 'photoUrl', 'notes', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
                        incoming().ownerId == request.auth.uid &&
                        incoming().createdByEmail == userEmail() &&
                        incoming().updatedByEmail == userEmail() &&
@@ -1309,7 +1422,7 @@ service cloud.firestore {
                        incoming().createdByEmail == existing().createdByEmail &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedByEmail == userEmail() &&
-                       incoming().keys().hasOnly(['ownerId', 'name', 'code', 'category', 'quantity', 'unit', 'brand', 'area', 'condition', 'controlType', 'controlReason', 'minStock', 'manufacturingDate', 'expiryDate', 'expiryAlertDays', 'photoUrl', 'notes', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'name', 'code', 'category', 'quantity', 'unit', 'brand', 'area', 'location', 'groupName', 'condition', 'controlType', 'controlReason', 'minStock', 'manufacturingDate', 'expiryDate', 'expiryAlertDays', 'photoUrl', 'notes', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
                        (
                          canManageCentralWarehouseOrBootstrap() ||
                          (
@@ -1329,6 +1442,78 @@ service cloud.firestore {
                            (existing().ownerId == request.auth.uid || existing().createdByEmail == userEmail())
                          )
                        );
+    }
+
+    function isValidInventoryBackupRecord(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.sourceFileName is string && data.sourceFileName.size() >= 1 && data.sourceFileName.size() <= 160 &&
+             data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 25000 &&
+             data.brandCount is int && data.brandCount >= 0 && data.brandCount <= 5000 &&
+             data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 500 &&
+             data.replaceExisting is bool &&
+             data.restoredAtMillis is int && data.restoredAtMillis >= 0 &&
+             (!('restoredByEmail' in data) || (data.restoredByEmail is string && data.restoredByEmail.size() <= 120)) &&
+             data.createdByEmail is string && data.createdByEmail.size() <= 120 &&
+             data.createdByName is string && data.createdByName.size() <= 100 &&
+             data.createdAtMillis is int && data.createdAtMillis >= 0;
+    }
+
+    match /inventoryBackups/{backupId} {
+      allow get: if hasVerifiedEmail() && isValidId(backupId) && canManageCentralWarehouse();
+      allow list: if hasVerifiedEmail() && canManageCentralWarehouse();
+
+      allow create: if hasVerifiedEmail() &&
+                       isValidId(backupId) &&
+                       canManageCentralWarehouseOrBootstrap() &&
+                       incoming().keys().hasAll(['ownerId', 'sourceFileName', 'itemCount', 'brandCount', 'chunkCount', 'replaceExisting', 'restoredAtMillis', 'createdByEmail', 'createdByName', 'createdAtMillis', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'sourceFileName', 'itemCount', 'brandCount', 'chunkCount', 'replaceExisting', 'restoredAtMillis', 'restoredByEmail', 'createdByEmail', 'createdByName', 'createdAtMillis', 'createdAt', 'updatedAt']) &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().createdByEmail == userEmail() &&
+                       isValidInventoryBackupRecord(incoming()) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+
+      allow update: if hasVerifiedEmail() &&
+                       isValidId(backupId) &&
+                       canManageCentralWarehouseOrBootstrap() &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdByEmail == existing().createdByEmail &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['restoredAtMillis', 'restoredByEmail', 'updatedAt']) &&
+                       incoming().restoredAtMillis is int && incoming().restoredAtMillis >= 0 &&
+                       (!('restoredByEmail' in incoming()) || (incoming().restoredByEmail is string && incoming().restoredByEmail == userEmail())) &&
+                       isValidTimestamp(incoming().updatedAt);
+
+      allow delete: if hasVerifiedEmail() &&
+                       isValidId(backupId) &&
+                       (canManageCentralWarehouse() || existing().ownerId == request.auth.uid);
+
+      match /chunks/{chunkId} {
+        allow get: if hasVerifiedEmail() && isValidId(backupId) && isValidId(chunkId) && canManageCentralWarehouse();
+        allow list: if hasVerifiedEmail() && isValidId(backupId) && canManageCentralWarehouse();
+
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(backupId) &&
+                         isValidId(chunkId) &&
+                         canManageCentralWarehouseOrBootstrap() &&
+                         incoming().keys().hasAll(['ownerId', 'backupId', 'chunkIndex', 'items', 'brands', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['ownerId', 'backupId', 'chunkIndex', 'items', 'brands', 'createdAt', 'updatedAt']) &&
+                         incoming().ownerId == request.auth.uid &&
+                         incoming().backupId == backupId &&
+                         incoming().chunkIndex is int && incoming().chunkIndex >= 0 && incoming().chunkIndex <= 500 &&
+                         incoming().items is list && incoming().items.size() <= 50 &&
+                         incoming().brands is list && incoming().brands.size() <= 500 &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         existsAfter(/databases/$(database)/documents/inventoryBackups/$(backupId));
+
+        allow update: if false;
+
+        allow delete: if hasVerifiedEmail() &&
+                         isValidId(backupId) &&
+                         isValidId(chunkId) &&
+                         (canManageCentralWarehouse() || existing().ownerId == request.auth.uid);
+      }
     }
 
     function isValidInventoryBrand(data) {
@@ -1602,7 +1787,7 @@ service cloud.firestore {
       allow create: if hasVerifiedEmail() &&
                        isValidId(requestId) &&
                        incoming().keys().hasAll(['ownerId', 'projectId', 'projectName', 'memberEmails', 'editorEmails', 'requestType', 'status', 'requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'holiday', 'note', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['ownerId', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'requestType', 'status', 'requesterEmail', 'requesterName', 'requesterRole', 'targetRecordId', 'targetUserEmail', 'targetUserName', 'userCode', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'originalSummary', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'requestType', 'status', 'requesterEmail', 'requesterName', 'requesterRole', 'targetRecordId', 'targetUserEmail', 'targetUserName', 'userCode', 'targetUserCode', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'originalSummary', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'requestedAtMillis', 'resolvedAtMillis', 'createdAt', 'updatedAt']) &&
                        incoming().projectId in ['standalone_oficina', 'standalone_bodega'] &&
                        incoming().modality == 'NORMAL' &&
                        incoming().workType in ['OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'] &&
@@ -1635,9 +1820,16 @@ service cloud.firestore {
                            (isStandaloneAdmin(resource.data) || resource.data.requesterEmail == userEmail() || resource.data.ownerId == request.auth.uid)
                          ) ||
                          (
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'userCode', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'userCode', 'targetUserCode', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
                            request.resource.data.status == resource.data.status &&
                            isStandaloneApproverAdmin(resource.data)
+                         ) ||
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['exitTime', 'lunchTime', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'updatedAt']) &&
+                           resource.data.status == 'PENDING' &&
+                           request.resource.data.status == 'PENDING' &&
+                           resource.data.requestType in ['ENTRY', 'MANUAL_ENTRY'] &&
+                           (resource.data.requesterEmail == userEmail() || resource.data.targetUserEmail == userEmail())
                          )
                        ) &&
                        isValidApprovalRequest(request.resource.data, request.resource.data.projectId);

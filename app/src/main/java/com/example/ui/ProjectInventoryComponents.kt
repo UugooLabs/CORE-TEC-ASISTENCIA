@@ -66,6 +66,7 @@ import com.example.model.InventoryRequestStatus
 import com.example.model.InventoryUnit
 import com.example.model.Project
 import com.example.model.ProjectInventoryItem
+import com.example.model.buildInventoryItemGroups
 import com.example.model.evaluateInventoryItemAlerts
 import com.example.model.formatInventoryQuantity
 import com.example.ui.theme.MonoMetricStyle
@@ -79,8 +80,10 @@ internal fun ProjectInventoryAssignedSection(
   searchQuery: String,
   isDark: Boolean,
   canRequestViaCart: Boolean,
+  cartCount: Int = 0,
   onSelectCategory: (InventoryCategory?) -> Unit,
   onOpenWarehouseTab: () -> Unit,
+  onOpenCart: () -> Unit = {},
 ) {
   val cleanQ = remember(searchQuery) { searchQuery.trim().lowercase(Locale.ROOT) }
   val filtered = remember(projectItems, selectedCategory, cleanQ) {
@@ -95,6 +98,55 @@ internal fun ProjectInventoryAssignedSection(
   }
 
   Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    if (canRequestViaCart) {
+      Surface(
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.AddShoppingCart,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(22.dp),
+          )
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "¿Necesitas materiales o herramientas?",
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+              color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+            Text(
+              text = if (cartCount > 0) "Tienes $cartCount artículo(s) en tu carrito listo(s) para pedir." else "Selecciona artículos del catálogo de Bodega para armar tu pedido.",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+            )
+          }
+          Button(
+            onClick = if (cartCount > 0) onOpenCart else onOpenWarehouseTab,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+            modifier = Modifier
+              .height(40.dp)
+              .testTag("project_make_request_cta"),
+            shape = RoundedCornerShape(12.dp),
+          ) {
+            Text(
+              text = if (cartCount > 0) "Enviar ($cartCount)" else "Hacer solicitud",
+              fontSize = 12.sp,
+              maxLines = 1,
+            )
+          }
+        }
+      }
+    }
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -258,10 +310,15 @@ internal fun WarehouseReadOnlySection(
   items: List<InventoryItem>,
   selectedCategory: InventoryCategory?,
   searchQuery: String,
+  groupSimilar: Boolean = true,
   isDark: Boolean,
   canRequestViaCart: Boolean,
+  cartLines: List<InventoryRequestLine> = emptyList(),
   onSelectCategory: (InventoryCategory?) -> Unit,
+  onToggleGroupSimilar: () -> Unit = {},
   onAddToCart: (InventoryItem) -> Unit,
+  onUpdateCartQty: (lineId: String, nextQty: Double) -> Unit = { _, _ -> },
+  onOpenCart: () -> Unit = {},
   onSuggestNewItem: () -> Unit,
 ) {
   val cleanQ = remember(searchQuery) { searchQuery.trim().lowercase(Locale.ROOT) }
@@ -271,10 +328,16 @@ internal fun WarehouseReadOnlySection(
       val qOk = cleanQ.isBlank() ||
         item.name.lowercase(Locale.ROOT).contains(cleanQ) ||
         item.code.lowercase(Locale.ROOT).contains(cleanQ) ||
-        item.brand.lowercase(Locale.ROOT).contains(cleanQ)
+        item.brand.lowercase(Locale.ROOT).contains(cleanQ) ||
+        item.location.lowercase(Locale.ROOT).contains(cleanQ) ||
+        item.groupName.lowercase(Locale.ROOT).contains(cleanQ)
       catOk && qOk
     }
   }
+  val groups = remember(filtered, groupSimilar) {
+    buildInventoryItemGroups(filtered, groupSimilar)
+  }
+  var expandedGroupKeys by remember { mutableStateOf(setOf<String>()) }
 
   Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
     Row(
@@ -283,6 +346,12 @@ internal fun WarehouseReadOnlySection(
         .horizontalScroll(rememberScrollState()),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+      FilterChip(
+        selected = groupSimilar,
+        onClick = onToggleGroupSimilar,
+        label = { Text(if (groupSimilar) "🗂️ Agrupados" else "Agrupar similares") },
+        modifier = Modifier.testTag("readonly_group_similar_chip"),
+      )
       FilterChip(
         selected = selectedCategory == null,
         onClick = { onSelectCategory(null) },
@@ -299,21 +368,42 @@ internal fun WarehouseReadOnlySection(
     }
 
     if (canRequestViaCart) {
-      FilledTonalButton(
-        onClick = onSuggestNewItem,
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(48.dp)
-          .testTag("project_suggest_new_item_btn"),
-        shape = RoundedCornerShape(14.dp),
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(6.dp))
-        Text("Solicitar ítem nuevo a Bodega")
+        FilledTonalButton(
+          onClick = onSuggestNewItem,
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .testTag("project_suggest_new_item_btn"),
+          shape = RoundedCornerShape(14.dp),
+        ) {
+          Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(4.dp))
+          Text("Ítem nuevo", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Button(
+          onClick = onOpenCart,
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .testTag("warehouse_open_cart_cta"),
+          shape = RoundedCornerShape(14.dp),
+        ) {
+          Icon(Icons.Rounded.ShoppingCart, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = if (cartLines.isEmpty()) "Ver carrito" else "Carrito (${cartLines.size})",
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
     }
 
-    if (filtered.isEmpty()) {
+    if (groups.isEmpty()) {
       Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -332,115 +422,218 @@ internal fun WarehouseReadOnlySection(
         }
       }
     } else {
-      filtered.chunked(2).forEach { row ->
+      val groupedBlocks = groups.filter { it.isGrouped }
+      val singleItems = groups.filter { !it.isGrouped }.map { it.items.first() }
+
+      groupedBlocks.forEach { group ->
+        val isExpanded = group.key in expandedGroupKeys
+        ProjectWarehouseGroupedCard(
+          group = group,
+          expanded = isExpanded,
+          isDark = isDark,
+          canRequestViaCart = canRequestViaCart,
+          cartLines = cartLines,
+          onToggleExpand = {
+            expandedGroupKeys = if (isExpanded) expandedGroupKeys - group.key else expandedGroupKeys + group.key
+          },
+          onAddToCart = onAddToCart,
+          onUpdateCartQty = onUpdateCartQty,
+        )
+      }
+
+      singleItems.chunked(2).forEach { row ->
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           row.forEach { item ->
-            val category = item.resolvedCategory
-            val style = styleForInventoryCategory(category)
-            val tintBg = if (isDark) style.containerDark.copy(alpha = 0.5f) else style.containerLight.copy(alpha = 0.7f)
-            val alerts = evaluateInventoryItemAlerts(item)
-            val cond = item.resolvedCondition
+            ReadOnlyWarehouseItemCard(
+              item = item,
+              isDark = isDark,
+              canRequestViaCart = canRequestViaCart,
+              cartLines = cartLines,
+              onAddToCart = { onAddToCart(item) },
+              onUpdateCartQty = onUpdateCartQty,
+              modifier = Modifier.weight(1f),
+            )
+          }
+          if (row.size == 1) Spacer(modifier = Modifier.weight(1f))
+        }
+      }
+    }
+  }
+}
 
-            Card(
+@Composable
+internal fun ReadOnlyWarehouseItemCard(
+  item: InventoryItem,
+  isDark: Boolean,
+  canRequestViaCart: Boolean,
+  cartLines: List<InventoryRequestLine>,
+  onAddToCart: () -> Unit,
+  onUpdateCartQty: (lineId: String, nextQty: Double) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val category = item.resolvedCategory
+  val style = styleForInventoryCategory(category)
+  val tintBg = if (isDark) style.containerDark.copy(alpha = 0.5f) else style.containerLight.copy(alpha = 0.7f)
+  val alerts = evaluateInventoryItemAlerts(item)
+  val cond = item.resolvedCondition
+
+  Card(
+    modifier = modifier.testTag("readonly_warehouse_card_${item.id}"),
+    shape = RoundedCornerShape(18.dp),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+      Box(
+        modifier = Modifier
+          .fillMaxWidth()
+          .aspectRatio(1.22f)
+          .background(tintBg),
+      ) {
+        InventoryPhotoView(
+          photoUrl = item.photoUrl,
+          contentDescription = item.name,
+          fallbackIcon = style.icon,
+          fallbackTint = if (isDark) Color.White else style.accentColor,
+          modifier = Modifier.fillMaxSize(),
+        )
+        Surface(
+          color = if (item.quantity <= 0.0) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+          shape = RoundedCornerShape(999.dp),
+          modifier = Modifier
+            .align(Alignment.TopEnd)
+            .padding(8.dp),
+        ) {
+          Text(
+            text = "${formatInventoryQuantity(item.quantity)} ${item.resolvedUnit.shortLabel}",
+            style = MonoMetricStyle.copy(
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+              color = if (item.quantity <= 0.0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+            ),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+          )
+        }
+      }
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        if (item.code.isNotBlank() || item.location.isNotBlank()) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            if (item.code.isNotBlank()) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+              ) {
+                Icon(Icons.Rounded.QrCode2, contentDescription = null, modifier = Modifier.size(11.dp), tint = style.accentColor)
+                Text(
+                  text = item.code,
+                  style = MonoMetricStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                  color = style.accentColor,
+                  maxLines = 1,
+                )
+              }
+            }
+            if (item.location.isNotBlank()) {
+              Surface(color = Color(0xFFE0F2FE), shape = RoundedCornerShape(6.dp)) {
+                Text(
+                  text = "📍 ${item.location}",
+                  style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
+                  color = Color(0xFF075985),
+                  modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                  maxLines = 1,
+                )
+              }
+            }
+          }
+        }
+        Text(
+          text = item.name,
+          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+          minLines = 2,
+        )
+        if (item.brand.isNotBlank()) {
+          Text(
+            text = "Marca: ${item.brand}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        if (cond != null) {
+          ConditionPill(condition = cond)
+        }
+        if (alerts.isExpired || alerts.isExpiringSoon) {
+          Text(
+            text = if (alerts.isExpired) "Vencido" else "Vence en ${alerts.daysUntilExpiry}d",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.error,
+          )
+        }
+        if (canRequestViaCart) {
+          val cartLine = cartLines.firstOrNull { !it.isNewItemRequest && it.inventoryItemId == item.id }
+          if (cartLine == null) {
+            Button(
+              onClick = onAddToCart,
+              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
               modifier = Modifier
-                .weight(1f)
-                .testTag("readonly_warehouse_card_${item.id}"),
-              shape = RoundedCornerShape(18.dp),
-              colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                .fillMaxWidth()
+                .height(40.dp)
+                .testTag("add_to_cart_btn_${item.id}"),
+              shape = RoundedCornerShape(10.dp),
             ) {
-              Column(modifier = Modifier.fillMaxWidth()) {
-                Box(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1.22f)
-                    .background(tintBg),
+              Icon(Icons.Rounded.AddShoppingCart, contentDescription = null, modifier = Modifier.size(15.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Al carrito", fontSize = 11.5.sp, maxLines = 1)
+            }
+          } else {
+            Surface(
+              color = MaterialTheme.colorScheme.primaryContainer,
+              shape = RoundedCornerShape(10.dp),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .testTag("cart_stepper_${item.id}"),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                IconButton(
+                  onClick = { onUpdateCartQty(cartLine.id, (cartLine.requestedQty - 1.0).coerceAtLeast(0.0)) },
+                  modifier = Modifier.size(38.dp),
                 ) {
-                  InventoryPhotoView(
-                    photoUrl = item.photoUrl,
-                    contentDescription = item.name,
-                    fallbackIcon = style.icon,
-                    fallbackTint = if (isDark) Color.White else style.accentColor,
-                    modifier = Modifier.fillMaxSize(),
-                  )
-                  Surface(
-                    color = if (item.quantity <= 0.0) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                      .align(Alignment.TopEnd)
-                      .padding(8.dp),
-                  ) {
-                    Text(
-                      text = "${formatInventoryQuantity(item.quantity)} ${item.resolvedUnit.shortLabel}",
-                      style = MonoMetricStyle.copy(
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (item.quantity <= 0.0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
-                      ),
-                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
-                  }
+                  Icon(Icons.Rounded.Remove, contentDescription = "Quitar uno del carrito", modifier = Modifier.size(16.dp))
                 }
-                Column(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(10.dp),
-                  verticalArrangement = Arrangement.spacedBy(5.dp),
+                Text(
+                  text = "${formatInventoryQuantity(cartLine.requestedQty)} en carrito",
+                  style = MonoMetricStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                  color = MaterialTheme.colorScheme.onPrimaryContainer,
+                  maxLines = 1,
+                )
+                IconButton(
+                  onClick = { onUpdateCartQty(cartLine.id, cartLine.requestedQty + 1.0) },
+                  modifier = Modifier.size(38.dp),
                 ) {
-                  if (item.code.isNotBlank()) {
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                      Icon(Icons.Rounded.QrCode2, contentDescription = null, modifier = Modifier.size(11.dp), tint = style.accentColor)
-                      Text(
-                        text = item.code,
-                        style = MonoMetricStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                        color = style.accentColor,
-                        maxLines = 1,
-                      )
-                    }
-                  }
-                  Text(
-                    text = item.name,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    minLines = 2,
-                  )
-                  if (cond != null) {
-                    ConditionPill(condition = cond)
-                  }
-                  if (alerts.isExpired || alerts.isExpiringSoon) {
-                    Text(
-                      text = if (alerts.isExpired) "Vencido" else "Vence en ${alerts.daysUntilExpiry}d",
-                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                      color = MaterialTheme.colorScheme.error,
-                    )
-                  }
-                  if (canRequestViaCart) {
-                    Button(
-                      onClick = { onAddToCart(item) },
-                      contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .height(38.dp)
-                        .testTag("add_to_cart_btn_${item.id}"),
-                      shape = RoundedCornerShape(10.dp),
-                    ) {
-                      Icon(Icons.Rounded.AddShoppingCart, contentDescription = null, modifier = Modifier.size(15.dp))
-                      Spacer(modifier = Modifier.width(4.dp))
-                      Text("Al carrito", fontSize = 11.5.sp, maxLines = 1)
-                    }
-                  }
+                  Icon(Icons.Rounded.Add, contentDescription = "Sumar uno al carrito", modifier = Modifier.size(16.dp))
                 }
               }
             }
           }
-          if (row.size == 1) Spacer(modifier = Modifier.weight(1f))
         }
       }
     }
@@ -452,12 +645,33 @@ internal fun ProjectMyRequestsSection(
   requests: List<InventoryRequest>,
   currentUserEmail: String,
   isMutating: Boolean,
+  canRequestViaCart: Boolean = false,
+  cartCount: Int = 0,
+  onOpenWarehouseTab: () -> Unit = {},
+  onOpenCart: () -> Unit = {},
   onCancelRequest: (String) -> Unit,
 ) {
   val cleanEmail = remember(currentUserEmail) { currentUserEmail.trim().lowercase(Locale.ROOT) }
   val sorted = remember(requests) { requests.sortedByDescending { it.requestedAtMillis } }
 
   Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    if (canRequestViaCart) {
+      Button(
+        onClick = if (cartCount > 0) onOpenCart else onOpenWarehouseTab,
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(48.dp)
+          .testTag("requests_new_request_cta"),
+        shape = RoundedCornerShape(14.dp),
+      ) {
+        Icon(Icons.Rounded.AddShoppingCart, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          if (cartCount > 0) "Completar y enviar pedido ($cartCount en carrito)"
+          else "Hacer nueva solicitud a Bodega",
+        )
+      }
+    }
     if (sorted.isEmpty()) {
       Card(
         modifier = Modifier.fillMaxWidth(),
@@ -584,6 +798,8 @@ internal fun InventoryCartDialog(
   onRemoveLine: (lineId: String) -> Unit,
   onClearCart: () -> Unit,
   onSubmit: (project: Project, turbineNumber: String, notes: String) -> Unit,
+  onBrowseCatalog: () -> Unit = {},
+  onSuggestNewItem: () -> Unit = {},
   onDismiss: () -> Unit,
 ) {
   var selectedProjectId by remember(defaultProjectId, eligibleProjects) {
@@ -608,10 +824,34 @@ internal fun InventoryCartDialog(
       ) {
         if (cartLines.isEmpty()) {
           Text(
-            text = "Tu carrito está vacío. Agrega artículos desde la pestaña Bodega o solicita un ítem nuevo.",
+            text = "Tu carrito está vacío. Selecciona artículos del catálogo de Bodega o solicita un ítem nuevo para armar tu pedido.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          FilledTonalButton(
+            onClick = {
+              onDismiss()
+              onBrowseCatalog()
+            },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+          ) {
+            Icon(Icons.Rounded.AddShoppingCart, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Ir al catálogo de Bodega")
+          }
+          OutlinedButton(
+            onClick = {
+              onDismiss()
+              onSuggestNewItem()
+            },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+          ) {
+            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Solicitar ítem nuevo")
+          }
         } else {
           if (eligibleProjects.isNotEmpty()) {
             Text("Proyecto destino *", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold))

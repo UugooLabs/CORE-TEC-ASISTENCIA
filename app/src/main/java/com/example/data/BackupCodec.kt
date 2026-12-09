@@ -165,13 +165,22 @@ object BackupCodec {
         tObj.put("observation", t.observation.trim().take(150))
         val stArr = JSONArray()
         t.stages.take(30).forEach { st ->
-          stArr.put(
-            JSONObject()
-              .put("stageId", st.stageId.ifBlank { UUID.randomUUID().toString().take(12) }.take(64))
-              .put("name", st.name.trim().ifBlank { "Etapa" }.take(80))
-              .put("completed", st.completed)
-              .put("completedDate", if (st.completed) st.completedDate.trim().take(32) else "")
-          )
+          val stObj = JSONObject()
+            .put("stageId", st.stageId.ifBlank { UUID.randomUUID().toString().take(12) }.take(64))
+            .put("name", st.name.trim().ifBlank { "Etapa" }.take(80))
+            .put("completed", st.completed)
+            .put("completedDate", if (st.completed) st.completedDate.trim().take(32) else "")
+          val cleanPlanned = st.plannedDate.trim().take(32)
+          if (cleanPlanned.isNotEmpty()) stObj.put("plannedDate", cleanPlanned)
+          val wdList = com.example.model.normalizeStageWorkDays(st.workDays)
+          if (wdList.isNotEmpty()) {
+            val wdArr = JSONArray()
+            wdList.forEach { wd ->
+              wdArr.put(JSONObject().put("date", wd.date).put("note", wd.note))
+            }
+            stObj.put("workDays", wdArr)
+          }
+          stArr.put(stObj)
         }
         tObj.put("stages", stArr)
         tasksArr.put(tObj)
@@ -307,12 +316,30 @@ object BackupCodec {
           val sName = sObj.optString("name", "").trim().take(80)
           if (sName.isBlank()) continue
           val completed = sObj.optBoolean("completed", false)
+          val wdArr = sObj.optJSONArray("workDays")
+          val parsedWorkDays = mutableListOf<com.example.model.TaskStageWorkDay>()
+          if (wdArr != null) {
+            for (wIdx in 0 until wdArr.length()) {
+              val wObj = wdArr.optJSONObject(wIdx) ?: continue
+              val wDate = wObj.optString("date", "").trim().take(32)
+              if (wDate.isNotEmpty()) {
+                parsedWorkDays.add(
+                  com.example.model.TaskStageWorkDay(
+                    date = wDate,
+                    note = wObj.optString("note", "").trim().take(200),
+                  )
+                )
+              }
+            }
+          }
           parsedStages.add(
             TaskStage(
               stageId = sObj.optString("stageId", "").ifBlank { "st_${i}_${tIdx}_$sIdx" }.take(64),
               name = sName,
               completed = completed,
               completedDate = if (completed) sObj.optString("completedDate", "").trim().take(32) else "",
+              plannedDate = sObj.optString("plannedDate", "").trim().take(32),
+              workDays = com.example.model.normalizeStageWorkDays(parsedWorkDays),
             )
           )
         }
@@ -606,11 +633,23 @@ object BackupCodec {
         val sid = (st["stageId"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
         val sName = (st["name"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
         val completed = st["completed"] as? Boolean ?: false
+        @Suppress("UNCHECKED_CAST")
+        val rawWd = (st["workDays"] as? List<Map<String, Any?>>).orEmpty()
+        val parsedWd = rawWd.mapNotNull { w ->
+          val wdDate = ((w["date"] as? String) ?: "").trim().take(32)
+          if (wdDate.isBlank()) null
+          else com.example.model.TaskStageWorkDay(
+            date = wdDate,
+            note = ((w["note"] as? String) ?: "").trim().take(200),
+          )
+        }
         TaskStage(
           stageId = sid.take(64),
           name = sName.take(80),
           completed = completed,
           completedDate = if (completed) ((st["completedDate"] as? String) ?: "").trim().take(32) else "",
+          plannedDate = ((st["plannedDate"] as? String) ?: "").trim().take(32),
+          workDays = com.example.model.normalizeStageWorkDays(parsedWd),
         )
       }
       ProjectTask(

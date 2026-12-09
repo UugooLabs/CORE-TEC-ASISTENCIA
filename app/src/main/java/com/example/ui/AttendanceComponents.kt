@@ -77,6 +77,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.location.DeviceCoordinates
+import com.example.model.ApprovalRequestType
+import com.example.model.ApprovalStatus
+import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceCrew
 import com.example.model.AttendanceModality
 import com.example.model.AttendanceOvertimeBreakdown
@@ -173,6 +176,7 @@ fun TodayClockCard(
   selectedCustomActivityId: String = "",
   selectedModality: AttendanceModality,
   todayRecordsForProject: List<AttendanceRecord>,
+  todayPendingRequestsForSelected: List<AttendanceApprovalRequest> = emptyList(),
   isTodayHoliday: Boolean,
   isMutating: Boolean,
   pendingUploadCountToday: Int = 0,
@@ -212,17 +216,35 @@ fun TodayClockCard(
         (selectedWorkType != AttendanceWorkType.CUSTOM || it.customActivityId == selectedCustomActivityId)
     }
   }
+  val scopedPendingEntries = remember(todayPendingRequestsForSelected, selectedWorkType, selectedCustomActivityId) {
+    todayPendingRequestsForSelected.filter { req ->
+      req.resolvedStatus == ApprovalStatus.PENDING &&
+        (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
+        req.resolvedWorkType == selectedWorkType &&
+        (selectedWorkType != AttendanceWorkType.CUSTOM || req.customActivityId == selectedCustomActivityId) &&
+        req.entryTime.isNotBlank()
+    }
+  }
+  val scopedPendingExits = remember(todayPendingRequestsForSelected, selectedWorkType, selectedCustomActivityId) {
+    todayPendingRequestsForSelected.filter { req ->
+      req.resolvedStatus == ApprovalStatus.PENDING &&
+        req.resolvedWorkType == selectedWorkType &&
+        (selectedWorkType != AttendanceWorkType.CUSTOM || req.customActivityId == selectedCustomActivityId) &&
+        req.exitTime.isNotBlank()
+    }
+  }
   val markedEntries = scopedRecords.filter { it.entryTime.isNotBlank() }
   val markedLunches = scopedRecords.filter { it.lunchTime.isNotBlank() }
   val markedExits = scopedRecords.filter { it.exitTime.isNotBlank() }
-  val canMarkExit = selectedWorkType == AttendanceWorkType.CASA || markedEntries.isNotEmpty()
-  val entryLabelText = if (markedEntries.isEmpty()) {
-    "Marcar ahora"
-  } else {
-    "${markedEntries.size} reg. · ${markedEntries.last().entryTime}"
+  val canMarkExit = selectedWorkType == AttendanceWorkType.CASA || markedEntries.isNotEmpty() || scopedPendingEntries.isNotEmpty()
+  val entryLabelText = when {
+    markedEntries.isNotEmpty() -> "${markedEntries.size} reg. · ${markedEntries.last().entryTime}"
+    scopedPendingEntries.isNotEmpty() -> "Pend. · ${scopedPendingEntries.first().entryTime}"
+    else -> "Marcar ahora"
   }
   val exitLabelText = when {
     markedExits.isNotEmpty() -> "${markedExits.size} reg. · ${markedExits.last().exitTime}"
+    scopedPendingExits.isNotEmpty() -> "Pend. · ${scopedPendingExits.first().exitTime}"
     !canMarkExit -> "Marca ingreso primero"
     else -> "Marcar ahora"
   }
@@ -420,7 +442,7 @@ fun TodayClockCard(
             ClockMarkButton(
               label = entryTitle,
               timeText = entryLabelText,
-              isMarked = markedEntries.isNotEmpty(),
+              isMarked = markedEntries.isNotEmpty() || scopedPendingEntries.isNotEmpty(),
               icon = Icons.Rounded.Login,
               accentColor = completeColor,
               enabled = !isMutating,
@@ -433,7 +455,7 @@ fun TodayClockCard(
             ClockMarkButton(
               label = exitTitle,
               timeText = exitLabelText,
-              isMarked = markedExits.isNotEmpty(),
+              isMarked = markedExits.isNotEmpty() || scopedPendingExits.isNotEmpty(),
               isBlocked = !canMarkExit,
               icon = Icons.Rounded.Logout,
               accentColor = exitColor,
@@ -564,6 +586,7 @@ fun CrewConfirmAndShareDialog(
   activeCrew: List<CrewMember>,
   isMutating: Boolean,
   todayRecordsForProject: List<AttendanceRecord> = emptyList(),
+  pendingRequestsForProjectToday: List<AttendanceApprovalRequest> = emptyList(),
   hasLocationPermission: Boolean = true,
   isLocatingLocation: Boolean = false,
   isLocationServiceEnabled: Boolean = true,
@@ -601,17 +624,46 @@ fun CrewConfirmAndShareDialog(
 
   val todayDisplay = remember { SimpleDateFormat("dd/MM/yyyy", Locale.US).format(Date()) }
   val activeEmails = remember(activeCrew) { activeCrew.map { it.normalizedEmail }.toSet() }
-  val membersWithoutEntry = remember(isEntry, workType, activeCrew, todayRecordsForProject) {
+  val membersWithoutEntry = remember(isEntry, workType, customActivityId, activeCrew, todayRecordsForProject, pendingRequestsForProjectToday) {
     if (isEntry || workType == AttendanceWorkType.CASA) {
       emptyList()
     } else {
       activeCrew.filter { member ->
         val em = member.normalizedEmail
-        todayRecordsForProject.none { rec ->
+        val hasRecordEntry = todayRecordsForProject.any { rec ->
           (rec.normalizedEmail == em || rec.userId == em) && rec.entryTime.isNotBlank()
         }
+        val hasPendingEntry = pendingRequestsForProjectToday.any { req ->
+          req.resolvedStatus == ApprovalStatus.PENDING &&
+            (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
+            req.resolvedWorkType == workType &&
+            (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId) &&
+            req.entryTime.isNotBlank() &&
+            (req.targetUserEmail.equals(em, ignoreCase = true) || req.requesterEmail.equals(em, ignoreCase = true))
+        }
+        !hasRecordEntry && !hasPendingEntry
       }
     }
+  }
+  val usingPendingEntryNotice = remember(isEntry, workType, customActivityId, activeCrew, todayRecordsForProject, pendingRequestsForProjectToday, membersWithoutEntry) {
+    !isEntry &&
+      workType != AttendanceWorkType.CASA &&
+      membersWithoutEntry.isEmpty() &&
+      activeCrew.any { member ->
+        val em = member.normalizedEmail
+        val hasRecordEntry = todayRecordsForProject.any { rec ->
+          (rec.normalizedEmail == em || rec.userId == em) && rec.entryTime.isNotBlank()
+        }
+        val hasPendingEntry = pendingRequestsForProjectToday.any { req ->
+          req.resolvedStatus == ApprovalStatus.PENDING &&
+            (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
+            req.resolvedWorkType == workType &&
+            (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId) &&
+            req.entryTime.isNotBlank() &&
+            (req.targetUserEmail.equals(em, ignoreCase = true) || req.requesterEmail.equals(em, ignoreCase = true))
+        }
+        !hasRecordEntry && hasPendingEntry
+      }
   }
   val activePolicy = remember(workType, policyForWorkType) { policyForWorkType(workType) }
   val scheduledStartMins = remember(activePolicy, todayDateKey) {
@@ -690,6 +742,22 @@ fun CrewConfirmAndShareDialog(
               text = "Sin ingreso previo: ${membersWithoutEntry.joinToString(", ") { it.bestLabel() }}. Deben marcar ingreso antes de poder marcar la salida.",
               style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
               color = MaterialTheme.colorScheme.onErrorContainer,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            )
+          }
+        } else if (usingPendingEntryNotice) {
+          Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.68f),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("pending_entry_exit_attach_notice"),
+          ) {
+            Text(
+              text = "Tu ingreso de hoy sigue pendiente de confirmación o sincronización. La salida se guardará adjunta a esa misma solicitud.",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+              color = MaterialTheme.colorScheme.onSecondaryContainer,
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             )
           }

@@ -2735,5 +2735,549 @@ class WindWorkModelsTest {
     assertEquals(true, joinedXml.contains("Elena Corporativa"))
     assertEquals(true, joinedXml.contains("Pedro Bodega"))
     assertEquals(true, joinedXml.contains("Días Oficina"))
+
+    // 5. Profile monthly stats preserve old records via userCode even if email & name changed
+    val carlosProfileStats = com.example.model.computeUserMonthlyProfileStats(
+      allRecords = listOf(
+        oldEntryRec.copy(exitTime = "17:00"),
+      ),
+      monthKey = "2026-12",
+      targetUserEmail = "carlos.nuevo@acme.com",
+      targetDisplayName = "Carlos Renombrado",
+      targetUserCode = "TEC-44",
+      asOfDateKey = "2026-12-08",
+      projects = listOf(baseProj),
+      workerProfiles = profiles,
+    )
+    assertEquals(1, carlosProfileStats.projectDaysCount)
+    assertEquals(540, carlosProfileStats.totalMinutes)
+  }
+
+  @Test
+  fun requirement15_consumablesRoleSeparationDualViewsAndHoistVoiceNotes() {
+    val proj1 = com.example.model.Project(
+      id = "p_uno",
+      name = "Parque Uno",
+      code = "P-01",
+      ownerId = "plat_uid",
+      ownerEmail = "plat@acme.com",
+      adminEmails = listOf("plat@acme.com"),
+      adminTiers = mapOf("plat@acme.com" to com.example.model.AdminTier.PLATINUM.name),
+      bodegueroEmails = listOf("bod@acme.com"),
+      memberEmails = listOf("plat@acme.com", "bod@acme.com"),
+    )
+    val proj2 = com.example.model.Project(
+      id = "p_dos",
+      name = "Parque Dos",
+      code = "P-02",
+      ownerId = "plat_uid",
+      ownerEmail = "plat@acme.com",
+      adminEmails = listOf("plat@acme.com"),
+      adminTiers = mapOf("plat@acme.com" to com.example.model.AdminTier.PLATINUM.name),
+      supervisorEmails = listOf("sup@acme.com"),
+      editorEmails = listOf("tec@acme.com", "tempbod@acme.com"),
+      memberEmails = listOf("plat@acme.com", "sup@acme.com", "tec@acme.com", "tempbod@acme.com"),
+    )
+    val allProjects = listOf(proj1, proj2)
+
+    // 1. Official Bodeguero: Lista de consumibles strictly read-only across active projects
+    val officialBodCaps = com.example.model.EffectiveUserCapabilities(
+      hasWorkspaceAccess = true,
+      isBodegueroEffective = true,
+      isOfficialBodeguero = true,
+    )
+    assertEquals(true, officialBodCaps.isOfficialBodegueroOnly)
+    val officialBodAccess = com.example.model.resolveInventoryAccessProfile(
+      projects = allProjects,
+      capabilities = officialBodCaps,
+      emailLower = "bod@acme.com",
+      uid = "bod_uid",
+    )
+    assertEquals(true, officialBodAccess.isOfficialBodegueroOnly)
+    assertEquals(true, officialBodAccess.canAccessConsumableLists)
+    assertEquals(false, officialBodAccess.canEditConsumableLists)
+    assertEquals(true, officialBodAccess.isWarehouseManager)
+    assertEquals(false, officialBodAccess.hasSeparatedDualInventoryViews)
+    assertEquals(0, com.example.model.eligibleConsumableProjectsForUser(allProjects, officialBodCaps, "bod@acme.com", "bod_uid").size)
+    assertEquals(2, com.example.model.viewableConsumableProjectsForUser(allProjects, officialBodCaps, "bod@acme.com", "bod_uid").size)
+
+    // 2. Normal user (EDITOR): editable consumable lists ONLY on assigned project + cart access
+    val editorCaps = com.example.model.EffectiveUserCapabilities(hasWorkspaceAccess = true)
+    val editorAccess = com.example.model.resolveInventoryAccessProfile(
+      projects = allProjects,
+      capabilities = editorCaps,
+      emailLower = "tec@acme.com",
+      uid = "tec_uid",
+    )
+    val editorEligible = com.example.model.eligibleConsumableProjectsForUser(allProjects, editorCaps, "tec@acme.com", "tec_uid")
+    val editorViewable = com.example.model.viewableConsumableProjectsForUser(allProjects, editorCaps, "tec@acme.com", "tec_uid")
+    assertEquals(listOf("p_dos"), editorEligible.map { it.id })
+    assertEquals(listOf("p_dos"), editorViewable.map { it.id })
+    assertEquals(true, editorAccess.canEditConsumableLists)
+    assertEquals(true, editorAccess.canRequestViaCart)
+    assertEquals(false, editorAccess.isWarehouseManager)
+    assertEquals(false, editorAccess.hasSeparatedDualInventoryViews)
+
+    // 3. Bodeguero temporal assigned to p_dos gets separated Inventario Proyecto + Bodega Central views
+    val tempBodCaps = com.example.model.EffectiveUserCapabilities(
+      hasWorkspaceAccess = true,
+      isBodegueroEffective = true,
+      isTemporaryBodeguero = true,
+    )
+    val tempBodAccess = com.example.model.resolveInventoryAccessProfile(
+      projects = allProjects,
+      capabilities = tempBodCaps,
+      emailLower = "tempbod@acme.com",
+      uid = "tempbod_uid",
+    )
+    assertEquals(true, tempBodAccess.isWarehouseManager)
+    assertEquals(true, tempBodAccess.canAccessWarehouseCentralView)
+    assertEquals(true, tempBodAccess.canAccessProjectInventoryView)
+    assertEquals(true, tempBodAccess.hasSeparatedDualInventoryViews)
+    assertEquals(true, tempBodAccess.canRequestViaCart)
+    assertEquals(true, tempBodAccess.canEditConsumableLists)
+    assertEquals(
+      listOf("p_dos"),
+      com.example.model.eligibleConsumableProjectsForUser(allProjects, tempBodCaps, "tempbod@acme.com", "tempbod_uid").map { it.id },
+    )
+
+    // 4. Admin Platinum also gets separated Project Inventory & Bodega Central views
+    val platCaps = com.example.model.EffectiveUserCapabilities(
+      hasWorkspaceAccess = true,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      isRealPlatinum = true,
+      realAdminTier = com.example.model.AdminTier.PLATINUM,
+      effectiveAdminTier = com.example.model.AdminTier.PLATINUM,
+    )
+    val platAccess = com.example.model.resolveInventoryAccessProfile(
+      projects = allProjects,
+      capabilities = platCaps,
+      emailLower = "plat@acme.com",
+      uid = "plat_uid",
+    )
+    assertEquals(true, platAccess.isWarehouseManager)
+    assertEquals(true, platAccess.hasSeparatedDualInventoryViews)
+    assertEquals(true, platAccess.canEditConsumableLists)
+    assertEquals(true, platAccess.canRequestViaCart)
+
+    // 5. TaskVoiceNote data contract for Polipastos voice notes
+    val vn = com.example.model.TaskVoiceNote(
+      id = "vn_01",
+      ownerId = "plat_uid",
+      projectId = "p_dos",
+      taskId = "wtg_05",
+      memberEmails = proj2.memberEmails,
+      editorEmails = proj2.editorEmails,
+      supervisorEmails = proj2.supervisorEmails,
+      adminEmails = proj2.adminEmails,
+      authorEmail = "tec@acme.com",
+      authorName = "Carlos Tec",
+      mimeType = "audio/mp4",
+      audioBase64 = "UklGRg==",
+      durationMs = 12_500L,
+      createdAtMillis = 1_765_200_000_000L,
+    )
+    assertEquals("p_dos", vn.projectId)
+    assertEquals("wtg_05", vn.taskId)
+    assertEquals("audio/mp4", vn.mimeType)
+    assertEquals(false, vn.deleted)
+    assertEquals(true, vn.memberEmails.contains("tec@acme.com"))
+  }
+
+  @Test
+  fun excelImporterParsesMultiSheetWorkbookNormalizesFieldsAndGroupsSimilarItems() {
+    val bos = java.io.ByteArrayOutputStream()
+    java.util.zip.ZipOutputStream(bos).use { zos ->
+      fun putEntry(name: String, content: String) {
+        zos.putNextEntry(java.util.zip.ZipEntry(name))
+        zos.write(content.toByteArray(Charsets.UTF_8))
+        zos.closeEntry()
+      }
+      putEntry(
+        "xl/workbook.xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <sheets>
+            <sheet name="Resumen" sheetId="1" r:id="rId1"/>
+            <sheet name="Inventario Extraído" sheetId="2" r:id="rId2"/>
+          </sheets>
+        </workbook>""",
+      )
+      putEntry(
+        "xl/_rels/workbook.xml.rels",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+        </Relationships>""",
+      )
+      putEntry(
+        "xl/sharedStrings.xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si><t>EXTRACCIÓN DE INVENTARIO GENERAL – AEROGENERADORES</t></si>
+          <si><t>Descripción</t></si>
+          <si><t>Categoría</t></si>
+          <si><t>Unidad</t></si>
+          <si><t>Nivel de Control</t></si>
+          <si><t>Ubicación</t></si>
+          <si><t>Marca</t></si>
+          <si><t>Número de Serie/
+Lote</t></si>
+          <si><t>Fecha de Fabricación</t></si>
+          <si><t>Fecha de Vencimiento</t></si>
+          <si><t>Stock Inicial</t></si>
+          <si><t>Stock Mínimo</t></si>
+          <si><t>Mosqueton</t></si>
+          <si><t>Accesorio</t></si>
+          <si><t>Unid.</t></si>
+          <si><t>Controlado</t></si>
+          <si><t>2A</t></si>
+          <si><t>Singingrock</t></si>
+          <si><t>01249K01220925</t></si>
+          <si><t>und</t></si>
+          <si><t>2B</t></si>
+          <si><t>Petzl</t></si>
+          <si><t>M-902</t></si>
+          <si><t>Lija 60 125mm</t></si>
+          <si><t>Consumibles</t></si>
+          <si><t>Normal</t></si>
+          <si><t>C2</t></si>
+          <si><t>Klingspor</t></si>
+          <si><t>1,100</t></si>
+          <si><t>SikaFlex 521UV - Gris - 410gr</t></si>
+          <si><t>C4</t></si>
+          <si><t>Sika</t></si>
+          <si><t>2027-06-01</t></si>
+          <si><t>Pintura RAL 3020</t></si>
+          <si><t>A3</t></si>
+          <si><t>Mankiewicz</t></si>
+        </sst>""",
+      )
+      putEntry(
+        "xl/worksheets/sheet1.xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>Resumen</t></is></c><c r="B1"><v>5</v></c></row>
+          </sheetData>
+        </worksheet>""",
+      )
+      putEntry(
+        "xl/worksheets/sheet2.xml",
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+            <row r="4">
+              <c r="A4" t="s"><v>1</v></c>
+              <c r="B4" t="s"><v>2</v></c>
+              <c r="C4" t="s"><v>3</v></c>
+              <c r="D4" t="s"><v>4</v></c>
+              <c r="E4" t="s"><v>5</v></c>
+              <c r="F4" t="s"><v>6</v></c>
+              <c r="G4" t="s"><v>7</v></c>
+              <c r="H4" t="s"><v>8</v></c>
+              <c r="I4" t="s"><v>9</v></c>
+              <c r="J4" t="s"><v>10</v></c>
+              <c r="K4" t="s"><v>11</v></c>
+            </row>
+            <row r="5">
+              <c r="A5" t="s"><v>12</v></c>
+              <c r="B5" t="s"><v>13</v></c>
+              <c r="C5" t="s"><v>14</v></c>
+              <c r="D5" t="s"><v>15</v></c>
+              <c r="E5" t="s"><v>16</v></c>
+              <c r="F5" t="s"><v>17</v></c>
+              <c r="G5" t="s"><v>18</v></c>
+              <c r="J5"><v>1</v></c>
+              <c r="K5"><v>0</v></c>
+            </row>
+            <row r="6">
+              <c r="A6" t="s"><v>12</v></c>
+              <c r="B6" t="s"><v>13</v></c>
+              <c r="C6" t="s"><v>19</v></c>
+              <c r="D6" t="s"><v>15</v></c>
+              <c r="E6" t="s"><v>20</v></c>
+              <c r="F6" t="s"><v>21</v></c>
+              <c r="G6" t="s"><v>22</v></c>
+              <c r="J6"><v>4</v></c>
+              <c r="K6"><v>1</v></c>
+            </row>
+            <row r="7">
+              <c r="A7" t="s"><v>23</v></c>
+              <c r="B7" t="s"><v>24</v></c>
+              <c r="C7" t="s"><v>14</v></c>
+              <c r="D7" t="s"><v>25</v></c>
+              <c r="E7" t="s"><v>26</v></c>
+              <c r="F7" t="s"><v>27</v></c>
+              <c r="J7" t="s"><v>28</v></c>
+              <c r="K7"><v>500</v></c>
+            </row>
+            <row r="8">
+              <c r="A8" t="s"><v>29</v></c>
+              <c r="B8" t="s"><v>24</v></c>
+              <c r="C8" t="s"><v>14</v></c>
+              <c r="D8" t="s"><v>15</v></c>
+              <c r="E8" t="s"><v>30</v></c>
+              <c r="F8" t="s"><v>31</v></c>
+              <c r="I8" t="s"><v>32</v></c>
+              <c r="J8"><v>60</v></c>
+              <c r="K8"><v>12</v></c>
+            </row>
+            <row r="9">
+              <c r="A9" t="s"><v>33</v></c>
+              <c r="B9" t="s"><v>24</v></c>
+              <c r="C9" t="s"><v>19</v></c>
+              <c r="D9" t="s"><v>15</v></c>
+              <c r="E9" t="s"><v>34</v></c>
+              <c r="F9" t="s"><v>35</v></c>
+              <c r="G9"><v>200</v></c>
+              <c r="H9"><v>45505</v></c>
+              <c r="J9"><v>54</v></c>
+              <c r="K9"><v>10</v></c>
+            </row>
+            <row r="10">
+              <c r="B10" t="s"><v>24</v></c>
+              <c r="C10" t="s"><v>19</v></c>
+              <c r="E10" t="s"><v>26</v></c>
+              <c r="J10"><v>5</v></c>
+            </row>
+          </sheetData>
+        </worksheet>""",
+      )
+    }
+
+    val parseResult = com.example.export.InventoryExcelImporter.parseBytes(
+      bytes = bos.toByteArray(),
+      fileName = "Control_Inventario_Aerogeneradores.xlsx",
+    ).getOrThrow()
+
+    assertEquals("Inventario Extraído", parseResult.sheetName)
+    assertEquals(4, parseResult.headerRowNumber)
+    assertEquals(5, parseResult.parsedRows.size)
+    assertEquals(1, parseResult.issues.count { it.severity == "ERROR" })
+
+    val r5 = parseResult.parsedRows[0].item
+    assertEquals("Mosqueton", r5.name)
+    assertEquals(com.example.model.InventoryCategory.ACCESORIOS.name, r5.category)
+    assertEquals(com.example.model.InventoryUnit.UNID.code, r5.unit)
+    assertEquals(com.example.model.InventoryControlType.CONTROLADO.name, r5.controlType)
+    assertEquals("2A", r5.location)
+    assertEquals("Singingrock", r5.brand)
+    assertEquals("01249K01220925", r5.code)
+    assertEquals(1.0, r5.quantity, 0.001)
+    assertEquals("", r5.photoUrl)
+
+    val r7 = parseResult.parsedRows[2].item
+    assertEquals(1100.0, r7.quantity, 0.001)
+    assertEquals(500.0, r7.minStock, 0.001)
+    assertEquals("C2", r7.location)
+    assertEquals("Klingspor", r7.brand)
+
+    val r8 = parseResult.parsedRows[3].item
+    assertEquals("2027-06-01", r8.expiryDate)
+
+    val r9 = parseResult.parsedRows[4].item
+    assertEquals("2024-08-01", r9.manufacturingDate)
+    assertEquals("200", r9.code)
+
+    assertEquals(true, parseResult.uniqueBrands.containsAll(listOf("Singingrock", "Petzl", "Klingspor", "Sika", "Mankiewicz")))
+
+    val itemsWithIds = parseResult.parsedRows.mapIndexed { idx, row -> row.item.copy(id = "it_$idx") }
+    val groups = com.example.model.buildInventoryItemGroups(itemsWithIds, groupSimilar = true)
+    val mosquetonGroup = groups.first { it.isGrouped }
+    assertEquals("Mosqueton", mosquetonGroup.title)
+    assertEquals(2, mosquetonGroup.items.size)
+    assertEquals(5.0, mosquetonGroup.totalQuantity, 0.001)
+    assertEquals(listOf("Singingrock", "Petzl"), mosquetonGroup.distinctBrands)
+    assertEquals(listOf("2A", "2B"), mosquetonGroup.distinctLocations)
+
+    val explicitItems = listOf(
+      com.example.model.InventoryItem(id = "g1", name = "Mosquetón HMS", brand = "Petzl", code = "A1", groupName = "Mosquetones", quantity = 3.0),
+      com.example.model.InventoryItem(id = "g2", name = "Mosquetón Acero", brand = "Singingrock", code = "B2", groupName = "Mosquetones", quantity = 2.0),
+    )
+    val explicitGroups = com.example.model.buildInventoryItemGroups(explicitItems, groupSimilar = true)
+    assertEquals(1, explicitGroups.size)
+    assertEquals(true, explicitGroups.first().isGrouped)
+    assertEquals("Mosquetones", explicitGroups.first().title)
+    assertEquals(5.0, explicitGroups.first().totalQuantity, 0.001)
+  }
+
+  @Test
+  fun consumableDraftListAndAutoMatchPrioritizeProjectStockAndExactFields() {
+    val draftList = com.example.model.ConsumableList(
+      id = "cl_draft",
+      name = "Lista Borrador",
+      draft = true,
+    )
+    assertEquals(true, draftList.isDraftList)
+
+    val originalList = draftList.copy(draft = false)
+    assertEquals(false, originalList.isDraftList)
+
+    val invCentralHigh = com.example.model.InventoryItem(
+      id = "inv_central_high",
+      name = "Pintura RAL 7035",
+      code = "7035-A",
+      brand = "Mankiewicz",
+      quantity = 50.0,
+    )
+    val invProjectLow = com.example.model.InventoryItem(
+      id = "inv_proj_low",
+      name = "Pintura RAL 7035",
+      code = "7035-A",
+      brand = "Mankiewicz",
+      quantity = 5.0,
+    )
+    val invOtherBrand = com.example.model.InventoryItem(
+      id = "inv_sika",
+      name = "Sikaflex 521",
+      code = "",
+      brand = "Sika",
+      quantity = 12.0,
+    )
+    val projectPool = listOf(
+      com.example.model.ProjectInventoryItem(
+        id = "pi_1",
+        projectId = "p1",
+        inventoryItemId = "inv_proj_low",
+        name = "Pintura RAL 7035",
+        quantity = 5.0,
+      )
+    )
+    val central = listOf(invCentralHigh, invProjectLow, invOtherBrand)
+
+    // Code match prefers project-assigned stock even when central quantity is larger
+    val lineByCode = com.example.model.ConsumableListLineItem(
+      id = "l1",
+      name = "Borrador pintura",
+      code = " 7035-a ",
+    )
+    assertEquals(
+      "inv_proj_low",
+      com.example.model.autoMatchConsumableLineToInventory(lineByCode, central, projectPool),
+    )
+
+    // Name + brand match works when code is absent
+    val lineByNameBrand = com.example.model.ConsumableListLineItem(
+      id = "l2",
+      name = "sikaflex 521",
+      brand = "sika",
+    )
+    assertEquals(
+      "inv_sika",
+      com.example.model.autoMatchConsumableLineToInventory(lineByNameBrand, central, projectPool),
+    )
+
+    // Unmatched provisional item stays unlinked ("")
+    val lineUnknown = com.example.model.ConsumableListLineItem(
+      id = "l3",
+      name = "Insumo desconocido XYZ",
+      brand = "Otra",
+    )
+    assertEquals(
+      "",
+      com.example.model.autoMatchConsumableLineToInventory(lineUnknown, central, projectPool),
+    )
+  }
+
+  @Test
+  fun repairStageCalendarAndExcelExporter_preservesDaysNotesAndOptionalFutureDates() {
+    val stages = com.example.model.normalizeTaskStagesForSave(
+      listOf(
+        com.example.model.TaskStage(
+          stageId = "st1",
+          name = "Lijado",
+          completed = true,
+          completedDate = "2026-12-04",
+          workDays = listOf(
+            com.example.model.TaskStageWorkDay(date = "04/12/2026", note = "Cierre lijado"),
+            com.example.model.TaskStageWorkDay(date = "2/12/2026", note = "Inicio lijado"),
+            com.example.model.TaskStageWorkDay(date = "04/12/2026", note = ""),
+          ),
+        ),
+        com.example.model.TaskStage(
+          stageId = "st2",
+          name = "Fibra",
+          completed = false,
+          plannedDate = "18/12/2026",
+          workDays = listOf(com.example.model.TaskStageWorkDay(date = "05/12/2026", note = "Preparación")),
+        ),
+        com.example.model.TaskStage(
+          stageId = "st3",
+          name = "Gelcoat",
+          completed = false,
+          plannedDate = "22/12/2026",
+        ),
+      )
+    )
+
+    assertEquals("04/12/2026", stages[0].completedDate)
+    assertEquals(2, stages[0].workDays.size)
+    assertEquals("02/12/2026", stages[0].workDays[0].date)
+    assertEquals("04/12/2026", stages[0].workDays[1].date)
+    assertEquals("Cierre lijado", stages[0].workDays[1].note)
+    assertEquals("18/12/2026", stages[1].plannedDate)
+
+    val project = com.example.model.Project(
+      id = "p_rep",
+      name = "Reparación Sur",
+      siteName = "Chiloé",
+      code = "REP-1",
+      projectType = com.example.model.ProjectType.REPARACION.name,
+    )
+    val task = com.example.model.ProjectTask(
+      id = "t1",
+      projectId = "p_rep",
+      title = "Pala A",
+      subtitle = "WTG-01",
+      progressPercent = 33L,
+      stages = stages,
+      observation = "Observación general pala A",
+    )
+
+    val tlNoFuture = com.example.export.RepairProgressExcelExporter.buildTimelineRows(listOf(task), includeFutureDates = false)
+    assertEquals("Cumplido", tlNoFuture[0].statusLabel)
+    assertEquals("En proceso (Calendario)", tlNoFuture[1].statusLabel)
+    assertEquals("Sin fecha", tlNoFuture[1].dateDisplay)
+
+    fun readZipEntriesMap(xlsxBytes: ByteArray): Map<String, String> {
+      val map = linkedMapOf<String, String>()
+      java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+        var entry = zis.nextEntry
+        while (entry != null) {
+          map[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+          entry = zis.nextEntry
+        }
+      }
+      return map
+    }
+
+    val bytesNoFuture = com.example.export.RepairProgressExcelExporter.buildWorkbookBytes(
+      project = project,
+      tasks = listOf(task),
+      includeFutureDates = false,
+    )
+    val entriesNoFuture = readZipEntriesMap(bytesNoFuture)
+    assertEquals(true, entriesNoFuture.containsKey("xl/worksheets/sheet1.xml"))
+    assertEquals(true, entriesNoFuture.containsKey("xl/worksheets/sheet2.xml"))
+    assertEquals(true, entriesNoFuture.containsKey("xl/worksheets/sheet3.xml"))
+    val sheet2NoFuture = entriesNoFuture["xl/worksheets/sheet2.xml"] ?: ""
+    assertEquals(true, sheet2NoFuture.contains("Inicio lijado"))
+    assertEquals(false, sheet2NoFuture.contains("18/12/2026"))
+
+    val bytesWithFuture = com.example.export.RepairProgressExcelExporter.buildWorkbookBytes(
+      project = project,
+      tasks = listOf(task),
+      includeFutureDates = true,
+    )
+    val entriesWithFuture = readZipEntriesMap(bytesWithFuture)
+    val sheet2Future = entriesWithFuture["xl/worksheets/sheet2.xml"] ?: ""
+    val sheet3Future = entriesWithFuture["xl/worksheets/sheet3.xml"] ?: ""
+    assertEquals(true, sheet2Future.contains("18/12/2026 (Tentativo)"))
+    assertEquals(true, sheet3Future.contains("Planificado (Tentativo)"))
+    assertEquals(true, sheet3Future.contains("22/12/2026"))
   }
 }

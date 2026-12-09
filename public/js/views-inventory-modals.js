@@ -13,11 +13,15 @@ import {
   inventoryControlTypeMeta,
   inventoryUnitMeta,
 } from './models.js';
+import { parseInventoryExcelBuffer } from './inventory-excel.js';
 import {
+  assignInventoryItemsGroup,
+  importExcelInventoryWithBackup,
   registerWarehouseDevolucion,
   registerWarehouseEgreso,
   registerWarehouseIngreso,
   resolveInventoryCartRequest,
+  restoreInventoryBackup,
   saveInventoryItem,
   submitInventoryCartRequest,
 } from './repository.js';
@@ -27,7 +31,8 @@ export function openWarehouseItemModal(
   existingItem = null,
   defaultCategory = 'CONSUMIBLES',
   savedBrands = [],
-  actorName = ''
+  actorName = '',
+  existingGroups = []
 ) {
   const isEdit = !!existingItem?.id;
   let currentPhotoUrl = existingItem?.photoUrl || '';
@@ -141,6 +146,28 @@ export function openWarehouseItemModal(
 
       <div class="grid-2">
         <div class="field">
+          <label>Ubicación en Bodega</label>
+          <input class="input" id="inv-location" maxlength="60" value="${esc(existingItem?.location || '')}" placeholder="Ej. A3, 2A, C4" />
+        </div>
+        <div class="field">
+          <label>Grupo similares (opc.)</label>
+          <input class="input" id="inv-group" maxlength="80" value="${esc(existingItem?.groupName || '')}" placeholder="Ej. Mosquetones" />
+        </div>
+      </div>
+      ${
+        existingGroups.length > 0
+          ? `<div class="chips-scroll" style="margin-top:-6px;" id="inv-group-chips">
+              ${existingGroups
+                .map(
+                  (g) => `<button type="button" class="chip ${String(existingItem?.groupName || '').trim().toLowerCase() === g.toLowerCase() ? 'selected' : ''}" data-group-pick="${esc(g)}">🗂️ ${esc(g)}</button>`
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+
+      <div class="grid-2">
+        <div class="field">
           <label>Fecha fábrica (opc.)</label>
           <input class="input" id="inv-mfg-date" type="date" value="${esc(existingItem?.manufacturingDate || '')}" />
         </div>
@@ -206,12 +233,22 @@ export function openWarehouseItemModal(
       const fileInput = body.querySelector('#inv-photo-file');
       const brandInput = body.querySelector('#inv-brand');
       const brandChips = body.querySelector('#inv-brand-chips');
+      const groupInput = body.querySelector('#inv-group');
+      const groupChips = body.querySelector('#inv-group-chips');
 
       brandChips?.addEventListener('click', (ev) => {
         const chip = ev.target.closest('[data-brand-pick]');
         if (!chip) return;
         brandInput.value = chip.dataset.brandPick || '';
         brandChips.querySelectorAll('.chip').forEach((el) => el.classList.remove('selected'));
+        chip.classList.add('selected');
+      });
+
+      groupChips?.addEventListener('click', (ev) => {
+        const chip = ev.target.closest('[data-group-pick]');
+        if (!chip) return;
+        groupInput.value = chip.dataset.groupPick || '';
+        groupChips.querySelectorAll('.chip').forEach((el) => el.classList.remove('selected'));
         chip.classList.add('selected');
       });
 
@@ -258,6 +295,8 @@ export function openWarehouseItemModal(
             unit: body.querySelector('#inv-unit').value,
             brand: body.querySelector('#inv-brand').value,
             area: body.querySelector('#inv-area').value,
+            location: body.querySelector('#inv-location').value,
+            groupName: body.querySelector('#inv-group').value,
             condition: inventoryCategorySupportsCondition(catVal) ? body.querySelector('#inv-condition').value : '',
             controlType: ctrlVal,
             controlReason: ctrlVal === 'CONTROLADO' ? body.querySelector('#inv-control-reason').value : '',
@@ -623,14 +662,18 @@ export function openResolveInventoryRequestModal({
   );
 }
 
-export function openInventoryCartModal({ state, eligibleProjects, defaultProjectId, setState }) {
+export function openInventoryCartModal({ state, eligibleProjects, defaultProjectId, setState, savedBrands = [] }) {
   const cart = Array.isArray(state.inventoryCart) ? [...state.inventoryCart] : [];
   openModal(
     `Carrito de pedido (${cart.length})`,
     `<div class="list-stack" id="inv-cart-modal-body">
       ${
         cart.length === 0
-          ? `<div class="muted" style="text-align:center;padding:18px 8px;">Tu carrito está vacío. Agrega artículos desde la pestaña Bodega o solicita un ítem nuevo.</div>`
+          ? `<div class="list-stack" style="padding:10px 4px;">
+              <div class="muted" style="text-align:center;padding:8px;">Tu carrito está vacío. Agrega artículos desde el catálogo de Bodega o solicita un ítem nuevo que no exista todavía.</div>
+              <button type="button" class="btn btn-primary btn-block" id="cart-empty-go-catalog">📦 Ir al catálogo de Bodega</button>
+              <button type="button" class="btn btn-tonal btn-block" id="cart-empty-suggest-new">🆕 Solicitar ítem nuevo</button>
+            </div>`
           : `<form id="inv-cart-form" class="list-stack">
               <div class="field">
                 <label>Proyecto destino *</label>
@@ -661,7 +704,26 @@ export function openInventoryCartModal({ state, eligibleProjects, defaultProject
       }
     </div>`,
     (body, close) => {
-      if (cart.length === 0) return;
+      if (cart.length === 0) {
+        body.querySelector('#cart-empty-go-catalog')?.addEventListener('click', () => {
+          close();
+          setState({
+            dualInventoryMode: 'project',
+            projectInvSubTab: 'warehouse',
+            showConsumableListsView: false,
+          });
+        });
+        body.querySelector('#cart-empty-suggest-new')?.addEventListener('click', () => {
+          close();
+          openSuggestNewItemModal({
+            savedBrands,
+            defaultCategory: state.selectedInventoryCategory || 'CONSUMIBLES',
+            state,
+            setState,
+          });
+        });
+        return;
+      }
       const linesWrap = body.querySelector('#cart-lines-wrap');
 
       const renderLines = () => {
@@ -827,3 +889,337 @@ export function openSuggestNewItemModal({ savedBrands = [], defaultCategory = 'C
     }
   );
 }
+
+function formatBackupTimestamp(millis) {
+  const ms = Number(millis || 0);
+  if (!ms) return '';
+  try {
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return '';
+  }
+}
+
+export function openExcelImportFlow({ actorName = '', existingItemCount = 0 } = {}) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const buffer = await file.arrayBuffer();
+      const parseResult = await parseInventoryExcelBuffer(buffer, file.name);
+      openExcelPreviewModal({ parseResult, actorName, existingItemCount });
+    } catch (err) {
+      showToast(err?.message || 'No se pudo leer el archivo Excel/CSV');
+    }
+  };
+  input.click();
+}
+
+function openExcelPreviewModal({ parseResult, actorName = '', existingItemCount = 0 }) {
+  const errs = (parseResult.issues || []).filter((i) => i.severity === 'ERROR');
+  const warns = (parseResult.issues || []).filter((i) => i.severity === 'WARN');
+  const mappedEntries = Object.entries(parseResult.mappedColumns || {});
+  const previewRows = (parseResult.parsedRows || []).slice(0, 6);
+
+  openModal(
+    'Vista previa · Carga desde Excel',
+    `<div class="list-stack">
+      <div class="inv-excel-summary">
+        <div style="font-weight:800;font-size:13.5px;">📄 ${esc(parseResult.fileName)}</div>
+        <div class="muted" style="font-size:12px;">
+          Hoja detectada: <strong>${esc(parseResult.sheetName)}</strong> (encabezados fila ${parseResult.headerRowNumber})
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;">
+          <span class="badge badge-approved">✓ ${parseResult.parsedRows.length} ítems listos</span>
+          <span class="badge badge-pending">🏷️ ${parseResult.uniqueBrands.length} marcas</span>
+          ${warns.length > 0 ? `<span class="badge badge-standby">⚠️ ${warns.length} avisos</span>` : ''}
+          ${errs.length > 0 ? `<span class="badge badge-rejected">⛔ ${errs.length} errores</span>` : ''}
+        </div>
+      </div>
+
+      <div class="notice-box" style="font-size:12px;">
+        🔒 <strong>Backup automático previo:</strong> Antes de importar los nuevos ítems se guardará una copia de seguridad completa de los ${existingItemCount} artículos actuales para poder deshacer en cualquier momento.
+      </div>
+
+      ${
+        mappedEntries.length > 0
+          ? `<div class="card-subtle">
+              <div style="font-weight:700;font-size:12px;margin-bottom:4px;">Columnas reconocidas automáticamente:</div>
+              <div style="display:flex;flex-wrap:wrap;gap:4px;">
+                ${mappedEntries
+                  .map(([k, v]) => `<span class="badge badge-pending">${esc(k)}: ${esc(v)}</span>`)
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+
+      ${
+        previewRows.length > 0
+          ? `<div class="card-subtle list-stack" style="gap:4px;">
+              <div style="font-weight:700;font-size:12px;">Muestra de filas a ingresar (sin foto inicial):</div>
+              ${previewRows
+                .map(({ rowNumber, item }) => {
+                  const u = inventoryUnitMeta(item.unit);
+                  return `<div class="inv-req-line-row" style="font-size:11.5px;">
+                    <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">F${rowNumber}: <strong>${esc(item.name)}</strong>${item.brand ? ` · ${esc(item.brand)}` : ''}${item.location ? ` · 📍${esc(item.location)}` : ''}</span>
+                    <strong>${formatInventoryQty(item.quantity)} ${esc(u.shortLabel)}</strong>
+                  </div>`;
+                })
+                .join('')}
+            </div>`
+          : ''
+      }
+
+      <label style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;cursor:pointer;">
+        <input type="checkbox" id="excel-replace-existing" style="margin-top:3px;" />
+        <span><strong>Reemplazar inventario actual</strong> (borra los artículos anteriores después de crear el Backup; si no se marca, se suman al catálogo).</span>
+      </label>
+
+      <div class="modal-actions-2">
+        <button type="button" class="btn btn-secondary" id="excel-cancel-btn">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="excel-confirm-btn">Crear Backup e Importar</button>
+      </div>
+    </div>`,
+    (body, close) => {
+      const cancelBtn = body.querySelector('#excel-cancel-btn');
+      const confirmBtn = body.querySelector('#excel-confirm-btn');
+      const replaceChk = body.querySelector('#excel-replace-existing');
+      cancelBtn.onclick = close;
+      confirmBtn.onclick = async () => {
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        confirmBtn.textContent = 'Respaldando e importando...';
+        try {
+          const report = await importExcelInventoryWithBackup({
+            parseResult,
+            replaceExisting: !!replaceChk?.checked,
+            actorName,
+          });
+          close();
+          openExcelImportReportModal(report);
+        } catch (err) {
+          showToast(err?.message || 'Error al importar Excel');
+          confirmBtn.disabled = false;
+          cancelBtn.disabled = false;
+          confirmBtn.textContent = 'Crear Backup e Importar';
+        }
+      };
+    }
+  );
+}
+
+function openExcelImportReportModal(report) {
+  const hasFatal = !!report?.fatalError;
+  const failed = report?.failedRows || [];
+  const warns = report?.warnings || [];
+
+  openModal(
+    hasFatal ? 'Error al importar Excel' : 'Informe de carga desde Excel',
+    `<div class="list-stack">
+      ${
+        hasFatal
+          ? `<div class="banner banner-rejected">${esc(report.fatalError)}</div>`
+          : `<div class="inv-excel-summary">
+              <div style="font-weight:800;font-size:14px;">✓ Carga completada (${esc(report.sourceFileName)})</div>
+              <div class="inv-req-line-row"><span>Artículos ingresados:</span><strong>${report.importedCount}</strong></div>
+              <div class="inv-req-line-row"><span>Movimientos de INGRESO creados:</span><strong>${report.movementsCreated}</strong></div>
+              <div class="inv-req-line-row"><span>Marcas registradas:</span><strong>${report.brandsRegistered}</strong></div>
+              ${report.replacedPreviousCount > 0 ? `<div class="inv-req-line-row"><span>Ítems previos reemplazados:</span><strong>${report.replacedPreviousCount}</strong></div>` : ''}
+              <div class="muted" style="font-size:11.5px;">ID Backup de seguridad: ${esc(report.backupId || 'N/A')}</div>
+            </div>`
+      }
+      ${
+        failed.length > 0
+          ? `<div class="card-subtle list-stack" style="gap:4px;max-height:150px;overflow:auto;">
+              <strong style="font-size:12px;color:#DC2626;">⛔ Filas con error (${failed.length}):</strong>
+              ${failed
+                .slice(0, 25)
+                .map((f) => `<div style="font-size:11.5px;">F${f.rowNumber} · ${esc(f.itemName)}: ${esc(f.message)}</div>`)
+                .join('')}
+            </div>`
+          : ''
+      }
+      ${
+        warns.length > 0
+          ? `<div class="card-subtle list-stack" style="gap:4px;max-height:140px;overflow:auto;">
+              <strong style="font-size:12px;">⚠️ Observaciones (${warns.length}):</strong>
+              ${warns
+                .slice(0, 25)
+                .map((w) => `<div style="font-size:11.5px;">F${w.rowNumber} · ${esc(w.itemName)}: ${esc(w.message)}</div>`)
+                .join('')}
+            </div>`
+          : ''
+      }
+      <div class="list-stack">
+        ${
+          report?.backupId
+            ? `<button type="button" class="btn btn-danger btn-block" id="excel-undo-backup-btn">↩️ Deshacer carga (Restaurar Backup)</button>`
+            : ''
+        }
+        <button type="button" class="btn btn-primary btn-block" id="excel-report-ok-btn">Aceptar</button>
+      </div>
+    </div>`,
+    (body, close) => {
+      body.querySelector('#excel-report-ok-btn').onclick = close;
+      const undoBtn = body.querySelector('#excel-undo-backup-btn');
+      if (undoBtn) {
+        undoBtn.onclick = async () => {
+          undoBtn.disabled = true;
+          undoBtn.textContent = 'Restaurando Backup previo...';
+          try {
+            const count = await restoreInventoryBackup(report.backupId);
+            close();
+            showToast(`Inventario restaurado (${count} artículos previos)`);
+          } catch (err) {
+            showToast(err?.message || 'No se pudo restaurar el Backup');
+            undoBtn.disabled = false;
+            undoBtn.textContent = '↩️ Deshacer carga (Restaurar Backup)';
+          }
+        };
+      }
+    }
+  );
+}
+
+export function openInventoryBackupsModal(backups = []) {
+  openModal(
+    `Respaldos de Bodega (${backups.length})`,
+    `<div class="list-stack">
+      <div class="muted" style="font-size:12px;">
+        Cada carga desde Excel guarda automáticamente una copia previa del inventario. Puedes restaurar cualquier punto anterior aquí.
+      </div>
+      ${
+        backups.length === 0
+          ? `<div class="card-subtle" style="text-align:center;padding:20px;">
+              <div style="font-weight:700;">Sin respaldos previos</div>
+              <div class="muted" style="font-size:12px;">Se crearán automáticamente al cargar inventario desde Excel.</div>
+            </div>`
+          : backups
+              .map(
+                (b) => `<div class="card-subtle list-stack" style="gap:6px;">
+                  <div class="row-between" style="gap:8px;">
+                    <strong style="font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 ${esc(b.sourceFileName || 'Respaldo Excel')}</strong>
+                    <span class="badge badge-pending">${Number(b.itemCount || 0)} ítems</span>
+                  </div>
+                  <div class="muted" style="font-size:11.5px;">
+                    ${esc(formatBackupTimestamp(b.createdAtMillis))} · Por ${esc(b.createdByName || b.createdByEmail || 'Usuario')}
+                  </div>
+                  ${
+                    Number(b.restoredAtMillis || 0) > 0
+                      ? `<div class="muted" style="font-size:11px;">✓ Restaurado el ${esc(formatBackupTimestamp(b.restoredAtMillis))}</div>`
+                      : ''
+                  }
+                  <button type="button" class="btn btn-tonal btn-sm" data-bkp-restore="${esc(b.id)}">↩️ Restaurar este punto</button>
+                </div>`
+              )
+              .join('')
+      }
+    </div>`,
+    (body, close) => {
+      body.querySelectorAll('[data-bkp-restore]').forEach((btn) => {
+        btn.onclick = async () => {
+          const backupId = btn.dataset.bkpRestore;
+          btn.disabled = true;
+          btn.textContent = 'Restaurando...';
+          try {
+            const count = await restoreInventoryBackup(backupId);
+            close();
+            showToast(`Inventario restaurado (${count} artículos)`);
+          } catch (err) {
+            showToast(err?.message || 'Error al restaurar respaldo');
+            btn.disabled = false;
+            btn.textContent = '↩️ Restaurar este punto';
+          }
+        };
+      });
+    }
+  );
+}
+
+export function openGroupAssignModal(items = [], existingGroups = []) {
+  const sortedItems = [...(items || [])].sort((a, b) =>
+    String(a?.name || '').localeCompare(String(b?.name || ''))
+  );
+  openModal(
+    'Agrupar ítems similares',
+    `<form id="inv-group-assign-form" class="list-stack">
+      <div class="muted" style="font-size:12px;">
+        Los ítems con el mismo nombre ya se agrupan automáticamente. Usa esta opción para agrupar códigos distintos bajo un grupo manual (ej. "Mosquetones") o dejar el campo vacío para desagrupar.
+      </div>
+      <div class="field">
+        <label>Nombre del grupo</label>
+        <input class="input" id="grp-assign-name" maxlength="80" placeholder="Ej. Mosquetones o Cintillos" />
+        ${
+          existingGroups.length > 0
+            ? `<div class="chips-scroll" style="margin-top:6px;" id="grp-assign-chips">
+                ${existingGroups
+                  .map((g) => `<button type="button" class="chip" data-grp-pick="${esc(g)}">${esc(g)}</button>`)
+                  .join('')}
+              </div>`
+            : ''
+        }
+      </div>
+      <div class="card-subtle list-stack" style="gap:6px;max-height:240px;overflow:auto;">
+        <div style="font-size:12px;font-weight:700;">Selecciona los ítems (${sortedItems.length}):</div>
+        ${
+          sortedItems.length === 0
+            ? `<div class="muted" style="font-size:12px;">No hay artículos en el catálogo.</div>`
+            : sortedItems
+                .map(
+                  (it) => `<label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;">
+                    <input type="checkbox" class="grp-item-chk" value="${esc(it.id)}" />
+                    <span style="min-width:0;flex:1;">
+                      <strong>${esc(it.name)}</strong>
+                      ${it.brand ? ` · ${esc(it.brand)}` : ''}
+                      ${it.code ? ` · ${esc(it.code)}` : ''}
+                      ${it.groupName ? ` <span class="badge badge-pending">${esc(it.groupName)}</span>` : ''}
+                    </span>
+                  </label>`
+                )
+                .join('')
+        }
+      </div>
+      <button type="submit" class="btn btn-primary btn-block" id="grp-assign-submit">Guardar agrupación</button>
+    </form>`,
+    (body, close) => {
+      const grpInput = body.querySelector('#grp-assign-name');
+      body.querySelector('#grp-assign-chips')?.addEventListener('click', (ev) => {
+        const chip = ev.target.closest('[data-grp-pick]');
+        if (!chip) return;
+        grpInput.value = chip.dataset.grpPick || '';
+      });
+
+      body.querySelector('#inv-group-assign-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const selectedIds = [...body.querySelectorAll('.grp-item-chk:checked')].map((el) => el.value);
+        if (selectedIds.length === 0) {
+          showToast('Selecciona al menos un artículo.');
+          return;
+        }
+        const btn = body.querySelector('#grp-assign-submit');
+        btn.disabled = true;
+        btn.textContent = 'Guardando...';
+        try {
+          const updated = await assignInventoryItemsGroup(selectedIds, grpInput.value);
+          close();
+          showToast(
+            grpInput.value.trim()
+              ? `${updated} ítem(s) agrupados en "${grpInput.value.trim()}"`
+              : `${updated} ítem(s) sin grupo manual`
+          );
+        } catch (err) {
+          showToast(err?.message || 'Error al agrupar ítems');
+          btn.disabled = false;
+          btn.textContent = 'Guardar agrupación';
+        }
+      };
+    }
+  );
+}
+

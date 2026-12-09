@@ -492,6 +492,8 @@ export function computeEffectiveCapabilities(
   const isCorporateSolo = effectiveTier === 'CORPORATE';
   const isOfficialBodeguero = activePreview ? activePreview.role === 'BODEGUERO' : realIsOfficialBodeguero;
   const isTemporaryBodeguero = activePreview ? false : realIsTemporaryBodeguero;
+  const isOfficialBodegueroOnly =
+    isOfficialBodeguero && !effectiveAdmin && !effectiveSupervisor && !isTemporaryBodeguero;
   const isBodegueroSolo = isOfficialBodeguero && !effectiveAdmin && !effectiveSupervisor;
   const isSoloRestrictedAttendance = isCorporateSolo || isBodegueroSolo;
 
@@ -516,6 +518,7 @@ export function computeEffectiveCapabilities(
     isBodegueroEffective: effectiveBodeguero,
     isTemporaryBodeguero,
     isOfficialBodeguero,
+    isOfficialBodegueroOnly,
     effectiveAdminTier: effectiveTier,
     isCorporateSolo,
     isBodegueroSolo,
@@ -1707,8 +1710,66 @@ export function formatRecordLocationSummary(rec) {
   return '';
 }
 
+export function ddMmYyyySortKey(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  const parts = clean.split(/[/-]/);
+  if (parts.length === 3) {
+    const p0 = Number(parts[0]);
+    const p1 = Number(parts[1]);
+    const p2 = Number(parts[2]);
+    if (Number.isInteger(p0) && Number.isInteger(p1) && Number.isInteger(p2)) {
+      if (parts[0].length === 4 && p1 >= 1 && p1 <= 12 && p2 >= 1 && p2 <= 31) {
+        return `${String(p0).padStart(4, '0')}-${String(p1).padStart(2, '0')}-${String(p2).padStart(2, '0')}`;
+      }
+      if (parts[2].length === 4 && p1 >= 1 && p1 <= 12 && p0 >= 1 && p0 <= 31) {
+        return `${String(p2).padStart(4, '0')}-${String(p1).padStart(2, '0')}-${String(p0).padStart(2, '0')}`;
+      }
+    }
+  }
+  return clean;
+}
+
+export function normalizeDdMmYyyyOrEmpty(raw) {
+  const clean = String(raw || '').trim().slice(0, 32);
+  if (!clean) return '';
+  const parts = clean.split(/[/-]/);
+  if (parts.length === 3) {
+    const p0 = Number(parts[0]);
+    const p1 = Number(parts[1]);
+    const p2 = Number(parts[2]);
+    if (Number.isInteger(p0) && Number.isInteger(p1) && Number.isInteger(p2)) {
+      if (parts[0].length === 4 && p1 >= 1 && p1 <= 12 && p2 >= 1 && p2 <= 31) {
+        return `${String(p2).padStart(2, '0')}/${String(p1).padStart(2, '0')}/${String(p0).padStart(4, '0')}`;
+      }
+      if (parts[2].length === 4 && p1 >= 1 && p1 <= 12 && p0 >= 1 && p0 <= 31) {
+        return `${String(p0).padStart(2, '0')}/${String(p1).padStart(2, '0')}/${String(p2).padStart(4, '0')}`;
+      }
+    }
+  }
+  return clean;
+}
+
+export function normalizeStageWorkDays(workDays) {
+  if (!Array.isArray(workDays) || workDays.length === 0) return [];
+  const byDate = new Map();
+  workDays.forEach((entry) => {
+    const cleanDate = normalizeDdMmYyyyOrEmpty(entry?.date);
+    if (!cleanDate) return;
+    const cleanNote = String(entry?.note || '').trim().slice(0, 200);
+    const prev = byDate.get(cleanDate);
+    const note = cleanNote || prev?.note || '';
+    const obj = { date: cleanDate };
+    if (note) obj.note = note;
+    byDate.set(cleanDate, obj);
+  });
+  return [...byDate.values()]
+    .sort((a, b) => ddMmYyyySortKey(a.date).localeCompare(ddMmYyyySortKey(b.date)) || a.date.localeCompare(b.date))
+    .slice(0, 60);
+}
+
 export function normalizeStagesForSave(stages, defaultDate = formatDisplayDate(currentTodayDateKey())) {
-  const fallback = String(defaultDate || formatDisplayDate(currentTodayDateKey())).trim().slice(0, 32);
+  const fallback = normalizeDdMmYyyyOrEmpty(defaultDate) || formatDisplayDate(currentTodayDateKey());
   return (stages || []).slice(0, 30).map((s, idx) => {
     if (typeof s === 'string') {
       return {
@@ -1719,12 +1780,17 @@ export function normalizeStagesForSave(stages, defaultDate = formatDisplayDate(c
       };
     }
     const completed = !!s?.completed;
-    return {
-      stageId: s?.stageId || `st_${Math.random().toString(36).slice(2, 10)}`,
+    const out = {
+      stageId: String(s?.stageId || `st_${Math.random().toString(36).slice(2, 10)}`).slice(0, 64),
       name: String(s?.name || '').trim().slice(0, 80),
       completed,
-      completedDate: completed ? (String(s?.completedDate || '').trim().slice(0, 32) || fallback) : '',
+      completedDate: completed ? (normalizeDdMmYyyyOrEmpty(s?.completedDate) || fallback) : '',
     };
+    const planned = normalizeDdMmYyyyOrEmpty(s?.plannedDate);
+    if (planned) out.plannedDate = planned;
+    const workDays = normalizeStageWorkDays(s?.workDays);
+    if (workDays.length > 0) out.workDays = workDays;
+    return out;
   });
 }
 
@@ -2212,7 +2278,7 @@ export function countPendingSyncWrites(state) {
   return count;
 }
 
-function ddMmYyyySortKey(raw) {
+function ddMmYyyyNumericSortKey(raw) {
   const parts = String(raw || '').trim().split('/');
   if (parts.length !== 3) return 0;
   const d = Number(parts[0]);
@@ -2224,11 +2290,11 @@ function ddMmYyyySortKey(raw) {
 
 export function sortHoistTasksBySecondDateDesc(tasks) {
   return [...(tasks || [])].sort((a, b) => {
-    const ka = ddMmYyyySortKey(a?.secondPartDate);
-    const kb = ddMmYyyySortKey(b?.secondPartDate);
+    const ka = ddMmYyyyNumericSortKey(a?.secondPartDate);
+    const kb = ddMmYyyyNumericSortKey(b?.secondPartDate);
     if (kb !== ka) return kb - ka;
-    const ka1 = ddMmYyyySortKey(a?.firstPartDate);
-    const kb1 = ddMmYyyySortKey(b?.firstPartDate);
+    const ka1 = ddMmYyyyNumericSortKey(a?.firstPartDate);
+    const kb1 = ddMmYyyyNumericSortKey(b?.firstPartDate);
     if (kb1 !== ka1) return kb1 - ka1;
     return (a?.sortOrder || 0) - (b?.sortOrder || 0);
   });
@@ -2389,42 +2455,62 @@ export function formatInventoryQty(value) {
 
 export function eligibleConsumableProjectsForUser(projects, capabilities, emailLower, uid) {
   const active = (projects || []).filter((p) => !p.deleted);
-  const isBodegueroFull = !!capabilities?.isBodegueroEffective;
-  if (capabilities?.effectiveAdminTier === 'CORPORATE' && !isBodegueroFull) return [];
+  const preview = capabilities?.activePreview;
+  if (preview) {
+    if (preview.role === 'VIEWER' || preview.role === 'BODEGUERO' || preview.tier === 'CORPORATE') return [];
+    return active;
+  }
+  if (capabilities?.isOfficialBodegueroOnly) return [];
+  if (capabilities?.effectiveAdminTier === 'CORPORATE') return [];
+  const cleanEmail = normalizeEmail(emailLower);
+  return active.filter((p) => {
+    const role = roleForProject(p, cleanEmail, uid);
+    const tier = adminTierForEmail(p, cleanEmail);
+    if (!role || role === 'VIEWER') return false;
+    if (role === 'ADMIN' && tier === 'CORPORATE') return false;
+    if (role === 'BODEGUERO') {
+      return !!(
+        capabilities?.isTemporaryBodeguero ||
+        capabilities?.isAnyAdminEffective ||
+        capabilities?.isAnySupervisorEffective
+      );
+    }
+    return role === 'OWNER' || role === 'ADMIN' || role === 'SUPERVISOR' || role === 'EDITOR';
+  });
+}
+
+export function viewableConsumableProjectsForUser(projects, capabilities, emailLower, uid) {
+  const active = (projects || []).filter((p) => !p.deleted);
   const preview = capabilities?.activePreview;
   if (preview) {
     if (preview.role === 'VIEWER' || preview.tier === 'CORPORATE') return [];
     return active;
   }
-  if (isBodegueroFull) return active;
-  const cleanEmail = normalizeEmail(emailLower);
-  return active.filter((p) => {
-    const role = roleForProject(p, cleanEmail, uid);
-    const tier = adminTierForEmail(p, cleanEmail);
-    if (!role || role === 'VIEWER') {
-      return !!capabilities?.isPlatinumEffective && isProjectAdmin(p, cleanEmail, uid);
+  if (capabilities?.isOfficialBodegueroOnly) return active;
+  if (capabilities?.effectiveAdminTier === 'CORPORATE') return [];
+  const editable = eligibleConsumableProjectsForUser(active, capabilities, emailLower, uid);
+  const isMgr = !!capabilities?.isBodegueroEffective || !!capabilities?.isPlatinumEffective;
+  if (!isMgr) return editable;
+  const seen = new Set(editable.map((p) => p.id));
+  const combined = [...editable];
+  active.forEach((p) => {
+    if (!seen.has(p.id)) {
+      seen.add(p.id);
+      combined.push(p);
     }
-    if (role === 'ADMIN' && tier === 'CORPORATE') return false;
-    return role === 'OWNER' || role === 'ADMIN' || role === 'SUPERVISOR' || role === 'BODEGUERO' || role === 'EDITOR';
   });
+  return combined;
 }
 
 export function canUserAccessConsumableLists(projects, capabilities, emailLower, uid) {
-  const isBodegueroFull = !!capabilities?.isBodegueroEffective;
-  if (capabilities?.effectiveAdminTier === 'CORPORATE' && !isBodegueroFull) return false;
+  const active = (projects || []).filter((p) => !p.deleted);
   const preview = capabilities?.activePreview;
   if (preview) {
-    return (
-      preview.role !== 'VIEWER' &&
-      preview.tier !== 'CORPORATE' &&
-      (projects || []).some((p) => !p.deleted)
-    );
+    return preview.role !== 'VIEWER' && preview.tier !== 'CORPORATE' && active.length > 0;
   }
-  if (isBodegueroFull) return (projects || []).some((p) => !p.deleted);
-  return (
-    eligibleConsumableProjectsForUser(projects, capabilities, emailLower, uid).length > 0 ||
-    !!capabilities?.isPlatinumEffective
-  );
+  if (capabilities?.isOfficialBodegueroOnly) return active.length > 0;
+  if (capabilities?.effectiveAdminTier === 'CORPORATE') return false;
+  return eligibleConsumableProjectsForUser(active, capabilities, emailLower, uid).length > 0;
 }
 
 export function groupConsumableLogsByDate(logs) {
@@ -2452,6 +2538,61 @@ export function normalizeConsumableLineSequence(items) {
     ...line,
     seqOrder: idx + 1,
   }));
+}
+
+function normalizeConsumableMatchKey(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+export function autoMatchConsumableLineToInventory(line, inventoryItems = [], projectInventoryItems = []) {
+  const activeCentral = (inventoryItems || []).filter((it) => it && !it.deleted && it.id);
+  const activeProjIds = new Set(
+    (projectInventoryItems || [])
+      .filter((it) => it && !it.deleted && (it.inventoryItemId || it.id))
+      .map((it) => it.inventoryItemId || it.id)
+  );
+
+  const existingId = String(line?.inventoryItemId || '').trim();
+  if (existingId && (activeProjIds.has(existingId) || activeCentral.some((it) => it.id === existingId))) {
+    return existingId;
+  }
+
+  const pickBest = (candidates) => {
+    if (!candidates || candidates.length === 0) return '';
+    const inProj = candidates.filter((c) => activeProjIds.has(c.id));
+    const pool = inProj.length > 0 ? inProj : candidates;
+    return pool.slice().sort((a, b) => (Number(b.quantity) || 0) - (Number(a.quantity) || 0))[0]?.id || '';
+  };
+
+  const lineCode = normalizeConsumableMatchKey(line?.code);
+  const lineName = normalizeConsumableMatchKey(line?.name);
+  const lineBrand = normalizeConsumableMatchKey(line?.brand);
+
+  if (lineCode) {
+    const byCode = activeCentral.filter((it) => normalizeConsumableMatchKey(it.code) === lineCode);
+    const picked = pickBest(byCode);
+    if (picked) return picked;
+  }
+
+  if (lineName) {
+    if (lineBrand) {
+      const byNameAndBrand = activeCentral.filter(
+        (it) =>
+          normalizeConsumableMatchKey(it.name) === lineName &&
+          normalizeConsumableMatchKey(it.brand) === lineBrand
+      );
+      const picked = pickBest(byNameAndBrand);
+      if (picked) return picked;
+    }
+    const byExactName = activeCentral.filter((it) => normalizeConsumableMatchKey(it.name) === lineName);
+    const picked = pickBest(byExactName);
+    if (picked) return picked;
+  }
+
+  return '';
 }
 
 export const INVENTORY_CONDITIONS = [
@@ -2570,35 +2711,153 @@ export function resolveInventoryAccessProfile(projects, capabilities, emailLower
     const isCorp = preview.tier === 'CORPORATE';
     const isViewer = preview.role === 'VIEWER';
     const isPlat = preview.tier === 'PLATINUM';
-    const isBod = preview.role === 'BODEGUERO';
-    const isMgr = !isCorp && (isPlat || isBod);
+    const isBodOnly = preview.role === 'BODEGUERO';
+    const isMgr = !isCorp && (isPlat || isBodOnly);
     const hasProj = activeProjects.length > 0;
+    const canProjView = !isCorp && !isViewer && !isBodOnly && hasProj;
+    const canConsumablesView = !isCorp && !isViewer && hasProj;
+    const canConsumablesEdit = !isCorp && !isViewer && !isBodOnly && hasProj;
     return {
       isWarehouseManager: isMgr,
-      isProjectUser: !isMgr && !isCorp && !isViewer && hasProj,
+      isProjectUser: !isMgr && canProjView,
+      isOfficialBodegueroOnly: isBodOnly,
+      canAccessWarehouseCentralView: isMgr,
+      canAccessProjectInventoryView: canProjView,
+      hasSeparatedDualInventoryViews: isMgr && canProjView,
       canViewWarehouseStock: !isCorp,
       canEditWarehouse: isMgr,
       canRegisterMovements: isMgr,
       canApproveRequests: isMgr,
-      canRequestViaCart: !isCorp && !isViewer && hasProj,
-      canAccessConsumableLists: !isCorp && !isViewer && hasProj,
+      canRequestViaCart: canProjView,
+      canAccessConsumableLists: canConsumablesView,
+      canEditConsumableLists: canConsumablesEdit,
     };
   }
 
   const isBodegueroFull = !!capabilities?.isBodegueroEffective;
+  const isBodOnly = !!capabilities?.isOfficialBodegueroOnly;
   const isCorpOnly = capabilities?.effectiveAdminTier === 'CORPORATE' && !isBodegueroFull;
+  const isPureCorp = capabilities?.effectiveAdminTier === 'CORPORATE';
   const isMgr = isBodegueroFull || (!isCorpOnly && !!capabilities?.isPlatinumEffective);
   const eligible = eligibleConsumableProjectsForUser(activeProjects, capabilities, emailLower, uid);
+  const canProjView =
+    !isBodOnly &&
+    !isPureCorp &&
+    (eligible.length > 0 || !!capabilities?.isPlatinumEffective || !!capabilities?.isTemporaryBodeguero);
+  const canConsumablesView = canUserAccessConsumableLists(activeProjects, capabilities, emailLower, uid);
+  const canConsumablesEdit = !isBodOnly && !isPureCorp && eligible.length > 0;
   return {
     isWarehouseManager: isMgr,
-    isProjectUser: !isMgr && !isCorpOnly && eligible.length > 0,
+    isProjectUser: !isMgr && !isPureCorp && eligible.length > 0,
+    isOfficialBodegueroOnly: isBodOnly,
+    canAccessWarehouseCentralView: isMgr,
+    canAccessProjectInventoryView: canProjView,
+    hasSeparatedDualInventoryViews: isMgr && canProjView,
     canViewWarehouseStock: !isCorpOnly,
     canEditWarehouse: isMgr,
     canRegisterMovements: isMgr,
     canApproveRequests: isMgr,
-    canRequestViaCart: !isCorpOnly && (eligible.length > 0 || !!capabilities?.isPlatinumEffective || isBodegueroFull),
-    canAccessConsumableLists: canUserAccessConsumableLists(activeProjects, capabilities, emailLower, uid),
+    canRequestViaCart: !isBodOnly && !isPureCorp && eligible.length > 0,
+    canAccessConsumableLists: canConsumablesView,
+    canEditConsumableLists: canConsumablesEdit,
   };
+}
+
+export function normalizeInventoryGroupKey(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+export function buildInventoryItemGroups(items = [], groupSimilar = true) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+
+  if (!groupSimilar) {
+    return list.map((item, idx) => {
+      const alerts = evaluateInventoryItemAlerts(item);
+      const qty = Math.max(0, Number(item?.quantity) || 0);
+      const unitMeta = inventoryUnitMeta(item?.unit);
+      const cleanBrand = String(item?.brand || '').trim();
+      const cleanLoc = String(item?.location || '').trim();
+      return {
+        key: `single_${item?.id || `row_${idx}`}`,
+        title: String(item?.name || 'Ítem'),
+        items: [item],
+        isGrouped: false,
+        totalQuantity: qty,
+        unitSummary: `${formatInventoryQty(qty)} ${unitMeta.shortLabel}`,
+        distinctBrands: cleanBrand ? [cleanBrand] : [],
+        distinctLocations: cleanLoc ? [cleanLoc] : [],
+        hasAnyAlert: alerts.hasAnyAlert,
+        hasCriticalAlert: alerts.isExpired || alerts.isDamaged,
+      };
+    });
+  }
+
+  const buckets = new Map();
+  const bucketExplicitTitle = new Map();
+  for (const item of list) {
+    const explicit = String(item?.groupName || '').trim();
+    const bucketKey = explicit
+      ? `grp:${normalizeInventoryGroupKey(explicit)}`
+      : `name:${normalizeInventoryGroupKey(item?.name)}`;
+    if (explicit && !bucketExplicitTitle.has(bucketKey)) {
+      bucketExplicitTitle.set(bucketKey, explicit);
+    }
+    if (!buckets.has(bucketKey)) buckets.set(bucketKey, []);
+    buckets.get(bucketKey).push(item);
+  }
+
+  const result = [];
+  for (const [bucketKey, groupItems] of buckets.entries()) {
+    const hasExplicitGroup = bucketKey.startsWith('grp:');
+    if (!hasExplicitGroup && groupItems.length <= 1) {
+      const item = groupItems[0];
+      const alerts = evaluateInventoryItemAlerts(item);
+      const qty = Math.max(0, Number(item?.quantity) || 0);
+      const unitMeta = inventoryUnitMeta(item?.unit);
+      const cleanBrand = String(item?.brand || '').trim();
+      const cleanLoc = String(item?.location || '').trim();
+      result.push({
+        key: `single_${item?.id || bucketKey}`,
+        title: String(item?.name || 'Ítem'),
+        items: groupItems,
+        isGrouped: false,
+        totalQuantity: qty,
+        unitSummary: `${formatInventoryQty(qty)} ${unitMeta.shortLabel}`,
+        distinctBrands: cleanBrand ? [cleanBrand] : [],
+        distinctLocations: cleanLoc ? [cleanLoc] : [],
+        hasAnyAlert: alerts.hasAnyAlert,
+        hasCriticalAlert: alerts.isExpired || alerts.isDamaged,
+      });
+    } else {
+      const title = bucketExplicitTitle.get(bucketKey) || String(groupItems[0]?.name || '').trim() || 'Grupo';
+      const totalQty = groupItems.reduce((sum, it) => sum + Math.max(0, Number(it?.quantity) || 0), 0);
+      const units = [...new Set(groupItems.map((it) => inventoryUnitMeta(it?.unit).shortLabel))];
+      const unitSummary =
+        units.length === 1
+          ? `${formatInventoryQty(totalQty)} ${units[0]}`
+          : `${formatInventoryQty(totalQty)} mixto`;
+      const brands = [...new Set(groupItems.map((it) => String(it?.brand || '').trim()).filter(Boolean))];
+      const locs = [...new Set(groupItems.map((it) => String(it?.location || '').trim()).filter(Boolean))];
+      const itemAlerts = groupItems.map((it) => evaluateInventoryItemAlerts(it));
+      result.push({
+        key: bucketKey,
+        title,
+        items: groupItems,
+        isGrouped: true,
+        totalQuantity: totalQty,
+        unitSummary,
+        distinctBrands: brands,
+        distinctLocations: locs,
+        hasAnyAlert: itemAlerts.some((a) => a.hasAnyAlert),
+        hasCriticalAlert: itemAlerts.some((a) => a.isExpired || a.isDamaged),
+      });
+    }
+  }
+  return result;
 }
 
 

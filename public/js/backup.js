@@ -111,12 +111,28 @@ export function buildPortableBackupBundle({
           secondPartDate: String(t.secondPartDate || '').trim().slice(0, 32),
           hoistResult: sanitizeHoistResult(t.hoistResult),
           observation: String(t.observation || '').trim().slice(0, 150),
-          stages: (t.stages || []).slice(0, 30).map((st, sIdx) => ({
-            stageId: String(st.stageId || `st_${idx}_${sIdx}`).slice(0, 64),
-            name: String(st.name || 'Etapa').trim().slice(0, 80),
-            completed: !!st.completed,
-            completedDate: st.completed ? String(st.completedDate || '').trim().slice(0, 32) : '',
-          })),
+          stages: (t.stages || []).slice(0, 30).map((st, sIdx) => {
+            const outSt = {
+              stageId: String(st.stageId || `st_${idx}_${sIdx}`).slice(0, 64),
+              name: String(st.name || 'Etapa').trim().slice(0, 80),
+              completed: !!st.completed,
+              completedDate: st.completed ? String(st.completedDate || '').trim().slice(0, 32) : '',
+            };
+            const planned = String(st.plannedDate || '').trim().slice(0, 32);
+            if (planned) outSt.plannedDate = planned;
+            if (Array.isArray(st.workDays) && st.workDays.length > 0) {
+              outSt.workDays = st.workDays
+                .filter((wd) => wd && String(wd.date || '').trim())
+                .slice(0, 60)
+                .map((wd) => {
+                  const obj = { date: String(wd.date).trim().slice(0, 32) };
+                  const note = String(wd.note || '').trim().slice(0, 200);
+                  if (note) obj.note = note;
+                  return obj;
+                });
+            }
+            return outSt;
+          }),
         })),
         attendance: attendance.map((a) => {
           const wt = normalizeWorkType(a.workType);
@@ -230,12 +246,28 @@ export function parsePortableBackupJson(rawInput) {
           stages: (Array.isArray(t.stages) ? t.stages : [])
             .filter((s) => s && typeof s === 'object' && String(s.name || '').trim())
             .slice(0, 30)
-            .map((s, sIdx) => ({
-              stageId: String(s.stageId || `st_${pIdx}_${tIdx}_${sIdx}`).slice(0, 64),
-              name: String(s.name).trim().slice(0, 80),
-              completed: !!s.completed,
-              completedDate: s.completed ? String(s.completedDate || '').trim().slice(0, 32) : '',
-            })),
+            .map((s, sIdx) => {
+              const outSt = {
+                stageId: String(s.stageId || `st_${pIdx}_${tIdx}_${sIdx}`).slice(0, 64),
+                name: String(s.name).trim().slice(0, 80),
+                completed: !!s.completed,
+                completedDate: s.completed ? String(s.completedDate || '').trim().slice(0, 32) : '',
+              };
+              const planned = String(s.plannedDate || '').trim().slice(0, 32);
+              if (planned) outSt.plannedDate = planned;
+              if (Array.isArray(s.workDays) && s.workDays.length > 0) {
+                outSt.workDays = s.workDays
+                  .filter((wd) => wd && String(wd.date || '').trim())
+                  .slice(0, 60)
+                  .map((wd) => {
+                    const obj = { date: String(wd.date).trim().slice(0, 32) };
+                    const note = String(wd.note || '').trim().slice(0, 200);
+                    if (note) obj.note = note;
+                    return obj;
+                  });
+              }
+              return outSt;
+            }),
         }));
 
       const attendance = (Array.isArray(p.attendance) ? p.attendance : [])
