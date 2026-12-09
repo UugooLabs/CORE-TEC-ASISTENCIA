@@ -608,7 +608,7 @@ class WindWorkModelsTest {
     assertEquals(15 * 60, summary.normalMinutes)
     assertEquals(4 * 60, summary.overtime50Minutes)
     assertEquals(4 * 60, summary.overtime100Minutes)
-    assertEquals("Horario: L-J 10h · V 5h (45h 00m · 1h colación/día)", dailyPolicy.summaryScheduleLabel())
+    assertEquals("Horario: L-J 10h · V 5h (45h 00m)", dailyPolicy.summaryScheduleLabel())
   }
 
   @Test
@@ -1019,7 +1019,7 @@ class WindWorkModelsTest {
     assertEquals(false, policy.saturday100)
     assertEquals(false, policy.sunday100)
     assertEquals(true, policy.holiday100)
-    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–13:00 (41h 00m · 1h colación/día)", policy.summaryScheduleLabel())
+    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–13:00 (45h 00m)", policy.summaryScheduleLabel())
 
     val records = listOf(
       // Thu 2026-12-03: 07:30-19:00 -> inside 08:00-18:00 = 10h gross (no lunch marked -> full scheduled span counts as normal), 07:30-08:00 + 18:00-19:00 = 90m @ 50%
@@ -1251,8 +1251,8 @@ class WindWorkModelsTest {
       ),
     )
 
-    assertEquals(9 * 60, records[0].durationMinutes)
-    assertEquals(7 * 60, records[1].durationMinutes)
+    assertEquals(10 * 60, records[0].durationMinutes)
+    assertEquals(8 * 60, records[1].durationMinutes)
     assertEquals(com.example.model.AttendanceModality.STANDBY, records[1].resolvedModality)
     assertEquals(com.example.model.AttendanceModality.NORMAL, records[2].resolvedModality)
 
@@ -1262,11 +1262,11 @@ class WindWorkModelsTest {
       filterUserEmail = "tec@gmail.com",
       overtimePolicy = policy,
     )
-    assertEquals(15 * 60, summary.normalMinutes) // 9h Viaje + 6h Congreso (clamped)
+    assertEquals(17 * 60, summary.normalMinutes) // 10h Viaje + 7h Congreso (clamped, colación no resta)
     assertEquals(0, summary.overtime50Minutes)
     assertEquals(0, summary.overtime100Minutes)
-    assertEquals(7 * 60, summary.standbyMinutes)
-    assertEquals(22 * 60, summary.totalMinutes)
+    assertEquals(8 * 60, summary.standbyMinutes)
+    assertEquals(25 * 60, summary.totalMinutes)
 
     val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
       records = records,
@@ -1291,8 +1291,8 @@ class WindWorkModelsTest {
     assertEquals(true, decXml.contains("Parque Norte"))
     assertEquals(true, decXml.contains("12:30 - 13:30 (1h)"))
     assertEquals(true, decXml.contains("Standby"))
-    assertEquals(true, decXml.contains(">7.00<"))
-    assertEquals(true, decXml.contains(">15.00<"))
+    assertEquals(true, decXml.contains(">8.00<"))
+    assertEquals(true, decXml.contains(">17.00<"))
   }
 
   @Test
@@ -1817,14 +1817,14 @@ class WindWorkModelsTest {
 
   @Test
   fun requirement10_userCodeExcelColumn42hColacionAndSoloRestrictedAttendance_workAsExpected() {
-    // 1. 1h daily colación deduction for gross spans > 5h (300m): 08:00-18:00 (4d) + 08:00-15:00 (1d) = 42h
-    assertEquals(540, com.example.model.netMinutesFromGrossSpan(600))
-    assertEquals(360, com.example.model.netMinutesFromGrossSpan(420))
+    // 1. Gross hours (colación informational only): 08:00-18:00 (4d) + 08:00-13:00 (1d) = 45h
+    assertEquals(600, com.example.model.netMinutesFromGrossSpan(600))
+    assertEquals(420, com.example.model.netMinutesFromGrossSpan(420))
     assertEquals(300, com.example.model.netMinutesFromGrossSpan(300))
 
-    val policy42 = com.example.model.OvertimePolicy.defaultSchedulePolicy().copy(friWindow = "08:00-15:00", friMinutes = 360)
-    assertEquals(42 * 60, policy42.configuredWeeklyScheduleMinutes)
-    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–15:00 (42h 00m · 1h colación/día)", policy42.summaryScheduleLabel())
+    val policy42 = com.example.model.OvertimePolicy.defaultSchedulePolicy()
+    assertEquals(45 * 60, policy42.configuredWeeklyScheduleMinutes)
+    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–13:00 (45h 00m)", policy42.summaryScheduleLabel())
 
     // 2. OFICINA fixed code & selectable types exclude CASA for all users
     assertEquals("005", com.example.model.AttendanceWorkType.OFICINA.fixedCode)
@@ -2616,5 +2616,124 @@ class WindWorkModelsTest {
     )
     assertEquals(0, disabledEval.dueNotifications.size)
     assertEquals(null, disabledEval.nextTriggerMinuteToday)
+  }
+
+  @Test
+  fun requirement14_temporaryBodegueroNavTabUserCodeAndCorporateBodegueroExcel() {
+    val baseProj = com.example.model.Project(
+      id = "p_req14",
+      name = "Parque Sur",
+      code = "PS-01",
+      ownerId = "plat_uid",
+      ownerEmail = "plat@acme.com",
+      adminEmails = listOf("plat@acme.com"),
+      adminTiers = mapOf("plat@acme.com" to com.example.model.AdminTier.PLATINUM.name),
+      bodegueroEmails = listOf("bod@acme.com"),
+      editorEmails = listOf("carlos.nuevo@acme.com"),
+      memberEmails = listOf("plat@acme.com", "bod@acme.com", "carlos.nuevo@acme.com"),
+    )
+
+    // 1. Bodeguero oficial sees Bodega bottom nav tab (not Proyectos)
+    val bodCaps = com.example.model.EffectiveUserCapabilities(
+      hasWorkspaceAccess = true,
+      isBodegueroEffective = true,
+      isOfficialBodeguero = true,
+    )
+    assertEquals(false, bodCaps.canSeeProjectsTab)
+    assertEquals(true, bodCaps.hasBodegaNavTab)
+    assertEquals(true, com.example.model.resolveInventoryAccessProfile(listOf(baseProj), bodCaps, "bod@acme.com", "bod_uid").isWarehouseManager)
+
+    // 2. Corporativo + Bodeguero temporal keeps Corporativo solo attendance AND gains Bodega tab + Central Bodega management
+    val corpTempCaps = com.example.model.EffectiveUserCapabilities(
+      isAnyAdminEffective = true,
+      effectiveAdminTier = com.example.model.AdminTier.CORPORATE,
+      hasWorkspaceAccess = true,
+      isBodegueroEffective = true,
+      isTemporaryBodeguero = true,
+    )
+    assertEquals(true, corpTempCaps.isCorporateSolo)
+    assertEquals(false, corpTempCaps.canSeeProjectsTab)
+    assertEquals(true, corpTempCaps.hasBodegaNavTab)
+    assertEquals(false, corpTempCaps.canApproveSupervisorInbox)
+    assertEquals(true, com.example.model.resolveInventoryAccessProfile(listOf(baseProj), corpTempCaps, "corp@acme.com", "corp_uid").isWarehouseManager)
+
+    // 3. userCode identity anchoring: old entry marked before name & email change still matches for Salida
+    val profiles = listOf(
+      com.example.model.WorkerProfile(
+        id = "wp_carlos",
+        email = "carlos.nuevo@acme.com",
+        displayName = "Carlos Renombrado",
+        userCode = "TEC-44",
+        role = com.example.model.CollaboratorRole.EDITOR.name,
+      ),
+      com.example.model.WorkerProfile(
+        id = "wp_corp_zero",
+        email = "corp.zero@acme.com",
+        displayName = "Elena Corporativa",
+        userCode = "CORP-01",
+        role = com.example.model.CollaboratorRole.ADMIN.name,
+        adminTier = com.example.model.AdminTier.CORPORATE.name,
+      ),
+      com.example.model.WorkerProfile(
+        id = "wp_bod_zero",
+        email = "bod.zero@acme.com",
+        displayName = "Pedro Bodega",
+        userCode = "BOD-02",
+        role = com.example.model.CollaboratorRole.BODEGUERO.name,
+      ),
+    )
+    val oldEntryRec = com.example.model.AttendanceRecord(
+      id = "rec_old",
+      projectId = "p_req14",
+      userId = "stale_uid",
+      userEmail = "carlos.viejo@acme.com",
+      userCode = "TEC-44",
+      userName = "Carlos Viejo",
+      dateKey = "2026-12-08",
+      displayDate = "08/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "",
+    )
+    assertEquals(
+      true,
+      oldEntryRec.belongsToUser("new_uid", "carlos.nuevo@acme.com", workerProfiles = profiles),
+    )
+
+    // 4. Excel export includes all Corporativo & Bodeguero workers + Días Oficina
+    val officeRec = com.example.model.AttendanceRecord(
+      id = "of_rec",
+      projectId = com.example.model.STANDALONE_OFICINA_PROJECT_ID,
+      projectName = "Oficina",
+      projectCode = "005",
+      userId = "corp_uid",
+      userEmail = "corp.zero@acme.com",
+      userCode = "CORP-01",
+      userName = "Elena Corporativa",
+      workType = com.example.model.AttendanceWorkType.OFICINA.name,
+      dateKey = "2026-12-03",
+      displayDate = "03/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "18:00",
+    )
+    val xlsxBytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = listOf(officeRec),
+      projects = listOf(baseProj),
+      workerProfiles = profiles,
+      asOfDateKey = "2026-12-04",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val joinedXml = entries.values.joinToString("\n")
+    assertEquals(true, joinedXml.contains("Elena Corporativa"))
+    assertEquals(true, joinedXml.contains("Pedro Bodega"))
+    assertEquals(true, joinedXml.contains("Días Oficina"))
   }
 }

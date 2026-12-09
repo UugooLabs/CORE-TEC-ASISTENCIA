@@ -1485,7 +1485,7 @@ test('Service Worker pre-caches Firebase 10.14.1 ESM modules, uses ignoreSearch,
   const path = await import('node:path');
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
   const appJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
-  assert.ok(sw.includes('avance-wtg-pwa-v24'));
+  assert.ok(sw.includes('avance-wtg-pwa-v27'));
   assert.ok(sw.includes("'/js/views-inventory.js'"));
   assert.ok(sw.includes("event.data?.type === 'SKIP_WAITING'"));
   assert.ok(appJs.includes('apply-pwa-update'));
@@ -1647,8 +1647,9 @@ test('APK release notifier & Platinum publisher follow validation, Platinum gati
   assert.ok(profKt.includes('AppReleasePublisherCard'));
   assert.ok(profKt.includes('AppUpdateAvailableCard'));
   assert.ok(mainKt.includes('app_update_banner'));
-  assert.ok(dlKt.includes('Intent.ACTION_VIEW'));
-  assert.equal(manifestXml.includes('REQUEST_INSTALL_PACKAGES'), false);
+  assert.ok(dlKt.includes('FileProvider.getUriForFile'));
+  assert.ok(dlKt.includes('installApk'));
+  assert.ok(manifestXml.includes('REQUEST_INSTALL_PACKAGES'));
 });
 
 test('Requirement #11: Solo non-project activities, colación keeps gross hours, full 3x4 cards, Corporate standalone sync, Inventory & APK progress', async () => {
@@ -1709,9 +1710,461 @@ test('Requirement #11: Solo non-project activities, colación keeps gross hours,
   assert.ok(buildGradle.includes('versionCode = 2'));
   assert.ok(overviewKt.includes('open_inventory_button'));
   assert.ok(invKt.includes('InventoryCategory'));
-  assert.ok(dlKt.includes('DownloadManager'));
+  assert.ok(dlKt.includes('OkHttpClient'));
+  assert.ok(dlKt.includes('MediaStore.Downloads'));
   assert.ok(prefsKt.includes('dismissedAppReleaseKey'));
 });
 
+test('Requirement #12: Consumable Lists role gate, units (Unid..set), areas (Bodega first), daily grouping & contract checks', async () => {
+  const {
+    INVENTORY_UNITS,
+    INVENTORY_AREAS,
+    inventoryUnitMeta,
+    inventoryAreaMeta,
+    formatInventoryQty,
+    eligibleConsumableProjectsForUser,
+    canUserAccessConsumableLists,
+    groupConsumableLogsByDate,
+    normalizeConsumableLineSequence,
+  } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1. All 9 requested units and all 6 areas with Bodega FIRST & default
+  assert.deepEqual(
+    INVENTORY_UNITS.map((u) => u.id),
+    ['Unid', 'Par', 'Caja', 'Rollo', 'kg', 'lt', 'm', 'm2', 'set']
+  );
+  assert.equal(inventoryUnitMeta('m2').label, 'm² (metro cuadrado)');
+  assert.equal(inventoryUnitMeta('invalid').id, 'Unid');
+
+  assert.deepEqual(
+    INVENTORY_AREAS.map((a) => a.id),
+    ['Bodega', 'Proyecto', 'Administración', 'Prevencion de Riesgos', 'Gerencia', 'TI']
+  );
+  assert.equal(inventoryAreaMeta('').id, 'Bodega');
+  assert.equal(inventoryAreaMeta('TI').id, 'TI');
+
+  // 2. Quantity formatting supports integers and decimals cleanly
+  assert.equal(formatInventoryQty(12), '12');
+  assert.equal(formatInventoryQty(2.5), '2.5');
+  assert.equal(formatInventoryQty(1.25), '1.25');
+  assert.equal(formatInventoryQty(0), '0');
+
+  // 3. Role gating for 7th button ("Lista de consumibles")
+  const projects = [
+    {
+      id: 'p1',
+      ownerId: 'plat_uid',
+      ownerEmail: 'plat@acme.com',
+      adminEmails: ['plat@acme.com', 'gold@acme.com', 'corp@acme.com'],
+      adminTiers: { 'plat@acme.com': 'PLATINUM', 'gold@acme.com': 'NORMAL', 'corp@acme.com': 'CORPORATE' },
+      supervisorEmails: ['sup@acme.com'],
+      bodegueroEmails: ['bod@acme.com'],
+      editorEmails: ['tec@acme.com'],
+      memberEmails: ['plat@acme.com', 'gold@acme.com', 'corp@acme.com', 'sup@acme.com', 'bod@acme.com', 'tec@acme.com', 'guest@acme.com'],
+      deleted: false,
+    },
+  ];
+  for (const [uid, email, expected] of [
+    ['plat_uid', 'plat@acme.com', true],
+    ['gold_uid', 'gold@acme.com', true],
+    ['sup_uid', 'sup@acme.com', true],
+    ['bod_uid', 'bod@acme.com', true],
+    ['tec_uid', 'tec@acme.com', true],
+    ['corp_uid', 'corp@acme.com', false],
+    ['guest_uid', 'guest@acme.com', false],
+    ['other_uid', 'unassigned@acme.com', false],
+  ]) {
+    const caps = computeEffectiveCapabilities(projects, [], email, uid, null);
+    assert.equal(
+      canUserAccessConsumableLists(projects, caps, email, uid),
+      expected,
+      `Expected consumable lists access=${expected} for ${email}`
+    );
+  }
+  const platCaps = computeEffectiveCapabilities(projects, [], 'plat@acme.com', 'plat_uid', null);
+  assert.equal(eligibleConsumableProjectsForUser(projects, platCaps, 'plat@acme.com', 'plat_uid').length, 1);
+
+  // 4. Sequence normalization and day grouping
+  const seq = normalizeConsumableLineSequence([
+    { id: 'a', seqOrder: 9, name: 'Resina' },
+    { id: 'b', seqOrder: 20, name: 'Fibra' },
+  ]);
+  assert.deepEqual(seq.map((s) => s.seqOrder), [1, 2]);
+
+  const grouped = groupConsumableLogsByDate([
+    { id: 'l1', dateKey: '2026-12-07', displayDate: '07/12/2026', quantity: 1.5, processName: 'Laminación de Pala' },
+    { id: 'l2', dateKey: '2026-12-08', displayDate: '08/12/2026', quantity: 2.25, processName: 'Masilla y perfilado' },
+    { id: 'l3', dateKey: '2026-12-07', displayDate: '07/12/2026', quantity: 0.75, processName: 'Laminación de Pala' },
+  ]);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].dateKey, '2026-12-08');
+  assert.equal(grouped[0].totalQuantity, 2.25);
+  assert.equal(grouped[1].dateKey, '2026-12-07');
+  assert.equal(grouped[1].totalQuantity, 2.25);
+
+  // 5. Contract verification across Android & Web PWA sources
+  const invJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-inventory.js'), 'utf8');
+  const consJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-consumables.js'), 'utf8');
+  const swJs = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
+  const invKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'InventoryScreen.kt'), 'utf8');
+  const consKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ConsumableListsScreen.kt'), 'utf8');
+
+  assert.ok(invJs.includes('open-consumable-lists'));
+  assert.ok(consJs.includes('recordConsumableUsage'));
+  assert.ok(swJs.includes('/js/views-consumables.js'));
+  assert.ok(invKt.includes('inventory_category_consumable_lists'));
+  assert.ok(consKt.includes('ConsumableListsScreen'));
+});
+
+test('Requirement #13: Differentiated Bodega Central vs Project Inventory roles, consumable condition exclusion, 30-day alerts & cart contracts', async () => {
+  const {
+    INVENTORY_CATEGORIES,
+    INVENTORY_CONDITIONS,
+    inventoryCategorySupportsCondition,
+    inventoryConditionMeta,
+    inventoryControlTypeMeta,
+    inventoryRequestStatusMeta,
+    evaluateInventoryItemAlerts,
+    resolveInventoryAccessProfile,
+  } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1. Physical condition excluded ONLY for CONSUMIBLES, supported for all other 5 categories
+  assert.equal(inventoryCategorySupportsCondition('CONSUMIBLES'), false);
+  assert.equal(inventoryConditionMeta('BUENO', 'CONSUMIBLES'), null);
+  for (const cat of INVENTORY_CATEGORIES.filter((c) => c.id !== 'CONSUMIBLES')) {
+    assert.equal(inventoryCategorySupportsCondition(cat.id), true);
+    assert.equal(inventoryConditionMeta('DANADO', cat.id)?.id, 'DANADO');
+  }
+  assert.deepEqual(
+    INVENTORY_CONDITIONS.map((c) => c.id),
+    ['NUEVO', 'BUENO', 'REGULAR', 'CON_OBSERVACION', 'DANADO']
+  );
+
+  // 2. Control & Expiry Alerts (30-day default + adjustable expiryAlertDays + minStock + condition + controlled)
+  const alertsSoon = evaluateInventoryItemAlerts(
+    {
+      category: 'EPP',
+      quantity: 3,
+      minStock: 4,
+      condition: 'CON_OBSERVACION',
+      controlType: 'CONTROLADO',
+      expiryDate: '2026-12-28',
+    },
+    '2026-12-08'
+  );
+  assert.equal(alertsSoon.isLowStock, true);
+  assert.equal(alertsSoon.isOutOfStock, false);
+  assert.equal(alertsSoon.isExpiringSoon, true);
+  assert.equal(alertsSoon.isExpired, false);
+  assert.equal(alertsSoon.daysUntilExpiry, 20);
+  assert.equal(alertsSoon.needsAttentionCondition, true);
+  assert.equal(alertsSoon.isControlledAttention, true);
+  assert.equal(alertsSoon.hasAnyAlert, true);
+
+  const alertsCustomThreshold = evaluateInventoryItemAlerts(
+    {
+      category: 'CONSUMIBLES',
+      quantity: 10,
+      minStock: 2,
+      controlType: 'NORMAL',
+      expiryDate: '2026-12-28',
+      expiryAlertDays: 10,
+    },
+    '2026-12-08'
+  );
+  assert.equal(alertsCustomThreshold.isExpiringSoon, false);
+  assert.equal(alertsCustomThreshold.needsAttentionCondition, false);
+  assert.equal(alertsCustomThreshold.hasAnyAlert, false);
+
+  assert.equal(inventoryControlTypeMeta('CONTROLADO').id, 'CONTROLADO');
+  assert.equal(inventoryRequestStatusMeta('PARTIAL_DISPATCHED').id, 'PARTIAL_DISPATCHED');
+
+  // 3. Access profile separation across roles
+  const projects = [
+    {
+      id: 'p1',
+      ownerId: 'plat_uid',
+      ownerEmail: 'plat@acme.com',
+      adminEmails: ['plat@acme.com', 'gold@acme.com', 'corp@acme.com'],
+      adminTiers: { 'plat@acme.com': 'PLATINUM', 'gold@acme.com': 'NORMAL', 'corp@acme.com': 'CORPORATE' },
+      supervisorEmails: ['sup@acme.com'],
+      bodegueroEmails: ['bod@acme.com'],
+      editorEmails: ['tec@acme.com'],
+      memberEmails: ['plat@acme.com', 'gold@acme.com', 'corp@acme.com', 'sup@acme.com', 'bod@acme.com', 'tec@acme.com', 'guest@acme.com'],
+      deleted: false,
+    },
+  ];
+  const bodCaps = computeEffectiveCapabilities(projects, [], 'bod@acme.com', 'bod_uid', null);
+  const bodAccess = resolveInventoryAccessProfile(projects, bodCaps, 'bod@acme.com', 'bod_uid');
+  assert.equal(bodAccess.isWarehouseManager, true);
+  assert.equal(bodAccess.canEditWarehouse, true);
+  assert.equal(bodAccess.canApproveRequests, true);
+
+  const goldCaps = computeEffectiveCapabilities(projects, [], 'gold@acme.com', 'gold_uid', null);
+  const goldAccess = resolveInventoryAccessProfile(projects, goldCaps, 'gold@acme.com', 'gold_uid');
+  assert.equal(goldAccess.isWarehouseManager, false);
+  assert.equal(goldAccess.canEditWarehouse, false);
+  assert.equal(goldAccess.canRequestViaCart, true);
+  assert.equal(goldAccess.canViewWarehouseStock, true);
+
+  const tecCaps = computeEffectiveCapabilities(projects, [], 'tec@acme.com', 'tec_uid', null);
+  const tecAccess = resolveInventoryAccessProfile(projects, tecCaps, 'tec@acme.com', 'tec_uid');
+  assert.equal(tecAccess.isWarehouseManager, false);
+  assert.equal(tecAccess.canRequestViaCart, true);
+  assert.equal(tecAccess.canAccessConsumableLists, true);
+
+  const guestCaps = computeEffectiveCapabilities(projects, [], 'guest@acme.com', 'guest_uid', null);
+  const guestAccess = resolveInventoryAccessProfile(projects, guestCaps, 'guest@acme.com', 'guest_uid');
+  assert.equal(guestAccess.isWarehouseManager, false);
+  assert.equal(guestAccess.canRequestViaCart, false);
+
+  // 4. PWA & Android source contracts
+  const swJs = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
+  const invJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-inventory.js'), 'utf8');
+  const modalsJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-inventory-modals.js'), 'utf8');
+  const consJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-consumables.js'), 'utf8');
+  const whKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'WarehouseInventoryComponents.kt'), 'utf8');
+  const pjKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectInventoryComponents.kt'), 'utf8');
+  const invKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'InventoryScreen.kt'), 'utf8');
+
+  assert.ok(swJs.includes('/js/views-inventory-modals.js'));
+  assert.ok(invJs.includes('Bodega Central'));
+  assert.ok(invJs.includes('Inventario de Proyecto'));
+  assert.ok(modalsJs.includes('inventoryCategorySupportsCondition'));
+  assert.ok(modalsJs.includes('Vuelve a Bodega'));
+  assert.ok(modalsJs.includes('Queda en Proyecto'));
+  assert.ok(consJs.includes('projectInventoryByProject'));
+  assert.ok(whKt.includes('WarehouseAlertSummaryStrip'));
+  assert.ok(pjKt.includes('ProjectInventoryAssignedSection'));
+  assert.ok(invKt.includes('resolveInventoryAccessProfile'));
+});
+
+test('Requirement #14: Bodeguero temporal, Bodega nav tab placement, userCode anchoring, and Corporativo/Bodeguero Excel export', async () => {
+  const {
+    recordBelongsToUser,
+    filterMyAndMarkedAttendanceRecords,
+    resolveInventoryAccessProfile,
+    computeUserMonthlyProfileStats,
+    STANDALONE_OFICINA_PROJECT_ID,
+    STANDALONE_BODEGA_PROJECT_ID,
+  } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const baseProj = {
+    id: 'p1',
+    name: 'Parque Norte',
+    code: 'PN-01',
+    ownerId: 'plat_uid',
+    ownerEmail: 'plat@acme.com',
+    adminEmails: ['plat@acme.com', 'gold@acme.com'],
+    adminTiers: { 'plat@acme.com': 'PLATINUM', 'gold@acme.com': 'NORMAL' },
+    supervisorEmails: ['sup@acme.com'],
+    bodegueroEmails: ['bod@acme.com'],
+    editorEmails: ['tec@acme.com'],
+    memberEmails: ['plat@acme.com', 'gold@acme.com', 'sup@acme.com', 'bod@acme.com', 'tec@acme.com'],
+    deleted: false,
+  };
+
+  // 1. Official Bodeguero gets Bodega bottom nav tab (projects tab hidden)
+  const bodCaps = computeEffectiveCapabilities([baseProj], [], 'bod@acme.com', 'bod_uid', null, {
+    projectsLoaded: true,
+    workerProfilesLoaded: true,
+  });
+  assert.equal(bodCaps.canSeeProjectsTab, false);
+  assert.equal(bodCaps.hasBodegaNavTab, true);
+  assert.equal(bodCaps.isOfficialBodeguero, true);
+  assert.equal(bodCaps.isBodegueroEffective, true);
+
+  // 2. Corporativo + Bodeguero temporal keeps Corporativo solo attendance, no Proyectos tab, AND gets Bodega nav tab + full central warehouse access
+  const corpTempProfile = {
+    id: 'wp_corp_temp',
+    email: 'corp.temp@acme.com',
+    displayName: 'Sofia Corp Bodega',
+    userCode: 'CORP-09',
+    role: 'ADMIN',
+    adminTier: 'CORPORATE',
+    temporaryWarehouseKeeper: true,
+  };
+  const corpTempCaps = computeEffectiveCapabilities(
+    [baseProj],
+    [corpTempProfile],
+    'corp.temp@acme.com',
+    'corp_uid',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true }
+  );
+  assert.equal(corpTempCaps.effectiveAdminTier, 'CORPORATE');
+  assert.equal(corpTempCaps.isCorporateSolo, true);
+  assert.equal(corpTempCaps.isTemporaryBodeguero, true);
+  assert.equal(corpTempCaps.isBodegueroEffective, true);
+  assert.equal(corpTempCaps.canSeeProjectsTab, false);
+  assert.equal(corpTempCaps.hasBodegaNavTab, true);
+  assert.equal(corpTempCaps.canApproveSupervisorInbox, false);
+  assert.equal(corpTempCaps.canApproveAllAttendanceRequests, false);
+
+  const corpTempAccess = resolveInventoryAccessProfile([baseProj], corpTempCaps, 'corp.temp@acme.com', 'corp_uid');
+  assert.equal(corpTempAccess.isWarehouseManager, true);
+  assert.equal(corpTempAccess.canEditWarehouse, true);
+  assert.equal(corpTempAccess.canApproveRequests, true);
+
+  // 3. Técnico + Bodeguero temporal keeps Proyectos tab (no duplicate Bodega nav tab) while gaining Warehouse Manager powers
+  const tecTempProfile = {
+    id: 'wp_tec_temp',
+    email: 'tec@acme.com',
+    displayName: 'Carlos Tec',
+    userCode: 'TEC-05',
+    role: 'EDITOR',
+    adminTier: 'NORMAL',
+    temporaryWarehouseKeeper: true,
+  };
+  const tecTempCaps = computeEffectiveCapabilities(
+    [baseProj],
+    [tecTempProfile],
+    'tec@acme.com',
+    'tec_uid',
+    null,
+    { projectsLoaded: true, workerProfilesLoaded: true }
+  );
+  assert.equal(tecTempCaps.canSeeProjectsTab, true);
+  assert.equal(tecTempCaps.hasBodegaNavTab, false);
+  assert.equal(tecTempCaps.isBodegueroEffective, true);
+  assert.equal(
+    resolveInventoryAccessProfile([baseProj], tecTempCaps, 'tec@acme.com', 'tec_uid').isWarehouseManager,
+    true
+  );
+
+  // 4. userCode identity anchoring: after name & email change, old records remain matched for Salida and stats
+  const profilesWithCode = [
+    {
+      id: 'wp_renamed',
+      email: 'carlos.nuevo@acme.com',
+      displayName: 'Carlos Renombrado',
+      userCode: 'TEC-44',
+      role: 'EDITOR',
+    },
+  ];
+  const oldIngresoRec = {
+    id: 'att_old_entry',
+    projectId: 'p1',
+    userId: 'other_or_stale_uid',
+    userEmail: 'carlos.anterior@acme.com',
+    userCode: 'TEC-44',
+    userName: 'Carlos Anterior',
+    dateKey: '2026-12-08',
+    displayDate: '08/12/2026',
+    monthKey: '2026-12',
+    entryTime: '08:00',
+    exitTime: '',
+    workType: 'PROYECTO',
+  };
+  assert.equal(
+    recordBelongsToUser(oldIngresoRec, 'new_uid_123', 'carlos.nuevo@acme.com', '', profilesWithCode),
+    true
+  );
+  const myFiltered = filterMyAndMarkedAttendanceRecords(
+    [oldIngresoRec],
+    '2026-12',
+    'carlos.nuevo@acme.com',
+    'new_uid_123',
+    profilesWithCode
+  );
+  assert.equal(myFiltered.length, 1);
+
+  // 5. Excel exporter includes all Corporativo & Bodeguero workers (even with 0 marks) + Días Oficina
+  const corpZeroProfile = {
+    id: 'wp_corp_zero',
+    email: 'corp.sin.marcas@acme.com',
+    displayName: 'Elena Corporativa',
+    userCode: 'CORP-01',
+    role: 'ADMIN',
+    adminTier: 'CORPORATE',
+  };
+  const bodZeroProfile = {
+    id: 'wp_bod_zero',
+    email: 'bod.sin.marcas@acme.com',
+    displayName: 'Pedro Bodega',
+    userCode: 'BOD-02',
+    role: 'BODEGUERO',
+  };
+  const officeStats = computeUserMonthlyProfileStats({
+    allRecords: [
+      {
+        id: 'of_1',
+        projectId: STANDALONE_OFICINA_PROJECT_ID,
+        userEmail: corpTempProfile.email,
+        userCode: corpTempProfile.userCode,
+        userName: corpTempProfile.displayName,
+        workType: 'OFICINA',
+        dateKey: '2026-12-03',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        exitTime: '18:00',
+      },
+      {
+        id: 'bod_1',
+        projectId: STANDALONE_BODEGA_PROJECT_ID,
+        userEmail: bodZeroProfile.email,
+        userCode: bodZeroProfile.userCode,
+        userName: bodZeroProfile.displayName,
+        workType: 'BODEGA',
+        dateKey: '2026-12-03',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        exitTime: '18:00',
+      },
+    ],
+    monthKey: '2026-12',
+    targetUserEmail: corpTempProfile.email,
+    targetDisplayName: corpTempProfile.displayName,
+    asOfDateKey: '2026-12-04',
+    projects: [baseProj],
+    workerProfiles: [corpTempProfile, corpZeroProfile, bodZeroProfile],
+  });
+  assert.equal(officeStats.oficinaDaysCount, 1);
+
+  const xlsxBytes = buildWorkbookUint8Array({
+    records: [
+      {
+        id: 'of_1',
+        projectId: STANDALONE_OFICINA_PROJECT_ID,
+        projectName: 'Oficina',
+        projectCode: '005',
+        userEmail: corpTempProfile.email,
+        userCode: corpTempProfile.userCode,
+        userName: corpTempProfile.displayName,
+        workType: 'OFICINA',
+        dateKey: '2026-12-03',
+        displayDate: '03/12/2026',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        exitTime: '18:00',
+      },
+    ],
+    projects: [baseProj],
+    workerProfiles: [corpTempProfile, corpZeroProfile, bodZeroProfile],
+    asOfDateKey: '2026-12-04',
+  });
+  const xmlText = Buffer.from(xlsxBytes).toString('utf8');
+  assert.ok(xmlText.includes('Elena Corporativa'));
+  assert.ok(xmlText.includes('Pedro Bodega'));
+  assert.ok(xmlText.includes('CORP-01'));
+  assert.ok(xmlText.includes('BOD-02'));
+  assert.ok(xmlText.includes('Días Oficina'));
+
+  // 6. Contract checks for nav_inventory, OkHttp direct stream APK download, and temporaryWarehouseKeeper UI
+  const mainKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'MainActivity.kt'), 'utf8');
+  const appJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
+  const wpSheetKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'components', 'WorkerProfileSheet.kt'), 'utf8');
+  const profJs = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
+  assert.ok(mainKt.includes('capabilities.hasBodegaNavTab'));
+  assert.ok(appJs.includes('caps.hasBodegaNavTab'));
+  assert.ok(wpSheetKt.includes('worker_temp_bodeguero_switch'));
+  assert.ok(profJs.includes('ff-temp-bod'));
+});
 
 

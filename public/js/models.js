@@ -269,6 +269,52 @@ export function normalizeEmail(email) {
   return String(email || '').trim().toLowerCase();
 }
 
+export function normalizeUserCode(raw) {
+  return String(raw || '').trim().toUpperCase().slice(0, 30);
+}
+
+export function resolveWorkerProfileForIdentity(
+  workerProfiles = [],
+  email = '',
+  userCode = '',
+  uid = '',
+) {
+  const cleanCode = normalizeUserCode(userCode);
+  const cleanEmail = normalizeEmail(email);
+  const cleanUid = String(uid || '').trim();
+  if (cleanCode) {
+    const byCode = (workerProfiles || []).find((w) => normalizeUserCode(w?.userCode) === cleanCode);
+    if (byCode) return byCode;
+  }
+  if (cleanEmail) {
+    const byEmail = (workerProfiles || []).find((w) => normalizeEmail(w?.email) === cleanEmail);
+    if (byEmail) return byEmail;
+  }
+  if (cleanUid) {
+    const byUidEmail = (workerProfiles || []).find(
+      (w) => normalizeEmail(w?.email) === cleanUid.toLowerCase(),
+    );
+    if (byUidEmail) return byUidEmail;
+  }
+  return null;
+}
+
+export function resolveCanonicalPersonKey(
+  userId = '',
+  email = '',
+  userCode = '',
+  workerProfiles = [],
+) {
+  const matched = resolveWorkerProfileForIdentity(workerProfiles, email, userCode, userId);
+  const matchedEmail = normalizeEmail(matched?.email);
+  if (matchedEmail) return matchedEmail;
+  const cleanCode = normalizeUserCode(userCode);
+  if (cleanCode) return `code:${cleanCode}`;
+  const cleanEmail = normalizeEmail(email);
+  if (cleanEmail) return cleanEmail;
+  return String(userId || '').trim();
+}
+
 export function clampModalityForWorkType(workType, modality) {
   if (String(workType || '').toUpperCase() === 'PROYECTO') {
     return String(modality || '').toUpperCase() === 'STANDBY' ? 'STANDBY' : 'NORMAL';
@@ -427,8 +473,16 @@ export function computeEffectiveCapabilities(
     : null;
   const realIsSupervisor =
     active.some((p) => isProjectSupervisor(p, emailLower)) || selfFicha?.role === 'SUPERVISOR';
+  const realIsTemporaryBodeguero = !!selfFicha?.temporaryWarehouseKeeper;
+  const realIsOfficialBodeguero =
+    selfFicha?.role === 'BODEGUERO' ||
+    (active.some((p) => isProjectBodeguero(p, emailLower)) &&
+      selfFicha?.role !== 'EDITOR' &&
+      selfFicha?.role !== 'VIEWER');
   const realIsBodeguero =
-    active.some((p) => isProjectBodeguero(p, emailLower)) || selfFicha?.role === 'BODEGUERO';
+    active.some((p) => isProjectBodeguero(p, emailLower)) ||
+    realIsOfficialBodeguero ||
+    realIsTemporaryBodeguero;
 
   const effectiveAdmin = activePreview ? activePreview.role === 'ADMIN' || activePreview.role === 'OWNER' : realIsAdmin;
   const effectiveSupervisor = activePreview ? activePreview.role === 'SUPERVISOR' : realIsSupervisor;
@@ -436,10 +490,13 @@ export function computeEffectiveCapabilities(
   const effectiveTier = activePreview ? activePreview.tier : realTier;
 
   const isCorporateSolo = effectiveTier === 'CORPORATE';
-  const isBodegueroSolo = effectiveBodeguero && !effectiveAdmin && !effectiveSupervisor;
+  const isOfficialBodeguero = activePreview ? activePreview.role === 'BODEGUERO' : realIsOfficialBodeguero;
+  const isTemporaryBodeguero = activePreview ? false : realIsTemporaryBodeguero;
+  const isBodegueroSolo = isOfficialBodeguero && !effectiveAdmin && !effectiveSupervisor;
   const isSoloRestrictedAttendance = isCorporateSolo || isBodegueroSolo;
 
-  const canSeeProjectsTab = hasWorkspaceAccess && effectiveTier !== 'CORPORATE';
+  const hasBodegaNavTab = hasWorkspaceAccess && (isBodegueroSolo || (isCorporateSolo && effectiveBodeguero));
+  const canSeeProjectsTab = hasWorkspaceAccess && effectiveTier !== 'CORPORATE' && !isBodegueroSolo;
   const canApproveAllAttendanceRequests = effectiveAdmin && effectiveTier !== 'CORPORATE';
   const canManageWorkerProfiles = canApproveAllAttendanceRequests;
   const canApproveSupervisorInbox = canApproveAllAttendanceRequests || effectiveSupervisor;
@@ -457,10 +514,13 @@ export function computeEffectiveCapabilities(
     isAnyAdminEffective: effectiveAdmin,
     isAnySupervisorEffective: effectiveSupervisor,
     isBodegueroEffective: effectiveBodeguero,
+    isTemporaryBodeguero,
+    isOfficialBodeguero,
     effectiveAdminTier: effectiveTier,
     isCorporateSolo,
     isBodegueroSolo,
     isSoloRestrictedAttendance,
+    hasBodegaNavTab,
     isPlatinumEffective: effectiveTier === 'PLATINUM',
     canSeeProjectsTab,
     canApproveAllAttendanceRequests,
@@ -468,6 +528,14 @@ export function computeEffectiveCapabilities(
     canApproveSupervisorInbox,
     statusLabel: activePreview
       ? `Vista previa: ${activePreview.label}`
+      : isTemporaryBodeguero && !isOfficialBodeguero
+      ? isCorporateSolo
+        ? 'Corporativo · Bodeguero temp.'
+        : realTier
+        ? `${ADMIN_TIERS[realTier]?.shortLabel || 'Admin'} · Bodeguero temp.`
+        : effectiveSupervisor
+        ? 'Supervisor · Bodeguero temp.'
+        : `${COLLABORATOR_ROLES[selfFicha?.role]?.shortLabel || 'Usuario'} · Bodeguero temp.`
       : realTier
       ? ADMIN_TIERS[realTier]?.label || ''
       : effectiveSupervisor
@@ -735,14 +803,19 @@ export function isRecordFull50PercentDay(rec, policy) {
   return false;
 }
 
-export function computeRecordOvertimeMap(allRecords, defaultPolicy = defaultOvertimePolicy(), policyByProject = {}) {
+export function computeRecordOvertimeMap(
+  allRecords,
+  defaultPolicy = defaultOvertimePolicy(),
+  policyByProject = {},
+  workerProfiles = [],
+) {
   const result = {};
   const byPerson = new Map();
   for (const rec of allRecords || []) {
     const wt = rec.workType || 'PROYECTO';
     const mins = recordDurationMinutes(rec);
     if (mins <= 0 || wt === 'CASA') continue;
-    const key = normalizeEmail(rec.userEmail) || rec.userId || 'member';
+    const key = resolveCanonicalPersonKey(rec.userId, rec.userEmail, rec.userCode, workerProfiles) || 'member';
     if (!byPerson.has(key)) byPerson.set(key, []);
     byPerson.get(key).push(rec);
   }
@@ -1070,11 +1143,19 @@ export function buildMonthRecordsWithAutoCasa(
   return out;
 }
 
-export function resolveProfileDisplayName(email, fallbackName = '', workerProfiles = [], projects = []) {
+export function resolveProfileDisplayName(
+  email,
+  fallbackName = '',
+  workerProfiles = [],
+  projects = [],
+  userCode = '',
+) {
   const clean = normalizeEmail(email);
+  const fichaByIdentity = resolveWorkerProfileForIdentity(workerProfiles, clean, userCode);
+  if (fichaByIdentity?.displayName?.trim() && !fichaByIdentity.displayName.includes('@')) {
+    return fichaByIdentity.displayName.trim();
+  }
   if (clean) {
-    const ficha = (workerProfiles || []).find((w) => normalizeEmail(w.email) === clean);
-    if (ficha?.displayName?.trim() && !ficha.displayName.includes('@')) return ficha.displayName.trim();
     for (const p of projects || []) {
       const m = (p.memberProfiles || []).find((mp) => normalizeEmail(mp.email) === clean);
       if (m?.displayName?.trim() && !m.displayName.includes('@')) return m.displayName.trim();
@@ -1088,10 +1169,37 @@ export function resolveProfileDisplayName(email, fallbackName = '', workerProfil
   return clean || 'Usuario';
 }
 
-export function recordBelongsToUser(rec, uid, emailLower) {
+export function recordBelongsToUser(
+  rec,
+  uid,
+  emailLower,
+  targetUserCode = '',
+  workerProfiles = [],
+) {
   const clean = normalizeEmail(emailLower);
   const recEmail = normalizeEmail(rec?.userEmail);
-  return (clean && recEmail === clean) || (uid && rec?.userId === uid);
+  const cleanCode =
+    normalizeUserCode(targetUserCode) ||
+    normalizeUserCode(
+      (workerProfiles || []).find((w) => clean && normalizeEmail(w?.email) === clean)?.userCode,
+    );
+  const recCode = normalizeUserCode(rec?.userCode);
+  if (clean && recEmail === clean) return true;
+  if (uid && rec?.userId === uid) return true;
+  if (cleanCode && recCode && recCode === cleanCode) return true;
+  if ((workerProfiles || []).length > 0) {
+    const recProfile = resolveWorkerProfileForIdentity(workerProfiles, recEmail, recCode, rec?.userId || '');
+    const targetProfile = resolveWorkerProfileForIdentity(workerProfiles, clean, cleanCode, uid || '');
+    if (
+      recProfile &&
+      targetProfile &&
+      normalizeEmail(recProfile.email) &&
+      normalizeEmail(recProfile.email) === normalizeEmail(targetProfile.email)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function computeUserMonthlyProfileStats({
@@ -1099,6 +1207,7 @@ export function computeUserMonthlyProfileStats({
   monthKey,
   targetUserId = '',
   targetUserEmail,
+  targetUserCode = '',
   targetDisplayName,
   defaultPolicy = defaultOvertimePolicy(),
   policyByProject = {},
@@ -1106,20 +1215,25 @@ export function computeUserMonthlyProfileStats({
   projects = [],
   workerProfiles = [],
 }) {
-  const overtimeMap = computeRecordOvertimeMap(allRecords, defaultPolicy, policyByProject);
+  const overtimeMap = computeRecordOvertimeMap(allRecords, defaultPolicy, policyByProject, workerProfiles);
   const cleanEmail = normalizeEmail(targetUserEmail);
-  const workerProfile = cleanEmail
-    ? (workerProfiles || []).find((w) => normalizeEmail(w.email) === cleanEmail) || null
-    : null;
+  const workerProfile = resolveWorkerProfileForIdentity(
+    workerProfiles,
+    cleanEmail,
+    targetUserCode,
+    targetUserId,
+  );
+  const resolvedCode = normalizeUserCode(targetUserCode || workerProfile?.userCode || '');
   const userAllRecs = (allRecords || []).filter(
     (r) =>
       !String(r.id || '').startsWith('auto_') &&
-      recordBelongsToUser(r, targetUserId, cleanEmail) &&
+      recordBelongsToUser(r, targetUserId, cleanEmail, resolvedCode, workerProfiles) &&
       (!!r.entryTime || !!r.exitTime || r.workType === 'CASA')
   );
   const userMonthRecs = userAllRecs.filter((r) => r.monthKey === monthKey);
   const displacedProject = resolveDominantDisplacedProject(userMonthRecs, projects, userAllRecs);
   const resolvedName =
+    workerProfile?.displayName?.trim() ||
     targetDisplayName ||
     userMonthRecs.find((r) => r.userName)?.userName ||
     cleanEmail.split('@')[0] ||
@@ -1262,6 +1376,7 @@ export function computeUserMonthlyProfileStats({
     monthKey,
     projectDaysCount: workedDays.filter((d) => d.records.some((r) => (r.workType || 'PROYECTO') === 'PROYECTO')).length,
     bodegaDaysCount: workedDays.filter((d) => d.records.some((r) => r.workType === 'BODEGA') && d.records.every((r) => r.workType !== 'PROYECTO')).length,
+    oficinaDaysCount: workedDays.filter((d) => d.records.some((r) => r.workType === 'OFICINA') && d.records.every((r) => r.workType !== 'PROYECTO')).length,
     casaDaysCount: calendarDays.filter((d) => d.category === 'CASA').length,
     extra100DaysCount: workedDays.filter((d) => d.category === 'WORK_100').length,
     totalMinutes: calendarDays.reduce((s, d) => s + d.totalMinutes, 0),
@@ -1440,15 +1555,20 @@ export function deduplicateCrewMembersByEmailAndName(members = []) {
   for (const member of members || []) {
     const rawEmail = normalizeEmail(member?.email);
     const rawDisplay = String(member?.displayName || '').trim();
+    const rawCode = normalizeUserCode(member?.userCode);
     const key = rawEmail || rawDisplay.toLowerCase();
     if (!key) continue;
     const existing = byEmail.get(key);
     if (!existing) {
-      byEmail.set(key, { email: key, displayName: rawDisplay });
+      byEmail.set(key, { email: key, displayName: rawDisplay, userCode: rawCode });
     } else if (!existing.displayName || existing.displayName === key.split('@')[0]) {
-      if (rawDisplay) {
-        byEmail.set(key, { email: key, displayName: rawDisplay });
-      }
+      byEmail.set(key, {
+        email: key,
+        displayName: rawDisplay || existing.displayName,
+        userCode: existing.userCode || rawCode,
+      });
+    } else if (!existing.userCode && rawCode) {
+      byEmail.set(key, { ...existing, userCode: rawCode });
     }
   }
   const allMembers = [...byEmail.values()];
@@ -1478,9 +1598,11 @@ export function predefinedProjectCrewMembers(
   currentUserName = '',
 ) {
   const byEmail = new Map();
-  const enrichLabel = (email, rawLabel) => {
+  const findFicha = (email, codeRaw = '') =>
+    resolveWorkerProfileForIdentity(workerProfiles, normalizeEmail(email), codeRaw);
+  const enrichLabel = (email, rawLabel, codeRaw = '') => {
     const clean = normalizeEmail(email);
-    const ficha = (workerProfiles || []).find((w) => normalizeEmail(w.email) === clean);
+    const ficha = findFicha(clean, codeRaw);
     if (ficha?.displayName?.trim()) return ficha.displayName.trim();
     const profName = (project?.memberProfiles || [])
       .find((mp) => normalizeEmail(mp.email) === clean)
@@ -1492,21 +1614,30 @@ export function predefinedProjectCrewMembers(
     }
     return clean.split('@')[0];
   };
-  const put = (emailRaw, labelRaw = '') => {
+  const put = (emailRaw, labelRaw = '', codeRaw = '') => {
     const clean = normalizeEmail(emailRaw);
-    if (!clean) return;
-    const label = enrichLabel(clean, labelRaw);
-    const existing = byEmail.get(clean);
+    const ficha = findFicha(clean, codeRaw);
+    const resolvedEmail = normalizeEmail(ficha?.email) || clean;
+    if (!resolvedEmail) return;
+    const label = enrichLabel(resolvedEmail, labelRaw, codeRaw);
+    const resolvedCode = normalizeUserCode(ficha?.userCode || codeRaw);
+    const existing = byEmail.get(resolvedEmail);
     if (!existing) {
-      byEmail.set(clean, { email: clean, displayName: label });
-    } else if (!existing.displayName || existing.displayName === clean.split('@')[0]) {
-      byEmail.set(clean, { email: clean, displayName: label });
+      byEmail.set(resolvedEmail, { email: resolvedEmail, displayName: label, userCode: resolvedCode });
+    } else if (!existing.displayName || existing.displayName === resolvedEmail.split('@')[0]) {
+      byEmail.set(resolvedEmail, {
+        email: resolvedEmail,
+        displayName: label,
+        userCode: existing.userCode || resolvedCode,
+      });
+    } else if (!existing.userCode && resolvedCode) {
+      byEmail.set(resolvedEmail, { ...existing, userCode: resolvedCode });
     }
   };
   (project?.memberProfiles || []).forEach((mp) => put(mp.email, mp.displayName));
   (project?.memberEmails || []).forEach((em) => put(em));
-  (project?.crewRoster || []).forEach((m) => put(m.email, m.displayName));
-  (extraMembers || []).forEach((m) => put(m.email, m.displayName));
+  (project?.crewRoster || []).forEach((m) => put(m.email, m.displayName, m.userCode));
+  (extraMembers || []).forEach((m) => put(m.email, m.displayName, m.userCode));
   return deduplicateCrewMembersByEmailAndName([...byEmail.values()]);
 }
 
@@ -1597,22 +1728,34 @@ export function normalizeStagesForSave(stages, defaultDate = formatDisplayDate(c
   });
 }
 
-export function filterMyAndMarkedAttendanceRecords(records, monthKey, currentUserEmail, currentUserId = '') {
+export function filterMyAndMarkedAttendanceRecords(
+  records,
+  monthKey,
+  currentUserEmail,
+  currentUserId = '',
+  workerProfiles = [],
+  currentUserCode = '',
+) {
   const cleanEmail = normalizeEmail(currentUserEmail);
+  const resolvedCode =
+    normalizeUserCode(currentUserCode) ||
+    normalizeUserCode(
+      (workerProfiles || []).find((w) => cleanEmail && normalizeEmail(w?.email) === cleanEmail)?.userCode,
+    );
   return (records || [])
     .filter((rec) => {
       if (rec?.monthKey !== monthKey) return false;
       const hasMark = !!rec.entryTime || !!rec.exitTime || rec.workType === 'CASA';
       if (!hasMark) return false;
-      const belongs = recordBelongsToUser(rec, currentUserId, cleanEmail);
+      const belongs = recordBelongsToUser(rec, currentUserId, cleanEmail, resolvedCode, workerProfiles);
       const markedByMe = !!cleanEmail && normalizeEmail(rec.markedByEmail) === cleanEmail;
       return belongs || markedByMe;
     })
     .sort((a, b) => {
       const dateCmp = String(b.dateKey || '').localeCompare(String(a.dateKey || ''));
       if (dateCmp !== 0) return dateCmp;
-      const ownA = recordBelongsToUser(a, currentUserId, cleanEmail) ? 1 : 0;
-      const ownB = recordBelongsToUser(b, currentUserId, cleanEmail) ? 1 : 0;
+      const ownA = recordBelongsToUser(a, currentUserId, cleanEmail, resolvedCode, workerProfiles) ? 1 : 0;
+      const ownB = recordBelongsToUser(b, currentUserId, cleanEmail, resolvedCode, workerProfiles) ? 1 : 0;
       if (ownB !== ownA) return ownB - ownA;
       const nameA = (a.userName || normalizeEmail(a.userEmail) || '').toLowerCase();
       const nameB = (b.userName || normalizeEmail(b.userEmail) || '').toLowerCase();
@@ -1663,7 +1806,7 @@ export function buildAttendanceMemberDetailGroups({
   asOfDateKey = currentTodayDateKey(),
 }) {
   const liveProjects = (projects || []).filter((p) => !p.deleted);
-  const overtimeMap = computeRecordOvertimeMap(allRecords, defaultPolicy, policyByProject);
+  const overtimeMap = computeRecordOvertimeMap(allRecords, defaultPolicy, policyByProject, workerProfiles);
   const monthScoped = (allRecords || []).filter(
     (r) => r.monthKey === monthKey && (!!r.entryTime || !!r.exitTime || r.workType === 'CASA')
   );
@@ -1689,7 +1832,7 @@ export function buildAttendanceMemberDetailGroups({
 
   const byPersonMap = new Map();
   for (const rec of monthScoped) {
-    const key = normalizeEmail(rec.userEmail) || rec.userId || '';
+    const key = resolveCanonicalPersonKey(rec.userId, rec.userEmail, rec.userCode, workerProfiles);
     if (!key) continue;
     if (!byPersonMap.has(key)) byPersonMap.set(key, []);
     byPersonMap.get(key).push(rec);
@@ -2191,7 +2334,271 @@ export const INVENTORY_CATEGORIES = [
   { id: 'REPUESTO_OTRO', label: 'Repuesto / Otro', shortLabel: 'Repuestos', icon: '⚙️', color: '#7C3AED', bgLight: '#EDE9FE', bgDark: '#4C1D95' },
 ];
 
+export const INVENTORY_UNITS = [
+  { id: 'Unid', label: 'Unid', shortLabel: 'Unid' },
+  { id: 'Par', label: 'Par', shortLabel: 'Par' },
+  { id: 'Caja', label: 'Caja', shortLabel: 'Caja' },
+  { id: 'Rollo', label: 'Rollo', shortLabel: 'Rollo' },
+  { id: 'kg', label: 'kg', shortLabel: 'kg' },
+  { id: 'lt', label: 'lt', shortLabel: 'lt' },
+  { id: 'm', label: 'm', shortLabel: 'm' },
+  { id: 'm2', label: 'm² (metro cuadrado)', shortLabel: 'm²' },
+  { id: 'set', label: 'set', shortLabel: 'set' },
+];
+
+export const INVENTORY_AREAS = [
+  { id: 'Bodega', label: 'Bodega' },
+  { id: 'Proyecto', label: 'Proyecto' },
+  { id: 'Administración', label: 'Administración' },
+  { id: 'Prevencion de Riesgos', label: 'Prevención de Riesgos' },
+  { id: 'Gerencia', label: 'Gerencia' },
+  { id: 'TI', label: 'TI' },
+];
+
 export function inventoryCategoryMeta(categoryId) {
   const clean = String(categoryId || '').trim().toUpperCase();
   return INVENTORY_CATEGORIES.find((c) => c.id === clean) || INVENTORY_CATEGORIES[INVENTORY_CATEGORIES.length - 1];
 }
+
+export function inventoryUnitMeta(unitId) {
+  const raw = String(unitId || '').trim();
+  const clean = raw.toLowerCase();
+  if (clean === 'm²' || clean === 'metro cuadrado') {
+    return INVENTORY_UNITS.find((u) => u.id === 'm2');
+  }
+  return INVENTORY_UNITS.find((u) => u.id.toLowerCase() === clean) || INVENTORY_UNITS[0];
+}
+
+export function inventoryAreaMeta(areaId) {
+  const raw = String(areaId || '').trim();
+  if (!raw) return INVENTORY_AREAS[0];
+  const clean = raw.toLowerCase();
+  if (clean === 'administracion' || clean === 'administración') return INVENTORY_AREAS[2];
+  if (clean === 'prevencion de riesgos' || clean === 'prevención de riesgos') return INVENTORY_AREAS[3];
+  return INVENTORY_AREAS.find((a) => a.id.toLowerCase() === clean) || INVENTORY_AREAS[0];
+}
+
+export function formatInventoryQty(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '0';
+  const rounded = Math.round(num * 100) / 100;
+  const intVal = Math.round(rounded);
+  if (Math.abs(rounded - intVal) < 1e-6) return String(intVal);
+  return rounded.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+export function eligibleConsumableProjectsForUser(projects, capabilities, emailLower, uid) {
+  const active = (projects || []).filter((p) => !p.deleted);
+  const isBodegueroFull = !!capabilities?.isBodegueroEffective;
+  if (capabilities?.effectiveAdminTier === 'CORPORATE' && !isBodegueroFull) return [];
+  const preview = capabilities?.activePreview;
+  if (preview) {
+    if (preview.role === 'VIEWER' || preview.tier === 'CORPORATE') return [];
+    return active;
+  }
+  if (isBodegueroFull) return active;
+  const cleanEmail = normalizeEmail(emailLower);
+  return active.filter((p) => {
+    const role = roleForProject(p, cleanEmail, uid);
+    const tier = adminTierForEmail(p, cleanEmail);
+    if (!role || role === 'VIEWER') {
+      return !!capabilities?.isPlatinumEffective && isProjectAdmin(p, cleanEmail, uid);
+    }
+    if (role === 'ADMIN' && tier === 'CORPORATE') return false;
+    return role === 'OWNER' || role === 'ADMIN' || role === 'SUPERVISOR' || role === 'BODEGUERO' || role === 'EDITOR';
+  });
+}
+
+export function canUserAccessConsumableLists(projects, capabilities, emailLower, uid) {
+  const isBodegueroFull = !!capabilities?.isBodegueroEffective;
+  if (capabilities?.effectiveAdminTier === 'CORPORATE' && !isBodegueroFull) return false;
+  const preview = capabilities?.activePreview;
+  if (preview) {
+    return (
+      preview.role !== 'VIEWER' &&
+      preview.tier !== 'CORPORATE' &&
+      (projects || []).some((p) => !p.deleted)
+    );
+  }
+  if (isBodegueroFull) return (projects || []).some((p) => !p.deleted);
+  return (
+    eligibleConsumableProjectsForUser(projects, capabilities, emailLower, uid).length > 0 ||
+    !!capabilities?.isPlatinumEffective
+  );
+}
+
+export function groupConsumableLogsByDate(logs) {
+  const map = new Map();
+  (logs || []).forEach((entry) => {
+    const dk = String(entry?.dateKey || '').trim() || 'sin-fecha';
+    if (!map.has(dk)) {
+      map.set(dk, {
+        dateKey: dk,
+        displayDate: entry?.displayDate || dk,
+        totalQuantity: 0,
+        entries: [],
+      });
+    }
+    const bucket = map.get(dk);
+    const q = Math.max(0, Number(entry?.quantity) || 0);
+    bucket.totalQuantity = Math.round((bucket.totalQuantity + q) * 100) / 100;
+    bucket.entries.push(entry);
+  });
+  return Array.from(map.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+}
+
+export function normalizeConsumableLineSequence(items) {
+  return (items || []).map((line, idx) => ({
+    ...line,
+    seqOrder: idx + 1,
+  }));
+}
+
+export const INVENTORY_CONDITIONS = [
+  { id: 'NUEVO', label: 'Nuevo', tone: 'good' },
+  { id: 'BUENO', label: 'Bueno', tone: 'good' },
+  { id: 'REGULAR', label: 'Regular', tone: 'warn' },
+  { id: 'CON_OBSERVACION', label: 'Con Observación', tone: 'warn' },
+  { id: 'DANADO', label: 'Dañado', tone: 'danger' },
+];
+
+export const INVENTORY_CONTROL_TYPES = [
+  { id: 'NORMAL', label: 'Normal' },
+  { id: 'CONTROLADO', label: 'Controlado' },
+];
+
+export const INVENTORY_CONTROL_REASONS = [
+  { id: '', label: 'General' },
+  { id: 'STOCK', label: 'Stock mínimo' },
+  { id: 'MAINTENANCE', label: 'Mantenimiento / Estado' },
+  { id: 'BOTH', label: 'Stock y Mantenimiento' },
+];
+
+export const INVENTORY_MOVEMENT_TYPES = [
+  { id: 'INGRESO', label: 'Ingreso', icon: '📥' },
+  { id: 'EGRESO', label: 'Egreso', icon: '📤' },
+  { id: 'DEVOLUCION', label: 'Devolución', icon: '↩️' },
+];
+
+export const INVENTORY_REQUEST_STATUSES = [
+  { id: 'PENDING', label: 'Pendiente' },
+  { id: 'APPROVED_DISPATCHED', label: 'Aprobada y despachada' },
+  { id: 'PARTIAL_DISPATCHED', label: 'Despacho parcial' },
+  { id: 'REJECTED', label: 'Rechazada' },
+];
+
+export function inventoryCategorySupportsCondition(categoryId) {
+  return String(categoryId || '').trim().toUpperCase() !== 'CONSUMIBLES';
+}
+
+export function inventoryConditionMeta(conditionId, categoryId = '') {
+  if (categoryId && !inventoryCategorySupportsCondition(categoryId)) return null;
+  const clean = String(conditionId || '').trim().toUpperCase();
+  if (!clean) return INVENTORY_CONDITIONS[1]; // Bueno default
+  return (
+    INVENTORY_CONDITIONS.find((c) => c.id === clean || c.label.toUpperCase() === clean) ||
+    INVENTORY_CONDITIONS[1]
+  );
+}
+
+export function inventoryControlTypeMeta(controlType) {
+  const clean = String(controlType || '').trim().toUpperCase();
+  return clean === 'CONTROLADO' ? INVENTORY_CONTROL_TYPES[1] : INVENTORY_CONTROL_TYPES[0];
+}
+
+export function inventoryRequestStatusMeta(status) {
+  const clean = String(status || '').trim().toUpperCase();
+  return INVENTORY_REQUEST_STATUSES.find((s) => s.id === clean) || INVENTORY_REQUEST_STATUSES[0];
+}
+
+function parseIsoDateKeyToEpochDay(isoDate) {
+  const clean = String(isoDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return null;
+  const [y, m, d] = clean.split('-').map((n) => parseInt(n, 10));
+  if (!y || !m || !d) return null;
+  const utc = Date.UTC(y, m - 1, d);
+  return Math.floor(utc / 86400000);
+}
+
+export function evaluateInventoryItemAlerts(item, todayIso = currentTodayDateKey()) {
+  const qty = Math.max(0, Number(item?.quantity) || 0);
+  const minStock = Math.max(0, Number(item?.minStock) || 0);
+  const isOutOfStock = qty <= 0;
+  const isLowStock = !isOutOfStock && minStock > 0 && qty <= minStock;
+
+  const rawAlertDays = Number(item?.expiryAlertDays);
+  const alertDays = Number.isFinite(rawAlertDays) ? Math.max(1, Math.min(365, Math.round(rawAlertDays))) : 30;
+  const todayEpoch = parseIsoDateKeyToEpochDay(todayIso);
+  const expiryEpoch = parseIsoDateKeyToEpochDay(item?.expiryDate);
+  const daysUntilExpiry = todayEpoch != null && expiryEpoch != null ? expiryEpoch - todayEpoch : null;
+  const isExpired = daysUntilExpiry != null && daysUntilExpiry < 0;
+  const isExpiringSoon = daysUntilExpiry != null && daysUntilExpiry >= 0 && daysUntilExpiry <= alertDays;
+
+  const condMeta = inventoryCategorySupportsCondition(item?.category)
+    ? inventoryConditionMeta(item?.condition, item?.category)
+    : null;
+  const isDamaged = condMeta?.id === 'DANADO';
+  const needsAttentionCondition =
+    !!condMeta && ['REGULAR', 'CON_OBSERVACION', 'DANADO'].includes(condMeta.id);
+  const isControlled = inventoryControlTypeMeta(item?.controlType).id === 'CONTROLADO';
+  const isControlledAttention =
+    isControlled && (isOutOfStock || isLowStock || isExpired || isExpiringSoon || needsAttentionCondition);
+
+  return {
+    isOutOfStock,
+    isLowStock,
+    isExpired,
+    isExpiringSoon,
+    daysUntilExpiry,
+    isDamaged,
+    needsAttentionCondition,
+    isControlledAttention,
+    hasAnyAlert:
+      isOutOfStock ||
+      isLowStock ||
+      isExpired ||
+      isExpiringSoon ||
+      needsAttentionCondition ||
+      isControlledAttention,
+  };
+}
+
+export function resolveInventoryAccessProfile(projects, capabilities, emailLower, uid) {
+  const activeProjects = (projects || []).filter((p) => !p.deleted);
+  const preview = capabilities?.activePreview;
+  if (preview) {
+    const isCorp = preview.tier === 'CORPORATE';
+    const isViewer = preview.role === 'VIEWER';
+    const isPlat = preview.tier === 'PLATINUM';
+    const isBod = preview.role === 'BODEGUERO';
+    const isMgr = !isCorp && (isPlat || isBod);
+    const hasProj = activeProjects.length > 0;
+    return {
+      isWarehouseManager: isMgr,
+      isProjectUser: !isMgr && !isCorp && !isViewer && hasProj,
+      canViewWarehouseStock: !isCorp,
+      canEditWarehouse: isMgr,
+      canRegisterMovements: isMgr,
+      canApproveRequests: isMgr,
+      canRequestViaCart: !isCorp && !isViewer && hasProj,
+      canAccessConsumableLists: !isCorp && !isViewer && hasProj,
+    };
+  }
+
+  const isBodegueroFull = !!capabilities?.isBodegueroEffective;
+  const isCorpOnly = capabilities?.effectiveAdminTier === 'CORPORATE' && !isBodegueroFull;
+  const isMgr = isBodegueroFull || (!isCorpOnly && !!capabilities?.isPlatinumEffective);
+  const eligible = eligibleConsumableProjectsForUser(activeProjects, capabilities, emailLower, uid);
+  return {
+    isWarehouseManager: isMgr,
+    isProjectUser: !isMgr && !isCorpOnly && eligible.length > 0,
+    canViewWarehouseStock: !isCorpOnly,
+    canEditWarehouse: isMgr,
+    canRegisterMovements: isMgr,
+    canApproveRequests: isMgr,
+    canRequestViaCart: !isCorpOnly && (eligible.length > 0 || !!capabilities?.isPlatinumEffective || isBodegueroFull),
+    canAccessConsumableLists: canUserAccessConsumableLists(activeProjects, capabilities, emailLower, uid),
+  };
+}
+
+

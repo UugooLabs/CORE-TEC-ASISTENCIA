@@ -23,13 +23,23 @@ import com.example.model.AttendanceWorkType
 import com.example.model.BackupRecord
 import com.example.model.CollaboratorDirectoryEntry
 import com.example.model.CollaboratorRole
+import com.example.model.ConsumableList
 import com.example.model.CrewMember
 import com.example.model.CustomAttendanceActivity
 import com.example.model.DeletedTaskEntry
 import com.example.model.EffectiveUserCapabilities
+import com.example.model.InventoryBrand
+import com.example.model.InventoryCategory
+import com.example.model.InventoryCondition
+import com.example.model.InventoryDestinationType
 import com.example.model.InventoryItem
+import com.example.model.InventoryMovement
+import com.example.model.InventoryRequest
+import com.example.model.InventoryRequestLine
+import com.example.model.InventoryUnit
 import com.example.model.OvertimePolicy
 import com.example.model.Project
+import com.example.model.ProjectInventoryItem
 import com.example.model.ProjectType
 import com.example.model.RolePreviewOption
 import com.example.model.STANDALONE_BODEGA_PROJECT_ID
@@ -45,6 +55,7 @@ import com.example.model.deduplicateCrewMembersByEmailAndName
 import com.example.model.formatLunchWindow
 import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.predefinedProjectCrewMembers
+import com.example.model.resolveWorkerProfileForIdentity
 import com.example.model.scheduledWindowForPolicyDate
 import com.example.model.suggestCrewFromPreviousDay
 import com.example.notifications.AttendanceReminderManager
@@ -207,6 +218,33 @@ class ProjectsViewModel(
         initialValue = emptyList(),
       )
 
+  val inventoryBrandsState: StateFlow<List<InventoryBrand>> =
+    repository.observeInventoryBrands()
+      .catch { error ->
+        Log.w(TAG, "Error observing inventory brands", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val inventoryMovementsState: StateFlow<List<InventoryMovement>> =
+    repository.observeInventoryMovements()
+      .catch { error ->
+        Log.w(TAG, "Error observing inventory movements", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  private val _inventoryCartLines = MutableStateFlow<List<InventoryRequestLine>>(emptyList())
+  val inventoryCartLines: StateFlow<List<InventoryRequestLine>> = _inventoryCartLines.asStateFlow()
+
   private val isAdminForStandaloneFlows: StateFlow<Boolean> =
     combine(projectsState, workerProfilesState, workspaceAdminsConfig) { state, fichas, adminsCfg ->
       val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
@@ -353,8 +391,9 @@ class ProjectsViewModel(
       val activePreview = if (isRealPlatinum) preview else null
       val realIsSupervisor = activeProjects.any { it.isSupervisor(currentUserEmail) } ||
         selfFicha?.resolvedRole == CollaboratorRole.SUPERVISOR
-      val realIsBodeguero = activeProjects.any { it.isBodeguero(currentUserEmail) } ||
+      val realIsOfficialBodeguero = activeProjects.any { it.isBodeguero(currentUserEmail) } ||
         selfFicha?.resolvedRole == CollaboratorRole.BODEGUERO
+      val realIsTempBodeguero = selfFicha?.temporaryWarehouseKeeper == true
 
       val effectiveAdmin = when {
         activePreview != null -> activePreview.simulatedRole.isAdminRole
@@ -364,10 +403,15 @@ class ProjectsViewModel(
         activePreview != null -> activePreview.simulatedRole == CollaboratorRole.SUPERVISOR
         else -> realIsSupervisor
       }
-      val effectiveBodeguero = when {
+      val effectiveOfficialBodeguero = when {
         activePreview != null -> activePreview.simulatedRole == CollaboratorRole.BODEGUERO
-        else -> realIsBodeguero
+        else -> realIsOfficialBodeguero
       }
+      val effectiveTempBodeguero = when {
+        activePreview != null -> false
+        else -> realIsTempBodeguero
+      }
+      val effectiveBodeguero = effectiveOfficialBodeguero || effectiveTempBodeguero
       val effectiveTier = when {
         activePreview != null -> activePreview.simulatedAdminTier
         else -> realTier
@@ -383,12 +427,79 @@ class ProjectsViewModel(
         isWorkspaceLoading = isLoading,
         hasWorkspaceAccess = if (rawProj is UiState.Error) true else hasAccess,
         isBodegueroEffective = effectiveBodeguero,
+        isTemporaryBodeguero = effectiveTempBodeguero,
+        isOfficialBodeguero = effectiveOfficialBodeguero,
       )
     }.stateIn(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
       initialValue = EffectiveUserCapabilities(isWorkspaceLoading = true, hasWorkspaceAccess = false),
     )
+
+  val inventoryRequestsState: StateFlow<List<InventoryRequest>> =
+    effectiveCapabilities
+      .map { caps -> caps.isBodegueroEffective || (caps.effectiveAdminTier != AdminTier.CORPORATE && caps.isPlatinumEffective) }
+      .distinctUntilChanged()
+      .flatMapLatest { includeAll ->
+        repository.observeInventoryRequests(currentUserEmail, includeAllWarehouse = includeAll)
+      }
+      .catch { error ->
+        Log.w(TAG, "Error observing inventory requests", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val projectInventoryState: StateFlow<List<ProjectInventoryItem>> =
+    combine(
+      projectsState,
+      effectiveCapabilities.map { caps ->
+        caps.isBodegueroEffective || (caps.effectiveAdminTier != AdminTier.CORPORATE && caps.isPlatinumEffective)
+      }.distinctUntilChanged(),
+    ) { state, includeAll ->
+      val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+      activeProjects to includeAll
+    }
+      .flatMapLatest { (activeProjects, includeAll) ->
+        if (activeProjects.isEmpty()) flowOf(emptyList())
+        else repository.observeAllProjectsInventory(activeProjects, currentUserEmail, includeAllWarehouse = includeAll)
+      }
+      .catch { error ->
+        Log.w(TAG, "Error observing project inventory", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val consumableListsState: StateFlow<List<ConsumableList>> =
+    combine(
+      projectsState,
+      effectiveCapabilities.map { caps ->
+        caps.isBodegueroEffective || (caps.effectiveAdminTier != AdminTier.CORPORATE && caps.isPlatinumEffective)
+      }.distinctUntilChanged(),
+    ) { state, includeAll ->
+      val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+      activeProjects to includeAll
+    }
+      .flatMapLatest { (activeProjects, includeAll) ->
+        if (activeProjects.isEmpty()) flowOf(emptyList())
+        else repository.observeAllProjectsConsumableLists(activeProjects, currentUserEmail, includeAllWarehouse = includeAll)
+      }
+      .catch { error ->
+        Log.w(TAG, "Error observing consumable lists", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
 
   val collaboratorDirectory: StateFlow<List<CollaboratorDirectoryEntry>> =
     combine(projectsState, workerProfilesState) { state, fichas ->
@@ -1611,8 +1722,8 @@ class ProjectsViewModel(
 
   fun defaultSelfCrewMember(): CrewMember {
     val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
-    val fichaName = workerProfilesState.value
-      .firstOrNull { it.normalizedEmail == cleanEmail }
+    val selfFicha = resolveWorkerProfileForIdentity(workerProfilesState.value, cleanEmail)
+    val fichaName = selfFicha
       ?.displayName
       ?.trim()
       ?.takeIf { it.isNotBlank() }
@@ -1621,6 +1732,7 @@ class ProjectsViewModel(
       displayName = fichaName ?: currentUserDisplayName.trim().ifBlank {
         currentUserEmail.substringBefore("@").ifBlank { "Yo" }
       },
+      userCode = selfFicha?.userCode?.trim().orEmpty().take(30),
     )
   }
 
@@ -1647,6 +1759,7 @@ class ProjectsViewModel(
     val member = CrewMember(
       email = cleanEmail,
       displayName = profile.bestDisplayName(),
+      userCode = profile.userCode.trim().take(30),
     )
     val existingExtras = _extraCrewMembersByProject.value[project.id].orEmpty()
     if (existingExtras.none { it.normalizedEmail == cleanEmail }) {
@@ -1690,7 +1803,10 @@ class ProjectsViewModel(
     workerProfiles.forEach { ficha ->
       val email = ficha.normalizedEmail
       if (email.isNotBlank()) {
-        putIfAbsentOrEnrich(CrewMember(email = email, displayName = ficha.bestDisplayName()), preferOverride = true)
+        putIfAbsentOrEnrich(
+          CrewMember(email = email, displayName = ficha.bestDisplayName(), userCode = ficha.userCode.trim().take(30)),
+          preferOverride = true,
+        )
       }
     }
     project.memberProfiles.forEach { prof ->
@@ -1929,12 +2045,18 @@ class ProjectsViewModel(
     member: CrewMember,
   ): AttendanceRecord? {
     val cleanEmail = member.normalizedEmail
-    return allAttendanceState.value.firstOrNull { rec ->
-      rec.projectId == projectId &&
-        rec.dateKey == dateKey &&
-        (rec.normalizedEmail == cleanEmail ||
-          (cleanEmail.equals(currentUserEmail, ignoreCase = true) && rec.userId == currentUserId))
+    val uidForMember = if (cleanEmail.equals(currentUserEmail, ignoreCase = true)) currentUserId else ""
+    val memberCode = member.userCode.trim().ifBlank {
+      resolveWorkerProfileForIdentity(workerProfilesState.value, cleanEmail)?.userCode.orEmpty()
     }
+    return allAttendanceState.value
+      .filter { rec ->
+        rec.projectId == projectId &&
+          rec.dateKey == dateKey &&
+          rec.belongsToUser(uidForMember, cleanEmail, memberCode, workerProfilesState.value)
+      }
+      .sortedByDescending { it.entryTime.isNotBlank() && it.exitTime.isBlank() }
+      .firstOrNull()
   }
 
   private fun isRecordAlreadyMarked(rec: AttendanceRecord?): Boolean =
@@ -3535,13 +3657,32 @@ class ProjectsViewModel(
     }
   }
 
+  private fun currentActorLabelAndRole(): Pair<String, String> {
+    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    val actorName = workerProfilesState.value
+      .firstOrNull { it.normalizedEmail == cleanEmail }
+      ?.bestDisplayName()
+      ?.takeIf { it.isNotBlank() }
+      ?: currentUserDisplayName.trim().ifBlank { cleanEmail.substringBefore("@") }
+    val caps = effectiveCapabilities.value
+    val roleLabel = when {
+      caps.isPlatinumEffective -> "Admin Platinum"
+      caps.isBodegueroEffective -> "Bodeguero"
+      caps.effectiveAdminTier == AdminTier.NORMAL -> "Admin Gold"
+      caps.isAnySupervisorEffective -> "Supervisor"
+      else -> "Técnico"
+    }
+    return actorName to roleLabel
+  }
+
   fun saveInventoryItem(
     item: InventoryItem,
     onSaved: () -> Unit = {},
   ) {
+    val (actorName, _) = currentActorLabelAndRole()
     viewModelScope.launch {
       _isMutating.value = true
-      val result = repository.saveInventoryItem(item)
+      val result = repository.saveInventoryItem(item, actorName = actorName)
       _isMutating.value = false
       result
         .onSuccess {
@@ -3555,9 +3696,9 @@ class ProjectsViewModel(
     }
   }
 
-  fun adjustInventoryQuantity(item: InventoryItem, delta: Int) {
-    val nextQty = (item.quantity + delta).coerceIn(0, 1_000_000)
-    if (nextQty == item.quantity || item.id.isBlank()) return
+  fun adjustInventoryQuantity(item: InventoryItem, delta: Double) {
+    val nextQty = (kotlin.math.round((item.quantity + delta).coerceIn(0.0, 1_000_000.0) * 100.0) / 100.0)
+    if (kotlin.math.abs(nextQty - item.quantity) < 1e-6 || item.id.isBlank()) return
     viewModelScope.launch {
       val result = repository.updateInventoryQuantity(item.id, nextQty)
       result.onFailure { error ->
@@ -3578,6 +3719,449 @@ class ProjectsViewModel(
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo eliminar el ítem"
+        }
+    }
+  }
+
+  fun registerWarehouseIngreso(
+    item: InventoryItem,
+    addQuantity: Double,
+    newCondition: InventoryCondition? = null,
+    notes: String = "",
+    onSuccess: () -> Unit = {},
+  ) {
+    val (actorName, _) = currentActorLabelAndRole()
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.registerWarehouseIngreso(
+        item = item,
+        addQuantity = addQuantity,
+        newCondition = newCondition,
+        notes = notes,
+        actorName = actorName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Ingreso registrado en Bodega"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo registrar el ingreso"
+        }
+    }
+  }
+
+  fun registerWarehouseEgreso(
+    item: InventoryItem,
+    project: Project?,
+    destinationType: InventoryDestinationType,
+    destinationDetail: String,
+    outQuantity: Double,
+    notes: String = "",
+    onSuccess: () -> Unit = {},
+  ) {
+    val (actorName, _) = currentActorLabelAndRole()
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.registerWarehouseEgreso(
+        item = item,
+        project = project,
+        destinationType = destinationType,
+        destinationDetail = destinationDetail,
+        outQuantity = outQuantity,
+        notes = notes,
+        actorName = actorName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val targetLabel = if (destinationType == InventoryDestinationType.PROYECTO && project != null) {
+            " hacia ${project.name}"
+          } else {
+            ""
+          }
+          _feedbackMessage.value = "Egreso registrado$targetLabel"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo registrar el egreso"
+        }
+    }
+  }
+
+  fun registerWarehouseDevolucion(
+    item: InventoryItem?,
+    project: Project?,
+    projectInvItem: ProjectInventoryItem?,
+    returnQuantity: Double,
+    returnToTarget: String,
+    newCondition: InventoryCondition? = null,
+    notes: String = "",
+    onSuccess: () -> Unit = {},
+  ) {
+    val (actorName, _) = currentActorLabelAndRole()
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.registerWarehouseDevolucion(
+        item = item,
+        project = project,
+        projectInvItem = projectInvItem,
+        returnQuantity = returnQuantity,
+        returnToTarget = returnToTarget,
+        newCondition = newCondition,
+        notes = notes,
+        actorName = actorName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val dest = if (returnToTarget.equals("PROYECTO", ignoreCase = true)) {
+            "y quedó en Proyecto"
+          } else {
+            "y volvió a Bodega"
+          }
+          _feedbackMessage.value = "Devolución registrada ($dest)"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo registrar la devolución"
+        }
+    }
+  }
+
+  fun addCatalogItemToCart(item: InventoryItem, qty: Double = 1.0) {
+    val cleanQty = (kotlin.math.round(qty.coerceIn(0.01, 1_000_000.0) * 100.0) / 100.0)
+    val current = _inventoryCartLines.value.toMutableList()
+    val existingIdx = current.indexOfFirst { !it.isNewItemRequest && it.inventoryItemId == item.id }
+    if (existingIdx >= 0) {
+      val prev = current[existingIdx]
+      val sumQty = (kotlin.math.round((prev.requestedQty + cleanQty).coerceIn(0.01, 1_000_000.0) * 100.0) / 100.0)
+      current[existingIdx] = prev.copy(requestedQty = sumQty)
+    } else {
+      current.add(
+        InventoryRequestLine(
+          id = "line_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}",
+          isNewItemRequest = false,
+          inventoryItemId = item.id,
+          name = item.name.trim().take(80),
+          code = item.code.trim().take(40),
+          category = item.resolvedCategory.name,
+          unit = item.resolvedUnit.code,
+          brand = item.brand.trim().take(60),
+          requestedQty = cleanQty,
+          approvedQty = 0.0,
+          notes = "",
+        )
+      )
+    }
+    _inventoryCartLines.value = current.take(50)
+    _feedbackMessage.value = "\"${item.name.trim()}\" agregado al carrito"
+  }
+
+  fun addNewItemSuggestionToCart(
+    name: String,
+    code: String,
+    category: InventoryCategory,
+    unit: InventoryUnit,
+    brand: String,
+    requestedQty: Double,
+    notes: String,
+  ) {
+    val cleanName = name.trim().take(80)
+    if (cleanName.isBlank()) return
+    val cleanQty = (kotlin.math.round(requestedQty.coerceIn(0.01, 1_000_000.0) * 100.0) / 100.0)
+    val newLine = InventoryRequestLine(
+      id = "line_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}",
+      isNewItemRequest = true,
+      inventoryItemId = "",
+      name = cleanName,
+      code = code.trim().take(40),
+      category = category.name,
+      unit = unit.code,
+      brand = brand.trim().take(60),
+      requestedQty = cleanQty,
+      approvedQty = 0.0,
+      notes = notes.trim().take(200),
+    )
+    _inventoryCartLines.value = (_inventoryCartLines.value + newLine).take(50)
+    _feedbackMessage.value = "Solicitud de ítem nuevo \"$cleanName\" agregada al carrito"
+  }
+
+  fun updateCartLineQuantity(lineId: String, nextQty: Double) {
+    val clamped = kotlin.math.round(nextQty.coerceAtLeast(0.0) * 100.0) / 100.0
+    if (clamped <= 0.0) {
+      removeCartLine(lineId)
+      return
+    }
+    _inventoryCartLines.value = _inventoryCartLines.value.map { line ->
+      if (line.id == lineId) line.copy(requestedQty = clamped) else line
+    }
+  }
+
+  fun removeCartLine(lineId: String) {
+    _inventoryCartLines.value = _inventoryCartLines.value.filterNot { it.id == lineId }
+  }
+
+  fun clearInventoryCart() {
+    _inventoryCartLines.value = emptyList()
+  }
+
+  fun submitInventoryCart(
+    project: Project,
+    turbineNumber: String,
+    notes: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val lines = _inventoryCartLines.value
+    if (lines.isEmpty()) {
+      _feedbackMessage.value = "Agrega al menos un ítem al carrito"
+      return
+    }
+    val (actorName, actorRole) = currentActorLabelAndRole()
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.submitInventoryCartRequest(
+        project = project,
+        turbineNumber = turbineNumber,
+        lines = lines,
+        notes = notes,
+        requesterName = actorName,
+        requesterRole = actorRole,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _inventoryCartLines.value = emptyList()
+          val offlineSuffix = if (!repository.isDeviceOnlineNow()) " · En cola offline" else ""
+          _feedbackMessage.value = "Solicitud enviada a Bodega$offlineSuffix"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo enviar la solicitud"
+        }
+    }
+  }
+
+  fun cancelInventoryCartRequest(requestId: String) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.cancelInventoryCartRequest(requestId)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Solicitud cancelada" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo cancelar la solicitud"
+        }
+    }
+  }
+
+  fun resolveInventoryCartRequest(
+    request: InventoryRequest,
+    approvedQtyByLineId: Map<String, Double>,
+    rejectRequest: Boolean,
+    resolutionNote: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val (actorName, actorRole) = currentActorLabelAndRole()
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val currentCatalog = inventoryItemsState.value
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.resolveInventoryCartRequest(
+        request = request,
+        approvedQtyByLineId = approvedQtyByLineId,
+        rejectRequest = rejectRequest,
+        resolutionNote = resolutionNote,
+        actorName = actorName,
+        actorRole = actorRole,
+        currentCatalog = currentCatalog,
+        activeProjects = activeProjects,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (rejectRequest) {
+            "Solicitud rechazada"
+          } else {
+            "Solicitud aprobada y despachada al proyecto"
+          }
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo procesar la solicitud"
+        }
+    }
+  }
+
+  fun createConsumableList(
+    project: Project,
+    name: String,
+    turbineNumber: String,
+    onCreated: (String) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.createConsumableList(project, name, turbineNumber)
+      _isMutating.value = false
+      result
+        .onSuccess { createdId ->
+          val offlineSuffix = if (!repository.isDeviceOnlineNow()) " · Guardado offline" else ""
+          _feedbackMessage.value = "Lista \"${name.trim()}\" creada$offlineSuffix"
+          onCreated(createdId)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo crear la lista"
+        }
+    }
+  }
+
+  fun updateConsumableListMeta(
+    projectId: String,
+    listId: String,
+    name: String,
+    turbineNumber: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.updateConsumableListMeta(projectId, listId, name, turbineNumber)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Lista actualizada"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo actualizar la lista"
+        }
+    }
+  }
+
+  fun deleteConsumableList(
+    projectId: String,
+    listId: String,
+    listName: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.deleteConsumableList(projectId, listId)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Lista \"$listName\" eliminada"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo eliminar la lista"
+        }
+    }
+  }
+
+  fun addItemsToConsumableList(
+    list: ConsumableList,
+    selectedItems: List<InventoryItem>,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (selectedItems.isEmpty()) return
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.addItemsToConsumableList(list, selectedItems)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "${selectedItems.size} ítem(s) agregado(s) a la lista"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudieron agregar los consumibles"
+        }
+    }
+  }
+
+  fun removeItemFromConsumableList(list: ConsumableList, lineItemId: String) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.removeItemFromConsumableList(list, lineItemId)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Ítem quitado de la lista" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo quitar el consumible"
+        }
+    }
+  }
+
+  fun changeConsumableLineUnit(list: ConsumableList, lineItemId: String, newUnit: InventoryUnit) {
+    viewModelScope.launch {
+      val result = repository.changeConsumableLineUnit(list, lineItemId, newUnit)
+      result
+        .onSuccess { _feedbackMessage.value = "Unidad cambiada a ${newUnit.label}" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo cambiar la unidad"
+        }
+    }
+  }
+
+  fun recordConsumableUsage(
+    list: ConsumableList,
+    lineItemId: String,
+    dateKey: String,
+    displayDate: String,
+    quantity: Double,
+    unit: InventoryUnit,
+    processName: String,
+    currentInventoryQtyHint: Double?,
+    onSuccess: () -> Unit = {},
+  ) {
+    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    val actorName = workerProfilesState.value
+      .firstOrNull { it.normalizedEmail == cleanEmail }
+      ?.bestDisplayName()
+      ?: cleanEmail.substringBefore("@")
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.recordConsumableUsage(
+        list = list,
+        lineItemId = lineItemId,
+        dateKey = dateKey,
+        displayDate = displayDate,
+        quantity = quantity,
+        unit = unit,
+        processName = processName,
+        actorName = actorName,
+        currentInventoryQtyHint = currentInventoryQtyHint,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val offlineSuffix = if (!repository.isDeviceOnlineNow()) " · En cola offline" else ""
+          _feedbackMessage.value = "Consumo registrado y descontado de Bodega$offlineSuffix"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo registrar el consumo"
+        }
+    }
+  }
+
+  fun deleteConsumableUsageLog(
+    list: ConsumableList,
+    lineItemId: String,
+    logId: String,
+    restoreStock: Boolean = true,
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.deleteConsumableUsageLog(list, lineItemId, logId, restoreStock)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (restoreStock) "Registro eliminado y stock devuelto" else "Registro eliminado"
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo eliminar el registro"
         }
     }
   }

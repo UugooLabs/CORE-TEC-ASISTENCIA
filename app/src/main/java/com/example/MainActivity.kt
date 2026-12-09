@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.EventAvailable
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Warehouse
 import androidx.compose.material.icons.rounded.WindPower
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -201,7 +202,8 @@ private fun AuthenticatedAppNav(
   val dismissedReleaseKey by projectsViewModel.dismissedAppReleaseKey.collectAsStateWithLifecycle()
   val apkDownloadState by ApkUpdateDownloader.state.collectAsStateWithLifecycle()
   val inventoryItems by projectsViewModel.inventoryItemsState.collectAsStateWithLifecycle()
-  val showBottomBar = currentRoute in setOf(ROUTE_OVERVIEW, ROUTE_ATTENDANCE, ROUTE_PROFILE)
+  val showBottomBar = currentRoute in setOf(ROUTE_OVERVIEW, ROUTE_ATTENDANCE, ROUTE_PROFILE) ||
+    (capabilities.hasBodegaNavTab && currentRoute == ROUTE_INVENTORY)
 
   val notificationPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission(),
@@ -322,6 +324,15 @@ private fun AuthenticatedAppNav(
             label = { Text("Asistencia") },
             modifier = Modifier.testTag("nav_attendance"),
           )
+          if (capabilities.hasBodegaNavTab) {
+            NavigationBarItem(
+              selected = currentRoute == ROUTE_INVENTORY,
+              onClick = { navigateTopTab(ROUTE_INVENTORY) },
+              icon = { Icon(Icons.Rounded.Warehouse, contentDescription = "Bodega") },
+              label = { Text("Bodega") },
+              modifier = Modifier.testTag("nav_inventory"),
+            )
+          }
           NavigationBarItem(
             selected = currentRoute == ROUTE_PROFILE,
             onClick = { navigateTopTab(ROUTE_PROFILE) },
@@ -449,7 +460,7 @@ private fun AuthenticatedAppNav(
               when (val dl = apkDownloadState) {
                 is ApkDownloadState.Downloading -> {
                   TextButton(
-                    onClick = { ApkUpdateDownloader.openDownloads(context) },
+                    onClick = { ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl) },
                     modifier = Modifier.testTag("app_update_downloading_button"),
                   ) {
                     Text(
@@ -460,10 +471,10 @@ private fun AuthenticatedAppNav(
                 }
                 is ApkDownloadState.Completed -> {
                   TextButton(
-                    onClick = { ApkUpdateDownloader.openDownloads(context) },
-                    modifier = Modifier.testTag("app_update_open_downloads_button"),
+                    onClick = { ApkUpdateDownloader.installApk(context, dl.file) },
+                    modifier = Modifier.testTag("app_update_install_button"),
                   ) {
-                    Text("Descargas", fontWeight = FontWeight.Bold)
+                    Text("Instalar", fontWeight = FontWeight.Bold)
                   }
                 }
                 else -> {
@@ -529,11 +540,17 @@ private fun AuthenticatedAppNav(
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   Text(
-                    text = "Descarga completa. Abre el APK desde Descargas del sistema.",
+                    text = "Descarga completa. Si no se abrió el instalador, toca Instalar.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.weight(1f),
                   )
+                  TextButton(
+                    onClick = { ApkUpdateDownloader.openDownloads(context) },
+                    modifier = Modifier.testTag("app_update_open_downloads_button"),
+                  ) {
+                    Text("Descargas")
+                  }
                   TextButton(
                     onClick = { ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl) },
                   ) {
@@ -605,6 +622,9 @@ private fun AuthenticatedAppNav(
       composable(ROUTE_INVENTORY) {
         InventoryScreen(
           viewModel = projectsViewModel,
+          currentUserId = currentUserId,
+          currentUserEmail = currentUserEmail,
+          isRootTab = capabilities.hasBodegaNavTab,
           onNavigateBack = { navController.popBackStack() },
         )
       }

@@ -596,6 +596,7 @@ function renderCollaboratorFichaCardHtml(ficha, state, activeProjects) {
           <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
             <span class="badge ${ficha.role === 'ADMIN' || ficha.role === 'OWNER' ? 'badge-amber' : 'badge-green'}">${esc(roleShort)}</span>
             ${ficha.userCode ? `<span class="badge">Cód. ${esc(ficha.userCode)}</span>` : ''}
+            ${ficha.temporaryWarehouseKeeper ? `<span class="badge badge-bodega">Bod. temp</span>` : ''}
           </div>
         </div>
         <span class="muted" style="font-weight:800;">›</span>
@@ -1679,6 +1680,7 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
               ${ficha?.userCode ? `<span class="badge">Cód. ${esc(ficha.userCode)}</span>` : ''}
               <span class="badge badge-green">${esc(COLLABORATOR_ROLES[ficha?.role || 'EDITOR']?.shortLabel || 'Técnico')}</span>
               ${ficha?.role === 'ADMIN' && ficha?.adminTier ? `<span class="badge badge-amber">${esc(ADMIN_TIERS[ficha.adminTier]?.shortLabel || ficha.adminTier)}</span>` : ''}
+              ${ficha?.temporaryWarehouseKeeper ? `<span class="badge badge-bodega">Bodeguero temporal</span>` : ''}
             </div>
           </div>
         </div>
@@ -1913,6 +1915,15 @@ function openEditFichaModal(ficha, state, activeProjects) {
           </select>
         </div>
       </div>
+      <div class="card-subtle" style="margin-bottom:10px;padding:10px 12px;">
+        <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;margin:0;">
+          <input type="checkbox" id="ff-temp-bod" ${ficha?.temporaryWarehouseKeeper ? 'checked' : ''} style="margin-top:3px;width:18px;height:18px;" />
+          <span>
+            <strong style="display:block;font-size:13.5px;">Bodeguero temporal</strong>
+            <span class="muted" style="font-size:12px;">Sin cambiar su cargo ni su tipo de asistencia, otorga facultades completas de Bodega y acceso directo.</span>
+          </span>
+        </label>
+      </div>
       <div class="field"><label>Fecha término de contrato (opcional)</label><input class="input" type="date" id="ff-contract-end" value="${esc(sanitizeIsoDateKey(ficha?.contractEndDate))}" /></div>
       ${
         adminProjs.length > 0
@@ -2023,6 +2034,7 @@ function openEditFichaModal(ficha, state, activeProjects) {
               photoUrl: finalPhoto,
               role: roleSel.value,
               adminTier: body.querySelector('#ff-tier').value,
+              temporaryWarehouseKeeper: !!body.querySelector('#ff-temp-bod')?.checked,
               userCode: body.querySelector('#ff-user-code')?.value || '',
               contractEndDate: sanitizeIsoDateKey(body.querySelector('#ff-contract-end')?.value),
               projectAssignments,

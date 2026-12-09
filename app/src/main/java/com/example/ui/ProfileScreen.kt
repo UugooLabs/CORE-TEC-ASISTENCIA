@@ -529,6 +529,7 @@ fun ProfileScreen(
                   versionName = currentUpdate.latestVersionName,
                 )
               },
+              onInstallApk = { file -> ApkUpdateDownloader.installApk(context, file) },
               onOpenDownloads = { ApkUpdateDownloader.openDownloads(context) },
               onOpenFallbackLink = { ApkUpdateDownloader.openInBrowser(context, currentUpdate.apkDownloadUrl) },
             )
@@ -3535,6 +3536,7 @@ private fun AppUpdateAvailableCard(
   installedVersionCode: Int,
   downloadState: ApkDownloadState,
   onDownload: () -> Unit,
+  onInstallApk: (File) -> Unit,
   onOpenDownloads: () -> Unit,
   onOpenFallbackLink: () -> Unit,
 ) {
@@ -3609,19 +3611,19 @@ private fun AppUpdateAvailableCard(
             color = MaterialTheme.colorScheme.onPrimaryContainer,
           )
           OutlinedButton(
-            onClick = onOpenDownloads,
+            onClick = onOpenFallbackLink,
             modifier = Modifier
               .fillMaxWidth()
               .height(48.dp)
               .testTag("profile_update_downloading_button"),
             shape = RoundedCornerShape(12.dp),
           ) {
-            Text("Ver progreso en Descargas")
+            Text("Abrir enlace externo")
           }
         }
         is ApkDownloadState.Completed -> {
           Text(
-            text = "Descarga completa. Ábrela desde Descargas del teléfono para actualizar.",
+            text = "Descarga completa. Si el instalador no se abrió automáticamente, toca Instalar APK.",
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
             color = MaterialTheme.colorScheme.onPrimaryContainer,
           )
@@ -3630,16 +3632,25 @@ private fun AppUpdateAvailableCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             Button(
-              onClick = onOpenDownloads,
+              onClick = { onInstallApk(downloadState.file) },
               modifier = Modifier
                 .weight(1f)
+                .height(48.dp)
+                .testTag("profile_update_install_button"),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Instalar APK")
+            }
+            OutlinedButton(
+              onClick = onOpenDownloads,
+              modifier = Modifier
                 .height(48.dp)
                 .testTag("profile_update_open_downloads_button"),
               shape = RoundedCornerShape(12.dp),
             ) {
-              Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("Abrir Descargas")
+              Text("Descargas")
             }
             OutlinedButton(
               onClick = onOpenFallbackLink,

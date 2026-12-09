@@ -4,6 +4,7 @@ import {
   computeProjectSummary,
   normalizeEmail,
   normalizePolicy,
+  normalizeUserCode,
   sanitizeIsoDateKey,
 } from './models.js';
 
@@ -98,6 +99,7 @@ export function buildPortableBackupBundle({
         crewRoster: (proj.crewRoster || []).slice(0, 60).map((m) => ({
           email: normalizeEmail(m.email).slice(0, 120),
           displayName: String(m.displayName || '').trim().slice(0, 100),
+          userCode: normalizeUserCode(m.userCode),
         })),
         tasks: tasks.map((t, idx) => ({
           taskId: String(t.id || `task_${idx}`),
@@ -124,6 +126,7 @@ export function buildPortableBackupBundle({
             userId: String(a.userId || '').slice(0, 128),
             userEmail: normalizeEmail(a.userEmail || a.userId).slice(0, 120),
             userName: String(a.userName || '').trim().slice(0, 100),
+            userCode: normalizeUserCode(a.userCode),
             markedByEmail: normalizeEmail(a.markedByEmail).slice(0, 120),
             markedByName: String(a.markedByName || '').trim().slice(0, 100),
             markedAtMillis: Math.max(0, Number(a.markedAtMillis || 0)),
@@ -154,6 +157,7 @@ export function buildPortableBackupBundle({
           members: (c.members || []).slice(0, 30).map((m) => ({
             email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
             displayName: String(m.displayName || '').trim().slice(0, 100),
+            userCode: normalizeUserCode(m.userCode),
           })),
         })),
       };
@@ -170,6 +174,7 @@ export function buildPortableBackupBundle({
           role: ['OWNER', 'ADMIN', 'SUPERVISOR', 'EDITOR', 'BODEGUERO', 'VIEWER'].includes(wp.role) ? wp.role : 'EDITOR',
           adminTier: ['PLATINUM', 'CORPORATE', 'NORMAL'].includes(wp.adminTier) ? wp.adminTier : 'NORMAL',
           userCode: String(wp.userCode || '').trim().slice(0, 30),
+          temporaryWarehouseKeeper: !!wp.temporaryWarehouseKeeper,
           irataLevel: String(wp.irataLevel || '').trim().slice(0, 40),
           irataRenewalDate: String(wp.irataRenewalDate || '').trim().slice(0, 32),
           gwoCert: String(wp.gwoCert || '').trim().slice(0, 80),
@@ -243,6 +248,7 @@ export function parsePortableBackupJson(rawInput) {
             userId: String(a.userId || '').trim().slice(0, 128),
             userEmail: normalizeEmail(a.userEmail).slice(0, 120),
             userName: String(a.userName || '').trim().slice(0, 100),
+            userCode: normalizeUserCode(a.userCode),
             markedByEmail: normalizeEmail(a.markedByEmail).slice(0, 120),
             markedByName: String(a.markedByName || '').trim().slice(0, 100),
             markedAtMillis: Math.max(0, Number(a.markedAtMillis || 0) || 0),
@@ -280,6 +286,7 @@ export function parsePortableBackupJson(rawInput) {
             .map((m) => ({
               email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
               displayName: String(m.displayName || '').trim().slice(0, 100),
+              userCode: normalizeUserCode(m.userCode),
             })),
         }))
         .filter((c) => c.members.length > 0);
@@ -303,6 +310,7 @@ export function parsePortableBackupJson(rawInput) {
           .map((m) => ({
             email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
             displayName: String(m.displayName || '').trim().slice(0, 100),
+            userCode: normalizeUserCode(m.userCode),
           })),
         tasks,
         attendance,
@@ -321,6 +329,7 @@ export function parsePortableBackupJson(rawInput) {
         role: ['OWNER', 'ADMIN', 'SUPERVISOR', 'EDITOR', 'BODEGUERO', 'VIEWER'].includes(w.role) ? w.role : 'EDITOR',
         adminTier: ['PLATINUM', 'CORPORATE', 'NORMAL'].includes(w.adminTier) ? w.adminTier : 'NORMAL',
         userCode: String(w.userCode || '').trim().slice(0, 30),
+        temporaryWarehouseKeeper: !!w.temporaryWarehouseKeeper,
         irataLevel: String(w.irataLevel || '').trim().slice(0, 40),
         irataRenewalDate: String(w.irataRenewalDate || '').trim().slice(0, 32),
         gwoCert: String(w.gwoCert || '').trim().slice(0, 80),

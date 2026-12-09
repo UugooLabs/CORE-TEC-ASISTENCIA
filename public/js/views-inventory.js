@@ -1,44 +1,476 @@
-import { INVENTORY_CATEGORIES, inventoryCategoryMeta } from './models.js';
 import {
+  INVENTORY_CATEGORIES,
+  INVENTORY_MOVEMENT_TYPES,
+  INVENTORY_REQUEST_STATUSES,
+  eligibleConsumableProjectsForUser,
+  evaluateInventoryItemAlerts,
+  formatDisplayDate,
+  formatInventoryQty,
+  inventoryAreaMeta,
+  inventoryCategoryMeta,
+  inventoryCategorySupportsCondition,
+  inventoryConditionMeta,
+  inventoryControlTypeMeta,
+  inventoryRequestStatusMeta,
+  inventoryUnitMeta,
+  normalizeEmail,
+  resolveInventoryAccessProfile,
+} from './models.js';
+import {
+  cancelInventoryCartRequest,
   deleteInventoryItem,
-  saveInventoryItem,
-  updateInventoryItemQuantity,
 } from './repository.js';
-import { compressImageToDataUrl, esc, openModal, showToast } from './ui-helpers.js';
+import { esc, openModal, showToast } from './ui-helpers.js';
+import {
+  bindConsumableListsEvents,
+  collectAllConsumableLists,
+  renderConsumableListsView,
+} from './views-consumables.js';
+import {
+  openInventoryCartModal,
+  openResolveInventoryRequestModal,
+  openSuggestNewItemModal,
+  openWarehouseDevolucionModal,
+  openWarehouseEgresoModal,
+  openWarehouseIngresoModal,
+  openWarehouseItemModal,
+} from './views-inventory-modals.js';
 
 function isDarkThemeActive() {
   return typeof document !== 'undefined' && document.documentElement?.getAttribute('data-theme') === 'dark';
 }
 
-function renderInventoryContentHtml(state) {
-  const items = state.inventoryItems || [];
-  const selectedCatId = state.selectedInventoryCategory || null;
-  const search = String(state.inventorySearch || '').trim();
-  const cleanSearch = search.toLowerCase();
-  const dark = isDarkThemeActive();
+function collectSavedBrandNames(state) {
+  const seen = new Map();
+  const add = (raw) => {
+    const clean = String(raw || '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) seen.set(key, clean);
+  };
+  for (const b of state?.inventoryBrands || []) add(b?.name);
+  for (const it of state?.inventoryItems || []) add(it?.brand);
+  return [...seen.values()].sort((a, b) => a.localeCompare(b));
+}
 
-  if (!selectedCatId && !cleanSearch) {
+function resolveSelectedProjectId(state, eligibleProjects, activeProjects) {
+  const pool = eligibleProjects.length > 0 ? eligibleProjects : activeProjects;
+  const current = state.warehouseSelectedProjectId;
+  if (current && pool.some((p) => p.id === current)) return current;
+  if (state.selectedProjectId && pool.some((p) => p.id === state.selectedProjectId)) {
+    return state.selectedProjectId;
+  }
+  return pool[0]?.id || '';
+}
+
+function formatMovementTimestamp(millis) {
+  const ms = Number(millis || 0);
+  if (!ms) return '';
+  try {
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return '';
+  }
+}
+
+function renderAlertBadgesForItem(item, alerts) {
+  const chips = [];
+  if (alerts.isExpired) {
+    chips.push(`<span class="badge badge-rejected">Vencido${item.expiryDate ? ` (${esc(formatDisplayDate(item.expiryDate))})` : ''}</span>`);
+  } else if (alerts.isExpiringSoon) {
+    chips.push(`<span class="badge badge-standby">Vence en ${alerts.daysUntilExpiry}d</span>`);
+  }
+  if (alerts.isOutOfStock) {
+    chips.push(`<span class="badge badge-rejected">Sin stock</span>`);
+  } else if (alerts.isLowStock) {
+    chips.push(`<span class="badge badge-standby">Bajo mín. (${formatInventoryQty(item.minStock)})</span>`);
+  }
+  return chips.join('');
+}
+
+function renderWarehouseAlertStripHtml(items, pendingRequestsCount) {
+  let expiredCount = 0;
+  let expiringSoonCount = 0;
+  let lowOrEmptyCount = 0;
+  let attentionCondCount = 0;
+  let controlledAlertCount = 0;
+
+  for (const it of items) {
+    const a = evaluateInventoryItemAlerts(it);
+    if (a.isExpired) expiredCount++;
+    else if (a.isExpiringSoon) expiringSoonCount++;
+    if (a.isOutOfStock || a.isLowStock) lowOrEmptyCount++;
+    if (a.needsAttentionCondition) attentionCondCount++;
+    if (a.isControlledAttention) controlledAlertCount++;
+  }
+
+  const totalAlerts =
+    pendingRequestsCount + expiredCount + expiringSoonCount + lowOrEmptyCount + attentionCondCount;
+  if (totalAlerts === 0) return '';
+
+  const pills = [];
+  if (pendingRequestsCount > 0) {
+    pills.push(
+      `<button type="button" class="chip selected" data-inv-action="set-wh-tab" data-tab="requests">🛒 ${pendingRequestsCount} pedido${pendingRequestsCount === 1 ? '' : 's'} pendiente${pendingRequestsCount === 1 ? '' : 's'}</button>`
+    );
+  }
+  if (expiredCount > 0) {
+    pills.push(
+      `<button type="button" class="chip" data-inv-action="set-stock-filter" data-filter="ALERTS">⛔ ${expiredCount} vencido${expiredCount === 1 ? '' : 's'}</button>`
+    );
+  }
+  if (expiringSoonCount > 0) {
+    pills.push(
+      `<button type="button" class="chip" data-inv-action="set-stock-filter" data-filter="ALERTS">⏳ ${expiringSoonCount} por vencer</button>`
+    );
+  }
+  if (lowOrEmptyCount > 0) {
+    pills.push(
+      `<button type="button" class="chip" data-inv-action="set-stock-filter" data-filter="ALERTS">📉 ${lowOrEmptyCount} bajo/sin stock</button>`
+    );
+  }
+  if (attentionCondCount > 0) {
+    pills.push(
+      `<button type="button" class="chip" data-inv-action="set-stock-filter" data-filter="ALERTS">⚠️ ${attentionCondCount} estado/daño</button>`
+    );
+  }
+  if (controlledAlertCount > 0) {
+    pills.push(
+      `<button type="button" class="chip" data-inv-action="set-stock-filter" data-filter="CONTROLADO">🛡️ ${controlledAlertCount} controlado${controlledAlertCount === 1 ? '' : 's'} en alerta</button>`
+    );
+  }
+
+  return `
+    <div class="inv-alert-strip">
+      <div class="row-between">
+        <strong style="font-size:13px;">🔔 Alertas de Bodega</strong>
+        <span class="muted" style="font-size:11px;">Toca para filtrar</span>
+      </div>
+      <div class="chips-scroll">${pills.join('')}</div>
+    </div>
+  `;
+}
+
+function renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, stockFilter, access, dark, state }) {
+  const filtered = items
+    .filter((it) => {
+      if (selectedCatId && it.category !== selectedCatId) return false;
+      const alerts = evaluateInventoryItemAlerts(it);
+      if (stockFilter === 'CONTROLADO' && inventoryControlTypeMeta(it.controlType).id !== 'CONTROLADO') {
+        return false;
+      }
+      if (stockFilter === 'ALERTS' && !alerts.hasAnyAlert) return false;
+      if (!cleanSearch) return true;
+      return (
+        String(it.name || '').toLowerCase().includes(cleanSearch) ||
+        String(it.code || '').toLowerCase().includes(cleanSearch) ||
+        String(it.brand || '').toLowerCase().includes(cleanSearch) ||
+        String(it.area || '').toLowerCase().includes(cleanSearch) ||
+        String(it.notes || '').toLowerCase().includes(cleanSearch)
+      );
+    })
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+
+  if (filtered.length === 0) {
+    const activeCatMeta = selectedCatId ? inventoryCategoryMeta(selectedCatId) : null;
     return `
-      <div class="inv-cat-grid" id="inv-category-grid">
-        ${INVENTORY_CATEGORIES.map((cat) => {
-          const catItems = items.filter((it) => it.category === cat.id);
-          const totalUnits = catItems.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
-          const bg = dark ? cat.bgDark : cat.bgLight;
-          return `
-            <button type="button" class="inv-cat-card" data-inv-action="pick-category" data-cat-id="${esc(cat.id)}">
-              <div class="inv-cat-circle" style="background:${bg};border-color:${cat.color};color:${cat.color};">
-                <span>${cat.icon}</span>
-              </div>
-              <div class="inv-cat-title">${esc(cat.label)}</div>
-              <div class="inv-cat-stats">${catItems.length} artículo${catItems.length === 1 ? '' : 's'} · ${totalUnits} uds.</div>
-            </button>
-          `;
-        }).join('')}
+      <div class="card" style="text-align:center;padding:28px 16px;">
+        <div style="font-size:32px;margin-bottom:6px;">${activeCatMeta ? activeCatMeta.icon : '📦'}</div>
+        <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">${cleanSearch ? 'Sin coincidencias en Bodega' : 'Sin artículos en esta vista'}</div>
+        <div class="muted">${cleanSearch ? 'Prueba con otro nombre, marca o código.' : 'Ajusta el filtro o registra un nuevo ingreso a Bodega.'}</div>
       </div>
     `;
   }
 
-  const activeCatMeta = selectedCatId ? inventoryCategoryMeta(selectedCatId) : null;
+  const cartQtyByInvId = new Map();
+  for (const line of state.inventoryCart || []) {
+    if (!line.isNewItemRequest && line.inventoryItemId) {
+      cartQtyByInvId.set(
+        line.inventoryItemId,
+        (cartQtyByInvId.get(line.inventoryItemId) || 0) + (Number(line.requestedQty) || 0)
+      );
+    }
+  }
+
+  return `
+    <div class="inv-product-grid">
+      ${filtered
+        .map((item) => {
+          const cat = inventoryCategoryMeta(item.category);
+          const unitMeta = inventoryUnitMeta(item.unit);
+          const areaMeta = inventoryAreaMeta(item.area);
+          const bg = dark ? cat.bgDark : cat.bgLight;
+          const qty = Math.max(0, Number(item.quantity) || 0);
+          const qtyLabel = `${formatInventoryQty(qty)} ${unitMeta.shortLabel}`;
+          const alerts = evaluateInventoryItemAlerts(item);
+          const isControlled = inventoryControlTypeMeta(item.controlType).id === 'CONTROLADO';
+          const condMeta = inventoryCategorySupportsCondition(item.category)
+            ? inventoryConditionMeta(item.condition, item.category)
+            : null;
+          const inCartQty = cartQtyByInvId.get(item.id) || 0;
+
+          return `
+            <article class="inv-product-card" data-item-id="${esc(item.id)}">
+              <div class="inv-product-media" style="background:${bg};">
+                ${
+                  item.photoUrl
+                    ? `<img src="${esc(item.photoUrl)}" alt="${esc(item.name)}" loading="lazy" />`
+                    : `<span class="inv-product-fallback" style="color:${cat.color};">${cat.icon}</span>`
+                }
+                ${isControlled ? `<span class="inv-controlled-pill">🛡️ Controlado</span>` : ''}
+                <span class="inv-stock-pill ${qty <= 0 ? 'is-empty' : ''}">${esc(qtyLabel)}</span>
+              </div>
+              <div class="inv-product-body">
+                <div class="inv-product-name" title="${esc(item.name)}">${esc(item.name)}</div>
+                <div class="inv-meta-chips">
+                  <span class="inv-area-tag">${esc(areaMeta.label)}</span>
+                  ${item.brand ? `<span class="inv-brand-tag">${esc(item.brand)}</span>` : ''}
+                  ${
+                    condMeta
+                      ? `<span class="inv-cond-pill inv-cond-${esc(condMeta.tone)}">${esc(condMeta.label)}</span>`
+                      : ''
+                  }
+                </div>
+                ${renderAlertBadgesForItem(item, alerts)}
+                ${
+                  item.code
+                    ? `<div class="inv-product-code">Cód. ${esc(item.code)}</div>`
+                    : `<div class="inv-product-code is-muted">${esc(cat.shortLabel)}</div>`
+                }
+                ${
+                  item.expiryDate && !alerts.isExpired && !alerts.isExpiringSoon
+                    ? `<div class="inv-product-notes">Vence: ${esc(formatDisplayDate(item.expiryDate))}</div>`
+                    : item.notes
+                    ? `<div class="inv-product-notes">${esc(item.notes)}</div>`
+                    : ''
+                }
+              </div>
+              <div class="inv-product-footer">
+                ${
+                  access.canEditWarehouse
+                    ? `<div class="inv-mov-actions-3">
+                        <button type="button" class="btn btn-tonal btn-sm" data-inv-action="wh-ingreso" data-id="${esc(item.id)}" title="Registrar ingreso">+Ing</button>
+                        <button type="button" class="btn btn-tonal btn-sm" data-inv-action="wh-egreso" data-id="${esc(item.id)}" ${qty <= 0 ? 'disabled' : ''} title="Registrar egreso">-Egr</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-inv-action="wh-devolucion-item" data-id="${esc(item.id)}" title="Registrar devolución">Dev</button>
+                      </div>
+                      <div class="inv-card-actions">
+                        <button type="button" class="btn btn-tonal btn-sm" style="flex:1;" data-inv-action="edit-item" data-id="${esc(item.id)}">Editar</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-inv-action="delete-item" data-id="${esc(item.id)}" aria-label="Eliminar artículo">🗑️</button>
+                      </div>`
+                    : access.canRequestViaCart
+                    ? `<button type="button" class="btn btn-primary btn-sm btn-block" data-inv-action="add-to-cart" data-id="${esc(item.id)}">
+                        ${inCartQty > 0 ? `+ Al carrito (${formatInventoryQty(inCartQty)})` : '+ Al carrito'}
+                      </button>`
+                    : `<div class="muted" style="font-size:11px;text-align:center;">Solo lectura</div>`
+                }
+              </div>
+            </article>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+function renderWarehouseMovementsHtml(state) {
+  const filter = state.warehouseMovementFilter || 'ALL';
+  const cleanSearch = String(state.inventorySearch || '').trim().toLowerCase();
+  const movements = (state.inventoryMovements || [])
+    .filter((m) => {
+      if (filter !== 'ALL' && m.movementType !== filter) return false;
+      if (!cleanSearch) return true;
+      return (
+        String(m.itemName || '').toLowerCase().includes(cleanSearch) ||
+        String(m.itemCode || '').toLowerCase().includes(cleanSearch) ||
+        String(m.brand || '').toLowerCase().includes(cleanSearch) ||
+        String(m.projectName || '').toLowerCase().includes(cleanSearch) ||
+        String(m.destinationDetail || '').toLowerCase().includes(cleanSearch) ||
+        String(m.performedByName || '').toLowerCase().includes(cleanSearch) ||
+        String(m.notes || '').toLowerCase().includes(cleanSearch)
+      );
+    })
+    .sort((a, b) => Number(b.createdAtMillis || 0) - Number(a.createdAtMillis || 0));
+
+  return `
+    <div class="chips-scroll">
+      <button type="button" class="chip ${filter === 'ALL' ? 'selected' : ''}" data-inv-action="set-mov-filter" data-filter="ALL">Todos (${(state.inventoryMovements || []).length})</button>
+      ${INVENTORY_MOVEMENT_TYPES.map((mt) => {
+        const cnt = (state.inventoryMovements || []).filter((x) => x.movementType === mt.id).length;
+        return `<button type="button" class="chip ${filter === mt.id ? 'selected' : ''}" data-inv-action="set-mov-filter" data-filter="${esc(mt.id)}">${mt.icon} ${esc(mt.label)} (${cnt})</button>`;
+      }).join('')}
+    </div>
+
+    <button type="button" class="btn btn-tonal btn-block" data-inv-action="wh-devolucion-general">
+      ↩️ Registrar devolución desde Proyecto
+    </button>
+
+    ${
+      movements.length === 0
+        ? `<div class="card" style="text-align:center;padding:28px 16px;">
+            <div style="font-size:32px;margin-bottom:6px;">📋</div>
+            <div style="font-weight:800;font-size:15px;margin-bottom:4px;">Sin movimientos registrados</div>
+            <div class="muted">Cada Ingreso, Egreso o Devolución quedará trazado en este historial.</div>
+          </div>`
+        : movements
+            .map((m) => {
+              const mt = INVENTORY_MOVEMENT_TYPES.find((x) => x.id === m.movementType) || INVENTORY_MOVEMENT_TYPES[0];
+              const unitMeta = inventoryUnitMeta(m.unit);
+              const badgeCls =
+                m.movementType === 'INGRESO'
+                  ? 'badge-approved'
+                  : m.movementType === 'EGRESO'
+                  ? 'badge-standby'
+                  : 'badge-pending';
+              const destLabel =
+                m.movementType === 'EGRESO'
+                  ? m.destinationType === 'PROYECTO'
+                    ? `Proyecto: ${m.projectCode ? `${m.projectCode} · ` : ''}${m.projectName || m.destinationDetail || ''}`
+                    : `Destino: ${m.destinationDetail || 'Otro'}`
+                  : m.movementType === 'DEVOLUCION'
+                  ? m.returnToTarget === 'PROYECTO'
+                    ? `Queda en Proyecto${m.projectName ? `: ${m.projectName}` : ''}`
+                    : `Vuelve a Bodega${m.projectName ? ` (desde ${m.projectName})` : ''}`
+                  : 'Ingreso a Bodega Central';
+
+              const showCondChange =
+                inventoryCategorySupportsCondition(m.itemCategory) && (m.previousCondition || m.newCondition);
+              const prevCond = showCondChange ? inventoryConditionMeta(m.previousCondition, m.itemCategory) : null;
+              const nextCond = showCondChange ? inventoryConditionMeta(m.newCondition, m.itemCategory) : null;
+
+              return `
+                <article class="inv-mov-card">
+                  <div class="row-between" style="gap:8px;">
+                    <span class="badge ${badgeCls}">${mt.icon} ${esc(mt.label)}</span>
+                    <strong style="font-size:13.5px;">${formatInventoryQty(m.quantity)} ${esc(unitMeta.shortLabel)}</strong>
+                  </div>
+                  <div style="font-weight:800;font-size:14px;">
+                    ${esc(m.itemName)}${m.itemCode ? ` <span class="muted" style="font-weight:600;font-size:11.5px;">(${esc(m.itemCode)})</span>` : ''}
+                  </div>
+                  <div class="muted" style="font-size:12px;">${esc(destLabel)}</div>
+                  ${
+                    showCondChange && nextCond
+                      ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;">
+                          <span class="muted">Estado:</span>
+                          ${prevCond && m.previousCondition ? `<span class="inv-cond-pill inv-cond-${esc(prevCond.tone)}">${esc(prevCond.label)}</span><span>→</span>` : ''}
+                          ${m.newCondition ? `<span class="inv-cond-pill inv-cond-${esc(nextCond.tone)}">${esc(nextCond.label)}</span>` : ''}
+                        </div>`
+                      : ''
+                  }
+                  ${m.notes ? `<div style="font-size:12px;">📝 ${esc(m.notes)}</div>` : ''}
+                  <div class="muted" style="font-size:11px;">
+                    ${esc(m.performedByName || m.performedByEmail || 'Usuario')} · ${esc(formatMovementTimestamp(m.createdAtMillis))}
+                  </div>
+                </article>
+              `;
+            })
+            .join('')
+    }
+  `;
+}
+
+function renderWarehouseRequestsHtml(state, access) {
+  const cleanSearch = String(state.inventorySearch || '').trim().toLowerCase();
+  const isManager = access.isWarehouseManager;
+  const requests = (state.inventoryRequests || [])
+    .filter((r) => {
+      if (!isManager && normalizeEmail(r.requesterEmail) !== state.userEmail) {
+        if (state.warehouseSelectedProjectId && r.projectId !== state.warehouseSelectedProjectId) return false;
+      }
+      if (!cleanSearch) return true;
+      const lineMatch = (r.lines || []).some(
+        (l) =>
+          String(l.name || '').toLowerCase().includes(cleanSearch) ||
+          String(l.code || '').toLowerCase().includes(cleanSearch)
+      );
+      return (
+        lineMatch ||
+        String(r.projectName || '').toLowerCase().includes(cleanSearch) ||
+        String(r.requesterName || '').toLowerCase().includes(cleanSearch) ||
+        String(r.turbineNumber || '').toLowerCase().includes(cleanSearch)
+      );
+    })
+    .sort((a, b) => {
+      const aPend = a.status === 'PENDING' ? 0 : 1;
+      const bPend = b.status === 'PENDING' ? 0 : 1;
+      if (aPend !== bPend) return aPend - bPend;
+      return Number(b.createdAtMillis || 0) - Number(a.createdAtMillis || 0);
+    });
+
+  if (requests.length === 0) {
+    return `
+      <div class="card" style="text-align:center;padding:28px 16px;">
+        <div style="font-size:32px;margin-bottom:6px;">🛒</div>
+        <div style="font-weight:800;font-size:15px;margin-bottom:4px;">Sin solicitudes de pedido</div>
+        <div class="muted">${isManager ? 'Cuando un Técnico, Supervisor o Admin Gold envíe un carrito aparecerá aquí para aprobación y despacho.' : 'Arma tu carrito desde la pestaña Bodega para pedir herramientas, EPP o consumibles.'}</div>
+      </div>
+    `;
+  }
+
+  return requests
+    .map((req) => {
+      const stMeta = inventoryRequestStatusMeta(req.status);
+      const badgeCls =
+        req.status === 'PENDING'
+          ? 'badge-pending'
+          : req.status === 'REJECTED'
+          ? 'badge-rejected'
+          : 'badge-approved';
+      const lines = Array.isArray(req.lines) ? req.lines : [];
+      const isPending = req.status === 'PENDING';
+      const canCancelOwn = isPending && normalizeEmail(req.requesterEmail) === state.userEmail;
+
+      return `
+        <article class="inv-req-card ${isPending ? 'is-pending' : ''}">
+          <div class="row-between" style="gap:8px;">
+            <span class="badge ${badgeCls}">${esc(stMeta.label)}</span>
+            <span class="muted" style="font-size:11px;">${esc(formatMovementTimestamp(req.createdAtMillis))}</span>
+          </div>
+          <div style="font-weight:800;font-size:14px;">
+            🏗️ ${esc(req.projectCode ? `${req.projectCode} · ` : '')}${esc(req.projectName || 'Proyecto')}${req.turbineNumber ? ` · 🌀 ${esc(req.turbineNumber)}` : ''}
+          </div>
+          <div class="muted" style="font-size:12px;">
+            Solicitante: <strong>${esc(req.requesterName || req.requesterEmail)}</strong>
+          </div>
+          <div class="list-stack" style="gap:4px;margin-top:4px;">
+            ${lines
+              .map((line) => {
+                const u = inventoryUnitMeta(line.unit);
+                return `
+                  <div class="inv-req-line-row">
+                    <span>${line.isNewItemRequest ? '🆕 ' : '• '}${esc(line.name)}</span>
+                    <strong>${formatInventoryQty(line.requestedQty)} ${esc(u.shortLabel)}${req.status === 'APPROVED_DISPATCHED' || req.status === 'PARTIAL_DISPATCHED' ? ` → Desp: ${formatInventoryQty(line.approvedQty)}` : ''}</strong>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+          ${req.notes ? `<div class="muted" style="font-size:12px;">📝 ${esc(req.notes)}</div>` : ''}
+          ${req.resolutionNote ? `<div class="notice-box notice-box-warn" style="font-size:12px;">Respuesta: ${esc(req.resolutionNote)}</div>` : ''}
+          ${
+            isPending && access.canApproveRequests
+              ? `<button type="button" class="btn btn-primary btn-sm btn-block" data-inv-action="resolve-request" data-req-id="${esc(req.id)}">
+                  Revisar y despachar
+                </button>`
+              : canCancelOwn
+              ? `<button type="button" class="btn btn-secondary btn-sm btn-block" data-inv-action="cancel-request" data-req-id="${esc(req.id)}">
+                  Cancelar pedido
+                </button>`
+              : ''
+          }
+        </article>
+      `;
+    })
+    .join('');
+}
+
+function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
+  const dark = isDarkThemeActive();
+  const cleanSearch = String(state.inventorySearch || '').trim().toLowerCase();
+  const selectedCatId = state.selectedInventoryCategory || null;
+  const items = selectedProjectId ? state.projectInventoryByProject?.[selectedProjectId] || [] : [];
+
   const filtered = items
     .filter((it) => {
       if (selectedCatId && it.category !== selectedCatId) return false;
@@ -46,6 +478,7 @@ function renderInventoryContentHtml(state) {
       return (
         String(it.name || '').toLowerCase().includes(cleanSearch) ||
         String(it.code || '').toLowerCase().includes(cleanSearch) ||
+        String(it.brand || '').toLowerCase().includes(cleanSearch) ||
         String(it.notes || '').toLowerCase().includes(cleanSearch)
       );
     })
@@ -55,61 +488,65 @@ function renderInventoryContentHtml(state) {
     <div class="chips-scroll" style="margin-bottom:4px;">
       <button type="button" class="chip ${!selectedCatId ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="">Todas (${items.length})</button>
       ${INVENTORY_CATEGORIES.map((cat) => {
-        const count = items.filter((it) => it.category === cat.id).length;
-        return `<button type="button" class="chip ${selectedCatId === cat.id ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="${esc(cat.id)}">${cat.icon} ${esc(cat.shortLabel)} (${count})</button>`;
+        const cnt = items.filter((x) => x.category === cat.id).length;
+        return `<button type="button" class="chip ${selectedCatId === cat.id ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="${esc(cat.id)}">${cat.icon} ${esc(cat.shortLabel)} (${cnt})</button>`;
       }).join('')}
     </div>
-
-    <button type="button" class="btn btn-primary btn-block" data-inv-action="add-item">
-      + Agregar ${activeCatMeta ? `en ${esc(activeCatMeta.label)}` : 'al inventario'}
-    </button>
 
     ${
       filtered.length === 0
         ? `<div class="card" style="text-align:center;padding:28px 16px;">
-            <div style="font-size:32px;margin-bottom:6px;">${activeCatMeta ? activeCatMeta.icon : '📦'}</div>
-            <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">${cleanSearch ? 'Sin coincidencias en inventario' : 'Categoría sin artículos'}</div>
-            <div class="muted">${cleanSearch ? 'Prueba con otro nombre o código.' : 'Presiona el botón superior para sumar el primer artículo con su foto, código y stock.'}</div>
+            <div style="font-size:32px;margin-bottom:6px;">🛠️</div>
+            <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">${items.length === 0 ? 'Sin stock asignado al proyecto' : 'Sin coincidencias'}</div>
+            <div class="muted" style="margin-bottom:12px;">${items.length === 0 ? 'Solicita materiales desde la pestaña Bodega o espera el despacho del Bodeguero.' : 'Prueba con otra categoría o término de búsqueda.'}</div>
+            ${
+              access.canRequestViaCart
+                ? `<button type="button" class="btn btn-primary btn-sm" data-inv-action="set-proj-tab" data-tab="warehouse">Ir a Bodega y solicitar</button>`
+                : ''
+            }
           </div>`
         : `<div class="inv-product-grid">
             ${filtered
               .map((item) => {
                 const cat = inventoryCategoryMeta(item.category);
+                const unitMeta = inventoryUnitMeta(item.unit);
                 const bg = dark ? cat.bgDark : cat.bgLight;
                 const qty = Math.max(0, Number(item.quantity) || 0);
+                const isControlled = inventoryControlTypeMeta(item.controlType).id === 'CONTROLADO';
+                const condMeta = inventoryCategorySupportsCondition(item.category)
+                  ? inventoryConditionMeta(item.condition, item.category)
+                  : null;
+                const alerts = evaluateInventoryItemAlerts(item);
+
                 return `
-                  <article class="inv-product-card" data-item-id="${esc(item.id)}">
+                  <article class="inv-product-card">
                     <div class="inv-product-media" style="background:${bg};">
                       ${
                         item.photoUrl
                           ? `<img src="${esc(item.photoUrl)}" alt="${esc(item.name)}" loading="lazy" />`
                           : `<span class="inv-product-fallback" style="color:${cat.color};">${cat.icon}</span>`
                       }
-                      <span class="inv-stock-pill ${qty === 0 ? 'is-empty' : ''}">${qty} uds.</span>
+                      ${isControlled ? `<span class="inv-controlled-pill">🛡️ Controlado</span>` : ''}
+                      <span class="inv-stock-pill ${qty <= 0 ? 'is-empty' : ''}">${formatInventoryQty(qty)} ${esc(unitMeta.shortLabel)}</span>
                     </div>
                     <div class="inv-product-body">
                       <div class="inv-product-name" title="${esc(item.name)}">${esc(item.name)}</div>
+                      <div class="inv-meta-chips">
+                        <span class="inv-area-tag">En Proyecto</span>
+                        ${item.brand ? `<span class="inv-brand-tag">${esc(item.brand)}</span>` : ''}
+                        ${
+                          condMeta
+                            ? `<span class="inv-cond-pill inv-cond-${esc(condMeta.tone)}">${esc(condMeta.label)}</span>`
+                            : ''
+                        }
+                      </div>
+                      ${renderAlertBadgesForItem(item, alerts)}
                       ${
                         item.code
                           ? `<div class="inv-product-code">Cód. ${esc(item.code)}</div>`
                           : `<div class="inv-product-code is-muted">${esc(cat.shortLabel)}</div>`
                       }
-                      ${
-                        item.notes
-                          ? `<div class="inv-product-notes">${esc(item.notes)}</div>`
-                          : ''
-                      }
-                    </div>
-                    <div class="inv-product-footer">
-                      <div class="inv-qty-stepper">
-                        <button type="button" class="inv-step-btn" data-inv-action="step-qty" data-id="${esc(item.id)}" data-delta="-1" ${qty <= 0 ? 'disabled' : ''} aria-label="Restar 1">−</button>
-                        <span class="inv-step-val">${qty}</span>
-                        <button type="button" class="inv-step-btn" data-inv-action="step-qty" data-id="${esc(item.id)}" data-delta="1" aria-label="Sumar 1">+</button>
-                      </div>
-                      <div class="inv-card-actions">
-                        <button type="button" class="btn btn-tonal btn-sm" style="flex:1;" data-inv-action="edit-item" data-id="${esc(item.id)}">Editar</button>
-                        <button type="button" class="btn btn-secondary btn-sm" data-inv-action="delete-item" data-id="${esc(item.id)}" aria-label="Eliminar artículo">🗑️</button>
-                      </div>
+                      ${item.notes ? `<div class="inv-product-notes">${esc(item.notes)}</div>` : ''}
                     </div>
                   </article>
                 `;
@@ -120,158 +557,329 @@ function renderInventoryContentHtml(state) {
   `;
 }
 
+function renderInventoryDynamicContentHtml(state) {
+  const access = resolveInventoryAccessProfile(
+    state.projects,
+    state.capabilities,
+    state.userEmail,
+    state.userUid
+  );
+  const dark = isDarkThemeActive();
+  const items = state.inventoryItems || [];
+  const selectedCatId = state.selectedInventoryCategory || null;
+  const cleanSearch = String(state.inventorySearch || '').trim().toLowerCase();
+  const stockFilter = state.warehouseStockFilter || 'ALL';
+  const activeProjects = (state.projects || []).filter((p) => !p.deleted);
+  const eligibleConsumableProjs = eligibleConsumableProjectsForUser(
+    state.projects,
+    state.capabilities,
+    state.userEmail,
+    state.userUid
+  );
+  const visibleListsCount = collectAllConsumableLists(state).filter((l) =>
+    eligibleConsumableProjs.some((p) => p.id === l.projectId)
+  ).length;
+  const pendingRequestsCount = (state.inventoryRequests || []).filter((r) => r.status === 'PENDING').length;
+
+  if (access.isWarehouseManager) {
+    const subTab = state.warehouseSubTab || 'stock';
+    if (subTab === 'movements') {
+      return renderWarehouseMovementsHtml(state);
+    }
+    if (subTab === 'requests') {
+      return renderWarehouseRequestsHtml(state, access);
+    }
+
+    const alertStrip = renderAlertStripWrapper(items, pendingRequestsCount);
+
+    if (!selectedCatId && !cleanSearch && stockFilter === 'ALL') {
+      return `
+        ${alertStrip}
+        <div class="chips-scroll">
+          <button type="button" class="chip selected" data-inv-action="set-stock-filter" data-filter="ALL">Todos (${items.length})</button>
+          <button type="button" class="chip" data-inv-action="set-stock-filter" data-filter="CONTROLADO">🛡️ Controlados</button>
+          <button type="button" class="chip" data-inv-action="set-stock-filter" data-filter="ALERTS">🔔 Con alertas</button>
+        </div>
+        <div class="inv-cat-grid" id="inv-category-grid">
+          ${INVENTORY_CATEGORIES.map((cat) => {
+            const catItems = items.filter((it) => it.category === cat.id);
+            const bg = dark ? cat.bgDark : cat.bgLight;
+            return `
+              <button type="button" class="inv-cat-card" data-inv-action="pick-category" data-cat-id="${esc(cat.id)}">
+                <div class="inv-cat-circle" style="background:${bg};border-color:${cat.color};color:${cat.color};">
+                  <span>${cat.icon}</span>
+                </div>
+                <div class="inv-cat-title">${esc(cat.label)}</div>
+                <div class="inv-cat-stats">${catItems.length} artículo${catItems.length === 1 ? '' : 's'}</div>
+              </button>
+            `;
+          }).join('')}
+          ${
+            access.canAccessConsumableLists
+              ? `<button type="button" class="inv-cat-card is-consumables-entry" data-inv-action="open-consumable-lists">
+                  <div class="inv-cat-circle" style="background:${dark ? '#14532D' : '#DCFCE7'};border-color:#15803D;color:#15803D;">
+                    <span>📋</span>
+                  </div>
+                  <div class="inv-cat-title">Lista de consumibles</div>
+                  <div class="inv-cat-stats">${visibleListsCount} lista${visibleListsCount === 1 ? '' : 's'} · ${eligibleConsumableProjs.length} proy.</div>
+                </button>`
+              : ''
+          }
+        </div>
+        <div class="modal-actions-2">
+          <button type="button" class="btn btn-tonal" data-inv-action="wh-devolucion-general">↩️ Devolución</button>
+          <button type="button" class="btn btn-primary" data-inv-action="add-item">+ Nuevo ítem</button>
+        </div>
+      `;
+    }
+
+    const activeCatMeta = selectedCatId ? inventoryCategoryMeta(selectedCatId) : null;
+    return `
+      ${alertStrip}
+      <div class="chips-scroll">
+        <button type="button" class="chip ${stockFilter === 'ALL' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="ALL">Todos</button>
+        <button type="button" class="chip ${stockFilter === 'CONTROLADO' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="CONTROLADO">🛡️ Controlados</button>
+        <button type="button" class="chip ${stockFilter === 'ALERTS' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="ALERTS">🔔 Con alertas</button>
+      </div>
+      <div class="chips-scroll" style="margin-bottom:2px;">
+        <button type="button" class="chip ${!selectedCatId ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="">Todas (${items.length})</button>
+        ${INVENTORY_CATEGORIES.map((cat) => {
+          const count = items.filter((it) => it.category === cat.id).length;
+          return `<button type="button" class="chip ${selectedCatId === cat.id ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="${esc(cat.id)}">${cat.icon} ${esc(cat.shortLabel)} (${count})</button>`;
+        }).join('')}
+      </div>
+      <div class="modal-actions-2">
+        <button type="button" class="btn btn-primary" data-inv-action="add-item">+ Ingreso ${activeCatMeta ? esc(activeCatMeta.shortLabel) : 'nuevo'}</button>
+        <button type="button" class="btn btn-tonal" data-inv-action="wh-devolucion-general">↩️ Devolución</button>
+      </div>
+      ${renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, stockFilter, access, dark, state })}
+    `;
+  }
+
+  // Project user (Técnico / Supervisor / Gold / Read-Only)
+  const projSubTab = state.projectInvSubTab || 'project';
+  const selectedProjectId = resolveSelectedProjectId(state, eligibleConsumableProjs, activeProjects);
+
+  if (projSubTab === 'requests') {
+    return renderWarehouseRequestsHtml(state, access);
+  }
+  if (projSubTab === 'project') {
+    return renderProjectInventoryTabHtml(state, selectedProjectId, access);
+  }
+
+  // 'warehouse' tab for Project User: read-only Bodega Central catalog + cart requests
+  if (!selectedCatId && !cleanSearch && stockFilter === 'ALL') {
+    return `
+      ${
+        access.canRequestViaCart
+          ? `<button type="button" class="btn btn-tonal btn-block" data-inv-action="suggest-new-item">
+              🆕 Solicitar ítem nuevo que no está en Bodega
+            </button>`
+          : ''
+      }
+      <div class="inv-cat-grid" id="inv-category-grid">
+        ${INVENTORY_CATEGORIES.map((cat) => {
+          const catItems = items.filter((it) => it.category === cat.id);
+          const bg = dark ? cat.bgDark : cat.bgLight;
+          return `
+            <button type="button" class="inv-cat-card" data-inv-action="pick-category" data-cat-id="${esc(cat.id)}">
+              <div class="inv-cat-circle" style="background:${bg};border-color:${cat.color};color:${cat.color};">
+                <span>${cat.icon}</span>
+              </div>
+              <div class="inv-cat-title">${esc(cat.label)}</div>
+              <div class="inv-cat-stats">${catItems.length} artículo${catItems.length === 1 ? '' : 's'}</div>
+            </button>
+          `;
+        }).join('')}
+        ${
+          access.canAccessConsumableLists
+            ? `<button type="button" class="inv-cat-card is-consumables-entry" data-inv-action="open-consumable-lists">
+                <div class="inv-cat-circle" style="background:${dark ? '#14532D' : '#DCFCE7'};border-color:#15803D;color:#15803D;">
+                  <span>📋</span>
+                </div>
+                <div class="inv-cat-title">Lista de consumibles</div>
+                <div class="inv-cat-stats">${visibleListsCount} lista${visibleListsCount === 1 ? '' : 's'} · ${eligibleConsumableProjs.length} proy.</div>
+              </button>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  return `
+    ${
+      access.canRequestViaCart
+        ? `<button type="button" class="btn btn-tonal btn-block" data-inv-action="suggest-new-item">
+            🆕 Solicitar ítem nuevo que no está en Bodega
+          </button>`
+        : ''
+    }
+    <div class="chips-scroll">
+      <button type="button" class="chip ${stockFilter === 'ALL' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="ALL">Todos</button>
+      <button type="button" class="chip ${stockFilter === 'CONTROLADO' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="CONTROLADO">🛡️ Controlados</button>
+      <button type="button" class="chip ${stockFilter === 'ALERTS' ? 'selected' : ''}" data-inv-action="set-stock-filter" data-filter="ALERTS">🔔 Con alertas</button>
+    </div>
+    <div class="chips-scroll" style="margin-bottom:2px;">
+      <button type="button" class="chip ${!selectedCatId ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="">Todas (${items.length})</button>
+      ${INVENTORY_CATEGORIES.map((cat) => {
+        const count = items.filter((it) => it.category === cat.id).length;
+        return `<button type="button" class="chip ${selectedCatId === cat.id ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="${esc(cat.id)}">${cat.icon} ${esc(cat.shortLabel)} (${count})</button>`;
+      }).join('')}
+    </div>
+    ${renderWarehouseCatalogCardsHtml({ items, selectedCatId, cleanSearch, stockFilter, access, dark, state })}
+  `;
+}
+
+function renderAlertStripWrapper(items, pendingRequestsCount) {
+  return renderWarehouseAlertStripHtml(items, pendingRequestsCount);
+}
+
 export function renderInventoryView(state) {
+  if (state.showConsumableListsView) {
+    return renderConsumableListsView(state);
+  }
+
+  const access = resolveInventoryAccessProfile(
+    state.projects,
+    state.capabilities,
+    state.userEmail,
+    state.userUid
+  );
   const selectedCat = state.selectedInventoryCategory
     ? inventoryCategoryMeta(state.selectedInventoryCategory)
     : null;
   const totalItems = (state.inventoryItems || []).length;
-  const totalUnits = (state.inventoryItems || []).reduce((s, it) => s + (Number(it.quantity) || 0), 0);
+  const pendingRequestsCount = (state.inventoryRequests || []).filter((r) => r.status === 'PENDING').length;
 
+  if (access.isWarehouseManager) {
+    const whTab = state.warehouseSubTab || 'stock';
+    const isCatOpen = whTab === 'stock' && !!selectedCat;
+    const isRootNav = !!state.capabilities?.hasBodegaNavTab;
+    return `
+      <div class="list-stack" id="inv-root" style="padding-bottom:68px;">
+        <div class="row-between" style="gap:8px;">
+          ${
+            !isRootNav || isCatOpen
+              ? `<button type="button" class="btn btn-tonal btn-sm" data-inv-action="${isCatOpen ? 'pick-category' : 'close-inventory'}" data-cat-id="">
+                  ← ${isCatOpen ? 'Categorías' : 'Proyectos'}
+                </button>`
+              : `<div style="width:24px;"></div>`
+          }
+          <div style="min-width:0;flex:1;text-align:center;">
+            <div style="font-size:15.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+              ${isCatOpen ? `${selectedCat.icon} ${esc(selectedCat.label)}` : '📦 Bodega Central'}
+            </div>
+            <div class="muted" style="font-size:11px;">${totalItems} ítem${totalItems === 1 ? '' : 's'} en catálogo</div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" data-inv-action="add-item">+ Ingreso</button>
+        </div>
+
+        <div class="inv-tabs-3" role="tablist">
+          <button type="button" class="inv-tab-btn ${whTab === 'stock' ? 'active' : ''}" data-inv-action="set-wh-tab" data-tab="stock">Stock</button>
+          <button type="button" class="inv-tab-btn ${whTab === 'movements' ? 'active' : ''}" data-inv-action="set-wh-tab" data-tab="movements">Movimientos</button>
+          <button type="button" class="inv-tab-btn ${whTab === 'requests' ? 'active' : ''}" data-inv-action="set-wh-tab" data-tab="requests">
+            Pedidos${pendingRequestsCount > 0 ? ` (${pendingRequestsCount})` : ''}
+          </button>
+        </div>
+
+        <div class="field" style="margin-bottom:2px;">
+          <input class="input" id="inv-search-input" type="search" value="${esc(state.inventorySearch || '')}" placeholder="Buscar por nombre, marca, código o destino..." />
+        </div>
+
+        <div id="inv-dynamic-content" class="list-stack">
+          ${renderInventoryDynamicContentHtml(state)}
+        </div>
+      </div>
+    `;
+  }
+
+  const activeProjects = (state.projects || []).filter((p) => !p.deleted);
+  const eligibleProjs = eligibleConsumableProjectsForUser(
+    state.projects,
+    state.capabilities,
+    state.userEmail,
+    state.userUid
+  );
+  const projectPool = eligibleProjs.length > 0 ? eligibleProjs : activeProjects;
+  const selectedProjectId = resolveSelectedProjectId(state, eligibleProjs, activeProjects);
+  const projTab = state.projectInvSubTab || 'project';
+  const isCatOpen = projTab === 'warehouse' && !!selectedCat;
+  const cartCount = (state.inventoryCart || []).length;
+  const projItemsCount = selectedProjectId ? (state.projectInventoryByProject?.[selectedProjectId] || []).length : 0;
+
+  const isRootNav = !!state.capabilities?.hasBodegaNavTab;
   return `
-    <div class="list-stack" id="inv-root" style="padding-bottom:64px;">
+    <div class="list-stack" id="inv-root" style="padding-bottom:68px;">
       <div class="row-between" style="gap:8px;">
-        <button type="button" class="btn btn-tonal btn-sm" data-inv-action="${selectedCat ? 'pick-category' : 'close-inventory'}" data-cat-id="">
-          ← ${selectedCat ? 'Categorías' : 'Proyectos'}
-        </button>
+        ${
+          !isRootNav || isCatOpen
+            ? `<button type="button" class="btn btn-tonal btn-sm" data-inv-action="${isCatOpen ? 'pick-category' : 'close-inventory'}" data-cat-id="">
+                ← ${isCatOpen ? 'Categorías' : 'Proyectos'}
+              </button>`
+            : `<div style="width:24px;"></div>`
+        }
         <div style="min-width:0;flex:1;text-align:center;">
           <div style="font-size:15.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-            ${selectedCat ? `${selectedCat.icon} ${esc(selectedCat.label)}` : '📦 Inventario'}
+            ${isCatOpen ? `${selectedCat.icon} ${esc(selectedCat.label)}` : '🛠️ Inventario de Proyecto'}
           </div>
-          <div class="muted" style="font-size:11px;">${totalItems} artículo${totalItems === 1 ? '' : 's'} · ${totalUnits} uds.</div>
+          <div class="muted" style="font-size:11px;">${projItemsCount} en proyecto · ${totalItems} en Bodega</div>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" data-inv-action="add-item">+ Nuevo</button>
+        ${
+          access.canRequestViaCart
+            ? `<button type="button" class="btn ${cartCount > 0 ? 'btn-primary' : 'btn-tonal'} btn-sm" data-inv-action="open-cart">🛒 ${cartCount}</button>`
+            : `<span style="width:44px;"></span>`
+        }
+      </div>
+
+      ${
+        projectPool.length > 0 || access.canAccessConsumableLists
+          ? `<div class="row-between" style="gap:8px;">
+              ${
+                projectPool.length > 0
+                  ? `<select class="select" id="proj-inv-select" style="flex:1;">
+                      ${projectPool
+                        .map(
+                          (p) => `<option value="${esc(p.id)}" ${p.id === selectedProjectId ? 'selected' : ''}>${esc(p.code ? `${p.code} · ${p.name}` : p.name)}</option>`
+                        )
+                        .join('')}
+                    </select>`
+                  : `<span style="flex:1;"></span>`
+              }
+              ${
+                access.canAccessConsumableLists
+                  ? `<button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-consumable-lists">📋 Consumibles</button>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+
+      <div class="inv-tabs-3" role="tablist">
+        <button type="button" class="inv-tab-btn ${projTab === 'project' ? 'active' : ''}" data-inv-action="set-proj-tab" data-tab="project">En Proyecto</button>
+        <button type="button" class="inv-tab-btn ${projTab === 'warehouse' ? 'active' : ''}" data-inv-action="set-proj-tab" data-tab="warehouse">Bodega</button>
+        <button type="button" class="inv-tab-btn ${projTab === 'requests' ? 'active' : ''}" data-inv-action="set-proj-tab" data-tab="requests">
+          Mis Pedidos${pendingRequestsCount > 0 ? ` (${pendingRequestsCount})` : ''}
+        </button>
       </div>
 
       <div class="field" style="margin-bottom:2px;">
-        <input class="input" id="inv-search-input" type="search" value="${esc(state.inventorySearch || '')}" placeholder="Buscar por nombre, código o detalle..." />
+        <input class="input" id="inv-search-input" type="search" value="${esc(state.inventorySearch || '')}" placeholder="Buscar por nombre, marca o código..." />
       </div>
 
       <div id="inv-dynamic-content" class="list-stack">
-        ${renderInventoryContentHtml(state)}
+        ${renderInventoryDynamicContentHtml(state)}
       </div>
     </div>
   `;
 }
 
-export function openInventoryItemModal(existingItem = null, defaultCategory = 'CONSUMIBLES') {
-  const isEdit = !!existingItem?.id;
-  let currentPhotoUrl = existingItem?.photoUrl || '';
-  const initialCat = inventoryCategoryMeta(existingItem?.category || defaultCategory).id;
-
-  openModal(
-    isEdit ? 'Editar artículo de inventario' : 'Nuevo artículo de inventario',
-    `<form id="inv-item-form" class="list-stack">
-      <div class="field">
-        <label>Nombre *</label>
-        <input class="input" id="inv-name" required maxlength="80" value="${esc(existingItem?.name || '')}" placeholder="Ej. Arnés de seguridad / Guantes" />
-      </div>
-      <div class="grid-2">
-        <div class="field">
-          <label>Código</label>
-          <input class="input" id="inv-code" maxlength="40" value="${esc(existingItem?.code || '')}" placeholder="Ej. INV-042" />
-        </div>
-        <div class="field">
-          <label>Cantidad *</label>
-          <input class="input" id="inv-qty" type="number" min="0" max="1000000" required value="${existingItem ? Math.max(0, Number(existingItem.quantity) || 0) : 1}" />
-        </div>
-      </div>
-      <div class="field">
-        <label>Categoría *</label>
-        <select class="select" id="inv-cat">
-          ${INVENTORY_CATEGORIES.map(
-            (cat) => `<option value="${esc(cat.id)}" ${cat.id === initialCat ? 'selected' : ''}>${cat.icon} ${esc(cat.label)}</option>`
-          ).join('')}
-        </select>
-      </div>
-      <div class="card-subtle">
-        <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">Foto del artículo</div>
-        <div style="display:flex;align-items:center;gap:10px;">
-          <div id="inv-photo-preview" class="inv-modal-preview">
-            ${
-              currentPhotoUrl
-                ? `<img src="${esc(currentPhotoUrl)}" alt="Vista previa" />`
-                : `<span class="muted">Sin foto</span>`
-            }
-          </div>
-          <div class="list-stack" style="flex:1;">
-            <label class="btn btn-tonal btn-sm" style="cursor:pointer;">
-              📷 Elegir foto
-              <input type="file" accept="image/*" id="inv-photo-file" style="display:none;" />
-            </label>
-            <button type="button" class="btn btn-secondary btn-sm" id="inv-photo-clear" ${currentPhotoUrl ? '' : 'style="display:none;"'}>Quitar foto</button>
-          </div>
-        </div>
-      </div>
-      <div class="field">
-        <label>Notas (opcional)</label>
-        <input class="input" id="inv-notes" maxlength="200" value="${esc(existingItem?.notes || '')}" placeholder="Ubicación, talla o estado..." />
-      </div>
-      <button class="btn btn-primary btn-block" type="submit" id="inv-submit-btn">
-        ${isEdit ? 'Guardar cambios' : 'Agregar al inventario'}
-      </button>
-    </form>`,
-    (body, close) => {
-      const previewEl = body.querySelector('#inv-photo-preview');
-      const clearPhotoBtn = body.querySelector('#inv-photo-clear');
-      const fileInput = body.querySelector('#inv-photo-file');
-
-      const refreshPreview = () => {
-        if (previewEl) {
-          previewEl.innerHTML = currentPhotoUrl
-            ? `<img src="${esc(currentPhotoUrl)}" alt="Vista previa" />`
-            : `<span class="muted">Sin foto</span>`;
-        }
-        if (clearPhotoBtn) {
-          clearPhotoBtn.style.display = currentPhotoUrl ? 'inline-flex' : 'none';
-        }
-      };
-
-      fileInput?.addEventListener('change', async (ev) => {
-        const file = ev.target.files?.[0];
-        if (!file) return;
-        try {
-          currentPhotoUrl = await compressImageToDataUrl(file, 420, 260000);
-          refreshPreview();
-        } catch (err) {
-          showToast(err.message || 'No se pudo procesar la foto');
-        } finally {
-          ev.target.value = '';
-        }
-      });
-
-      clearPhotoBtn?.addEventListener('click', () => {
-        currentPhotoUrl = '';
-        refreshPreview();
-      });
-
-      body.querySelector('#inv-item-form').onsubmit = async (ev) => {
-        ev.preventDefault();
-        const btn = body.querySelector('#inv-submit-btn');
-        btn.disabled = true;
-        btn.textContent = 'Guardando...';
-        try {
-          await saveInventoryItem({
-            id: existingItem?.id || '',
-            name: body.querySelector('#inv-name').value,
-            code: body.querySelector('#inv-code').value,
-            category: body.querySelector('#inv-cat').value,
-            quantity: Number(body.querySelector('#inv-qty').value || 0),
-            photoUrl: currentPhotoUrl,
-            notes: body.querySelector('#inv-notes').value,
-          });
-          close();
-          showToast(isEdit ? 'Artículo actualizado' : 'Artículo agregado al inventario');
-        } catch (err) {
-          showToast(err.message || 'Error al guardar artículo');
-          btn.disabled = false;
-          btn.textContent = isEdit ? 'Guardar cambios' : 'Agregar al inventario';
-        }
-      };
-    }
-  );
-}
-
 export function bindInventoryEvents(root, getState, { setState }) {
+  const initialState = getState();
+  if (initialState.showConsumableListsView) {
+    bindConsumableListsEvents(root, getState, { setState });
+    return;
+  }
+
   const invRoot = root.querySelector('#inv-root');
   if (!invRoot) return;
 
@@ -281,8 +889,13 @@ export function bindInventoryEvents(root, getState, { setState }) {
     state.inventorySearch = searchInput.value;
     const dynamicEl = invRoot.querySelector('#inv-dynamic-content');
     if (dynamicEl) {
-      dynamicEl.innerHTML = renderInventoryContentHtml(state);
+      dynamicEl.innerHTML = renderInventoryDynamicContentHtml(state);
     }
+  });
+
+  const projSelect = invRoot.querySelector('#proj-inv-select');
+  projSelect?.addEventListener('change', () => {
+    setState({ warehouseSelectedProjectId: projSelect.value || null });
   });
 
   invRoot.addEventListener('click', async (e) => {
@@ -290,37 +903,149 @@ export function bindInventoryEvents(root, getState, { setState }) {
     if (!btn) return;
     const state = getState();
     const act = btn.dataset.invAction;
+    const access = resolveInventoryAccessProfile(
+      state.projects,
+      state.capabilities,
+      state.userEmail,
+      state.userUid
+    );
+    const activeProjects = (state.projects || []).filter((p) => !p.deleted);
+    const eligibleProjs = eligibleConsumableProjectsForUser(
+      state.projects,
+      state.capabilities,
+      state.userEmail,
+      state.userUid
+    );
+    const actorName = state.userDisplayName || state.userEmail || '';
 
     if (act === 'close-inventory') {
-      setState({ showInventoryView: false, selectedInventoryCategory: null, inventorySearch: '' });
+      setState({
+        showInventoryView: false,
+        showConsumableListsView: false,
+        selectedConsumableListId: '',
+        selectedInventoryCategory: null,
+        inventorySearch: '',
+      });
+    } else if (act === 'open-consumable-lists') {
+      setState({ showConsumableListsView: true, selectedConsumableListId: '' });
+    } else if (act === 'set-wh-tab') {
+      setState({ warehouseSubTab: btn.dataset.tab || 'stock' });
+    } else if (act === 'set-proj-tab') {
+      setState({ projectInvSubTab: btn.dataset.tab || 'project' });
+    } else if (act === 'set-stock-filter') {
+      setState({ warehouseStockFilter: btn.dataset.filter || 'ALL' });
+    } else if (act === 'set-mov-filter') {
+      setState({ warehouseMovementFilter: btn.dataset.filter || 'ALL' });
     } else if (act === 'pick-category') {
       const catId = btn.dataset.catId || null;
       setState({ selectedInventoryCategory: catId });
     } else if (act === 'add-item') {
-      openInventoryItemModal(null, state.selectedInventoryCategory || 'CONSUMIBLES');
+      if (!access.canEditWarehouse) return;
+      openWarehouseItemModal(
+        null,
+        state.selectedInventoryCategory || 'CONSUMIBLES',
+        collectSavedBrandNames(state),
+        actorName
+      );
     } else if (act === 'edit-item') {
+      if (!access.canEditWarehouse) return;
       const item = (state.inventoryItems || []).find((x) => x.id === btn.dataset.id);
-      if (item) openInventoryItemModal(item, item.category);
-    } else if (act === 'step-qty') {
+      if (item) openWarehouseItemModal(item, item.category, collectSavedBrandNames(state), actorName);
+    } else if (act === 'wh-ingreso') {
+      if (!access.canRegisterMovements) return;
+      const item = (state.inventoryItems || []).find((x) => x.id === btn.dataset.id);
+      if (item) openWarehouseIngresoModal(item, actorName);
+    } else if (act === 'wh-egreso') {
+      if (!access.canRegisterMovements) return;
+      const item = (state.inventoryItems || []).find((x) => x.id === btn.dataset.id);
+      if (item) openWarehouseEgresoModal(item, activeProjects, actorName);
+    } else if (act === 'wh-devolucion-item' || act === 'wh-devolucion-general') {
+      if (!access.canRegisterMovements) return;
+      const catalogItems = state.inventoryItems || [];
+      if (catalogItems.length === 0) {
+        showToast('No hay artículos en el catálogo para devolver');
+        return;
+      }
+      const item = act === 'wh-devolucion-item' ? catalogItems.find((x) => x.id === btn.dataset.id) || null : null;
+      openWarehouseDevolucionModal({
+        initialItem: item,
+        catalogItems,
+        projectInventoryByProject: state.projectInventoryByProject || {},
+        activeProjects,
+        actorName,
+      });
+    } else if (act === 'resolve-request') {
+      if (!access.canApproveRequests) return;
+      const req = (state.inventoryRequests || []).find((r) => r.id === btn.dataset.reqId);
+      if (!req) return;
+      const catalogById = new Map((state.inventoryItems || []).map((it) => [it.id, it]));
+      openResolveInventoryRequestModal({
+        request: req,
+        catalogById,
+        activeProjects,
+        actorName,
+        actorRole: state.capabilities?.statusLabel || 'Bodega',
+      });
+    } else if (act === 'cancel-request') {
+      const reqId = btn.dataset.reqId;
+      if (!reqId) return;
+      try {
+        await cancelInventoryCartRequest(reqId);
+        showToast('Pedido cancelado');
+      } catch (err) {
+        showToast(err.message || 'No se pudo cancelar el pedido');
+      }
+    } else if (act === 'open-cart') {
+      if (!access.canRequestViaCart) return;
+      const defaultPid = resolveSelectedProjectId(state, eligibleProjs, activeProjects);
+      openInventoryCartModal({
+        state,
+        eligibleProjects: eligibleProjs.length > 0 ? eligibleProjs : activeProjects,
+        defaultProjectId: defaultPid,
+        setState,
+      });
+    } else if (act === 'suggest-new-item') {
+      if (!access.canRequestViaCart) return;
+      openSuggestNewItemModal({
+        savedBrands: collectSavedBrandNames(state),
+        defaultCategory: state.selectedInventoryCategory || 'CONSUMIBLES',
+        state,
+        setState,
+      });
+    } else if (act === 'add-to-cart') {
+      if (!access.canRequestViaCart) return;
       const item = (state.inventoryItems || []).find((x) => x.id === btn.dataset.id);
       if (!item) return;
-      const delta = Number(btn.dataset.delta || 0);
-      const nextQty = Math.max(0, (Number(item.quantity) || 0) + delta);
-      btn.disabled = true;
-      try {
-        await updateInventoryItemQuantity(item.id, nextQty);
-      } catch (err) {
-        showToast(err.message || 'No se pudo actualizar stock');
-      } finally {
-        btn.disabled = false;
+      const currentCart = Array.isArray(state.inventoryCart) ? [...state.inventoryCart] : [];
+      const idx = currentCart.findIndex((l) => !l.isNewItemRequest && l.inventoryItemId === item.id);
+      if (idx >= 0) {
+        const nextQty = Math.round(((Number(currentCart[idx].requestedQty) || 0) + 1) * 100) / 100;
+        currentCart[idx] = { ...currentCart[idx], requestedQty: nextQty };
+      } else {
+        currentCart.push({
+          id: `line_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          isNewItemRequest: false,
+          inventoryItemId: item.id,
+          name: item.name,
+          code: item.code || '',
+          category: item.category,
+          unit: item.unit || 'Unid',
+          brand: item.brand || '',
+          requestedQty: 1,
+          approvedQty: 0,
+          notes: '',
+        });
       }
+      setState({ inventoryCart: currentCart.slice(0, 50) });
+      showToast(`"${item.name}" agregado al carrito`);
     } else if (act === 'delete-item') {
+      if (!access.canEditWarehouse) return;
       const item = (state.inventoryItems || []).find((x) => x.id === btn.dataset.id);
       if (!item) return;
       openModal(
         'Eliminar artículo',
         `<div class="list-stack">
-          <p style="margin:0;">¿Eliminar <strong>${esc(item.name)}</strong> del inventario?</p>
+          <p style="margin:0;">¿Eliminar <strong>${esc(item.name)}</strong> del catálogo de Bodega?</p>
           <div class="row-between" style="gap:10px;">
             <button type="button" class="btn btn-secondary" style="flex:1;" id="inv-del-cancel">Cancelar</button>
             <button type="button" class="btn btn-danger" style="flex:1;" id="inv-del-confirm">Eliminar</button>

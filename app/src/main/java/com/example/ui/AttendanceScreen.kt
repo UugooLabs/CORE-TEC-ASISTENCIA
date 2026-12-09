@@ -362,6 +362,7 @@ fun AttendanceScreen(
     currentUserEmail,
     overtimePolicy,
     overtimePolicyByProject,
+    workerProfiles,
   ) {
     computeMonthlyAttendanceSummary(
       records = allRecords,
@@ -370,6 +371,7 @@ fun AttendanceScreen(
       filterUserEmail = currentUserEmail,
       overtimePolicy = overtimePolicy,
       policyByProject = overtimePolicyByProject,
+      workerProfiles = workerProfiles,
     )
   }
 
@@ -384,12 +386,13 @@ fun AttendanceScreen(
     )
   }
 
-  val myAndMarkedMonthRecords = remember(allRecords, selectedMonth, currentUserId, currentUserEmail) {
+  val myAndMarkedMonthRecords = remember(allRecords, selectedMonth, currentUserId, currentUserEmail, workerProfiles) {
     filterMyAndMarkedAttendanceRecords(
       records = allRecords,
       monthKey = selectedMonth,
       currentUserId = currentUserId,
       currentUserEmail = currentUserEmail,
+      workerProfiles = workerProfiles,
     )
   }
 
@@ -1006,7 +1009,7 @@ fun AttendanceScreen(
                 ?: viewModel.resolveProjectForRecordOrRequest(record.projectId, record.adminEmails)
               val canEditTimes = proj != null && record.resolvedWorkType != AttendanceWorkType.CASA
               val isAdminForRecord = proj != null && viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
-              val isOwnRecord = record.belongsToUser(currentUserId, currentUserEmail)
+              val isOwnRecord = record.belongsToUser(currentUserId, currentUserEmail, workerProfiles = workerProfiles)
               val isMarkedByOtherByMe = !isOwnRecord &&
                 currentUserEmail.isNotBlank() &&
                 record.markedByEmail.equals(currentUserEmail, ignoreCase = true)

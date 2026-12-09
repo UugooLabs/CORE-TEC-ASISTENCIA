@@ -24,11 +24,15 @@ import {
   normalizeEmail,
   normalizeReminderConfig,
   recordBelongsToUser,
+  resolveInventoryAccessProfile,
   scheduledWindowForPolicyDate,
 } from './models.js';
 import {
   observeBackups,
+  observeInventoryBrands,
   observeInventoryItems,
+  observeInventoryMovements,
+  observeInventoryRequests,
   observeProjectSubcollection,
   observeProjects,
   observeStandaloneApprovalRequests,
@@ -49,6 +53,7 @@ import {
 } from './backup.js';
 import { esc, openModal, showToast } from './ui-helpers.js';
 import { bindAttendanceEvents, renderAttendanceTab } from './views-attendance.js';
+import { bindInventoryEvents, renderInventoryView } from './views-inventory.js';
 import { bindProfilesEvents, renderProfilesTab } from './views-profiles.js';
 import { bindProjectEvents, renderProjectsTab } from './views-projects.js';
 
@@ -57,6 +62,22 @@ const NOTIFIED_KEY = 'avance_wtg_notified_approvals';
 const THEME_KEY = 'avance_wtg_theme';
 const REMINDER_CFG_KEY = 'avance_wtg_reminder_config';
 const REMINDER_FIRED_KEY = 'avance_wtg_reminder_fired';
+const INVENTORY_CART_KEY = 'avance_wtg_inventory_cart';
+
+function readStoredCart() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(INVENTORY_CART_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredCart(cart) {
+  try {
+    localStorage.setItem(INVENTORY_CART_KEY, JSON.stringify((Array.isArray(cart) ? cart : []).slice(0, 50)));
+  } catch {}
+}
 
 function readStoredList(key) {
   try {
@@ -137,14 +158,27 @@ const state = {
   attendanceByProject: {},
   crewsByProject: {},
   approvalsByProject: {},
+  consumableListsByProject: {},
+  projectInventoryByProject: {},
   workspaceSchedules: {},
   workspaceCodeCatalog: null,
-  workspaceAdmins: { approverEmails: [], platinumEmails: [] },
+  workspaceAdmins: { approverEmails: [], platinumEmails: [], bodegueroEmails: [] },
   appRelease: null,
   inventoryItems: [],
+  inventoryMovements: [],
+  inventoryRequests: [],
+  inventoryBrands: [],
+  inventoryCart: readStoredCart(),
   showInventoryView: false,
+  showConsumableListsView: false,
+  selectedConsumableListId: '',
   selectedInventoryCategory: null,
   inventorySearch: '',
+  warehouseSubTab: 'stock',
+  projectInvSubTab: 'project',
+  warehouseStockFilter: 'ALL',
+  warehouseMovementFilter: 'ALL',
+  warehouseSelectedProjectId: null,
   workerProfiles: [],
   backups: [],
   acknowledgedApprovalKeys: readStoredList(ACK_KEY),
@@ -167,6 +201,8 @@ const state = {
 };
 
 let projectSubUnsubs = new Map();
+let projectInvUnsubs = new Map();
+let projectConsumableUnsubs = new Map();
 let unsubProjects = () => {};
 let unsubWorkers = () => {};
 let unsubBackups = () => {};
@@ -175,9 +211,15 @@ let unsubCodes = () => {};
 let unsubWorkspaceAdmins = () => {};
 let unsubAppRelease = () => {};
 let unsubInventory = () => {};
+let unsubInventoryMovements = () => {};
+let unsubInventoryRequests = () => {};
+let unsubInventoryBrands = () => {};
 let unsubStandaloneAtt = () => {};
 let unsubStandaloneApp = () => {};
 let lastStandaloneAdminFlag = null;
+let lastWarehouseRequestFlag = null;
+let lastProjectInvUnfilteredFlag = null;
+let lastConsumableUnfilteredFlag = null;
 
 function resolveEffectiveDarkTheme(mode = state.themeMode) {
   if (mode === 'dark') return true;
@@ -206,10 +248,16 @@ function recomputeCapabilities() {
   if (!state.capabilities.canSeeProjectsTab && state.activeTab === 'projects') {
     state.activeTab = 'attendance';
   }
+  if (!state.capabilities.hasBodegaNavTab && state.activeTab === 'inventory') {
+    state.activeTab = state.capabilities.canSeeProjectsTab ? 'projects' : 'attendance';
+  }
 }
 
 function setState(patch) {
   Object.assign(state, patch);
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'inventoryCart')) {
+    writeStoredCart(state.inventoryCart);
+  }
   recomputeCapabilities();
   render();
 }
@@ -252,7 +300,7 @@ function dispatchShiftReminderNotifications() {
 
   const allAtt = Object.values(state.attendanceByProject || {}).flat();
   const myToday = allAtt.filter(
-    (r) => r.dateKey === todayKey && recordBelongsToUser(r, state.userUid, state.userEmail)
+    (r) => r.dateKey === todayKey && recordBelongsToUser(r, state.userUid, state.userEmail, '', state.workerProfiles)
   );
   const isHome = myToday.some((r) => (r.workType || '') === 'CASA');
   const hasEntry = isHome || myToday.some((r) => !!String(r.entryTime || '').trim());
@@ -356,7 +404,121 @@ function syncProjectListeners(projects) {
   }
 
   syncAdminFichasAccess(projects.filter((p) => !p.deleted), state.workerProfiles).catch(() => {});
+  syncProjectInventoryListeners(projects);
   refreshStandaloneSubscriptions();
+}
+
+function isRealWarehouseManagerNow() {
+  const email = state.userEmail;
+  if (!email) return false;
+  const selfFicha = (state.workerProfiles || []).find((w) => normalizeEmail(w?.email) === email);
+  const fichaIsTempBod = !!selfFicha?.temporaryWarehouseKeeper;
+  if (fichaIsTempBod) return true;
+  const fichaIsCorporate =
+    !!selfFicha &&
+    (selfFicha.role === 'ADMIN' || selfFicha.role === 'OWNER') &&
+    String(selfFicha.adminTier || 'NORMAL').toUpperCase() === 'CORPORATE';
+  if (fichaIsCorporate) return false;
+  const fichaIsPlatinum =
+    !!selfFicha &&
+    (selfFicha.role === 'ADMIN' || selfFicha.role === 'OWNER') &&
+    String(selfFicha.adminTier || 'NORMAL').toUpperCase() === 'PLATINUM';
+  const fichaIsBodeguero = !!selfFicha && selfFicha.role === 'BODEGUERO';
+  const wsPlat = (state.workspaceAdmins?.platinumEmails || []).includes(email);
+  const wsBod = (state.workspaceAdmins?.bodegueroEmails || []).includes(email);
+  const active = (state.projects || []).filter((p) => !p.deleted);
+  const projPlat = active.some(
+    (p) =>
+      p.ownerId === state.userUid ||
+      normalizeEmail(p.ownerEmail) === email ||
+      adminTierForEmail(p, email) === 'PLATINUM'
+  );
+  const projBod = active.some((p) =>
+    (p.bodegueroEmails || []).some((e) => normalizeEmail(e) === email)
+  );
+  return fichaIsPlatinum || fichaIsBodeguero || wsPlat || wsBod || projPlat || projBod;
+}
+
+function syncProjectInventoryListeners(projects = state.projects) {
+  if (!state.userEmail) return;
+  const activeIds = new Set((projects || []).filter((p) => !p.deleted).map((p) => p.id));
+  const unfiltered = isRealWarehouseManagerNow();
+  if (lastProjectInvUnfilteredFlag !== unfiltered) {
+    for (const unsub of projectInvUnsubs.values()) unsub();
+    projectInvUnsubs.clear();
+    lastProjectInvUnfilteredFlag = unfiltered;
+  }
+  if (lastConsumableUnfilteredFlag !== unfiltered) {
+    for (const unsub of projectConsumableUnsubs.values()) unsub();
+    projectConsumableUnsubs.clear();
+    lastConsumableUnfilteredFlag = unfiltered;
+  }
+  for (const [pid, unsub] of projectInvUnsubs.entries()) {
+    if (!activeIds.has(pid)) {
+      unsub();
+      projectInvUnsubs.delete(pid);
+    }
+  }
+  for (const [pid, unsub] of projectConsumableUnsubs.entries()) {
+    if (!activeIds.has(pid)) {
+      unsub();
+      projectConsumableUnsubs.delete(pid);
+    }
+  }
+  for (const pid of activeIds) {
+    if (!projectInvUnsubs.has(pid)) {
+      const unsubInv = observeProjectSubcollection(
+        pid,
+        'projectInventory',
+        (items) => {
+          state.projectInventoryByProject[pid] = items || [];
+          render();
+        },
+        (err) => {
+          console.warn('Firestore projectInventory listener error', pid, err);
+        },
+        state.userEmail,
+        unfiltered
+      );
+      projectInvUnsubs.set(pid, unsubInv);
+    }
+    if (!projectConsumableUnsubs.has(pid)) {
+      const unsubConsumables = observeProjectSubcollection(
+        pid,
+        'consumableLists',
+        (items) => {
+          state.consumableListsByProject[pid] = (items || []).filter((x) => !x.deleted);
+          render();
+        },
+        (err) => {
+          console.warn('Firestore consumableLists listener error', pid, err);
+        },
+        state.userEmail,
+        unfiltered
+      );
+      projectConsumableUnsubs.set(pid, unsubConsumables);
+    }
+  }
+}
+
+function refreshWarehouseSubscriptions() {
+  const email = state.userEmail;
+  if (!email) return;
+  const includeAll = isRealWarehouseManagerNow();
+  if (lastWarehouseRequestFlag !== includeAll) {
+    lastWarehouseRequestFlag = includeAll;
+    unsubInventoryRequests();
+    unsubInventoryRequests = observeInventoryRequests(
+      email,
+      includeAll,
+      (reqs) => {
+        state.inventoryRequests = reqs || [];
+        render();
+      },
+      () => {}
+    );
+  }
+  syncProjectInventoryListeners(state.projects);
 }
 
 function refreshStandaloneSubscriptions() {
@@ -402,6 +564,7 @@ function refreshStandaloneSubscriptions() {
       realApproverAdmin
     );
   }
+  refreshWarehouseSubscriptions();
 }
 
 function clearSubscriptions() {
@@ -413,11 +576,21 @@ function clearSubscriptions() {
   unsubWorkspaceAdmins();
   unsubAppRelease();
   unsubInventory();
+  unsubInventoryMovements();
+  unsubInventoryRequests();
+  unsubInventoryBrands();
   unsubStandaloneAtt();
   unsubStandaloneApp();
   for (const unsub of projectSubUnsubs.values()) unsub();
   projectSubUnsubs.clear();
+  for (const unsub of projectInvUnsubs.values()) unsub();
+  projectInvUnsubs.clear();
+  for (const unsub of projectConsumableUnsubs.values()) unsub();
+  projectConsumableUnsubs.clear();
   lastStandaloneAdminFlag = null;
+  lastWarehouseRequestFlag = null;
+  lastProjectInvUnfilteredFlag = null;
+  lastConsumableUnfilteredFlag = null;
 }
 
 function render() {
@@ -469,6 +642,8 @@ function render() {
   const tabHtml =
     state.activeTab === 'projects' && caps.canSeeProjectsTab
       ? renderProjectsTab(state, { setState })
+      : state.activeTab === 'inventory' && caps.hasBodegaNavTab
+      ? renderInventoryView(state)
       : state.activeTab === 'attendance'
       ? renderAttendanceTab(state)
       : renderProfilesTab(state);
@@ -542,6 +717,13 @@ function render() {
           <button class="nav-item ${state.activeTab === 'attendance' ? 'active' : ''}" data-nav="attendance">
             <span>🕒</span><span>Asistencia</span>
           </button>
+          ${
+            caps.hasBodegaNavTab
+              ? `<button class="nav-item ${state.activeTab === 'inventory' ? 'active' : ''}" data-nav="inventory">
+                  <span>📦</span><span>Bodega</span>
+                </button>`
+              : ''
+          }
           <button class="nav-item ${state.activeTab === 'profiles' ? 'active' : ''}" data-nav="profiles">
             <span>👤</span><span>Perfiles</span>
             ${profileBadgeCount > 0 ? `<span class="nav-badge">${profileBadgeCount}</span>` : ''}
@@ -555,6 +737,8 @@ function render() {
   if (mainRoot) {
     if (state.activeTab === 'projects' && caps.canSeeProjectsTab) {
       bindProjectEvents(mainRoot, state, { setState });
+    } else if (state.activeTab === 'inventory' && caps.hasBodegaNavTab) {
+      bindInventoryEvents(mainRoot, () => state, { setState });
     } else if (state.activeTab === 'attendance') {
       bindAttendanceEvents(mainRoot, () => state, { setState, ackApprovalKey });
     } else {
@@ -711,7 +895,7 @@ function bindPendingAssignmentEvents(root) {
 document.getElementById('app')?.addEventListener('click', async (e) => {
   const navBtn = e.target.closest('[data-nav]');
   if (navBtn) {
-    setState({ activeTab: navBtn.dataset.nav, showInventoryView: false });
+    setState({ activeTab: navBtn.dataset.nav, showInventoryView: false, showConsumableListsView: false });
     return;
   }
   const actBtn = e.target.closest('[data-shell-action]');
@@ -934,6 +1118,24 @@ function startUserSubscriptions(user, email) {
     () => {}
   );
 
+  unsubInventoryMovements = observeInventoryMovements(
+    (movements) => {
+      state.inventoryMovements = movements || [];
+      render();
+    },
+    () => {}
+  );
+
+  unsubInventoryBrands = observeInventoryBrands(
+    (brands) => {
+      state.inventoryBrands = brands || [];
+      render();
+    },
+    () => {}
+  );
+
+  refreshWarehouseSubscriptions();
+
   unsubProjects = observeProjects(
     email,
     (projects) => {
@@ -975,14 +1177,26 @@ onAuthStateChanged(auth, (user) => {
       attendanceByProject: {},
       crewsByProject: {},
       approvalsByProject: {},
+      consumableListsByProject: {},
+      projectInventoryByProject: {},
       workspaceSchedules: {},
       workspaceCodeCatalog: null,
-      workspaceAdmins: { approverEmails: [], platinumEmails: [] },
+      workspaceAdmins: { approverEmails: [], platinumEmails: [], bodegueroEmails: [] },
       appRelease: null,
       inventoryItems: [],
+      inventoryMovements: [],
+      inventoryRequests: [],
+      inventoryBrands: [],
       showInventoryView: false,
+      showConsumableListsView: false,
+      selectedConsumableListId: '',
       selectedInventoryCategory: null,
       inventorySearch: '',
+      warehouseSubTab: 'stock',
+      projectInvSubTab: 'project',
+      warehouseStockFilter: 'ALL',
+      warehouseMovementFilter: 'ALL',
+      warehouseSelectedProjectId: null,
       workerProfiles: [],
       backups: [],
       activePreviewId: null,
@@ -1002,14 +1216,26 @@ onAuthStateChanged(auth, (user) => {
     userPhotoUrl: user.photoURL || '',
     projectsLoaded: false,
     workerProfilesLoaded: false,
+    consumableListsByProject: {},
+    projectInventoryByProject: {},
     workspaceSchedules: {},
     workspaceCodeCatalog: null,
-    workspaceAdmins: { approverEmails: [], platinumEmails: [] },
+    workspaceAdmins: { approverEmails: [], platinumEmails: [], bodegueroEmails: [] },
     appRelease: null,
     inventoryItems: [],
+    inventoryMovements: [],
+    inventoryRequests: [],
+    inventoryBrands: [],
     showInventoryView: false,
+    showConsumableListsView: false,
+    selectedConsumableListId: '',
     selectedInventoryCategory: null,
     inventorySearch: '',
+    warehouseSubTab: 'stock',
+    projectInvSubTab: 'project',
+    warehouseStockFilter: 'ALL',
+    warehouseMovementFilter: 'ALL',
+    warehouseSelectedProjectId: null,
     errorMsg: '',
   });
 

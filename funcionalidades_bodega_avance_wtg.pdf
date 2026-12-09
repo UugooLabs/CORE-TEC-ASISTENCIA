@@ -1,0 +1,288 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [6 0 R 8 0 R 10 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Length 7435 >>
+stream
+q 0.047 0.129 0.212 rg 0.00 680.00 612.00 112.00 re f Q
+q 0.055 0.455 0.420 rg 0.00 676.00 612.00 4.00 re f Q
+BT /F2 9.2 Tf 0.560 0.870 0.830 rg 1 0 0 1 44.00 760.00 Tm (AVANCE WTG \267 GU\315A DE BODEGA E INVENTARIO) Tj ET
+BT /F2 21.5 Tf 1.000 1.000 1.000 rg 1 0 0 1 44.00 732.00 Tm (Funcionalidades y Ejemplos Pr\341cticos) Tj ET
+BT /F1 10.2 Tf 0.860 0.910 0.960 rg 1 0 0 1 44.00 710.00 Tm (Bodega Central, Inventario de Proyecto, Movimientos, Carrito y Listas de Consumibles) Tj ET
+BT /F1 8.6 Tf 0.680 0.770 0.850 rg 1 0 0 1 44.00 693.00 Tm (Aplicaci\363n Android y Versi\363n Web PWA  |  Gu\355a de operaci\363n en terreno) Tj ET
+q 0.055 0.455 0.420 rg 44.00 647.00 18.00 17.00 re f Q
+BT /F2 10.0 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.22 652.00 Tm (1) Tj ET
+BT /F2 13.0 Tf 0.047 0.129 0.212 rg 1 0 0 1 70.00 651.50 Tm (Organizaci\363n visual y cat\341logo de Bodega) Tj ET
+q 0.055 0.455 0.420 RG 1.00 w 44.00 642.00 m 568.00 642.00 l S Q
+q 0.055 0.455 0.420 rg 48.00 628.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 626.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (6 categor\355as circulares por icono y color: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Consumibles, Herramientas, Accesorios, EPP, Equipo computacional y) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 613.00 Tm (Repuesto / Otro.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 599.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 597.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (S\351ptimo acceso directo: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Bot\363n dedicado desde Inventario para ingresar directamente a las Listas de Consumibles del) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 584.00 Tm (proyecto.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 570.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 568.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Vista estilo supermercado: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Tarjetas visuales con fotograf\355a del \355tem, c\363digo, nombre, marca, unidad de medida y) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 555.00 Tm (cantidad disponible en tiempo real.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 541.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 539.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (B\372squeda y filtros r\341pidos: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Filtro instant\341neo por nombre, c\363digo, marca o \341rea, adem\341s de chips para ver Todos,) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 526.00 Tm (Controlados o Alertas.) Tj ET
+q 0.925 0.969 0.961 rg 0.659 0.855 0.831 RG 0.80 w 44.00 426.40 524.00 80.60 re B Q
+q 0.055 0.455 0.420 rg 44.00 426.40 4.00 80.60 re f Q
+BT /F2 9.3 Tf 0.055 0.455 0.420 rg 1 0 0 1 58.00 493.00 Tm (EJEMPLO PR\301CTICO \267 Navegaci\363n r\341pida en Bodega) Tj ET
+BT 1 0 0 1 58.00 478.00 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (Escenario: ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Un bodeguero abre Inventario y pulsa el c\355rculo rojo de 'EPP' o escribe 'EPP-101' en el buscador.) Tj ET
+BT 1 0 0 1 58.00 461.80 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (Resultado en pantalla: ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Aparece la tarjeta con foto del 'Arn\351s Petzl Volt', c\363digo EPP-101, marca Petzl, estado 'Nuevo' y) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 449.60 Tm (badge con cantidad '4 Unid'.) Tj ET
+q 0.055 0.455 0.420 rg 44.00 409.40 18.00 17.00 re f Q
+BT /F2 10.0 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.22 414.40 Tm (2) Tj ET
+BT /F2 13.0 Tf 0.047 0.129 0.212 rg 1 0 0 1 70.00 413.90 Tm (Ficha completa de cada \355tem) Tj ET
+q 0.055 0.455 0.420 RG 1.00 w 44.00 404.40 m 568.00 404.40 l S Q
+q 0.055 0.455 0.420 rg 48.00 390.60 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 388.40 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Datos base: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Nombre, c\363digo identificador, categor\355a, cantidad num\351rica \(admite decimales\) y fotograf\355a desde galer\355a o) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 375.40 Tm (archivo.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 361.60 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 359.40 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Unidades de medida \(9 opciones\): ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Unid, Par, Caja, Rollo, kg, lt, m, m2 \(metro cuadrado\) y set.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 345.60 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 343.40 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Marcas reutilizables: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Las marcas ingresadas se guardan en un cat\341logo compartido para selecci\363n r\341pida en futuros) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 330.40 Tm (registros.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 316.60 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 314.40 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (\301reas de asignaci\363n: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Bodega \(opci\363n por defecto\), Proyecto, Administraci\363n, Prevenci\363n de Riesgos, Gerencia y TI.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 300.60 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 298.40 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Estado f\355sico inteligente: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Nuevo, Bueno, Regular, Con Observaci\363n o Da\361ado para herramientas, EPP, accesorios,) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 285.40 Tm (equipos y repuestos. En Consumibles el estado se oculta y excluye autom\341ticamente.) Tj ET
+q 0.937 0.949 0.988 rg 0.761 0.800 0.941 RG 0.80 w 44.00 173.60 524.00 92.80 re B Q
+q 0.200 0.290 0.620 rg 44.00 173.60 4.00 92.80 re f Q
+BT /F2 9.3 Tf 0.200 0.290 0.620 rg 1 0 0 1 58.00 252.40 Tm (EJEMPLO PR\301CTICO \267 Comparativa entre \355tem No Consumible y Consumible) Tj ET
+BT 1 0 0 1 58.00 237.40 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (\315tem 1 \(EPP\): ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Arn\351s Petzl Volt | C\363d: EPP-101 | 4 Unid | Marca: Petzl | \301rea: Bodega | Estado: Nuevo | Control: Controlado) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 225.20 Tm (\(Stock y Mantenimiento\) | Stock m\355n: 2 | Vence: 2027-06-30.) Tj ET
+BT 1 0 0 1 58.00 209.00 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (\315tem 2 \(Consumible\): ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Resina Ep\363xica Estructural | C\363d: RES-01 | 25.5 lt | Marca: Sika | \301rea: Bodega | Estado f\355sico: No) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 196.80 Tm (aplica \(oculto\) | Stock m\355n: 10 lt.) Tj ET
+q 0.055 0.455 0.420 rg 44.00 156.60 18.00 17.00 re f Q
+BT /F2 10.0 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.22 161.60 Tm (3) Tj ET
+BT /F2 13.0 Tf 0.047 0.129 0.212 rg 1 0 0 1 70.00 161.10 Tm (Control de stock, mantenimiento y alertas de vencimiento) Tj ET
+q 0.055 0.455 0.420 RG 1.00 w 44.00 151.60 m 568.00 151.60 l S Q
+q 0.055 0.455 0.420 rg 48.00 137.80 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 135.60 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Tipo de control: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Clasificaci\363n en Normal o Controlado, indicando el motivo: Stock bajo, Mantenimiento / Estado o) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 122.60 Tm (Ambos.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 108.80 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 106.60 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Stock m\355nimo: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Umbral configurable por \355tem para marcar autom\341ticamente existencias en nivel bajo o en cero.) Tj ET
+q 0.835 0.867 0.906 RG 0.60 w 44.00 44.00 m 568.00 44.00 l S Q
+BT /F1 8.5 Tf 0.392 0.455 0.545 rg 1 0 0 1 44.00 30.00 Tm (Avance WTG \267 Sistema de Gesti\363n de Bodega e Inventario) Tj ET
+BT /F1 8.5 Tf 0.392 0.455 0.545 rg 1 0 0 1 515.55 30.00 Tm (P\341gina 1 de 3) Tj ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 5 0 R >>
+endobj
+7 0 obj
+<< /Length 9725 >>
+stream
+BT /F2 8.5 Tf 0.392 0.455 0.545 rg 1 0 0 1 44.00 760.00 Tm (AVANCE WTG \267 Gu\355a de Bodega e Inventario) Tj ET
+q 0.835 0.867 0.906 RG 0.60 w 44.00 753.00 m 568.00 753.00 l S Q
+q 0.055 0.455 0.420 rg 48.00 734.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 732.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Fechas de f\341brica y vencimiento: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Campos opcionales de fecha de fabricaci\363n, vencimiento y d\355as de aviso previo \(30) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 719.00 Tm (d\355as por defecto, configurable de 1 a 365 d\355as\).) Tj ET
+q 0.055 0.455 0.420 rg 48.00 705.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 703.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Panel de alertas de Bodega: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Resumen superior con conteo directo de solicitudes pendientes, \355tems vencidos, pr\363ximos) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 690.00 Tm (a vencer, bajo stock/cero y en observaci\363n/da\361ados.) Tj ET
+q 0.047 0.129 0.212 rg 44.00 650.00 524.00 22.00 re f Q
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 52.00 657.50 Tm (\315tem de ejemplo) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 190.00 657.50 Tm (Condici\363n detectada) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 316.00 657.50 Tm (Umbral configurado) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 430.00 657.50 Tm (Alerta generada en Panel) Tj ET
+q 1.000 1.000 1.000 rg 0.835 0.867 0.906 RG 0.60 w 44.00 626.50 524.00 23.50 re B Q
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 635.50 Tm (Arn\351s Petzl Volt \(EPP-101\)) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 190.00 635.50 Tm (Vence en 18 d\355as) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 316.00 635.50 Tm (Aviso: 30 d\355as antes) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 430.00 635.50 Tm (Por vencer \(18 d\355as restantes\)) Tj ET
+q 0.961 0.973 0.984 rg 0.835 0.867 0.906 RG 0.60 w 44.00 603.00 524.00 23.50 re B Q
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 612.00 Tm (Resina Ep\363xica \(RES-01\)) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 190.00 612.00 Tm (Stock actual: 4 lt) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 316.00 612.00 Tm (Stock m\355nimo: 5 lt) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 430.00 612.00 Tm (Stock bajo \(Controlado\)) Tj ET
+q 1.000 1.000 1.000 rg 0.835 0.867 0.906 RG 0.60 w 44.00 568.00 524.00 35.00 re B Q
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 588.50 Tm (Taladro Bosch \(HER-09\)) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 190.00 588.50 Tm (Devuelto Con Observaci\363n) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 316.00 588.50 Tm (Estado f\355sico) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 430.00 588.50 Tm (Requiere revisi\363n /) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 430.00 577.00 Tm (mantenimiento) Tj ET
+q 0.055 0.455 0.420 rg 44.00 551.00 18.00 17.00 re f Q
+BT /F2 10.0 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.22 556.00 Tm (4) Tj ET
+BT /F2 13.0 Tf 0.047 0.129 0.212 rg 1 0 0 1 70.00 555.50 Tm (Movimientos de Bodega Central \(Bodeguero y Admin Platinum\)) Tj ET
+q 0.055 0.455 0.420 RG 1.00 w 44.00 546.00 m 568.00 546.00 l S Q
+q 0.055 0.455 0.420 rg 48.00 532.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 530.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Ingreso: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Al registrar un \355tem nuevo o sumar unidades a uno existente se crea un movimiento de Ingreso con fecha,) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 517.00 Tm (cantidad y responsable.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 503.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 501.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Egreso: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Salida de material desde Bodega Central hacia un Proyecto \(se suma autom\341ticamente al inventario de ese) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 488.00 Tm (proyecto\) u Otro destino.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 474.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 472.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Devoluci\363n con destino elegible: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Retorno desde proyecto permitiendo elegir si el \355tem vuelve a Bodega Central o) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 459.00 Tm (queda asignado en Proyecto, actualizando su estado f\355sico si aplica.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 445.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 443.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Historial inmutable: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Pesta\361a Movimientos con registro auditable de Ingresos, Egresos y Devoluciones, filtrable por tipo) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 430.00 Tm (o texto.) Tj ET
+q 0.996 0.965 0.902 rg 0.945 0.808 0.545 RG 0.80 w 44.00 290.80 524.00 121.20 re B Q
+q 0.718 0.435 0.039 rg 44.00 290.80 4.00 121.20 re f Q
+BT /F2 9.3 Tf 0.718 0.435 0.039 rg 1 0 0 1 58.00 398.00 Tm (EJEMPLO PR\301CTICO \267 Ciclo completo Ingreso -> Egreso -> Devoluci\363n) Tj ET
+BT 1 0 0 1 58.00 383.00 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (1. Ingreso: ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Bodeguero registra 'Taladro Percutor Bosch \(HER-09\)' con 3 Unid en estado Nuevo. Se guarda movimiento) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 370.80 Tm (INGRESO \(+3 Unid\).) Tj ET
+BT 1 0 0 1 58.00 354.60 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (2. Egreso: ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Despacha 2 Unid al proyecto 'San Pedro II'. Bodega queda en 1 Unid y 'En Proyecto San Pedro II' pasa a tener) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 342.40 Tm (2 Unid.) Tj ET
+BT 1 0 0 1 58.00 326.20 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (3. Devoluci\363n: ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Al terminar la obra devuelve 1 Unid con destino 'Vuelve a Bodega' cambiando su estado de Bueno a) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 314.00 Tm (Regular; la otra unidad puede quedar en proyecto.) Tj ET
+q 0.055 0.455 0.420 rg 44.00 273.80 18.00 17.00 re f Q
+BT /F2 10.0 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.22 278.80 Tm (5) Tj ET
+BT /F2 13.0 Tf 0.047 0.129 0.212 rg 1 0 0 1 70.00 278.30 Tm (Roles, permisos y vistas diferenciadas) Tj ET
+q 0.055 0.455 0.420 RG 1.00 w 44.00 268.80 m 568.00 268.80 l S Q
+q 0.047 0.129 0.212 rg 44.00 228.80 524.00 22.00 re f Q
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 52.00 236.30 Tm (Rol) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 180.00 236.30 Tm (Bodega Central) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 314.00 236.30 Tm (Inventario Proyecto) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 444.00 236.30 Tm (Carrito y Consumos) Tj ET
+q 1.000 1.000 1.000 rg 0.835 0.867 0.906 RG 0.60 w 44.00 193.80 524.00 35.00 re B Q
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 214.30 Tm (Bodeguero / Admin) Tj ET
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 202.80 Tm (Platinum) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 180.00 214.30 Tm (Crea, edita, elimina, Ingreso,) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 180.00 202.80 Tm (Egreso, Devoluci\363n) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 314.00 214.30 Tm (Ve y administra todos los) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 314.00 202.80 Tm (proyectos) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 444.00 214.30 Tm (Aprueba/despacha pedidos y) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 444.00 202.80 Tm (usa listas) Tj ET
+q 0.961 0.973 0.984 rg 0.835 0.867 0.906 RG 0.60 w 44.00 158.80 524.00 35.00 re B Q
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 179.30 Tm (T\351cnico / Supervisor /) Tj ET
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 167.80 Tm (Admin Gold) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 180.00 179.30 Tm (Solo lectura del cat\341logo y) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 180.00 167.80 Tm (stock disponible) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 314.00 179.30 Tm (Ve stock asignado en sus) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 314.00 167.80 Tm (proyectos) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 444.00 179.30 Tm (Arma carrito de pedido y) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 444.00 167.80 Tm (registra consumos) Tj ET
+q 1.000 1.000 1.000 rg 0.835 0.867 0.906 RG 0.60 w 44.00 123.80 524.00 35.00 re B Q
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 144.30 Tm (Corporativo / Invitado) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 180.00 144.30 Tm (Solo lectura de cat\341logo) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 314.00 144.30 Tm (Solo lectura donde sea) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 314.00 132.80 Tm (miembro) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 444.00 144.30 Tm (Sin env\355o de pedidos ni) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 444.00 132.80 Tm (edici\363n) Tj ET
+q 0.055 0.455 0.420 rg 44.00 106.80 18.00 17.00 re f Q
+BT /F2 10.0 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.22 111.80 Tm (6) Tj ET
+BT /F2 13.0 Tf 0.047 0.129 0.212 rg 1 0 0 1 70.00 111.30 Tm (Carrito de solicitudes y despacho autom\341tico) Tj ET
+q 0.055 0.455 0.420 RG 1.00 w 44.00 101.80 m 568.00 101.80 l S Q
+q 0.055 0.455 0.420 rg 48.00 88.00 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 85.80 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Pedido desde Proyecto: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (T\351cnicos, Supervisores y Admin Gold agregan \355tems de Bodega al carrito indicando proyecto,) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 72.80 Tm (turbina \(opcional\) y observaciones.) Tj ET
+q 0.835 0.867 0.906 RG 0.60 w 44.00 44.00 m 568.00 44.00 l S Q
+BT /F1 8.5 Tf 0.392 0.455 0.545 rg 1 0 0 1 44.00 30.00 Tm (Avance WTG \267 Sistema de Gesti\363n de Bodega e Inventario) Tj ET
+BT /F1 8.5 Tf 0.392 0.455 0.545 rg 1 0 0 1 515.55 30.00 Tm (P\341gina 2 de 3) Tj ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 7 0 R >>
+endobj
+9 0 obj
+<< /Length 7444 >>
+stream
+BT /F2 8.5 Tf 0.392 0.455 0.545 rg 1 0 0 1 44.00 760.00 Tm (AVANCE WTG \267 Gu\355a de Bodega e Inventario) Tj ET
+q 0.835 0.867 0.906 RG 0.60 w 44.00 753.00 m 568.00 753.00 l S Q
+q 0.055 0.455 0.420 rg 48.00 734.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 732.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Solicitud de \355tem nuevo: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Permite pedir dentro del carrito un \355tem inexistente en Bodega detallando nombre, categor\355a y) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 719.00 Tm (unidad de medida.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 705.20 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 703.00 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Resoluci\363n y despacho: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (El Bodeguero aprueba total o parcialmente \(o rechaza con motivo\). Al despachar descuenta) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 690.00 Tm (Bodega, genera Egreso autom\341tico y suma al Proyecto.) Tj ET
+q 0.925 0.969 0.961 rg 0.659 0.855 0.831 RG 0.80 w 44.00 550.80 524.00 121.20 re B Q
+q 0.055 0.455 0.420 rg 44.00 550.80 4.00 121.20 re f Q
+BT /F2 9.3 Tf 0.055 0.455 0.420 rg 1 0 0 1 58.00 658.00 Tm (EJEMPLO PR\301CTICO \267 Solicitud con \355tem existente e \355tem nuevo) Tj ET
+BT 1 0 0 1 58.00 643.00 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (Pedido enviado \(T\351cnico\): ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Proyecto: San Pedro II \267 WTG-04 | L\355nea 1: Resina Ep\363xica \(4 lt\) | L\355nea 2 [Nuevo]: Cutter) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 630.80 Tm (industrial \(2 Unid\).) Tj ET
+BT 1 0 0 1 58.00 614.60 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (Despacho \(Bodeguero\): ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Aprueba 3 lt de Resina \(despacho parcial\) y da de alta 2 Unid del Cutter nuevo. Estado pasa a) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 602.40 Tm ('Despacho parcial'.) Tj ET
+BT 1 0 0 1 58.00 586.20 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (Efecto autom\341tico: ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Resina en Bodega baja en 3 lt, se crean 2 Egresos autom\341ticos y ambos materiales aparecen en 'En) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 574.00 Tm (Proyecto San Pedro II'.) Tj ET
+q 0.055 0.455 0.420 rg 44.00 533.80 18.00 17.00 re f Q
+BT /F2 10.0 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.22 538.80 Tm (7) Tj ET
+BT /F2 13.0 Tf 0.047 0.129 0.212 rg 1 0 0 1 70.00 538.30 Tm (Listas de consumibles diarias por proyecto) Tj ET
+q 0.055 0.455 0.420 RG 1.00 w 44.00 528.80 m 568.00 528.80 l S Q
+q 0.055 0.455 0.420 rg 48.00 515.00 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 512.80 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (M\372ltiples listas por obra: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Creaci\363n de listas independientes con nombre, proyecto asignado y n\372mero de turbina) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 499.80 Tm (opcional.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 486.00 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 483.80 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Registro diario y por proceso: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Secuencia 1, 2, 3..., foto miniatura, cambio r\341pido de unidad de medida y desglose por) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 470.80 Tm (fecha y proceso ejecutado.) Tj ET
+q 0.055 0.455 0.420 rg 48.00 457.00 4.00 4.00 re f Q
+BT 1 0 0 1 59.00 454.80 Tm /F2 9.4 Tf 0.090 0.137 0.208 rg (Descuento autom\341tico: ) Tj /F1 9.4 Tf 0.204 0.255 0.333 rg (Cada consumo registrado descuenta la cantidad del inventario asignado al proyecto \(y) Tj ET
+BT /F1 9.4 Tf 0.204 0.255 0.333 rg 1 0 0 1 59.00 441.80 Tm (respalda contra Bodega\).) Tj ET
+q 0.047 0.129 0.212 rg 44.00 401.80 524.00 22.00 re f Q
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 52.00 409.30 Tm (#) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 80.00 409.30 Tm (Consumible) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 214.00 409.30 Tm (Unidad) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 266.00 409.30 Tm (07/12 \267 Proceso) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 374.00 409.30 Tm (08/12 \267 Proceso) Tj ET
+BT /F2 8.8 Tf 1.000 1.000 1.000 rg 1 0 0 1 486.00 409.30 Tm (Descuento total) Tj ET
+q 1.000 1.000 1.000 rg 0.835 0.867 0.906 RG 0.60 w 44.00 378.30 524.00 23.50 re B Q
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 387.30 Tm (1) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 80.00 387.30 Tm (Resina Ep\363xica \(RES-01\)) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 214.00 387.30 Tm (kg) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 266.00 387.30 Tm (1.5 kg \267 Lijado) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 374.00 387.30 Tm (2.5 kg \267 Laminaci\363n Pala) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 486.00 387.30 Tm (-4.0 kg del stock) Tj ET
+q 0.961 0.973 0.984 rg 0.835 0.867 0.906 RG 0.60 w 44.00 343.30 524.00 35.00 re B Q
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 363.80 Tm (2) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 80.00 363.80 Tm (Fibra de Vidrio Biaxial) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 214.00 363.80 Tm (m2) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 266.00 363.80 Tm (3.0 m2 \267 Refuerzo ra\355z) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 374.00 363.80 Tm (4.5 m2 \267 Laminaci\363n) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 374.00 352.30 Tm (Pala) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 486.00 363.80 Tm (-7.5 m2 del stock) Tj ET
+q 1.000 1.000 1.000 rg 0.835 0.867 0.906 RG 0.60 w 44.00 319.80 524.00 23.50 re B Q
+BT /F2 8.6 Tf 0.090 0.137 0.208 rg 1 0 0 1 52.00 328.80 Tm (3) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 80.00 328.80 Tm (Lija Grano 80) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 214.00 328.80 Tm (Unid) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 266.00 328.80 Tm (6 Unid \267 Preparaci\363n) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 374.00 328.80 Tm (4 Unid \267 Perfilado) Tj ET
+BT /F1 8.6 Tf 0.204 0.255 0.333 rg 1 0 0 1 486.00 328.80 Tm (-10 Unid del stock) Tj ET
+q 0.937 0.949 0.988 rg 0.761 0.800 0.941 RG 0.80 w 44.00 194.80 524.00 109.00 re B Q
+q 0.200 0.290 0.620 rg 44.00 194.80 4.00 109.00 re f Q
+BT /F2 9.3 Tf 0.200 0.290 0.620 rg 1 0 0 1 58.00 289.80 Tm (EJEMPLO PR\301CTICO \267 Uso diario de una Lista de Consumibles en turbina) Tj ET
+BT 1 0 0 1 58.00 274.80 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (1. Crear lista: ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (El t\351cnico entra al s\351ptimo bot\363n \('Listas de Consumibles'\), crea 'Reparaci\363n Pala B' para el proyecto 'San) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 262.60 Tm (Pedro II' y turbina 'WTG-04'.) Tj ET
+BT 1 0 0 1 58.00 246.40 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (2. Elegir \355tems y unidad: ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Agrega Resina Ep\363xica \(cambia unidad de lt a kg si requiere\), Fibra Biaxial \(m2\) y Lijas \(Unid\).) Tj ET
+BT 1 0 0 1 58.00 230.20 Tm /F2 9.0 Tf 0.090 0.137 0.208 rg (3. Consumo por jornada: ) Tj /F1 9.0 Tf 0.204 0.255 0.333 rg (Al finalizar el d\355a registra '2.5 kg' en el proceso 'Laminaci\363n Pala'. El sistema resta 2.5 kg del) Tj ET
+BT /F1 9.0 Tf 0.204 0.255 0.333 rg 1 0 0 1 58.00 218.00 Tm (stock del proyecto y conserva el historial por d\355a.) Tj ET
+q 0.835 0.867 0.906 RG 0.60 w 44.00 44.00 m 568.00 44.00 l S Q
+BT /F1 8.5 Tf 0.392 0.455 0.545 rg 1 0 0 1 44.00 30.00 Tm (Avance WTG \267 Sistema de Gesti\363n de Bodega e Inventario) Tj ET
+BT /F1 8.5 Tf 0.392 0.455 0.545 rg 1 0 0 1 515.55 30.00 Tm (P\341gina 3 de 3) Tj ET
+endstream
+endobj
+10 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 9 0 R >>
+endobj
+xref
+0 11
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000134 00000 n 
+0000000231 00000 n 
+0000000333 00000 n 
+0000007819 00000 n 
+0000007955 00000 n 
+0000017731 00000 n 
+0000017867 00000 n 
+0000025362 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R >>
+startxref
+25499
+%%EOF

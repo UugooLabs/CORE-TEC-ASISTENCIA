@@ -30,17 +30,26 @@ import {
   clampModalityForWorkType,
   codeForWorkType,
   computeProjectSummary,
+  inventoryAreaMeta,
   inventoryCategoryMeta,
+  inventoryCategorySupportsCondition,
+  inventoryConditionMeta,
+  inventoryControlTypeMeta,
+  inventoryUnitMeta,
   isProjectAdmin,
   isProjectSupervisor,
   isStandaloneAttendanceProjectId,
   labelForWorkType,
   normalizeAppRelease,
   normalizeCodeCatalog,
+  normalizeConsumableLineSequence,
   normalizeEmail,
   normalizePersonNameForDedup,
   normalizeStagesForSave,
+  normalizeUserCode,
+  recordBelongsToUser,
   resolveProfileDisplayName,
+  resolveWorkerProfileForIdentity,
   resolvedAdminEmails,
   sanitizeIsoDateKey,
   workerProfileDocId,
@@ -168,12 +177,21 @@ export function observeProjects(emailLower, onData, onError) {
   );
 }
 
-export function observeProjectSubcollection(projectId, subName, onData, onError, emailLower = '') {
+export function observeProjectSubcollection(
+  projectId,
+  subName,
+  onData,
+  onError,
+  emailLower = '',
+  unfiltered = false
+) {
   if (!projectId) return () => {};
   const clean = normalizeEmail(emailLower || auth.currentUser?.email || '');
-  if (!clean) return () => {};
-  const q = query(collection(db, 'projects', projectId, subName), where('memberEmails', 'array-contains', clean));
-  return onSnapshot(
+  if (!clean && !unfiltered) return () => {};
+  const baseRef = collection(db, 'projects', projectId, subName);
+  const q = unfiltered ? baseRef : query(baseRef, where('memberEmails', 'array-contains', clean));
+  let fallbackUnsub = null;
+  const mainUnsub = onSnapshot(
     q,
     { includeMetadataChanges: true },
     (snap) => {
@@ -184,8 +202,18 @@ export function observeProjectSubcollection(projectId, subName, onData, onError,
       }));
       onData(items);
     },
-    (err) => onError?.(err)
+    (err) => {
+      if (unfiltered && clean && !fallbackUnsub) {
+        fallbackUnsub = observeProjectSubcollection(projectId, subName, onData, onError, clean, false);
+        return;
+      }
+      onError?.(err);
+    }
   );
+  return () => {
+    mainUnsub();
+    fallbackUnsub?.();
+  };
 }
 
 function collectWorkspacePlatinumAdmins(projects = [], fichas = []) {
@@ -240,6 +268,30 @@ function collectWorkspaceApproverAdmins(projects = [], fichas = []) {
     }
   }
   return [...out].slice(0, 50);
+}
+
+function collectWorkspaceBodegueros(projects = [], fichas = []) {
+  const out = new Set();
+  for (const proj of projects || []) {
+    if (!proj || proj.deleted) continue;
+    for (const em of proj.bodegueroEmails || []) {
+      const clean = normalizeEmail(em);
+      if (clean && clean.includes('@')) out.add(clean);
+    }
+    for (const mp of proj.memberProfiles || []) {
+      const clean = normalizeEmail(mp?.email);
+      if (clean && clean.includes('@') && String(mp?.role || '').toUpperCase() === 'BODEGUERO') {
+        out.add(clean);
+      }
+    }
+  }
+  for (const wp of fichas || []) {
+    const clean = normalizeEmail(wp?.email);
+    if (clean && clean.includes('@') && (String(wp?.role || '').toUpperCase() === 'BODEGUERO' || !!wp?.temporaryWarehouseKeeper)) {
+      out.add(clean);
+    }
+  }
+  return [...out].sort().slice(0, 60);
 }
 
 function computeViewerEmailsForProfile(
@@ -646,7 +698,7 @@ export function observeWorkspaceAdmins(onData, onError) {
     doc(db, 'workspaceConfig', 'admins'),
     (snap) => {
       if (!snap.exists()) {
-        onData({ approverEmails: [], platinumEmails: [] });
+        onData({ approverEmails: [], platinumEmails: [], bodegueroEmails: [] });
         return;
       }
       const d = snap.data() || {};
@@ -656,7 +708,10 @@ export function observeWorkspaceAdmins(onData, onError) {
       const platinumEmails = (Array.isArray(d.platinumEmails) ? d.platinumEmails : [])
         .map(normalizeEmail)
         .filter(Boolean);
-      onData({ approverEmails, platinumEmails });
+      const bodegueroEmails = (Array.isArray(d.bodegueroEmails) ? d.bodegueroEmails : [])
+        .map(normalizeEmail)
+        .filter(Boolean);
+      onData({ approverEmails, platinumEmails, bodegueroEmails });
     },
     (err) => {
       onError?.(err);
@@ -994,12 +1049,22 @@ async function commitTeamChange(project, {
   };
 
   const { uid, email } = requireUser();
-  for (const sub of ['tasks', 'attendance', 'crews', 'approvalRequests']) {
-    const snap = await getDocsCacheFirst(
-      query(collection(db, 'projects', project.id, sub), where('memberEmails', 'array-contains', email))
-    );
-    snap.docs.forEach((d) => batch.update(d.ref, teamSync));
+  for (const sub of ['tasks', 'attendance', 'crews', 'approvalRequests', 'consumableLists', 'projectInventory']) {
+    try {
+      const snap = await getDocsCacheFirst(
+        query(collection(db, 'projects', project.id, sub), where('memberEmails', 'array-contains', email))
+      );
+      snap.docs.forEach((d) => batch.update(d.ref, teamSync));
+    } catch {}
   }
+  try {
+    const reqSnap = await getDocsCacheFirst(
+      query(collection(db, 'inventoryRequests'), where('memberEmails', 'array-contains', email))
+    );
+    reqSnap.docs
+      .filter((d) => d.data()?.projectId === project.id)
+      .forEach((d) => batch.update(d.ref, teamSync));
+  } catch {}
   await commitWriteQueued(batch.commit());
 
   if (!skipWorkerProfileSync) {
@@ -1388,7 +1453,13 @@ export async function addCrewMembersToProjectRoster(project, newMembers) {
   const map = new Map();
   for (const m of current) {
     const k = normalizeEmail(m.email) || m.displayName?.toLowerCase();
-    if (k) map.set(k, { email: normalizeEmail(m.email), displayName: String(m.displayName || '').slice(0, 100) });
+    if (k) {
+      map.set(k, {
+        email: normalizeEmail(m.email),
+        displayName: String(m.displayName || '').slice(0, 100),
+        userCode: String(m.userCode || '').trim().slice(0, 30),
+      });
+    }
   }
   for (const m of newMembers || []) {
     const cleanEmail = normalizeEmail(m.email) || normalizeEmail(m.displayName);
@@ -1396,6 +1467,7 @@ export async function addCrewMembersToProjectRoster(project, newMembers) {
     map.set(cleanEmail, {
       email: cleanEmail.slice(0, 120),
       displayName: String(m.displayName || cleanEmail.split('@')[0]).trim().slice(0, 100),
+      userCode: String(m.userCode || '').trim().slice(0, 30),
     });
   }
   await commitWriteQueued(
@@ -1422,6 +1494,7 @@ export async function saveAttendanceCrew(project, crewName, members) {
     members: members.slice(0, 30).map((m) => ({
       email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
       displayName: String(m.displayName || '').trim().slice(0, 100),
+      ...(String(m.userCode || '').trim() ? { userCode: String(m.userCode || '').trim().slice(0, 30) } : {}),
     })),
     createdByEmail: email,
     createdAt: serverTimestamp(),
@@ -1475,19 +1548,35 @@ export async function upsertAttendanceBatch({
   const validLon = typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : null;
 
   const cleanMembers = (members || [])
-    .map((m) => ({
-      email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
-      displayName: String(m.displayName || '').trim().slice(0, 100),
-    }))
+    .map((m) => {
+      const rawEmail = (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120);
+      const rawCode = String(m.userCode || '').trim().slice(0, 30);
+      const matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, rawEmail, rawCode);
+      return {
+        email: matchedWp ? normalizeEmail(matchedWp.email) || rawEmail : rawEmail,
+        displayName: String(m.displayName || '').trim().slice(0, 100),
+        userCode: String(matchedWp?.userCode || rawCode).trim().slice(0, 30),
+      };
+    })
     .filter((m) => !!m.email);
 
   const batch = writeBatch(db);
   for (const m of cleanMembers) {
     const targetEmail = m.email;
-    const resolvedName = resolveProfileDisplayName(targetEmail, m.displayName, knownWorkerProfiles, [project]);
-    const existing = existingRecordsForDate.find(
-      (r) => r.projectId === project.id && r.dateKey === dateKey && (normalizeEmail(r.userEmail) === targetEmail || (targetEmail === actorEmail && r.userId === uid))
+    const targetCode = m.userCode;
+    const resolvedName = resolveProfileDisplayName(targetEmail, m.displayName, knownWorkerProfiles, [project], targetCode);
+    const matches = (existingRecordsForDate || []).filter(
+      (r) =>
+        r.projectId === project.id &&
+        r.dateKey === dateKey &&
+        recordBelongsToUser(r, targetEmail === actorEmail ? uid : '', targetEmail, targetCode, knownWorkerProfiles)
     );
+    matches.sort((a, b) => {
+      const aOpen = !!a.entryTime && !a.exitTime ? 1 : 0;
+      const bOpen = !!b.entryTime && !b.exitTime ? 1 : 0;
+      return bOpen - aOpen;
+    });
+    const existing = matches[0] || null;
     const docId = existing?.id || (isStandalone ? `sa_${attendanceDocId(targetEmail, dateKey)}` : attendanceDocId(targetEmail, dateKey));
     const attRef = isStandalone
       ? doc(db, 'standaloneAttendance', docId)
@@ -1505,11 +1594,13 @@ export async function upsertAttendanceBatch({
       throw new Error('No se puede marcar salida sin un ingreso previo.');
     }
 
+    const targetUid = targetEmail === actorEmail ? uid : (existing?.userId || attendanceMemberKeyId(targetEmail));
     if (!docExists) {
       const payload = {
         ownerId: project.ownerId || uid,
-        userId: existing?.userId || (targetEmail === actorEmail ? uid : attendanceMemberKeyId(targetEmail)),
+        userId: targetUid,
         userEmail: targetEmail,
+        ...(targetCode ? { userCode: targetCode } : {}),
         userName: resolvedName,
         markedByEmail: actorEmail,
         markedByName: actorName,
@@ -1551,6 +1642,8 @@ export async function upsertAttendanceBatch({
       batch.set(attRef, payload);
     } else {
       const updates = {
+        userId: targetUid,
+        userEmail: targetEmail,
         userName: resolvedName,
         markedByEmail: actorEmail,
         markedByName: actorName,
@@ -1562,6 +1655,7 @@ export async function upsertAttendanceBatch({
         monthKey,
         updatedAt: serverTimestamp(),
       };
+      if (targetCode) updates.userCode = targetCode;
       const existingData = snap?.data?.() || existing || {};
       const isOpenShiftUpdateOnly =
         !!existingData &&
@@ -1669,10 +1763,16 @@ export async function submitAttendanceApprovalRequests({
   const effectiveModality = isStandalone ? 'NORMAL' : clampModalityForWorkType(wtKey, modality);
 
   const cleanMembers = (members || [])
-    .map((m) => ({
-      email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
-      displayName: String(m.displayName || '').trim().slice(0, 100),
-    }))
+    .map((m) => {
+      const rawEmail = (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120);
+      const rawCode = String(m.userCode || '').trim().slice(0, 30);
+      const matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, rawEmail, rawCode);
+      return {
+        email: matchedWp ? normalizeEmail(matchedWp.email) || rawEmail : rawEmail,
+        displayName: String(m.displayName || '').trim().slice(0, 100),
+        userCode: String(matchedWp?.userCode || rawCode).trim().slice(0, 30),
+      };
+    })
     .filter((m) => !!m.email);
 
   const batch = writeBatch(db);
@@ -1680,7 +1780,7 @@ export async function submitAttendanceApprovalRequests({
     const reqRef = isStandalone
       ? doc(collection(db, 'standaloneApprovals'))
       : doc(collection(db, 'projects', project.id, 'approvalRequests'));
-    const targetName = resolveProfileDisplayName(m.email, m.displayName, knownWorkerProfiles, [project]);
+    const targetName = resolveProfileDisplayName(m.email, m.displayName, knownWorkerProfiles, [project], m.userCode);
     const payload = {
       ownerId: isStandalone ? uid : (project.ownerId || uid),
       projectId: project.id,
@@ -1695,6 +1795,7 @@ export async function submitAttendanceApprovalRequests({
       requesterRole,
       targetRecordId: String(targetRecordId || '').slice(0, 160),
       targetUserEmail: m.email,
+      ...(m.userCode ? { targetUserCode: m.userCode } : {}),
       targetUserName: targetName,
       workType: wtKey,
       customActivityId: cleanCustomId,
@@ -1782,6 +1883,11 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
   }
 
   const targetEmail = normalizeEmail(request.targetUserEmail || request.requesterEmail);
+  const matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, request.targetUserCode);
+  const targetUserCode = String(request.targetUserCode || matchedWp?.userCode || '').trim().slice(0, 30);
+  const resolvedTargetUserName = String(
+    matchedWp?.displayName || request.targetUserName || targetEmail.split('@')[0]
+  ).slice(0, 100);
   const docId = request.targetRecordId || (isStandalone ? `sa_${attendanceDocId(targetEmail, request.dateKey)}` : attendanceDocId(targetEmail, request.dateKey));
   const attRef = isStandalone
     ? doc(db, 'standaloneAttendance', docId)
@@ -1813,7 +1919,8 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
       ownerId: request.ownerId || project.ownerId || uid,
       userId: targetEmail === actorEmail ? uid : attendanceMemberKeyId(targetEmail),
       userEmail: targetEmail,
-      userName: String(request.targetUserName || targetEmail.split('@')[0]).slice(0, 100),
+      ...(targetUserCode ? { userCode: targetUserCode } : {}),
+      userName: resolvedTargetUserName,
       markedByEmail: markerEmail,
       markedByName: markerName,
       markedAtMillis: nowMillis,
@@ -1850,7 +1957,8 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
     batch.set(attRef, attPayload);
   } else {
     const attUpdates = {
-      userName: String(request.targetUserName || targetEmail.split('@')[0]).slice(0, 100),
+      userEmail: targetEmail,
+      userName: resolvedTargetUserName,
       markedByEmail: markerEmail,
       markedByName: markerName,
       markedAtMillis: nowMillis,
@@ -1862,6 +1970,7 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
       holiday: wt === 'CASA' ? false : !!request.holiday,
       updatedAt: serverTimestamp(),
     };
+    if (targetUserCode) attUpdates.userCode = targetUserCode;
     if (wt === 'CASA') {
       attUpdates.entryTime = '';
       attUpdates.lunchTime = '';
@@ -2366,6 +2475,28 @@ async function performEmailMigrationProjectPassesJs({
     } catch {}
 
     try {
+      const clSnap = await getDocs(query(collection(db, 'projects', proj.id, 'consumableLists'), where('memberEmails', 'array-contains', actorEmail)));
+      for (let i = 0; i < clSnap.docs.length; i += 350) {
+        const batch = writeBatch(db);
+        clSnap.docs.slice(i, i + 350).forEach((d) => {
+          const data = d.data() || {};
+          const createdBy = normalizeEmail(data.createdByEmail);
+          const updates = {
+            memberEmails: replaced.memberEmails,
+            editorEmails: replaced.editorEmails,
+            bodegueroEmails: replaced.bodegueroEmails,
+            supervisorEmails: replaced.supervisorEmails,
+            adminEmails: projectAdmins,
+            updatedAt: serverTimestamp(),
+          };
+          if (createdBy === oldEmail) updates.createdByEmail = newEmail;
+          batch.update(d.ref, updates);
+        });
+        await batch.commit();
+      }
+    } catch {}
+
+    try {
       const rSnap = await getDocs(query(collection(db, 'projects', proj.id, 'approvalRequests'), where('memberEmails', 'array-contains', actorEmail)));
       for (let i = 0; i < rSnap.docs.length; i += 350) {
         const batch = writeBatch(db);
@@ -2421,6 +2552,173 @@ async function performEmailMigrationProjectPassesJs({
   }
 }
 
+async function propagateWorkerIdentityUpdatesJs({
+  actorEmail,
+  targetEmail,
+  newDisplayName,
+  newUserCode,
+  projects = [],
+}) {
+  const cleanEmail = normalizeEmail(targetEmail);
+  const cleanName = String(newDisplayName || '').trim().slice(0, 100);
+  const rawCode = String(newUserCode || '').trim().slice(0, 30);
+  const cleanNormCode = normalizeUserCode(rawCode);
+  if (!cleanEmail || !cleanName) return;
+
+  for (const proj of projects || []) {
+    const hasMatch =
+      (proj.memberEmails || []).some((e) => normalizeEmail(e) === cleanEmail) ||
+      (proj.memberProfiles || []).some((mp) => normalizeEmail(mp.email) === cleanEmail) ||
+      (proj.crewRoster || []).some(
+        (cm) =>
+          normalizeEmail(cm.email) === cleanEmail ||
+          (cleanNormCode && normalizeUserCode(cm.userCode) === cleanNormCode)
+      );
+    if (!hasMatch) continue;
+
+    try {
+      const aSnap = await getDocs(
+        query(collection(db, 'projects', proj.id, 'attendance'), where('memberEmails', 'array-contains', actorEmail))
+      );
+      const matching = aSnap.docs.filter((d) => {
+        const data = d.data() || {};
+        const uEmail = normalizeEmail(data.userEmail);
+        const uCode = normalizeUserCode(data.userCode);
+        return uEmail === cleanEmail || (cleanNormCode && uCode === cleanNormCode);
+      });
+      for (let i = 0; i < matching.length; i += 350) {
+        const batch = writeBatch(db);
+        matching.slice(i, i + 350).forEach((d) => {
+          const data = d.data() || {};
+          const uEmail = normalizeEmail(data.userEmail);
+          const mEmail = normalizeEmail(data.markedByEmail);
+          const updates = {
+            userName: cleanName,
+            updatedAt: serverTimestamp(),
+          };
+          if (rawCode && uEmail === cleanEmail) updates.userCode = rawCode;
+          if (mEmail === cleanEmail) updates.markedByName = cleanName;
+          batch.update(d.ref, updates);
+        });
+        await batch.commit();
+      }
+    } catch {}
+
+    try {
+      const cSnap = await getDocs(
+        query(collection(db, 'projects', proj.id, 'crews'), where('memberEmails', 'array-contains', actorEmail))
+      );
+      for (let i = 0; i < cSnap.docs.length; i += 350) {
+        const batch = writeBatch(db);
+        let dirty = false;
+        cSnap.docs.slice(i, i + 350).forEach((d) => {
+          const data = d.data() || {};
+          let changed = false;
+          const nextMembers = (data.members || []).map((entry) => {
+            const em = normalizeEmail(entry?.email);
+            const uc = String(entry?.userCode || '').trim();
+            const isMatch = em === cleanEmail || (cleanNormCode && normalizeUserCode(uc) === cleanNormCode);
+            if (isMatch && (entry?.displayName !== cleanName || (rawCode && uc !== rawCode))) {
+              changed = true;
+              const nextCode = rawCode || uc;
+              return {
+                email: em || cleanEmail,
+                displayName: cleanName,
+                ...(nextCode ? { userCode: nextCode } : {}),
+              };
+            }
+            return {
+              email: em,
+              displayName: String(entry?.displayName || ''),
+              ...(uc ? { userCode: uc } : {}),
+            };
+          });
+          if (changed) {
+            dirty = true;
+            batch.update(d.ref, { members: nextMembers, updatedAt: serverTimestamp() });
+          }
+        });
+        if (dirty) await batch.commit();
+      }
+    } catch {}
+
+    try {
+      const rSnap = await getDocs(
+        query(collection(db, 'projects', proj.id, 'approvalRequests'), where('memberEmails', 'array-contains', actorEmail))
+      );
+      const matching = rSnap.docs.filter((d) => {
+        const data = d.data() || {};
+        const tgtEmail = normalizeEmail(data.targetUserEmail);
+        const tgtCode = normalizeUserCode(data.targetUserCode);
+        const reqEmail = normalizeEmail(data.requesterEmail);
+        return tgtEmail === cleanEmail || reqEmail === cleanEmail || (cleanNormCode && tgtCode === cleanNormCode);
+      });
+      for (let i = 0; i < matching.length; i += 350) {
+        const batch = writeBatch(db);
+        matching.slice(i, i + 350).forEach((d) => {
+          const data = d.data() || {};
+          const tgtEmail = normalizeEmail(data.targetUserEmail);
+          const tgtCode = normalizeUserCode(data.targetUserCode);
+          const reqEmail = normalizeEmail(data.requesterEmail);
+          const updates = { updatedAt: serverTimestamp() };
+          if (tgtEmail === cleanEmail || (cleanNormCode && tgtCode === cleanNormCode)) {
+            updates.targetUserName = cleanName;
+            if (rawCode) updates.targetUserCode = rawCode;
+          }
+          if (reqEmail === cleanEmail) updates.requesterName = cleanName;
+          batch.update(d.ref, updates);
+        });
+        await batch.commit();
+      }
+    } catch {}
+  }
+
+  try {
+    const sAttSnap = await getDocs(query(collection(db, 'standaloneAttendance'), where('adminEmails', 'array-contains', actorEmail)));
+    const matching = sAttSnap.docs.filter((d) => {
+      const data = d.data() || {};
+      return normalizeEmail(data.userEmail) === cleanEmail || (cleanNormCode && normalizeUserCode(data.userCode) === cleanNormCode);
+    });
+    for (let i = 0; i < matching.length; i += 350) {
+      const batch = writeBatch(db);
+      matching.slice(i, i + 350).forEach((d) => {
+        const updates = { userName: cleanName, updatedAt: serverTimestamp() };
+        if (rawCode) updates.userCode = rawCode;
+        batch.update(d.ref, updates);
+      });
+      await batch.commit();
+    }
+  } catch {}
+
+  try {
+    const sAppSnap = await getDocs(query(collection(db, 'standaloneApprovals'), where('adminEmails', 'array-contains', actorEmail)));
+    const matching = sAppSnap.docs.filter((d) => {
+      const data = d.data() || {};
+      const tgtEmail = normalizeEmail(data.targetUserEmail);
+      const tgtCode = normalizeUserCode(data.targetUserCode);
+      const reqEmail = normalizeEmail(data.requesterEmail);
+      return tgtEmail === cleanEmail || reqEmail === cleanEmail || (cleanNormCode && tgtCode === cleanNormCode);
+    });
+    for (let i = 0; i < matching.length; i += 350) {
+      const batch = writeBatch(db);
+      matching.slice(i, i + 350).forEach((d) => {
+        const data = d.data() || {};
+        const tgtEmail = normalizeEmail(data.targetUserEmail);
+        const tgtCode = normalizeUserCode(data.targetUserCode);
+        const reqEmail = normalizeEmail(data.requesterEmail);
+        const updates = { updatedAt: serverTimestamp() };
+        if (tgtEmail === cleanEmail || (cleanNormCode && tgtCode === cleanNormCode)) {
+          updates.targetUserName = cleanName;
+          if (rawCode) updates.targetUserCode = rawCode;
+        }
+        if (reqEmail === cleanEmail) updates.requesterName = cleanName;
+        batch.update(d.ref, updates);
+      });
+      await batch.commit();
+    }
+  } catch {}
+}
+
 export async function upsertWorkerProfile(
   profile,
   adminProjects,
@@ -2447,6 +2745,20 @@ export async function upsertWorkerProfile(
 
   const cleanName = String(profile.displayName || '').trim().slice(0, 100);
   if (!cleanName) throw new Error('El nombre es obligatorio.');
+  const rawUserCode = String(profile.userCode || '').trim().slice(0, 30);
+  const cleanNormCode = normalizeUserCode(rawUserCode);
+  if (cleanNormCode) {
+    const colliding = (knownFichas || []).find(
+      (w) =>
+        normalizeUserCode(w?.userCode) === cleanNormCode &&
+        normalizeEmail(w?.email) !== cleanEmail &&
+        (!cleanPrevEmail || normalizeEmail(w?.email) !== cleanPrevEmail) &&
+        (!profile.id || w?.id !== profile.id)
+    );
+    if (colliding) {
+      throw new Error(`El código "${rawUserCode}" ya está asignado a ${colliding.displayName || colliding.email}.`);
+    }
+  }
 
   const docId = isEmailMigration
     ? workerProfileDocId(cleanEmail)
@@ -2533,7 +2845,8 @@ export async function upsertWorkerProfile(
     photoUrl: cleanPhoto,
     role: targetRole,
     adminTier: targetTier,
-    userCode: String(profile.userCode || '').trim().slice(0, 30),
+    temporaryWarehouseKeeper: !!profile.temporaryWarehouseKeeper,
+    userCode: rawUserCode,
     irataLevel: String(profile.irataLevel || '').trim().slice(0, 40),
     irataRenewalDate: String(profile.irataRenewalDate || '').trim().slice(0, 32),
     gwoCert: String(profile.gwoCert || '').trim().slice(0, 80),
@@ -2575,6 +2888,14 @@ export async function upsertWorkerProfile(
       oldEmail: cleanPrevEmail,
       newEmail: cleanEmail,
       newDisplayName: cleanName,
+      projects: eligible,
+    });
+  } else {
+    await propagateWorkerIdentityUpdatesJs({
+      actorEmail,
+      targetEmail: cleanEmail,
+      newDisplayName: cleanName,
+      newUserCode: rawUserCode,
       projects: eligible,
     });
   }
@@ -2619,7 +2940,7 @@ export async function upsertWorkerProfile(
     ];
     const updatedRoster = [
       ...(proj.crewRoster || []).filter((m) => normalizeEmail(m.email) !== cleanEmail),
-      { email: cleanEmail, displayName: cleanName },
+      { email: cleanEmail, displayName: cleanName, ...(rawUserCode ? { userCode: rawUserCode } : {}) },
     ].slice(0, 60);
 
     const newMembers = alreadyMember
@@ -2717,10 +3038,11 @@ export async function syncAdminFichasAccess(adminProjects, currentFichas) {
   if (eligible.length === 0) return;
 
   const platinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, currentFichas);
+  const bodegueros = collectWorkspaceBodegueros(adminProjects, currentFichas);
   const approverAdmins = collectWorkspaceApproverAdmins(adminProjects, currentFichas);
   const actorIsApprover = eligible.some((p) => adminTierForEmail(p, actorEmail) !== 'CORPORATE');
   if (actorIsApprover && approverAdmins.length > 0) {
-    const adminsSig = `${eligible[0].id}|${platinumAdmins.join(',')}|${approverAdmins.join(',')}`;
+    const adminsSig = `${eligible[0].id}|${platinumAdmins.join(',')}|${approverAdmins.join(',')}|${bodegueros.join(',')}`;
     if (adminsSig !== lastWorkspaceAdminsSig) {
       try {
         const adminsRef = doc(db, 'workspaceConfig', 'admins');
@@ -2731,12 +3053,18 @@ export async function syncAdminFichasAccess(adminProjects, currentFichas) {
         const existingPlat = snap?.exists?.()
           ? (snap.data()?.platinumEmails || []).map(normalizeEmail).filter(Boolean)
           : [];
+        const existingBod = snap?.exists?.()
+          ? (snap.data()?.bodegueroEmails || []).map(normalizeEmail).filter(Boolean)
+          : [];
         const sameApp =
           existingApp.length === approverAdmins.length &&
           approverAdmins.every((em) => existingApp.includes(em));
         const samePlat =
           existingPlat.length === platinumAdmins.length &&
           platinumAdmins.every((em) => existingPlat.includes(em));
+        const sameBod =
+          existingBod.length === bodegueros.length &&
+          bodegueros.every((em) => existingBod.includes(em));
         if (snap?.exists?.() !== true) {
           await commitWriteQueued(
             setDoc(adminsRef, {
@@ -2744,17 +3072,19 @@ export async function syncAdminFichasAccess(adminProjects, currentFichas) {
               sourceProjectId: eligible[0].id,
               approverEmails: approverAdmins,
               platinumEmails: platinumAdmins,
+              bodegueroEmails: bodegueros,
               updatedByEmail: actorEmail,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             })
           );
-        } else if (!sameApp || !samePlat) {
+        } else if (!sameApp || !samePlat || !sameBod) {
           await commitWriteQueued(
             updateDoc(adminsRef, {
               sourceProjectId: eligible[0].id,
               approverEmails: approverAdmins,
               platinumEmails: platinumAdmins,
+              bodegueroEmails: bodegueros,
               updatedByEmail: actorEmail,
               updatedAt: serverTimestamp(),
             })
@@ -3533,6 +3863,7 @@ export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
             photoUrl: wp.photoUrl || '',
             role: wp.role || 'EDITOR',
             adminTier: wp.adminTier || 'NORMAL',
+            temporaryWarehouseKeeper: !!wp.temporaryWarehouseKeeper,
             userCode: String(wp.userCode || '').trim().slice(0, 30),
             irataLevel: wp.irataLevel || '',
             irataRenewalDate: wp.irataRenewalDate || '',
@@ -3561,6 +3892,7 @@ export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
               photoUrl: wp.photoUrl || '',
               role: wp.role || 'EDITOR',
               adminTier: wp.adminTier || 'NORMAL',
+              temporaryWarehouseKeeper: !!wp.temporaryWarehouseKeeper,
               userCode: String(wp.userCode || '').trim().slice(0, 30),
               irataLevel: wp.irataLevel || '',
               irataRenewalDate: wp.irataRenewalDate || '',
@@ -3605,6 +3937,12 @@ export async function deleteCloudBackup(backupId) {
   await batch.commit();
 }
 
+function roundQty2(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(0, Math.min(1000000, Math.round(num * 100) / 100));
+}
+
 export function observeInventoryItems(onData, onError) {
   return onSnapshot(
     collection(db, 'inventoryItems'),
@@ -3625,14 +3963,76 @@ export function observeInventoryItems(onData, onError) {
   );
 }
 
-export async function saveInventoryItem(item) {
-  const { uid, email } = requireUser();
+export function observeInventoryBrands(onData, onError) {
+  return onSnapshot(
+    collection(db, 'inventoryBrands'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      const brands = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+      onData(brands);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+async function saveInventoryBrandInternal(brandName, uid, email) {
+  const cleanBrand = String(brandName || '').trim().slice(0, 60);
+  if (!cleanBrand) return;
+  const nameLower = cleanBrand.toLowerCase();
+  const slug = nameLower.replace(/[^a-z0-9_-]/g, '_').slice(0, 80) || 'brand';
+  const ref = doc(db, 'inventoryBrands', `br_${slug}`);
+  const snap = await getDocCacheFirst(ref);
+  if (!snap?.exists?.()) {
+    await commitWriteQueued(
+      setDoc(ref, {
+        ownerId: uid,
+        name: cleanBrand,
+        nameLower,
+        createdByEmail: email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+}
+
+function resolveConditionForCategoryJs(rawCond, categoryId) {
+  if (!inventoryCategorySupportsCondition(categoryId)) return '';
+  return inventoryConditionMeta(rawCond, categoryId)?.id || 'BUENO';
+}
+
+function normalizeExpiryAlertDaysJs(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 30;
+  return Math.max(1, Math.min(365, Math.round(num)));
+}
+
+function normalizeControlReasonJs(raw) {
+  const clean = String(raw || '').trim().toUpperCase();
+  return ['STOCK', 'MAINTENANCE', 'BOTH'].includes(clean) ? clean : '';
+}
+
+export async function saveInventoryItem(item, actorName = '') {
+  const { uid, email, displayName } = requireUser();
   const cleanName = String(item?.name || '').trim().slice(0, 80);
   if (!cleanName) throw new Error('El nombre del artículo es obligatorio.');
   const cleanCode = String(item?.code || '').trim().slice(0, 40);
   const catMeta = inventoryCategoryMeta(item?.category);
-  const qtyRaw = Number(item?.quantity);
-  const cleanQuantity = Number.isFinite(qtyRaw) ? Math.max(0, Math.min(1000000, Math.floor(qtyRaw))) : 0;
+  const cleanQuantity = roundQty2(item?.quantity);
+  const cleanUnit = inventoryUnitMeta(item?.unit).id;
+  const cleanBrand = String(item?.brand || '').trim().slice(0, 60);
+  const cleanArea = inventoryAreaMeta(item?.area).id;
+  const cleanCondition = resolveConditionForCategoryJs(item?.condition, catMeta.id);
+  const cleanControlType = inventoryControlTypeMeta(item?.controlType).id;
+  const cleanControlReason = normalizeControlReasonJs(item?.controlReason);
+  const cleanMinStock = roundQty2(item?.minStock);
+  const cleanMfgDate = sanitizeIsoDateKey(item?.manufacturingDate);
+  const cleanExpDate = sanitizeIsoDateKey(item?.expiryDate);
+  const cleanAlertDays = normalizeExpiryAlertDaysJs(item?.expiryAlertDays);
   const cleanPhotoUrl = String(item?.photoUrl || '').trim();
   if (cleanPhotoUrl.length > 450000) {
     throw new Error('La imagen seleccionada es demasiado pesada. Intenta con una foto más liviana.');
@@ -3652,6 +4052,16 @@ export async function saveInventoryItem(item) {
           code: cleanCode,
           category: catMeta.id,
           quantity: cleanQuantity,
+          unit: cleanUnit,
+          brand: cleanBrand,
+          area: cleanArea,
+          condition: cleanCondition,
+          controlType: cleanControlType,
+          controlReason: cleanControlReason,
+          minStock: cleanMinStock,
+          manufacturingDate: cleanMfgDate,
+          expiryDate: cleanExpDate,
+          expiryAlertDays: cleanAlertDays,
           photoUrl: cleanPhotoUrl,
           notes: cleanNotes,
           createdByEmail: prev.createdByEmail || email,
@@ -3660,26 +4070,67 @@ export async function saveInventoryItem(item) {
           updatedAt: serverTimestamp(),
         })
       );
+      if (cleanBrand) saveInventoryBrandInternal(cleanBrand, uid, email).catch(() => {});
       return existingId;
     }
   }
 
   const ref = doc(collection(db, 'inventoryItems'));
-  await commitWriteQueued(
-    setDoc(ref, {
+  const batch = writeBatch(db);
+  batch.set(ref, {
+    ownerId: uid,
+    name: cleanName,
+    code: cleanCode,
+    category: catMeta.id,
+    quantity: cleanQuantity,
+    unit: cleanUnit,
+    brand: cleanBrand,
+    area: cleanArea,
+    condition: cleanCondition,
+    controlType: cleanControlType,
+    controlReason: cleanControlReason,
+    minStock: cleanMinStock,
+    manufacturingDate: cleanMfgDate,
+    expiryDate: cleanExpDate,
+    expiryAlertDays: cleanAlertDays,
+    photoUrl: cleanPhotoUrl,
+    notes: cleanNotes,
+    createdByEmail: email,
+    updatedByEmail: email,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  if (cleanQuantity > 0) {
+    const movRef = doc(db, 'inventoryMovements', makeSubId('mov'));
+    batch.set(movRef, {
       ownerId: uid,
-      name: cleanName,
-      code: cleanCode,
-      category: catMeta.id,
+      movementType: 'INGRESO',
+      inventoryItemId: ref.id,
+      itemName: cleanName,
+      itemCode: cleanCode,
+      itemCategory: catMeta.id,
+      unit: cleanUnit,
+      brand: cleanBrand,
       quantity: cleanQuantity,
-      photoUrl: cleanPhotoUrl,
-      notes: cleanNotes,
-      createdByEmail: email,
-      updatedByEmail: email,
+      destinationType: 'BODEGA',
+      projectId: '',
+      projectName: '',
+      projectCode: '',
+      destinationDetail: cleanArea,
+      returnToTarget: '',
+      previousCondition: '',
+      newCondition: cleanCondition,
+      relatedRequestId: '',
+      notes: (cleanNotes || 'Ingreso inicial al catálogo de Bodega').slice(0, 240),
+      performedByEmail: email,
+      performedByName: String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100),
+      createdAtMillis: Date.now(),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    })
-  );
+    });
+  }
+  await commitWriteQueued(batch.commit());
+  if (cleanBrand) saveInventoryBrandInternal(cleanBrand, uid, email).catch(() => {});
   return ref.id;
 }
 
@@ -3687,7 +4138,7 @@ export async function updateInventoryItemQuantity(itemId, nextQuantity) {
   const { email } = requireUser();
   const cleanId = String(itemId || '').trim();
   if (!isValidFirestoreId(cleanId)) throw new Error('ID de artículo inválido.');
-  const cleanQuantity = Math.max(0, Math.min(1000000, Math.floor(Number(nextQuantity) || 0)));
+  const cleanQuantity = roundQty2(nextQuantity);
   const ref = doc(db, 'inventoryItems', cleanId);
   const snap = await getDocCacheFirst(ref);
   if (!snap?.exists?.()) throw new Error('Artículo no encontrado en inventario.');
@@ -3699,6 +4150,16 @@ export async function updateInventoryItemQuantity(itemId, nextQuantity) {
       code: prev.code || '',
       category: prev.category,
       quantity: cleanQuantity,
+      unit: inventoryUnitMeta(prev.unit).id,
+      brand: prev.brand || '',
+      area: inventoryAreaMeta(prev.area).id,
+      condition: resolveConditionForCategoryJs(prev.condition, prev.category),
+      controlType: inventoryControlTypeMeta(prev.controlType).id,
+      controlReason: normalizeControlReasonJs(prev.controlReason),
+      minStock: roundQty2(prev.minStock),
+      manufacturingDate: sanitizeIsoDateKey(prev.manufacturingDate),
+      expiryDate: sanitizeIsoDateKey(prev.expiryDate),
+      expiryAlertDays: normalizeExpiryAlertDaysJs(prev.expiryAlertDays),
       photoUrl: prev.photoUrl || '',
       notes: prev.notes || '',
       createdByEmail: prev.createdByEmail,
@@ -3715,4 +4176,1218 @@ export async function deleteInventoryItem(itemId) {
   if (!isValidFirestoreId(cleanId)) throw new Error('ID de artículo inválido.');
   await commitWriteQueued(deleteDoc(doc(db, 'inventoryItems', cleanId)));
 }
+
+export function observeInventoryMovements(onData, onError) {
+  return onSnapshot(
+    collection(db, 'inventoryMovements'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...d.data(),
+          _hasPendingWrites: !!d.metadata?.hasPendingWrites,
+        }))
+        .sort((a, b) => (Number(b.createdAtMillis) || 0) - (Number(a.createdAtMillis) || 0))
+        .slice(0, 300);
+      onData(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export function observeInventoryRequests(emailLower, includeAllWarehouse, onData, onError) {
+  const clean = normalizeEmail(emailLower);
+  if (!clean) {
+    onData([]);
+    return () => {};
+  }
+  const ownMap = new Map();
+  const memberMap = new Map();
+  const allMap = new Map();
+  let ownSettled = false;
+  let memberSettled = false;
+  let allSettled = !includeAllWarehouse;
+  const emit = () => {
+    if (!ownSettled || !memberSettled || !allSettled) return;
+    const merged = new Map([...allMap, ...memberMap, ...ownMap]);
+    const list = [...merged.values()].sort(
+      (a, b) => (Number(b.requestedAtMillis) || 0) - (Number(a.requestedAtMillis) || 0)
+    );
+    onData(list);
+  };
+
+  const unsubOwn = onSnapshot(
+    query(collection(db, 'inventoryRequests'), where('requesterEmail', '==', clean)),
+    { includeMetadataChanges: true },
+    (snap) => {
+      ownMap.clear();
+      snap.docs.forEach((d) =>
+        ownMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+      );
+      ownSettled = true;
+      emit();
+    },
+    (err) => {
+      ownSettled = true;
+      emit();
+      onError?.(err);
+    }
+  );
+
+  const unsubMember = onSnapshot(
+    query(collection(db, 'inventoryRequests'), where('memberEmails', 'array-contains', clean)),
+    { includeMetadataChanges: true },
+    (snap) => {
+      memberMap.clear();
+      snap.docs.forEach((d) =>
+        memberMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+      );
+      memberSettled = true;
+      emit();
+    },
+    (err) => {
+      memberSettled = true;
+      emit();
+      onError?.(err);
+    }
+  );
+
+  let unsubAll = () => {};
+  if (includeAllWarehouse) {
+    unsubAll = onSnapshot(
+      collection(db, 'inventoryRequests'),
+      { includeMetadataChanges: true },
+      (snap) => {
+        allMap.clear();
+        snap.docs.forEach((d) =>
+          allMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+        );
+        allSettled = true;
+        emit();
+      },
+      (err) => {
+        allSettled = true;
+        emit();
+        onError?.(err);
+      }
+    );
+  }
+
+  return () => {
+    unsubOwn();
+    unsubMember();
+    unsubAll();
+  };
+}
+
+function buildProjectInventoryPayloadJs({
+  uid,
+  project,
+  invId,
+  name,
+  code,
+  category,
+  quantity,
+  unit,
+  brand,
+  photoUrl,
+  condition,
+  controlType,
+  controlReason,
+  manufacturingDate,
+  expiryDate,
+  expiryAlertDays,
+  notes,
+  movementId,
+  actorEmail,
+  existingOwnerId = '',
+  includeCreatedAt = true,
+}) {
+  const catMeta = inventoryCategoryMeta(category);
+  const unitMeta = inventoryUnitMeta(unit);
+  const payload = {
+    ownerId: existingOwnerId || project.ownerId || uid,
+    projectId: project.id,
+    projectName: String(project.name || '').trim().slice(0, 120) || 'Proyecto',
+    projectCode: String(project.code || '').trim().slice(0, 30),
+    inventoryItemId: invId,
+    name: String(name || '').trim().slice(0, 80),
+    code: String(code || '').trim().slice(0, 40),
+    category: catMeta.id,
+    quantity: roundQty2(quantity),
+    unit: unitMeta.id,
+    brand: String(brand || '').trim().slice(0, 60),
+    photoUrl: String(photoUrl || '').trim().slice(0, 450000),
+    condition: resolveConditionForCategoryJs(condition, catMeta.id),
+    controlType: inventoryControlTypeMeta(controlType).id,
+    controlReason: normalizeControlReasonJs(controlReason),
+    manufacturingDate: sanitizeIsoDateKey(manufacturingDate),
+    expiryDate: sanitizeIsoDateKey(expiryDate),
+    expiryAlertDays: normalizeExpiryAlertDaysJs(expiryAlertDays),
+    notes: String(notes || '').trim().slice(0, 200),
+    memberEmails: (project.memberEmails && project.memberEmails.length ? project.memberEmails : [actorEmail]).slice(0, 30),
+    editorEmails: (project.editorEmails && project.editorEmails.length ? project.editorEmails : [actorEmail]).slice(0, 30),
+    bodegueroEmails: project.bodegueroEmails || [],
+    supervisorEmails: project.supervisorEmails || [],
+    adminEmails: resolvedAdminEmails(project),
+    lastMovementId: String(movementId || '').slice(0, 128),
+    updatedByEmail: actorEmail.slice(0, 120),
+    updatedAt: serverTimestamp(),
+  };
+  if (includeCreatedAt) {
+    payload.createdAt = serverTimestamp();
+  }
+  return payload;
+}
+
+export async function registerWarehouseIngreso({
+  item,
+  addQuantity,
+  newCondition = null,
+  notes = '',
+  actorName = '',
+}) {
+  const { uid, email, displayName } = requireUser();
+  if (!item?.id || !isValidFirestoreId(item.id)) throw new Error('Ítem inválido.');
+  const cleanAdd = roundQty2(addQuantity);
+  if (!(cleanAdd > 0)) throw new Error('La cantidad de ingreso debe ser mayor a cero.');
+
+  const ref = doc(db, 'inventoryItems', item.id);
+  const snap = await getDocCacheFirst(ref);
+  const prev = snap?.exists?.() ? snap.data() || {} : item;
+  const catId = inventoryCategoryMeta(prev.category || item.category).id;
+  const baseQty = Math.max(0, Number(prev.quantity ?? item.quantity) || 0);
+  const nextQty = roundQty2(baseQty + cleanAdd);
+  const prevCond = resolveConditionForCategoryJs(prev.condition || item.condition, catId);
+  const nextCond = resolveConditionForCategoryJs(newCondition ?? prevCond, catId);
+  const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+
+  const movRef = doc(db, 'inventoryMovements', makeSubId('mov'));
+  const batch = writeBatch(db);
+  batch.update(ref, {
+    ownerId: prev.ownerId || uid,
+    name: prev.name || item.name,
+    code: prev.code || item.code || '',
+    category: catId,
+    quantity: nextQty,
+    unit: inventoryUnitMeta(prev.unit || item.unit).id,
+    brand: prev.brand || item.brand || '',
+    area: inventoryAreaMeta(prev.area || item.area).id,
+    condition: nextCond,
+    controlType: inventoryControlTypeMeta(prev.controlType || item.controlType).id,
+    controlReason: normalizeControlReasonJs(prev.controlReason || item.controlReason),
+    minStock: roundQty2(prev.minStock ?? item.minStock),
+    manufacturingDate: sanitizeIsoDateKey(prev.manufacturingDate || item.manufacturingDate),
+    expiryDate: sanitizeIsoDateKey(prev.expiryDate || item.expiryDate),
+    expiryAlertDays: normalizeExpiryAlertDaysJs(prev.expiryAlertDays ?? item.expiryAlertDays),
+    photoUrl: prev.photoUrl || item.photoUrl || '',
+    notes: prev.notes || item.notes || '',
+    createdByEmail: prev.createdByEmail || email,
+    updatedByEmail: email,
+    createdAt: prev.createdAt || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(movRef, {
+    ownerId: uid,
+    movementType: 'INGRESO',
+    inventoryItemId: item.id,
+    itemName: String(prev.name || item.name || '').trim().slice(0, 80),
+    itemCode: String(prev.code || item.code || '').trim().slice(0, 40),
+    itemCategory: catId,
+    unit: inventoryUnitMeta(prev.unit || item.unit).id,
+    brand: String(prev.brand || item.brand || '').trim().slice(0, 60),
+    quantity: cleanAdd,
+    destinationType: 'BODEGA',
+    projectId: '',
+    projectName: '',
+    projectCode: '',
+    destinationDetail: inventoryAreaMeta(prev.area || item.area).id,
+    returnToTarget: '',
+    previousCondition: prevCond,
+    newCondition: nextCond,
+    relatedRequestId: '',
+    notes: String(notes || 'Reposición de stock en Bodega').trim().slice(0, 240),
+    performedByEmail: email,
+    performedByName: cleanActorName,
+    createdAtMillis: Date.now(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  await commitWriteQueued(batch.commit());
+}
+
+export async function registerWarehouseEgreso({
+  item,
+  project = null,
+  destinationType = 'PROYECTO',
+  destinationDetail = '',
+  outQuantity,
+  notes = '',
+  actorName = '',
+}) {
+  const { uid, email, displayName } = requireUser();
+  if (!item?.id || !isValidFirestoreId(item.id)) throw new Error('Ítem inválido.');
+  const cleanOut = roundQty2(outQuantity);
+  if (!(cleanOut > 0)) throw new Error('La cantidad de egreso debe ser mayor a cero.');
+  const cleanDestType = destinationType === 'OTRO' ? 'OTRO' : 'PROYECTO';
+  if (cleanDestType === 'PROYECTO' && !project?.id) {
+    throw new Error('Selecciona el proyecto destino del egreso.');
+  }
+
+  const ref = doc(db, 'inventoryItems', item.id);
+  const snap = await getDocCacheFirst(ref);
+  const prev = snap?.exists?.() ? snap.data() || {} : item;
+  const currentQty = Math.max(0, Number(prev.quantity ?? item.quantity) || 0);
+  if (cleanOut > currentQty + 1e-6) {
+    throw new Error(`Stock insuficiente en Bodega (disponible: ${currentQty}).`);
+  }
+  const nextBodegaQty = roundQty2(Math.max(0, currentQty - cleanOut));
+  const catId = inventoryCategoryMeta(prev.category || item.category).id;
+  const unitId = inventoryUnitMeta(prev.unit || item.unit).id;
+  const cleanCond = resolveConditionForCategoryJs(prev.condition || item.condition, catId);
+  const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+  const movId = makeSubId('mov');
+  const movRef = doc(db, 'inventoryMovements', movId);
+
+  const batch = writeBatch(db);
+  batch.update(ref, {
+    ownerId: prev.ownerId || uid,
+    name: prev.name || item.name,
+    code: prev.code || item.code || '',
+    category: catId,
+    quantity: nextBodegaQty,
+    unit: unitId,
+    brand: prev.brand || item.brand || '',
+    area: inventoryAreaMeta(prev.area || item.area).id,
+    condition: cleanCond,
+    controlType: inventoryControlTypeMeta(prev.controlType || item.controlType).id,
+    controlReason: normalizeControlReasonJs(prev.controlReason || item.controlReason),
+    minStock: roundQty2(prev.minStock ?? item.minStock),
+    manufacturingDate: sanitizeIsoDateKey(prev.manufacturingDate || item.manufacturingDate),
+    expiryDate: sanitizeIsoDateKey(prev.expiryDate || item.expiryDate),
+    expiryAlertDays: normalizeExpiryAlertDaysJs(prev.expiryAlertDays ?? item.expiryAlertDays),
+    photoUrl: prev.photoUrl || item.photoUrl || '',
+    notes: prev.notes || item.notes || '',
+    createdByEmail: prev.createdByEmail || email,
+    updatedByEmail: email,
+    createdAt: prev.createdAt || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  if (cleanDestType === 'PROYECTO' && project?.id) {
+    const projInvRef = doc(db, 'projects', project.id, 'projectInventory', item.id);
+    const projSnap = await getDocCacheFirst(projInvRef);
+    const existingProjQty = projSnap?.exists?.() ? Math.max(0, Number(projSnap.data()?.quantity) || 0) : 0;
+    const payload = buildProjectInventoryPayloadJs({
+      uid,
+      project,
+      invId: item.id,
+      name: prev.name || item.name,
+      code: prev.code || item.code || '',
+      category: catId,
+      quantity: roundQty2(existingProjQty + cleanOut),
+      unit: unitId,
+      brand: prev.brand || item.brand || '',
+      photoUrl: prev.photoUrl || item.photoUrl || '',
+      condition: cleanCond,
+      controlType: prev.controlType || item.controlType,
+      controlReason: prev.controlReason || item.controlReason,
+      manufacturingDate: prev.manufacturingDate || item.manufacturingDate,
+      expiryDate: prev.expiryDate || item.expiryDate,
+      expiryAlertDays: prev.expiryAlertDays ?? item.expiryAlertDays,
+      notes: notes || prev.notes || item.notes || '',
+      movementId: movId,
+      actorEmail: email,
+      existingOwnerId: projSnap?.data()?.ownerId || '',
+      includeCreatedAt: projSnap?.exists?.() !== true,
+    });
+    if (projSnap?.exists?.()) {
+      batch.update(projInvRef, payload);
+    } else {
+      batch.set(projInvRef, payload);
+    }
+  }
+
+  batch.set(movRef, {
+    ownerId: uid,
+    movementType: 'EGRESO',
+    inventoryItemId: item.id,
+    itemName: String(prev.name || item.name || '').trim().slice(0, 80),
+    itemCode: String(prev.code || item.code || '').trim().slice(0, 40),
+    itemCategory: catId,
+    unit: unitId,
+    brand: String(prev.brand || item.brand || '').trim().slice(0, 60),
+    quantity: cleanOut,
+    destinationType: cleanDestType,
+    projectId: cleanDestType === 'PROYECTO' ? project.id : '',
+    projectName: cleanDestType === 'PROYECTO' ? String(project.name || '').trim().slice(0, 120) : '',
+    projectCode: cleanDestType === 'PROYECTO' ? String(project.code || '').trim().slice(0, 30) : '',
+    destinationDetail:
+      cleanDestType === 'PROYECTO'
+        ? String(project.name || '').trim().slice(0, 120)
+        : String(destinationDetail || 'Otro destino').trim().slice(0, 120),
+    returnToTarget: '',
+    previousCondition: cleanCond,
+    newCondition: cleanCond,
+    relatedRequestId: '',
+    notes: String(notes || '').trim().slice(0, 240),
+    performedByEmail: email,
+    performedByName: cleanActorName,
+    createdAtMillis: Date.now(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  await commitWriteQueued(batch.commit());
+}
+
+export async function registerWarehouseDevolucion({
+  item = null,
+  project = null,
+  projectInvItem = null,
+  returnQuantity,
+  returnToTarget = 'BODEGA',
+  newCondition = null,
+  notes = '',
+  actorName = '',
+}) {
+  const { uid, email, displayName } = requireUser();
+  const invId = String(item?.id || projectInvItem?.inventoryItemId || '').trim();
+  if (!isValidFirestoreId(invId)) throw new Error('Ítem inválido para devolución.');
+  const cleanQty = roundQty2(returnQuantity);
+  if (!(cleanQty > 0)) throw new Error('La cantidad de devolución debe ser mayor a cero.');
+  const normalizedTarget = String(returnToTarget || '').toUpperCase() === 'PROYECTO' ? 'PROYECTO' : 'BODEGA';
+  if (normalizedTarget === 'PROYECTO' && !project?.id) {
+    throw new Error('Selecciona el proyecto donde queda el ítem.');
+  }
+
+  const catId = inventoryCategoryMeta(item?.category || projectInvItem?.category).id;
+  const unitId = inventoryUnitMeta(item?.unit || projectInvItem?.unit).id;
+  const prevCond = resolveConditionForCategoryJs(projectInvItem?.condition || item?.condition, catId);
+  const resolvedNewCond = resolveConditionForCategoryJs(newCondition ?? prevCond, catId);
+  const itemName = String(item?.name || projectInvItem?.name || '').trim().slice(0, 80);
+  const itemCode = String(item?.code || projectInvItem?.code || '').trim().slice(0, 40);
+  const itemBrand = String(item?.brand || projectInvItem?.brand || '').trim().slice(0, 60);
+  const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+  const movId = makeSubId('mov');
+  const batch = writeBatch(db);
+
+  if (normalizedTarget === 'BODEGA') {
+    const invRef = doc(db, 'inventoryItems', invId);
+    const invSnap = await getDocCacheFirst(invRef);
+    if (invSnap?.exists?.()) {
+      const prev = invSnap.data() || {};
+      const baseQty = Math.max(0, Number(prev.quantity ?? item?.quantity) || 0);
+      batch.update(invRef, {
+        ownerId: prev.ownerId || uid,
+        name: prev.name || itemName,
+        code: prev.code || itemCode,
+        category: catId,
+        quantity: roundQty2(baseQty + cleanQty),
+        unit: unitId,
+        brand: prev.brand || itemBrand,
+        area: inventoryAreaMeta(prev.area || item?.area).id,
+        condition: resolvedNewCond,
+        controlType: inventoryControlTypeMeta(prev.controlType || item?.controlType).id,
+        controlReason: normalizeControlReasonJs(prev.controlReason || item?.controlReason),
+        minStock: roundQty2(prev.minStock ?? item?.minStock),
+        manufacturingDate: sanitizeIsoDateKey(prev.manufacturingDate || item?.manufacturingDate),
+        expiryDate: sanitizeIsoDateKey(prev.expiryDate || item?.expiryDate),
+        expiryAlertDays: normalizeExpiryAlertDaysJs(prev.expiryAlertDays ?? item?.expiryAlertDays),
+        photoUrl: prev.photoUrl || item?.photoUrl || '',
+        notes: prev.notes || item?.notes || '',
+        createdByEmail: prev.createdByEmail || email,
+        updatedByEmail: email,
+        createdAt: prev.createdAt || serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (project?.id && projectInvItem) {
+      const projInvRef = doc(db, 'projects', project.id, 'projectInventory', invId);
+      const projSnap = await getDocCacheFirst(projInvRef);
+      if (projSnap?.exists?.()) {
+        const curProjQty = Math.max(0, Number(projSnap.data()?.quantity ?? projectInvItem.quantity) || 0);
+        const nextProjQty = roundQty2(Math.max(0, curProjQty - cleanQty));
+        if (nextProjQty <= 0.0001) {
+          batch.delete(projInvRef);
+        } else {
+          const payload = buildProjectInventoryPayloadJs({
+            uid,
+            project,
+            invId,
+            name: itemName,
+            code: itemCode,
+            category: catId,
+            quantity: nextProjQty,
+            unit: unitId,
+            brand: itemBrand,
+            photoUrl: item?.photoUrl || projectInvItem?.photoUrl || '',
+            condition: projectInvItem?.condition || prevCond,
+            controlType: item?.controlType || projectInvItem?.controlType,
+            controlReason: item?.controlReason || projectInvItem?.controlReason,
+            manufacturingDate: item?.manufacturingDate || projectInvItem?.manufacturingDate,
+            expiryDate: item?.expiryDate || projectInvItem?.expiryDate,
+            expiryAlertDays: item?.expiryAlertDays ?? projectInvItem?.expiryAlertDays,
+            notes: projectInvItem?.notes || item?.notes || '',
+            movementId: movId,
+            actorEmail: email,
+            existingOwnerId: projSnap.data()?.ownerId || '',
+            includeCreatedAt: false,
+          });
+          batch.update(projInvRef, payload);
+        }
+      }
+    }
+  } else if (project?.id) {
+    const projInvRef = doc(db, 'projects', project.id, 'projectInventory', invId);
+    const projSnap = await getDocCacheFirst(projInvRef);
+    const existingQty = projSnap?.exists?.()
+      ? Math.max(0, Number(projSnap.data()?.quantity) || 0)
+      : Math.max(0, Number(projectInvItem?.quantity) || cleanQty);
+    const payload = buildProjectInventoryPayloadJs({
+      uid,
+      project,
+      invId,
+      name: itemName,
+      code: itemCode,
+      category: catId,
+      quantity: existingQty > 0 ? existingQty : cleanQty,
+      unit: unitId,
+      brand: itemBrand,
+      photoUrl: item?.photoUrl || projectInvItem?.photoUrl || '',
+      condition: resolvedNewCond,
+      controlType: item?.controlType || projectInvItem?.controlType,
+      controlReason: item?.controlReason || projectInvItem?.controlReason,
+      manufacturingDate: item?.manufacturingDate || projectInvItem?.manufacturingDate,
+      expiryDate: item?.expiryDate || projectInvItem?.expiryDate,
+      expiryAlertDays: item?.expiryAlertDays ?? projectInvItem?.expiryAlertDays,
+      notes: notes || projectInvItem?.notes || item?.notes || '',
+      movementId: movId,
+      actorEmail: email,
+      existingOwnerId: projSnap?.data()?.ownerId || '',
+      includeCreatedAt: projSnap?.exists?.() !== true,
+    });
+    if (projSnap?.exists?.()) {
+      batch.update(projInvRef, payload);
+    } else {
+      batch.set(projInvRef, payload);
+    }
+  }
+
+  batch.set(doc(db, 'inventoryMovements', movId), {
+    ownerId: uid,
+    movementType: 'DEVOLUCION',
+    inventoryItemId: invId,
+    itemName,
+    itemCode,
+    itemCategory: catId,
+    unit: unitId,
+    brand: itemBrand,
+    quantity: cleanQty,
+    destinationType: normalizedTarget === 'BODEGA' ? 'BODEGA' : 'PROYECTO',
+    projectId: project?.id || '',
+    projectName: String(project?.name || '').trim().slice(0, 120),
+    projectCode: String(project?.code || '').trim().slice(0, 30),
+    destinationDetail:
+      normalizedTarget === 'BODEGA'
+        ? 'Vuelve a Bodega'
+        : `Queda en Proyecto (${String(project?.name || '').trim()})`,
+    returnToTarget: normalizedTarget,
+    previousCondition: prevCond,
+    newCondition: resolvedNewCond,
+    relatedRequestId: '',
+    notes: String(notes || '').trim().slice(0, 240),
+    performedByEmail: email,
+    performedByName: cleanActorName,
+    createdAtMillis: Date.now(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  await commitWriteQueued(batch.commit());
+}
+
+export async function submitInventoryCartRequest({
+  project,
+  turbineNumber = '',
+  lines = [],
+  notes = '',
+  requesterName = '',
+  requesterRole = '',
+}) {
+  const { uid, email, displayName } = requireUser();
+  if (!project?.id) throw new Error('Selecciona el proyecto solicitante.');
+  const validLines = (lines || [])
+    .filter((l) => String(l?.name || '').trim() && roundQty2(l?.requestedQty) > 0)
+    .slice(0, 50)
+    .map((l) => ({
+      id: String(l.id || makeSubId('line')).slice(0, 64),
+      isNewItemRequest: !!l.isNewItemRequest,
+      inventoryItemId: String(l.inventoryItemId || '').trim().slice(0, 128),
+      name: String(l.name || '').trim().slice(0, 80),
+      code: String(l.code || '').trim().slice(0, 40),
+      category: inventoryCategoryMeta(l.category).id,
+      unit: inventoryUnitMeta(l.unit).id,
+      brand: String(l.brand || '').trim().slice(0, 60),
+      requestedQty: roundQty2(l.requestedQty),
+      approvedQty: 0,
+      notes: String(l.notes || '').trim().slice(0, 200),
+    }));
+  if (validLines.length === 0) throw new Error('El carrito no tiene ítems válidos.');
+
+  const ref = doc(db, 'inventoryRequests', makeSubId('req'));
+  await commitWriteQueued(
+    setDoc(ref, {
+      ownerId: uid,
+      projectId: project.id,
+      projectName: String(project.name || '').trim().slice(0, 120) || 'Proyecto',
+      projectCode: String(project.code || '').trim().slice(0, 30),
+      turbineNumber: String(turbineNumber || '').trim().slice(0, 60),
+      memberEmails: (project.memberEmails && project.memberEmails.length ? project.memberEmails : [email]).slice(0, 30),
+      editorEmails: (project.editorEmails && project.editorEmails.length ? project.editorEmails : [email]).slice(0, 30),
+      bodegueroEmails: project.bodegueroEmails || [],
+      supervisorEmails: project.supervisorEmails || [],
+      adminEmails: resolvedAdminEmails(project),
+      requesterEmail: email,
+      requesterName: String(requesterName || displayName || email.split('@')[0] || '').trim().slice(0, 100),
+      requesterRole: String(requesterRole || '').trim().slice(0, 30),
+      status: 'PENDING',
+      lines: validLines,
+      notes: String(notes || '').trim().slice(0, 300),
+      resolvedByEmail: '',
+      resolvedByName: '',
+      resolvedByRole: '',
+      resolutionNote: '',
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  return ref.id;
+}
+
+export async function cancelInventoryCartRequest(requestId) {
+  requireUser();
+  const cleanId = String(requestId || '').trim();
+  if (!isValidFirestoreId(cleanId)) throw new Error('Solicitud inválida.');
+  await commitWriteQueued(deleteDoc(doc(db, 'inventoryRequests', cleanId)));
+}
+
+export async function resolveInventoryCartRequest({
+  request,
+  approvedQtyByLineId = {},
+  rejectRequest = false,
+  resolutionNote = '',
+  actorName = '',
+  actorRole = '',
+  currentCatalog = [],
+  activeProjects = [],
+}) {
+  const { uid, email, displayName } = requireUser();
+  if (!request?.id || !isValidFirestoreId(request.id)) throw new Error('Solicitud inválida.');
+  const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+  const cleanResNote = String(resolutionNote || '').trim().slice(0, 300);
+  const nowMillis = Date.now();
+  const reqRef = doc(db, 'inventoryRequests', request.id);
+
+  if (rejectRequest) {
+    await commitWriteQueued(
+      updateDoc(reqRef, {
+        status: 'REJECTED',
+        lines: (request.lines || []).map((l) => ({ ...l, approvedQty: 0 })),
+        resolvedByEmail: email,
+        resolvedByName: cleanActorName,
+        resolvedByRole: String(actorRole || '').trim().slice(0, 30),
+        resolutionNote: cleanResNote,
+        resolvedAtMillis: nowMillis,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    return;
+  }
+
+  let targetProject = (activeProjects || []).find((p) => p.id === request.projectId) || null;
+  if (!targetProject && request.projectId) {
+    const pSnap = await getDocCacheFirst(doc(db, 'projects', request.projectId));
+    if (pSnap?.exists?.()) targetProject = { id: pSnap.id, ...pSnap.data() };
+  }
+  if (!targetProject) {
+    targetProject = {
+      id: request.projectId,
+      ownerId: request.ownerId,
+      name: request.projectName,
+      code: request.projectCode,
+      memberEmails: request.memberEmails,
+      editorEmails: request.editorEmails,
+      bodegueroEmails: request.bodegueroEmails,
+      supervisorEmails: request.supervisorEmails,
+      adminEmails: request.adminEmails,
+    };
+  }
+
+  const batch = writeBatch(db);
+  const updatedLines = [];
+  let anyDispatched = false;
+  let anyShortfall = false;
+
+  for (const line of request.lines || []) {
+    const desiredQty = roundQty2(
+      line.id in approvedQtyByLineId ? approvedQtyByLineId[line.id] : line.requestedQty
+    );
+    if (!(desiredQty > 0)) {
+      updatedLines.push({ ...line, approvedQty: 0 });
+      if ((Number(line.requestedQty) || 0) > 0) anyShortfall = true;
+      continue;
+    }
+
+    if (line.isNewItemRequest) {
+      const catMeta = inventoryCategoryMeta(line.category);
+      const unitMeta = inventoryUnitMeta(line.unit);
+      const cleanCond = resolveConditionForCategoryJs('NUEVO', catMeta.id);
+      const newInvRef = doc(collection(db, 'inventoryItems'));
+      const newInvId = newInvRef.id;
+      batch.set(newInvRef, {
+        ownerId: uid,
+        name: String(line.name || '').trim().slice(0, 80),
+        code: String(line.code || '').trim().slice(0, 40),
+        category: catMeta.id,
+        quantity: 0,
+        unit: unitMeta.id,
+        brand: String(line.brand || '').trim().slice(0, 60),
+        area: 'Bodega',
+        condition: cleanCond,
+        controlType: 'NORMAL',
+        controlReason: '',
+        minStock: 0,
+        manufacturingDate: '',
+        expiryDate: '',
+        expiryAlertDays: 30,
+        photoUrl: '',
+        notes: String(line.notes || 'Alta desde solicitud de proyecto').trim().slice(0, 200),
+        createdByEmail: email,
+        updatedByEmail: email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const ingMovId = makeSubId('mov');
+      batch.set(doc(db, 'inventoryMovements', ingMovId), {
+        ownerId: uid,
+        movementType: 'INGRESO',
+        inventoryItemId: newInvId,
+        itemName: String(line.name || '').trim().slice(0, 80),
+        itemCode: String(line.code || '').trim().slice(0, 40),
+        itemCategory: catMeta.id,
+        unit: unitMeta.id,
+        brand: String(line.brand || '').trim().slice(0, 60),
+        quantity: desiredQty,
+        destinationType: 'BODEGA',
+        projectId: '',
+        projectName: '',
+        projectCode: '',
+        destinationDetail: 'Alta por solicitud de proyecto',
+        returnToTarget: '',
+        previousCondition: '',
+        newCondition: cleanCond,
+        relatedRequestId: request.id,
+        notes: (cleanResNote || 'Ingreso de nuevo ítem solicitado').slice(0, 240),
+        performedByEmail: email,
+        performedByName: cleanActorName,
+        createdAtMillis: nowMillis,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const egrMovId = makeSubId('mov');
+      const projInvRef = doc(db, 'projects', targetProject.id, 'projectInventory', newInvId);
+      batch.set(
+        projInvRef,
+        buildProjectInventoryPayloadJs({
+          uid,
+          project: targetProject,
+          invId: newInvId,
+          name: line.name,
+          code: line.code,
+          category: catMeta.id,
+          quantity: desiredQty,
+          unit: unitMeta.id,
+          brand: line.brand,
+          photoUrl: '',
+          condition: cleanCond,
+          controlType: 'NORMAL',
+          controlReason: '',
+          manufacturingDate: '',
+          expiryDate: '',
+          expiryAlertDays: 30,
+          notes: line.notes,
+          movementId: egrMovId,
+          actorEmail: email,
+          includeCreatedAt: true,
+        })
+      );
+      batch.set(doc(db, 'inventoryMovements', egrMovId), {
+        ownerId: uid,
+        movementType: 'EGRESO',
+        inventoryItemId: newInvId,
+        itemName: String(line.name || '').trim().slice(0, 80),
+        itemCode: String(line.code || '').trim().slice(0, 40),
+        itemCategory: catMeta.id,
+        unit: unitMeta.id,
+        brand: String(line.brand || '').trim().slice(0, 60),
+        quantity: desiredQty,
+        destinationType: 'PROYECTO',
+        projectId: targetProject.id,
+        projectName: String(targetProject.name || '').trim().slice(0, 120),
+        projectCode: String(targetProject.code || '').trim().slice(0, 30),
+        destinationDetail: String(targetProject.name || '').trim().slice(0, 120),
+        returnToTarget: '',
+        previousCondition: cleanCond,
+        newCondition: cleanCond,
+        relatedRequestId: request.id,
+        notes: (cleanResNote || 'Despacho de carrito aprobado').slice(0, 240),
+        performedByEmail: email,
+        performedByName: cleanActorName,
+        createdAtMillis: nowMillis + 1,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      anyDispatched = true;
+      if (desiredQty + 1e-6 < (Number(line.requestedQty) || 0)) anyShortfall = true;
+      updatedLines.push({ ...line, inventoryItemId: newInvId, approvedQty: desiredQty });
+    } else {
+      const invId = String(line.inventoryItemId || '').trim();
+      const catalogMatch = (currentCatalog || []).find((it) => it.id === invId) || null;
+      const invRef = doc(db, 'inventoryItems', invId);
+      const invSnap = await getDocCacheFirst(invRef);
+      const prev = invSnap?.exists?.() ? invSnap.data() || {} : catalogMatch || {};
+      const currentStock = Math.max(0, Number(prev.quantity) || 0);
+      const dispatchQty = roundQty2(Math.min(desiredQty, currentStock));
+      if (!(dispatchQty > 0)) {
+        updatedLines.push({ ...line, approvedQty: 0 });
+        anyShortfall = true;
+        continue;
+      }
+      const catMeta = inventoryCategoryMeta(prev.category || line.category);
+      const unitMeta = inventoryUnitMeta(prev.unit || line.unit);
+      const cleanCond = resolveConditionForCategoryJs(prev.condition, catMeta.id);
+      const nextBodegaQty = roundQty2(Math.max(0, currentStock - dispatchQty));
+      batch.update(invRef, {
+        ownerId: prev.ownerId || uid,
+        name: prev.name || line.name,
+        code: prev.code || line.code || '',
+        category: catMeta.id,
+        quantity: nextBodegaQty,
+        unit: unitMeta.id,
+        brand: prev.brand || line.brand || '',
+        area: inventoryAreaMeta(prev.area).id,
+        condition: cleanCond,
+        controlType: inventoryControlTypeMeta(prev.controlType).id,
+        controlReason: normalizeControlReasonJs(prev.controlReason),
+        minStock: roundQty2(prev.minStock),
+        manufacturingDate: sanitizeIsoDateKey(prev.manufacturingDate),
+        expiryDate: sanitizeIsoDateKey(prev.expiryDate),
+        expiryAlertDays: normalizeExpiryAlertDaysJs(prev.expiryAlertDays),
+        photoUrl: prev.photoUrl || '',
+        notes: prev.notes || '',
+        createdByEmail: prev.createdByEmail || email,
+        updatedByEmail: email,
+        createdAt: prev.createdAt || serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const egrMovId = makeSubId('mov');
+      const projInvRef = doc(db, 'projects', targetProject.id, 'projectInventory', invId);
+      const projSnap = await getDocCacheFirst(projInvRef);
+      const existingProjQty = projSnap?.exists?.() ? Math.max(0, Number(projSnap.data()?.quantity) || 0) : 0;
+      const projPayload = buildProjectInventoryPayloadJs({
+        uid,
+        project: targetProject,
+        invId,
+        name: prev.name || line.name,
+        code: prev.code || line.code || '',
+        category: catMeta.id,
+        quantity: roundQty2(existingProjQty + dispatchQty),
+        unit: unitMeta.id,
+        brand: prev.brand || line.brand || '',
+        photoUrl: prev.photoUrl || '',
+        condition: cleanCond,
+        controlType: prev.controlType,
+        controlReason: prev.controlReason,
+        manufacturingDate: prev.manufacturingDate,
+        expiryDate: prev.expiryDate,
+        expiryAlertDays: prev.expiryAlertDays,
+        notes: prev.notes || line.notes || '',
+        movementId: egrMovId,
+        actorEmail: email,
+        existingOwnerId: projSnap?.data()?.ownerId || '',
+        includeCreatedAt: projSnap?.exists?.() !== true,
+      });
+      if (projSnap?.exists?.()) {
+        batch.update(projInvRef, projPayload);
+      } else {
+        batch.set(projInvRef, projPayload);
+      }
+
+      batch.set(doc(db, 'inventoryMovements', egrMovId), {
+        ownerId: uid,
+        movementType: 'EGRESO',
+        inventoryItemId: invId,
+        itemName: String(prev.name || line.name || '').trim().slice(0, 80),
+        itemCode: String(prev.code || line.code || '').trim().slice(0, 40),
+        itemCategory: catMeta.id,
+        unit: unitMeta.id,
+        brand: String(prev.brand || line.brand || '').trim().slice(0, 60),
+        quantity: dispatchQty,
+        destinationType: 'PROYECTO',
+        projectId: targetProject.id,
+        projectName: String(targetProject.name || '').trim().slice(0, 120),
+        projectCode: String(targetProject.code || '').trim().slice(0, 30),
+        destinationDetail: String(targetProject.name || '').trim().slice(0, 120),
+        returnToTarget: '',
+        previousCondition: cleanCond,
+        newCondition: cleanCond,
+        relatedRequestId: request.id,
+        notes: (cleanResNote || 'Despacho de carrito aprobado').slice(0, 240),
+        performedByEmail: email,
+        performedByName: cleanActorName,
+        createdAtMillis: nowMillis,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      anyDispatched = true;
+      if (dispatchQty + 1e-6 < (Number(line.requestedQty) || 0)) anyShortfall = true;
+      updatedLines.push({ ...line, approvedQty: dispatchQty });
+    }
+  }
+
+  if (!anyDispatched) {
+    throw new Error('No hay stock disponible ni cantidades aprobadas mayores a cero para despachar.');
+  }
+
+  batch.update(reqRef, {
+    status: anyShortfall ? 'PARTIAL_DISPATCHED' : 'APPROVED_DISPATCHED',
+    lines: updatedLines,
+    resolvedByEmail: email,
+    resolvedByName: cleanActorName,
+    resolvedByRole: String(actorRole || '').trim().slice(0, 30),
+    resolutionNote: cleanResNote,
+    resolvedAtMillis: nowMillis,
+    updatedAt: serverTimestamp(),
+  });
+  await commitWriteQueued(batch.commit());
+}
+
+function makeSubId(prefix = 'cl') {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  }
+  return `${prefix}_${Math.random().toString(36).slice(2, 14)}`;
+}
+
+export async function createConsumableList({ project, name, turbineNumber = '' }) {
+  const { uid, email } = requireUser();
+  if (!project?.id) throw new Error('Selecciona un proyecto asignado.');
+  const cleanName = String(name || '').trim().slice(0, 100);
+  if (!cleanName) throw new Error('Ingresa un nombre para la lista.');
+  const cleanTurbine = String(turbineNumber || '').trim().slice(0, 60);
+  const ref = doc(collection(db, 'projects', project.id, 'consumableLists'));
+  const payload = {
+    ownerId: project.ownerId || uid,
+    projectId: project.id,
+    projectName: String(project.name || '').trim().slice(0, 120) || 'Proyecto',
+    projectCode: String(project.code || '').trim().slice(0, 30),
+    turbineNumber: cleanTurbine,
+    name: cleanName,
+    memberEmails: project.memberEmails || [email],
+    editorEmails: project.editorEmails || [email],
+    bodegueroEmails: project.bodegueroEmails || [],
+    supervisorEmails: project.supervisorEmails || [],
+    adminEmails: resolvedAdminEmails(project),
+    items: [],
+    deleted: false,
+    createdByEmail: email,
+    updatedByEmail: email,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  await commitWriteQueued(setDoc(ref, payload));
+  return ref.id;
+}
+
+export async function updateConsumableListMeta(projectId, listId, { name, turbineNumber = '' }) {
+  const { email } = requireUser();
+  const cleanName = String(name || '').trim().slice(0, 100);
+  if (!cleanName) throw new Error('Ingresa un nombre para la lista.');
+  const ref = doc(db, 'projects', projectId, 'consumableLists', listId);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      name: cleanName,
+      turbineNumber: String(turbineNumber || '').trim().slice(0, 60),
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export async function deleteConsumableList(projectId, listId) {
+  requireUser();
+  const ref = doc(db, 'projects', projectId, 'consumableLists', listId);
+  await commitWriteQueued(deleteDoc(ref));
+}
+
+export async function addItemsToConsumableList(list, selectedInventoryItems) {
+  const { email } = requireUser();
+  if (!list?.projectId || !list?.id) throw new Error('Lista inválida.');
+  const currentItems = Array.isArray(list.items) ? list.items : [];
+  const existingInvIds = new Set(currentItems.map((it) => it.inventoryItemId));
+  const additions = (selectedInventoryItems || [])
+    .filter((inv) => inv?.id && !existingInvIds.has(inv.id))
+    .map((inv) => {
+      const rawPhoto = String(inv.photoUrl || '').trim();
+      const compactPhoto =
+        rawPhoto.startsWith('http://') || rawPhoto.startsWith('https://')
+          ? rawPhoto.slice(0, 500)
+          : rawPhoto.length <= 15000
+          ? rawPhoto
+          : '';
+      return {
+        id: makeSubId('cli'),
+        seqOrder: 1,
+        inventoryItemId: inv.id,
+        name: String(inv.name || '').trim().slice(0, 80),
+        code: String(inv.code || '').trim().slice(0, 40),
+        brand: String(inv.brand || '').trim().slice(0, 60),
+        photoUrl: compactPhoto,
+        unit: inventoryUnitMeta(inv.unit).id,
+        logs: [],
+      };
+    });
+  if (additions.length === 0) return;
+  const merged = normalizeConsumableLineSequence([...currentItems, ...additions].slice(0, 120));
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: merged,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export async function removeItemFromConsumableList(list, lineItemId) {
+  const { email } = requireUser();
+  const currentItems = Array.isArray(list?.items) ? list.items : [];
+  const updated = normalizeConsumableLineSequence(currentItems.filter((it) => it.id !== lineItemId));
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: updated,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export async function changeConsumableLineUnit(list, lineItemId, newUnitId) {
+  const { email } = requireUser();
+  const unitMeta = inventoryUnitMeta(newUnitId);
+  const currentItems = Array.isArray(list?.items) ? list.items : [];
+  let targetInvId = '';
+  const updated = normalizeConsumableLineSequence(
+    currentItems.map((line) => {
+      if (line.id === lineItemId) {
+        targetInvId = String(line.inventoryItemId || '').trim();
+        return { ...line, unit: unitMeta.id };
+      }
+      return line;
+    })
+  );
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: updated,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  if (targetInvId && isValidFirestoreId(targetInvId)) {
+    const projInvRef = doc(db, 'projects', list.projectId, 'projectInventory', targetInvId);
+    const projSnap = await getDocCacheFirst(projInvRef);
+    if (projSnap?.exists?.()) {
+      await commitWriteQueued(
+        updateDoc(projInvRef, {
+          unit: unitMeta.id,
+          updatedByEmail: email,
+          updatedAt: serverTimestamp(),
+        })
+      ).catch(() => {});
+    } else {
+      const invRef = doc(db, 'inventoryItems', targetInvId);
+      const snap = await getDocCacheFirst(invRef);
+      if (snap?.exists?.()) {
+        await commitWriteQueued(
+          updateDoc(invRef, {
+            unit: unitMeta.id,
+            updatedByEmail: email,
+            updatedAt: serverTimestamp(),
+          })
+        ).catch(() => {});
+      }
+    }
+  }
+}
+
+export async function recordConsumableUsage({
+  list,
+  lineItemId,
+  dateKey,
+  displayDate,
+  quantity,
+  unitId,
+  processName = '',
+  actorName = '',
+  currentInventoryQtyHint = null,
+}) {
+  const { email } = requireUser();
+  const cleanQty = roundQty2(quantity);
+  if (!(cleanQty > 0)) throw new Error('Ingresa una cantidad mayor a cero.');
+  const cleanDate = sanitizeIsoDateKey(dateKey);
+  if (!cleanDate) throw new Error('Fecha inválida.');
+  const unitMeta = inventoryUnitMeta(unitId);
+  const entry = {
+    id: makeSubId('log'),
+    dateKey: cleanDate,
+    displayDate: String(displayDate || cleanDate).trim().slice(0, 24),
+    quantity: cleanQty,
+    unit: unitMeta.id,
+    processName: String(processName || '').trim().slice(0, 80),
+    recordedByEmail: email,
+    recordedByName: String(actorName || email.split('@')[0] || '').trim().slice(0, 100),
+    createdAtMillis: Date.now(),
+  };
+  let targetInvId = '';
+  const currentItems = Array.isArray(list?.items) ? list.items : [];
+  const updated = normalizeConsumableLineSequence(
+    currentItems.map((line) => {
+      if (line.id === lineItemId) {
+        targetInvId = String(line.inventoryItemId || '').trim();
+        const nextLogs = [...(Array.isArray(line.logs) ? line.logs : []), entry].slice(-250);
+        return { ...line, unit: unitMeta.id, logs: nextLogs };
+      }
+      return line;
+    })
+  );
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: updated,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  if (targetInvId && isValidFirestoreId(targetInvId)) {
+    const projInvRef = doc(db, 'projects', list.projectId, 'projectInventory', targetInvId);
+    const projSnap = await getDocCacheFirst(projInvRef);
+    if (projSnap?.exists?.()) {
+      const prev = projSnap.data() || {};
+      const baseStock = Number.isFinite(Number(prev.quantity))
+        ? Number(prev.quantity)
+        : Number(currentInventoryQtyHint) || 0;
+      const nextStock = roundQty2(Math.max(0, baseStock - cleanQty));
+      await commitWriteQueued(
+        updateDoc(projInvRef, {
+          quantity: nextStock,
+          unit: unitMeta.id,
+          updatedByEmail: email,
+          updatedAt: serverTimestamp(),
+        })
+      ).catch(() => {});
+    } else {
+      const invRef = doc(db, 'inventoryItems', targetInvId);
+      const snap = await getDocCacheFirst(invRef);
+      if (snap?.exists?.()) {
+        const prev = snap.data() || {};
+        const baseStock = Number.isFinite(Number(prev.quantity))
+          ? Number(prev.quantity)
+          : Number(currentInventoryQtyHint) || 0;
+        const nextStock = roundQty2(Math.max(0, baseStock - cleanQty));
+        await commitWriteQueued(
+          updateDoc(invRef, {
+            quantity: nextStock,
+            unit: unitMeta.id,
+            updatedByEmail: email,
+            updatedAt: serverTimestamp(),
+          })
+        ).catch(() => {});
+      }
+    }
+  }
+}
+
+export async function deleteConsumableUsageLog({
+  list,
+  lineItemId,
+  logId,
+  restoreInventoryStock = true,
+}) {
+  const { email } = requireUser();
+  let targetInvId = '';
+  let restoredQty = 0;
+  const currentItems = Array.isArray(list?.items) ? list.items : [];
+  const updated = normalizeConsumableLineSequence(
+    currentItems.map((line) => {
+      if (line.id === lineItemId) {
+        targetInvId = String(line.inventoryItemId || '').trim();
+        const logs = Array.isArray(line.logs) ? line.logs : [];
+        const removed = logs.find((l) => l.id === logId);
+        if (removed) restoredQty = Math.max(0, Number(removed.quantity) || 0);
+        return { ...line, logs: logs.filter((l) => l.id !== logId) };
+      }
+      return line;
+    })
+  );
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: updated,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  if (restoreInventoryStock && restoredQty > 0 && targetInvId && isValidFirestoreId(targetInvId)) {
+    const projInvRef = doc(db, 'projects', list.projectId, 'projectInventory', targetInvId);
+    const projSnap = await getDocCacheFirst(projInvRef);
+    if (projSnap?.exists?.()) {
+      const prev = projSnap.data() || {};
+      const baseStock = Math.max(0, Number(prev.quantity) || 0);
+      const nextStock = roundQty2(baseStock + restoredQty);
+      await commitWriteQueued(
+        updateDoc(projInvRef, {
+          quantity: nextStock,
+          updatedByEmail: email,
+          updatedAt: serverTimestamp(),
+        })
+      ).catch(() => {});
+    } else {
+      const invRef = doc(db, 'inventoryItems', targetInvId);
+      const snap = await getDocCacheFirst(invRef);
+      if (snap?.exists?.()) {
+        const prev = snap.data() || {};
+        const baseStock = Math.max(0, Number(prev.quantity) || 0);
+        const nextStock = roundQty2(baseStock + restoredQty);
+        await commitWriteQueued(
+          updateDoc(invRef, {
+            quantity: nextStock,
+            updatedByEmail: email,
+            updatedAt: serverTimestamp(),
+          })
+        ).catch(() => {});
+      }
+    }
+  }
+}
+
 

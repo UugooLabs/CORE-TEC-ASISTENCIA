@@ -407,6 +407,19 @@ fun CollaboratorFichaDetailCard(
                 )
               }
             }
+            if (profile.temporaryWarehouseKeeper) {
+              Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                shape = RoundedCornerShape(8.dp),
+              ) {
+                Text(
+                  text = "Bod. temp",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                  color = MaterialTheme.colorScheme.onTertiaryContainer,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+              }
+            }
           }
         }
 
@@ -812,19 +825,41 @@ fun WorkerProfileDetailDialog(
                     overflow = TextOverflow.Ellipsis,
                   )
                 }
-                if (profile.userCode.isNotBlank()) {
-                  Surface(
-                    color = roleColors.accent.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(8.dp),
+                if (profile.userCode.isNotBlank() || profile.temporaryWarehouseKeeper) {
+                  FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                   ) {
-                    Text(
-                      text = "Código usuario: ${profile.userCode}",
-                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                      color = roleColors.accent,
-                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
+                    if (profile.userCode.isNotBlank()) {
+                      Surface(
+                        color = roleColors.accent.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp),
+                      ) {
+                        Text(
+                          text = "Código usuario: ${profile.userCode}",
+                          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                          color = roleColors.accent,
+                          modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                    }
+                    if (profile.temporaryWarehouseKeeper) {
+                      Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(8.dp),
+                      ) {
+                        Text(
+                          text = "Bodeguero temporal",
+                          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                          color = MaterialTheme.colorScheme.onTertiaryContainer,
+                          modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                    }
                   }
                 }
                 if (isSelf || isAnyAdmin) {
@@ -1277,6 +1312,9 @@ fun EditWorkerProfileDialog(
   var adminTier by remember(initialProfile) {
     mutableStateOf(initialProfile?.resolvedAdminTier ?: AdminTier.NORMAL)
   }
+  var temporaryWarehouseKeeper by remember(initialProfile) {
+    mutableStateOf(initialProfile?.temporaryWarehouseKeeper == true)
+  }
   var selectedProjectIds by remember(initialProfile, activeAdminProjects) {
     val cleanInitialEmail = initialProfile?.normalizedEmail.orEmpty()
     val existingMemberships = if (cleanInitialEmail.isNotBlank()) {
@@ -1573,6 +1611,40 @@ fun EditWorkerProfileDialog(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
+            }
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clickable { temporaryWarehouseKeeper = !temporaryWarehouseKeeper }
+                  .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Bodeguero temporal",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                  )
+                  Text(
+                    text = "Sin cambiar su cargo ni su tipo de asistencia, otorga facultades completas de Bodega.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                androidx.compose.material3.Switch(
+                  checked = temporaryWarehouseKeeper,
+                  onCheckedChange = { temporaryWarehouseKeeper = it },
+                  modifier = Modifier.testTag("worker_temp_bodeguero_switch"),
+                )
+              }
             }
           }
 
@@ -1936,6 +2008,7 @@ fun EditWorkerProfileDialog(
                         photoUrl = photoUrl.ifBlank { knownGooglePhotoForEmail },
                         role = role.name,
                         adminTier = if (role == CollaboratorRole.ADMIN) adminTier.name else AdminTier.NORMAL.name,
+                        temporaryWarehouseKeeper = temporaryWarehouseKeeper,
                         irataLevel = irataLevel.trim().take(40),
                         irataRenewalDate = irataRenewalDate.trim().take(32),
                         gwoCert = gwoCert.trim().take(80),

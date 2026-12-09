@@ -379,14 +379,24 @@
     },
     "InventoryItem": {
       "title": "InventoryItem",
-      "description": "Ítem de inventario por categoría (Consumibles, Herramientas, Accesorios, EPP, Equipo computacional, Repuesto / Otro).",
+      "description": "Ítem de Bodega Central con código, unidad de medida, marca, área, categoría, cantidad disponible, estado físico (excepto consumibles), tipo de control, stock mínimo y fechas de fábrica/vencimiento.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string" },
         "name": { "type": "string" },
         "code": { "type": "string" },
         "category": { "type": "string", "enum": ["CONSUMIBLES", "HERRAMIENTAS", "ACCESORIOS", "EPP", "EQUIPO_COMPUTACIONAL", "REPUESTO_OTRO"] },
-        "quantity": { "type": "integer" },
+        "quantity": { "type": "number" },
+        "unit": { "type": "string", "enum": ["Unid", "Par", "Caja", "Rollo", "kg", "lt", "m", "m2", "set"] },
+        "brand": { "type": "string" },
+        "area": { "type": "string", "enum": ["Bodega", "Proyecto", "Administración", "Prevencion de Riesgos", "Gerencia", "TI"] },
+        "condition": { "type": "string", "enum": ["", "NUEVO", "BUENO", "REGULAR", "CON_OBSERVACION", "DANADO"], "description": "Estado físico del ítem; vacío/no aplica para CONSUMIBLES." },
+        "controlType": { "type": "string", "enum": ["NORMAL", "CONTROLADO"], "description": "Controlado requiere atención especial por stock mínimo, mantenimiento/estado o vencimiento." },
+        "controlReason": { "type": "string", "enum": ["", "STOCK", "MAINTENANCE", "BOTH"] },
+        "minStock": { "type": "number" },
+        "manufacturingDate": { "type": "string", "description": "Fecha de fabricación YYYY-MM-DD (opcional)." },
+        "expiryDate": { "type": "string", "description": "Fecha de vencimiento YYYY-MM-DD (opcional)." },
+        "expiryAlertDays": { "type": "integer", "description": "Días de anticipación para alerta de vencimiento (default 30)." },
         "photoUrl": { "type": "string" },
         "notes": { "type": "string" },
         "createdByEmail": { "type": "string" },
@@ -402,6 +412,231 @@
         "quantity",
         "photoUrl",
         "notes",
+        "createdByEmail",
+        "updatedByEmail",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InventoryBrand": {
+      "title": "InventoryBrand",
+      "description": "Marca guardada para selección rápida al crear o editar ítems de Bodega / Inventario.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "name": { "type": "string" },
+        "nameLower": { "type": "string" },
+        "createdByEmail": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "nameLower", "createdByEmail", "createdAt", "updatedAt"]
+    },
+    "ProjectInventoryItem": {
+      "title": "ProjectInventoryItem",
+      "description": "Stock físico asignado/egresado a un proyecto específico, visible para Técnicos, Supervisores y Admin Gold en terreno.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "projectId": { "type": "string" },
+        "projectName": { "type": "string" },
+        "projectCode": { "type": "string" },
+        "inventoryItemId": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" },
+        "category": { "type": "string", "enum": ["CONSUMIBLES", "HERRAMIENTAS", "ACCESORIOS", "EPP", "EQUIPO_COMPUTACIONAL", "REPUESTO_OTRO"] },
+        "quantity": { "type": "number" },
+        "unit": { "type": "string", "enum": ["Unid", "Par", "Caja", "Rollo", "kg", "lt", "m", "m2", "set"] },
+        "brand": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "condition": { "type": "string", "enum": ["", "NUEVO", "BUENO", "REGULAR", "CON_OBSERVACION", "DANADO"] },
+        "controlType": { "type": "string", "enum": ["NORMAL", "CONTROLADO"] },
+        "controlReason": { "type": "string", "enum": ["", "STOCK", "MAINTENANCE", "BOTH"] },
+        "manufacturingDate": { "type": "string" },
+        "expiryDate": { "type": "string" },
+        "expiryAlertDays": { "type": "integer" },
+        "notes": { "type": "string" },
+        "memberEmails": { "type": "array", "items": { "type": "string" } },
+        "editorEmails": { "type": "array", "items": { "type": "string" } },
+        "bodegueroEmails": { "type": "array", "items": { "type": "string" } },
+        "supervisorEmails": { "type": "array", "items": { "type": "string" } },
+        "adminEmails": { "type": "array", "items": { "type": "string" } },
+        "lastMovementId": { "type": "string" },
+        "updatedByEmail": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "projectName",
+        "inventoryItemId",
+        "name",
+        "category",
+        "quantity",
+        "unit",
+        "memberEmails",
+        "editorEmails",
+        "updatedByEmail",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InventoryMovement": {
+      "title": "InventoryMovement",
+      "description": "Registro inmutable de Ingresos, Egresos y Devoluciones de Bodega con seguimiento de estado físico y destino.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "movementType": { "type": "string", "enum": ["INGRESO", "EGRESO", "DEVOLUCION"] },
+        "inventoryItemId": { "type": "string" },
+        "itemName": { "type": "string" },
+        "itemCode": { "type": "string" },
+        "itemCategory": { "type": "string", "enum": ["CONSUMIBLES", "HERRAMIENTAS", "ACCESORIOS", "EPP", "EQUIPO_COMPUTACIONAL", "REPUESTO_OTRO"] },
+        "unit": { "type": "string", "enum": ["Unid", "Par", "Caja", "Rollo", "kg", "lt", "m", "m2", "set"] },
+        "brand": { "type": "string" },
+        "quantity": { "type": "number" },
+        "destinationType": { "type": "string", "enum": ["BODEGA", "PROYECTO", "OTRO"] },
+        "projectId": { "type": "string" },
+        "projectName": { "type": "string" },
+        "projectCode": { "type": "string" },
+        "destinationDetail": { "type": "string" },
+        "returnToTarget": { "type": "string", "enum": ["", "BODEGA", "PROYECTO"] },
+        "previousCondition": { "type": "string", "enum": ["", "NUEVO", "BUENO", "REGULAR", "CON_OBSERVACION", "DANADO"] },
+        "newCondition": { "type": "string", "enum": ["", "NUEVO", "BUENO", "REGULAR", "CON_OBSERVACION", "DANADO"] },
+        "relatedRequestId": { "type": "string" },
+        "notes": { "type": "string" },
+        "performedByEmail": { "type": "string" },
+        "performedByName": { "type": "string" },
+        "createdAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "movementType",
+        "inventoryItemId",
+        "itemName",
+        "itemCategory",
+        "unit",
+        "quantity",
+        "destinationType",
+        "performedByEmail",
+        "createdAtMillis",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InventoryRequest": {
+      "title": "InventoryRequest",
+      "description": "Solicitud enviada desde el carrito de proyecto (Técnico, Supervisor, Admin Gold) para aprobación y despacho automático por Bodeguero o Admin Platinum.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "projectId": { "type": "string" },
+        "projectName": { "type": "string" },
+        "projectCode": { "type": "string" },
+        "turbineNumber": { "type": "string" },
+        "memberEmails": { "type": "array", "items": { "type": "string" } },
+        "editorEmails": { "type": "array", "items": { "type": "string" } },
+        "bodegueroEmails": { "type": "array", "items": { "type": "string" } },
+        "supervisorEmails": { "type": "array", "items": { "type": "string" } },
+        "adminEmails": { "type": "array", "items": { "type": "string" } },
+        "requesterEmail": { "type": "string" },
+        "requesterName": { "type": "string" },
+        "requesterRole": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED_DISPATCHED", "PARTIAL_DISPATCHED", "REJECTED"] },
+        "lines": { "type": "array" },
+        "notes": { "type": "string" },
+        "resolvedByEmail": { "type": "string" },
+        "resolvedByName": { "type": "string" },
+        "resolvedByRole": { "type": "string" },
+        "resolutionNote": { "type": "string" },
+        "requestedAtMillis": { "type": "integer" },
+        "resolvedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "projectName",
+        "memberEmails",
+        "editorEmails",
+        "requesterEmail",
+        "requesterName",
+        "status",
+        "lines",
+        "requestedAtMillis",
+        "resolvedAtMillis",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConsumableList": {
+      "title": "ConsumableList",
+      "description": "Lista diaria/por proceso de consumibles asignados a un proyecto con descuento automático en inventario.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "projectId": { "type": "string" },
+        "projectName": { "type": "string" },
+        "projectCode": { "type": "string" },
+        "turbineNumber": { "type": "string" },
+        "name": { "type": "string" },
+        "memberEmails": { "type": "array", "items": { "type": "string" } },
+        "editorEmails": { "type": "array", "items": { "type": "string" } },
+        "bodegueroEmails": { "type": "array", "items": { "type": "string" } },
+        "supervisorEmails": { "type": "array", "items": { "type": "string" } },
+        "adminEmails": { "type": "array", "items": { "type": "string" } },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "seqOrder": { "type": "integer" },
+              "inventoryItemId": { "type": "string" },
+              "name": { "type": "string" },
+              "code": { "type": "string" },
+              "brand": { "type": "string" },
+              "photoUrl": { "type": "string" },
+              "unit": { "type": "string", "enum": ["Unid", "Par", "Caja", "Rollo", "kg", "lt", "m", "m2", "set"] },
+              "logs": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": { "type": "string" },
+                    "dateKey": { "type": "string" },
+                    "displayDate": { "type": "string" },
+                    "quantity": { "type": "number" },
+                    "unit": { "type": "string" },
+                    "processName": { "type": "string" },
+                    "recordedByEmail": { "type": "string" },
+                    "recordedByName": { "type": "string" },
+                    "createdAtMillis": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "deleted": { "type": "boolean" },
+        "createdByEmail": { "type": "string" },
+        "updatedByEmail": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "projectName",
+        "name",
+        "memberEmails",
+        "editorEmails",
+        "items",
+        "deleted",
         "createdByEmail",
         "updatedByEmail",
         "createdAt",
@@ -430,16 +665,36 @@
       "schema": { "$ref": "#/entities/AttendanceApprovalRequest" },
       "description": "Bandeja de solicitudes de aprobación de asistencia por proyecto."
     },
+    "/projects/{projectId}/consumableLists/{listId}": {
+      "schema": { "$ref": "#/entities/ConsumableList" },
+      "description": "Listas de consumo de consumibles asignadas a un proyecto con seguimiento diario y por proceso."
+    },
+    "/projects/{projectId}/projectInventory/{itemId}": {
+      "schema": { "$ref": "#/entities/ProjectInventoryItem" },
+      "description": "Stock físico asignado a cada proyecto desde Bodega Central."
+    },
     "/workerProfiles/{profileId}": {
       "schema": { "$ref": "#/entities/WorkerProfile" },
       "description": "Fichas de perfil administradas por Administrativos y legibles por su titular."
     },
     "/workspaceConfig/{configId}": {
-      "description": "Configuración compartida de jornadas laborales, catálogo de códigos, despacho diario Telegram, versión APK (appRelease) y directorio de administradores aprobadores (admins)."
+      "description": "Configuración compartida de jornadas laborales, catálogo de códigos, despacho diario Telegram, versión APK (appRelease) y directorio de administradores/bodegueros (admins)."
     },
     "/inventoryItems/{itemId}": {
       "schema": { "$ref": "#/entities/InventoryItem" },
-      "description": "Catálogo compartido de inventario con foto, código, categoría y cantidad disponible."
+      "description": "Catálogo compartido de Bodega Central con estado, control, stock mínimo, fechas de fábrica/vencimiento y alertas."
+    },
+    "/inventoryBrands/{brandId}": {
+      "schema": { "$ref": "#/entities/InventoryBrand" },
+      "description": "Catálogo compartido de marcas guardadas para selección rápida."
+    },
+    "/inventoryMovements/{movementId}": {
+      "schema": { "$ref": "#/entities/InventoryMovement" },
+      "description": "Libro auditable de Ingresos, Egresos y Devoluciones de Bodega."
+    },
+    "/inventoryRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/InventoryRequest" },
+      "description": "Solicitudes enviadas desde el carrito de proyecto para autorización y despacho automático por Bodeguero / Platinum."
     },
     "/standaloneAttendance/{attendanceId}": {
       "schema": { "$ref": "#/entities/AttendanceRecord" },

@@ -138,6 +138,8 @@ data class EffectiveUserCapabilities(
   val isWorkspaceLoading: Boolean = false,
   val hasWorkspaceAccess: Boolean = true,
   val isBodegueroEffective: Boolean = false,
+  val isTemporaryBodeguero: Boolean = false,
+  val isOfficialBodeguero: Boolean = false,
 ) {
   val isPreviewActive: Boolean
     get() = isRealPlatinum && activePreview != null
@@ -145,8 +147,18 @@ data class EffectiveUserCapabilities(
   val canRotateRoles: Boolean
     get() = isRealPlatinum
 
+  val isCorporateSolo: Boolean
+    get() = effectiveAdminTier == AdminTier.CORPORATE
+
+  val isBodegueroSolo: Boolean
+    get() = (isOfficialBodeguero || (isBodegueroEffective && !isTemporaryBodeguero)) &&
+      !isAnyAdminEffective && !isAnySupervisorEffective
+
+  val hasBodegaNavTab: Boolean
+    get() = hasWorkspaceAccess && (isBodegueroSolo || (isCorporateSolo && isBodegueroEffective))
+
   val canSeeProjectsTab: Boolean
-    get() = hasWorkspaceAccess && effectiveAdminTier != AdminTier.CORPORATE
+    get() = hasWorkspaceAccess && effectiveAdminTier != AdminTier.CORPORATE && !isBodegueroSolo
 
   val canApproveAllAttendanceRequests: Boolean
     get() = isAnyAdminEffective && effectiveAdminTier != AdminTier.CORPORATE
@@ -157,21 +169,26 @@ data class EffectiveUserCapabilities(
   val canApproveSupervisorInbox: Boolean
     get() = canApproveAllAttendanceRequests || isAnySupervisorEffective
 
-  val isCorporateSolo: Boolean
-    get() = effectiveAdminTier == AdminTier.CORPORATE
-
-  val isBodegueroSolo: Boolean
-    get() = isBodegueroEffective && !isAnyAdminEffective && !isAnySupervisorEffective
-
   val isSoloRestrictedAttendance: Boolean
     get() = isCorporateSolo || isBodegueroSolo
 
   val isPlatinumEffective: Boolean
     get() = effectiveAdminTier == AdminTier.PLATINUM
 
+  val canUseConsumableListsRole: Boolean
+    get() = (isBodegueroEffective || effectiveAdminTier != AdminTier.CORPORATE) &&
+      (activePreview?.simulatedRole != CollaboratorRole.VIEWER) &&
+      (isAnyAdminEffective || isAnySupervisorEffective || isBodegueroEffective)
+
   val statusLabel: String
     get() = when {
       activePreview != null -> "Vista previa: ${activePreview.label}"
+      isTemporaryBodeguero && !isOfficialBodeguero -> when {
+        isCorporateSolo -> "Corporativo · Bodeguero temp."
+        realAdminTier != null -> "${realAdminTier.shortLabel} · Bodeguero temp."
+        isAnySupervisorEffective -> "Supervisor · Bodeguero temp."
+        else -> "Bodeguero temporal"
+      }
       realAdminTier != null -> realAdminTier.label
       isAnySupervisorEffective -> "Supervisor"
       isBodegueroSolo -> "Bodeguero"
@@ -226,6 +243,7 @@ data class WorkerProfile(
   val role: String = CollaboratorRole.EDITOR.name,
   val adminTier: String = AdminTier.NORMAL.name,
   val userCode: String = "",
+  val temporaryWarehouseKeeper: Boolean = false,
   val irataLevel: String = "",
   val irataRenewalDate: String = "",
   val gwoCert: String = "",
@@ -240,6 +258,10 @@ data class WorkerProfile(
   @get:Exclude
   val normalizedEmail: String
     get() = email.trim().lowercase(Locale.ROOT)
+
+  @get:Exclude
+  val normalizedUserCode: String
+    get() = normalizeUserCode(userCode)
 
   @get:Exclude
   val resolvedRole: CollaboratorRole
@@ -257,6 +279,54 @@ data class WorkerProfile(
 
   fun bestDisplayName(): String =
     displayName.trim().ifBlank { normalizedEmail.substringBefore("@").ifBlank { "Integrante" } }
+}
+
+fun normalizeUserCode(raw: String): String =
+  raw.trim().uppercase(Locale.ROOT).take(30)
+
+fun resolveWorkerProfileForIdentity(
+  workerProfiles: List<WorkerProfile>,
+  email: String = "",
+  userCode: String = "",
+  uid: String = "",
+): WorkerProfile? {
+  val cleanCode = normalizeUserCode(userCode)
+  val cleanEmail = email.trim().lowercase(Locale.ROOT)
+  if (cleanCode.isNotBlank()) {
+    val byCode = workerProfiles.firstOrNull { normalizeUserCode(it.userCode) == cleanCode }
+    if (byCode != null) return byCode
+  }
+  if (cleanEmail.isNotBlank()) {
+    val byEmail = workerProfiles.firstOrNull { it.normalizedEmail == cleanEmail }
+    if (byEmail != null) return byEmail
+  }
+  if (uid.isNotBlank()) {
+    val byUidEmail = workerProfiles.firstOrNull { it.normalizedEmail.equals(uid.trim(), ignoreCase = true) }
+    if (byUidEmail != null) return byUidEmail
+  }
+  return null
+}
+
+fun resolveCanonicalPersonKey(
+  userId: String = "",
+  email: String = "",
+  userCode: String = "",
+  workerProfiles: List<WorkerProfile> = emptyList(),
+): String {
+  val matched = resolveWorkerProfileForIdentity(
+    workerProfiles = workerProfiles,
+    email = email,
+    userCode = userCode,
+    uid = userId,
+  )
+  if (matched != null && matched.normalizedEmail.isNotBlank()) {
+    return matched.normalizedEmail
+  }
+  val cleanCode = normalizeUserCode(userCode)
+  if (cleanCode.isNotBlank()) return "code:$cleanCode"
+  val cleanEmail = email.trim().lowercase(Locale.ROOT)
+  if (cleanEmail.isNotBlank()) return cleanEmail
+  return userId.trim()
 }
 
 fun workerProfileDocId(emailOrName: String): String {
@@ -626,6 +696,7 @@ data class AttendanceRecord(
   val userId: String = "",
   val userEmail: String = "",
   val userName: String = "",
+  val userCode: String = "",
   val markedByEmail: String = "",
   val markedByName: String = "",
   val markedAtMillis: Long = 0L,
@@ -724,10 +795,43 @@ data class AttendanceRecord(
   val normalizedEmail: String
     get() = userEmail.trim().lowercase(Locale.ROOT)
 
-  fun belongsToUser(uid: String, emailLower: String): Boolean {
+  @get:Exclude
+  val normalizedUserCode: String
+    get() = normalizeUserCode(userCode)
+
+  fun belongsToUser(
+    uid: String,
+    emailLower: String,
+    targetUserCode: String = "",
+    workerProfiles: List<WorkerProfile> = emptyList(),
+  ): Boolean {
     val cleanEmail = emailLower.trim().lowercase(Locale.ROOT)
-    return (cleanEmail.isNotBlank() && normalizedEmail == cleanEmail) ||
-      (uid.isNotBlank() && userId == uid)
+    val cleanCode = normalizeUserCode(targetUserCode).ifBlank {
+      workerProfiles.firstOrNull { cleanEmail.isNotBlank() && it.normalizedEmail == cleanEmail }
+        ?.let { normalizeUserCode(it.userCode) }
+        .orEmpty()
+    }
+    if (cleanEmail.isNotBlank() && normalizedEmail == cleanEmail) return true
+    if (uid.isNotBlank() && userId == uid) return true
+    if (cleanCode.isNotBlank() && normalizedUserCode.isNotBlank() && normalizedUserCode == cleanCode) return true
+    if (workerProfiles.isNotEmpty()) {
+      val recProfile = resolveWorkerProfileForIdentity(
+        workerProfiles = workerProfiles,
+        email = normalizedEmail,
+        userCode = userCode,
+        uid = userId,
+      )
+      val targetProfile = resolveWorkerProfileForIdentity(
+        workerProfiles = workerProfiles,
+        email = cleanEmail,
+        userCode = cleanCode,
+        uid = uid,
+      )
+      if (recProfile != null && targetProfile != null && recProfile.normalizedEmail == targetProfile.normalizedEmail) {
+        return true
+      }
+    }
+    return false
   }
 }
 
@@ -736,16 +840,23 @@ data class AttendanceRecord(
 data class CrewMember(
   val email: String = "",
   val displayName: String = "",
+  val userCode: String = "",
 ) {
   val normalizedEmail: String
     get() = email.trim().lowercase(Locale.ROOT)
 
+  @get:Exclude
+  val normalizedUserCode: String
+    get() = normalizeUserCode(userCode)
+
   fun bestLabel(): String = displayName.ifBlank { normalizedEmail.substringBefore("@") }
 
-  fun toMap(): Map<String, Any> = mapOf(
-    "email" to normalizedEmail.take(120),
-    "displayName" to displayName.trim().take(100),
-  )
+  fun toMap(): Map<String, Any> = buildMap {
+    put("email", normalizedEmail.take(120))
+    put("displayName", displayName.trim().take(100))
+    val cleanCode = normalizedUserCode
+    if (cleanCode.isNotBlank()) put("userCode", cleanCode)
+  }
 }
 
 @Keep
@@ -814,6 +925,7 @@ data class AttendanceApprovalRequest(
   val targetRecordId: String = "",
   val targetUserEmail: String = "",
   val targetUserName: String = "",
+  val userCode: String = "",
   val workType: String = AttendanceWorkType.PROYECTO.name,
   val customActivityId: String = "",
   val modality: String = AttendanceModality.NORMAL.name,
@@ -1237,6 +1349,7 @@ data class UserMonthlyProfileStats(
   val viajeDaysCount: Int = 0,
   val cursoDaysCount: Int = 0,
   val congresoDaysCount: Int = 0,
+  val oficinaDaysCount: Int = 0,
   val weeklyBreakdown: List<WeeklyAttendanceSummary>,
   val calendarDays: List<CalendarDayEntry>,
   val filledRecords: List<AttendanceRecord>,
@@ -1671,11 +1784,19 @@ fun computeRecordOvertimeMap(
   allRecords: List<AttendanceRecord>,
   policy: OvertimePolicy = OvertimePolicy.defaultSchedulePolicy(),
   policyByProject: Map<String, OvertimePolicy> = emptyMap(),
+  workerProfiles: List<WorkerProfile> = emptyList(),
 ): Map<String, AttendanceOvertimeBreakdown> {
   val result = HashMap<String, AttendanceOvertimeBreakdown>(allRecords.size)
   val byPerson = allRecords
     .filter { it.durationMinutes > 0 && it.resolvedWorkType != AttendanceWorkType.CASA }
-    .groupBy { it.normalizedEmail.ifBlank { it.userId } }
+    .groupBy { rec ->
+      resolveCanonicalPersonKey(
+        userId = rec.userId,
+        email = rec.normalizedEmail,
+        userCode = rec.userCode,
+        workerProfiles = workerProfiles,
+      )
+    }
 
   byPerson.values.forEach { personRecords ->
     val remainingDailyByDate = HashMap<String, Int>()
@@ -1767,12 +1888,14 @@ fun computeMonthlyAttendanceSummary(
   policyByProject: Map<String, OvertimePolicy> = emptyMap(),
   asOfDateKey: String = currentTodayDateKey(),
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
+  workerProfiles: List<WorkerProfile> = emptyList(),
+  filterUserCode: String? = null,
 ): MonthlyAttendanceSummary {
-  val overtimeMap = computeRecordOvertimeMap(records, overtimePolicy, policyByProject)
-  val filterActive = filterUserId != null || !filterUserEmail.isNullOrBlank()
+  val overtimeMap = computeRecordOvertimeMap(records, overtimePolicy, policyByProject, workerProfiles)
+  val filterActive = filterUserId != null || !filterUserEmail.isNullOrBlank() || !filterUserCode.isNullOrBlank()
   val scoped = records.filter { rec ->
     rec.monthKey == monthKey &&
-      (!filterActive || rec.belongsToUser(filterUserId.orEmpty(), filterUserEmail.orEmpty())) &&
+      (!filterActive || rec.belongsToUser(filterUserId.orEmpty(), filterUserEmail.orEmpty(), filterUserCode.orEmpty(), workerProfiles)) &&
       (rec.entryTime.isNotBlank() || rec.exitTime.isNotBlank() || rec.resolvedWorkType == AttendanceWorkType.CASA)
   }
   val workedScoped = scoped.filter {
@@ -1822,7 +1945,14 @@ fun computeMonthlyAttendanceSummary(
     .sortedByDescending { it.daysCount }
 
   val byPerson = scoped
-    .groupBy { it.normalizedEmail.ifBlank { it.userId } }
+    .groupBy { rec ->
+      resolveCanonicalPersonKey(
+        userId = rec.userId,
+        email = rec.normalizedEmail,
+        userCode = rec.userCode,
+        workerProfiles = workerProfiles,
+      )
+    }
     .map { (key, group) ->
       val bestName = group.firstNotNullOfOrNull { it.userName.takeIf { n -> n.isNotBlank() } }
         ?: key.substringBefore("@")
@@ -1906,18 +2036,25 @@ fun filterMyAndMarkedAttendanceRecords(
   monthKey: String,
   currentUserId: String,
   currentUserEmail: String,
+  workerProfiles: List<WorkerProfile> = emptyList(),
+  currentUserCode: String = "",
 ): List<AttendanceRecord> {
   val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+  val cleanCode = normalizeUserCode(currentUserCode).ifBlank {
+    workerProfiles.firstOrNull { cleanEmail.isNotBlank() && it.normalizedEmail == cleanEmail }
+      ?.let { normalizeUserCode(it.userCode) }
+      .orEmpty()
+  }
   return records
     .filter { rec ->
       rec.monthKey == monthKey &&
         (rec.entryTime.isNotBlank() || rec.exitTime.isNotBlank() || rec.resolvedWorkType == AttendanceWorkType.CASA) &&
-        (rec.belongsToUser(currentUserId, cleanEmail) ||
+        (rec.belongsToUser(currentUserId, cleanEmail, cleanCode, workerProfiles) ||
           (cleanEmail.isNotBlank() && rec.markedByEmail.equals(cleanEmail, ignoreCase = true)))
     }
     .sortedWith(
       compareByDescending<AttendanceRecord> { it.dateKey }
-        .thenByDescending { it.belongsToUser(currentUserId, cleanEmail) }
+        .thenByDescending { it.belongsToUser(currentUserId, cleanEmail, cleanCode, workerProfiles) }
         .thenBy { it.userName.ifBlank { it.normalizedEmail }.lowercase(Locale.ROOT) }
         .thenByDescending { it.entryTime }
     )
@@ -2203,14 +2340,19 @@ fun computeUserMonthlyProfileStats(
   asOfDateKey: String = currentTodayDateKey(),
   projects: List<Project> = emptyList(),
   workerProfiles: List<WorkerProfile> = emptyList(),
+  targetUserCode: String = "",
 ): UserMonthlyProfileStats {
-  val overtimeMap = computeRecordOvertimeMap(allRecords, defaultPolicy, policyByProject)
+  val overtimeMap = computeRecordOvertimeMap(allRecords, defaultPolicy, policyByProject, workerProfiles)
   val cleanEmail = targetUserEmail.trim().lowercase(Locale.ROOT)
-  val workerProfile = cleanEmail.takeIf { it.isNotBlank() }?.let { em ->
-    workerProfiles.firstOrNull { it.normalizedEmail == em }
-  }
+  val workerProfile = resolveWorkerProfileForIdentity(
+    workerProfiles = workerProfiles,
+    email = cleanEmail,
+    userCode = targetUserCode,
+    uid = targetUserId,
+  )
+  val cleanCode = normalizeUserCode(targetUserCode).ifBlank { workerProfile?.normalizedUserCode.orEmpty() }
   val userAllRecords = allRecords.filter { rec ->
-    rec.belongsToUser(targetUserId, cleanEmail) &&
+    rec.belongsToUser(targetUserId, cleanEmail, cleanCode, workerProfiles) &&
       (rec.entryTime.isNotBlank() || rec.exitTime.isNotBlank() || rec.resolvedWorkType == AttendanceWorkType.CASA)
   }
   val userMonthRecords = userAllRecords.filter { rec -> rec.monthKey == monthKey }
@@ -2377,6 +2519,10 @@ fun computeUserMonthlyProfileStats(
     day.records.any { it.resolvedWorkType == AttendanceWorkType.CONGRESO } &&
       day.records.none { it.resolvedWorkType == AttendanceWorkType.PROYECTO }
   }
+  val oficinaDays = workedDays.count { day ->
+    day.records.any { it.resolvedWorkType == AttendanceWorkType.OFICINA } &&
+      day.records.none { it.resolvedWorkType == AttendanceWorkType.PROYECTO }
+  }
   val casaDays = calendarDays.count { it.category == CalendarDayCategory.CASA }
   val extra100Days = workedDays.count { it.category == CalendarDayCategory.WORK_100 }
   val completedShifts = userMonthRecords.count {
@@ -2409,6 +2555,7 @@ fun computeUserMonthlyProfileStats(
     viajeDaysCount = viajeDays,
     cursoDaysCount = cursoDays,
     congresoDaysCount = congresoDays,
+    oficinaDaysCount = oficinaDays,
     weeklyBreakdown = weeklyBreakdown,
     calendarDays = calendarDays,
     filledRecords = filledRecords,
@@ -2702,15 +2849,20 @@ fun predefinedProjectCrewMembers(
     return fichaName ?: projProfName ?: rawLabel.trim().ifBlank { selfFallback ?: email.substringBefore("@") }
   }
 
-  fun putPredefined(emailRaw: String, labelRaw: String = "") {
+  fun putPredefined(emailRaw: String, labelRaw: String = "", codeRaw: String = "") {
     val email = emailRaw.trim().lowercase(Locale.ROOT)
     if (email.isBlank()) return
     val resolvedLabel = enrichLabel(email, labelRaw)
+    val resolvedCode = normalizeUserCode(codeRaw).ifBlank {
+      profilesByEmail[email]?.normalizedUserCode.orEmpty()
+    }
     val existing = byEmail[email]
     if (existing == null) {
-      byEmail[email] = CrewMember(email = email, displayName = resolvedLabel)
-    } else if (existing.displayName.isBlank() || existing.displayName == email.substringBefore("@")) {
-      byEmail[email] = existing.copy(displayName = resolvedLabel)
+      byEmail[email] = CrewMember(email = email, displayName = resolvedLabel, userCode = resolvedCode)
+    } else {
+      val betterName = if (existing.displayName.isBlank() || existing.displayName == email.substringBefore("@")) resolvedLabel else existing.displayName
+      val betterCode = existing.userCode.ifBlank { resolvedCode }
+      byEmail[email] = existing.copy(displayName = betterName, userCode = betterCode)
     }
   }
 
@@ -2721,10 +2873,10 @@ fun predefinedProjectCrewMembers(
     putPredefined(email)
   }
   project.crewRoster.forEach { member ->
-    putPredefined(member.normalizedEmail, member.displayName)
+    putPredefined(member.normalizedEmail, member.displayName, member.userCode)
   }
   extraMembers.forEach { member ->
-    putPredefined(member.normalizedEmail, member.displayName)
+    putPredefined(member.normalizedEmail, member.displayName, member.userCode)
   }
   return deduplicateCrewMembersByEmailAndName(byEmail.values.toList())
 }
@@ -3219,6 +3371,245 @@ enum class InventoryCategory(
   }
 }
 
+enum class InventoryUnit(
+  val code: String,
+  val label: String,
+  val shortLabel: String,
+) {
+  UNID("Unid", "Unid", "Unid"),
+  PAR("Par", "Par", "Par"),
+  CAJA("Caja", "Caja", "Caja"),
+  ROLLO("Rollo", "Rollo", "Rollo"),
+  KG("kg", "kg", "kg"),
+  LT("lt", "lt", "lt"),
+  M("m", "m", "m"),
+  M2("m2", "m² (metro cuadrado)", "m²"),
+  SET("set", "set", "set");
+
+  companion object {
+    fun fromRaw(raw: String?): InventoryUnit {
+      val clean = raw.orEmpty().trim().lowercase(Locale.ROOT)
+      if (clean == "m²" || clean == "metro cuadrado") return M2
+      return entries.firstOrNull { it.code.lowercase(Locale.ROOT) == clean || it.name.lowercase(Locale.ROOT) == clean } ?: UNID
+    }
+  }
+}
+
+enum class InventoryArea(
+  val rawValue: String,
+  val label: String,
+) {
+  BODEGA("Bodega", "Bodega"),
+  PROYECTO("Proyecto", "Proyecto"),
+  ADMINISTRACION("Administración", "Administración"),
+  PREVENCION_RIESGOS("Prevencion de Riesgos", "Prevención de Riesgos"),
+  GERENCIA("Gerencia", "Gerencia"),
+  TI("TI", "TI");
+
+  companion object {
+    fun fromRaw(raw: String?): InventoryArea {
+      val clean = raw.orEmpty().trim().lowercase(Locale.ROOT)
+      if (clean.isBlank()) return BODEGA
+      return when (clean) {
+        "bodega" -> BODEGA
+        "proyecto" -> PROYECTO
+        "administración", "administracion" -> ADMINISTRACION
+        "prevencion de riesgos", "prevención de riesgos" -> PREVENCION_RIESGOS
+        "gerencia" -> GERENCIA
+        "ti" -> TI
+        else -> BODEGA
+      }
+    }
+  }
+}
+
+enum class InventoryCondition(
+  val rawValue: String,
+  val label: String,
+) {
+  NUEVO("NUEVO", "Nuevo"),
+  BUENO("BUENO", "Bueno"),
+  REGULAR("REGULAR", "Regular"),
+  CON_OBSERVACION("CON_OBSERVACION", "Con Observación"),
+  DANADO("DANADO", "Dañado");
+
+  companion object {
+    fun fromRaw(raw: String?): InventoryCondition? {
+      val clean = raw.orEmpty().trim().uppercase(Locale.ROOT)
+      if (clean.isBlank()) return null
+      return entries.firstOrNull { it.name == clean || it.rawValue == clean || it.label.equals(raw?.trim(), ignoreCase = true) }
+    }
+  }
+}
+
+enum class InventoryControlType(
+  val rawValue: String,
+  val label: String,
+) {
+  NORMAL("NORMAL", "Normal"),
+  CONTROLADO("CONTROLADO", "Controlado");
+
+  companion object {
+    fun fromRaw(raw: String?): InventoryControlType {
+      val clean = raw.orEmpty().trim().uppercase(Locale.ROOT)
+      return if (clean == "CONTROLADO") CONTROLADO else NORMAL
+    }
+  }
+}
+
+enum class InventoryControlReason(
+  val rawValue: String,
+  val label: String,
+) {
+  NONE("", "General"),
+  STOCK("STOCK", "Stock bajo"),
+  MAINTENANCE("MAINTENANCE", "Mantenimiento / Estado"),
+  BOTH("BOTH", "Stock y Mantenimiento");
+
+  companion object {
+    fun fromRaw(raw: String?): InventoryControlReason {
+      val clean = raw.orEmpty().trim().uppercase(Locale.ROOT)
+      return entries.firstOrNull { it.rawValue == clean || it.name == clean } ?: NONE
+    }
+  }
+}
+
+enum class InventoryMovementType(
+  val rawValue: String,
+  val label: String,
+) {
+  INGRESO("INGRESO", "Ingreso"),
+  EGRESO("EGRESO", "Egreso"),
+  DEVOLUCION("DEVOLUCION", "Devolución");
+
+  companion object {
+    fun fromRaw(raw: String?): InventoryMovementType {
+      val clean = raw.orEmpty().trim().uppercase(Locale.ROOT)
+      return entries.firstOrNull { it.name == clean || it.rawValue == clean } ?: INGRESO
+    }
+  }
+}
+
+enum class InventoryDestinationType(
+  val rawValue: String,
+  val label: String,
+) {
+  BODEGA("BODEGA", "Bodega"),
+  PROYECTO("PROYECTO", "Proyecto"),
+  OTRO("OTRO", "Otro");
+
+  companion object {
+    fun fromRaw(raw: String?): InventoryDestinationType {
+      val clean = raw.orEmpty().trim().uppercase(Locale.ROOT)
+      return entries.firstOrNull { it.name == clean || it.rawValue == clean } ?: BODEGA
+    }
+  }
+}
+
+enum class InventoryRequestStatus(
+  val rawValue: String,
+  val label: String,
+) {
+  PENDING("PENDING", "Pendiente"),
+  APPROVED_DISPATCHED("APPROVED_DISPATCHED", "Aprobada y despachada"),
+  PARTIAL_DISPATCHED("PARTIAL_DISPATCHED", "Despacho parcial"),
+  REJECTED("REJECTED", "Rechazada");
+
+  companion object {
+    fun fromRaw(raw: String?): InventoryRequestStatus {
+      val clean = raw.orEmpty().trim().uppercase(Locale.ROOT)
+      return entries.firstOrNull { it.name == clean || it.rawValue == clean } ?: PENDING
+    }
+  }
+}
+
+data class InventoryAlertStatus(
+  val isOutOfStock: Boolean = false,
+  val isLowStock: Boolean = false,
+  val isExpired: Boolean = false,
+  val isExpiringSoon: Boolean = false,
+  val daysUntilExpiry: Long? = null,
+  val isDamaged: Boolean = false,
+  val needsAttentionCondition: Boolean = false,
+  val isControlledAttention: Boolean = false,
+) {
+  val hasAnyAlert: Boolean
+    get() = isOutOfStock || isLowStock || isExpired || isExpiringSoon || needsAttentionCondition || isControlledAttention
+}
+
+private fun parseIsoDateToEpochDay(isoDate: String?): Long? {
+  val clean = isoDate.orEmpty().trim()
+  if (!clean.matches(Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))) return null
+  val parts = clean.split("-")
+  val year = parts[0].toIntOrNull() ?: return null
+  val month = parts[1].toIntOrNull() ?: return null
+  val day = parts[2].toIntOrNull() ?: return null
+  val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+    clear()
+    set(year, month - 1, day, 0, 0, 0)
+  }
+  return kotlin.math.floor(cal.timeInMillis.toDouble() / 86_400_000.0).toLong()
+}
+
+fun todayIsoDateKeyUtc(): String {
+  val cal = java.util.Calendar.getInstance()
+  return String.format(
+    Locale.US,
+    "%04d-%02d-%02d",
+    cal.get(java.util.Calendar.YEAR),
+    cal.get(java.util.Calendar.MONTH) + 1,
+    cal.get(java.util.Calendar.DAY_OF_MONTH),
+  )
+}
+
+fun evaluateInventoryItemAlerts(
+  item: InventoryItem,
+  todayIso: String = todayIsoDateKeyUtc(),
+): InventoryAlertStatus {
+  val qty = item.quantity.coerceAtLeast(0.0)
+  val minStock = item.minStock.coerceAtLeast(0.0)
+  val outOfStock = qty <= 0.0
+  val lowStock = !outOfStock && minStock > 0.0 && qty <= minStock
+
+  val alertDays = item.expiryAlertDays.coerceIn(1, 365)
+  val todayEpoch = parseIsoDateToEpochDay(todayIso)
+  val expiryEpoch = parseIsoDateToEpochDay(item.expiryDate)
+  val daysLeft = if (todayEpoch != null && expiryEpoch != null) (expiryEpoch - todayEpoch) else null
+  val isExpired = daysLeft != null && daysLeft < 0L
+  val isExpiringSoon = daysLeft != null && daysLeft in 0L..alertDays.toLong()
+
+  val cond = item.resolvedCondition
+  val isDamaged = cond == InventoryCondition.DANADO
+  val needsConditionAttention = cond == InventoryCondition.REGULAR ||
+    cond == InventoryCondition.CON_OBSERVACION ||
+    cond == InventoryCondition.DANADO
+  val isControlled = item.resolvedControlType == InventoryControlType.CONTROLADO
+  val controlledAttention = isControlled && (outOfStock || lowStock || isExpired || isExpiringSoon || needsConditionAttention)
+
+  return InventoryAlertStatus(
+    isOutOfStock = outOfStock,
+    isLowStock = lowStock,
+    isExpired = isExpired,
+    isExpiringSoon = isExpiringSoon,
+    daysUntilExpiry = daysLeft,
+    isDamaged = isDamaged,
+    needsAttentionCondition = needsConditionAttention,
+    isControlledAttention = controlledAttention,
+  )
+}
+
+fun formatInventoryQuantity(qty: Double): String {
+  val clamped = qty.coerceAtLeast(0.0)
+  val rounded = kotlin.math.round(clamped * 100.0) / 100.0
+  val asInt = kotlin.math.round(rounded).toLong()
+  if (kotlin.math.abs(rounded - asInt.toDouble()) < 1e-6) {
+    return asInt.toString()
+  }
+  return String.format(Locale.US, "%.2f", rounded)
+    .trimEnd('0')
+    .trimEnd('.')
+}
+
 @Keep
 @IgnoreExtraProperties
 data class InventoryItem(
@@ -3227,7 +3618,17 @@ data class InventoryItem(
   val name: String = "",
   val code: String = "",
   val category: String = InventoryCategory.CONSUMIBLES.name,
-  val quantity: Int = 0,
+  val quantity: Double = 0.0,
+  val unit: String = InventoryUnit.UNID.code,
+  val brand: String = "",
+  val area: String = InventoryArea.BODEGA.rawValue,
+  val condition: String = "",
+  val controlType: String = InventoryControlType.NORMAL.rawValue,
+  val controlReason: String = "",
+  val minStock: Double = 0.0,
+  val manufacturingDate: String = "",
+  val expiryDate: String = "",
+  val expiryAlertDays: Int = 30,
   val photoUrl: String = "",
   val notes: String = "",
   val createdByEmail: String = "",
@@ -3239,10 +3640,409 @@ data class InventoryItem(
   @get:Exclude
   val resolvedCategory: InventoryCategory
     get() = InventoryCategory.fromRaw(category)
+
+  @get:Exclude
+  val resolvedUnit: InventoryUnit
+    get() = InventoryUnit.fromRaw(unit)
+
+  @get:Exclude
+  val resolvedArea: InventoryArea
+    get() = InventoryArea.fromRaw(area)
+
+  @get:Exclude
+  val supportsCondition: Boolean
+    get() = resolvedCategory != InventoryCategory.CONSUMIBLES
+
+  @get:Exclude
+  val resolvedCondition: InventoryCondition?
+    get() = if (!supportsCondition) null else (InventoryCondition.fromRaw(condition) ?: InventoryCondition.BUENO)
+
+  @get:Exclude
+  val resolvedControlType: InventoryControlType
+    get() = InventoryControlType.fromRaw(controlType)
+
+  @get:Exclude
+  val resolvedControlReason: InventoryControlReason
+    get() = InventoryControlReason.fromRaw(controlReason)
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ProjectInventoryItem(
+  @DocumentId val id: String = "",
+  val ownerId: String = "",
+  val projectId: String = "",
+  val projectName: String = "",
+  val projectCode: String = "",
+  val inventoryItemId: String = "",
+  val name: String = "",
+  val code: String = "",
+  val category: String = InventoryCategory.CONSUMIBLES.name,
+  val quantity: Double = 0.0,
+  val unit: String = InventoryUnit.UNID.code,
+  val brand: String = "",
+  val photoUrl: String = "",
+  val condition: String = "",
+  val controlType: String = InventoryControlType.NORMAL.rawValue,
+  val controlReason: String = "",
+  val manufacturingDate: String = "",
+  val expiryDate: String = "",
+  val expiryAlertDays: Int = 30,
+  val notes: String = "",
+  val memberEmails: List<String> = emptyList(),
+  val editorEmails: List<String> = emptyList(),
+  val bodegueroEmails: List<String> = emptyList(),
+  val supervisorEmails: List<String> = emptyList(),
+  val adminEmails: List<String> = emptyList(),
+  val lastMovementId: String = "",
+  val updatedByEmail: String = "",
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+  @get:Exclude val hasPendingWrites: Boolean = false,
+) {
+  @get:Exclude
+  val resolvedCategory: InventoryCategory
+    get() = InventoryCategory.fromRaw(category)
+
+  @get:Exclude
+  val resolvedUnit: InventoryUnit
+    get() = InventoryUnit.fromRaw(unit)
+
+  @get:Exclude
+  val resolvedCondition: InventoryCondition?
+    get() = if (resolvedCategory == InventoryCategory.CONSUMIBLES) null else (InventoryCondition.fromRaw(condition) ?: InventoryCondition.BUENO)
+
+  @get:Exclude
+  val resolvedControlType: InventoryControlType
+    get() = InventoryControlType.fromRaw(controlType)
+}
+
+@Keep
+@IgnoreExtraProperties
+data class InventoryMovement(
+  @DocumentId val id: String = "",
+  val ownerId: String = "",
+  val movementType: String = InventoryMovementType.INGRESO.rawValue,
+  val inventoryItemId: String = "",
+  val itemName: String = "",
+  val itemCode: String = "",
+  val itemCategory: String = InventoryCategory.CONSUMIBLES.name,
+  val unit: String = InventoryUnit.UNID.code,
+  val brand: String = "",
+  val quantity: Double = 0.0,
+  val destinationType: String = InventoryDestinationType.BODEGA.rawValue,
+  val projectId: String = "",
+  val projectName: String = "",
+  val projectCode: String = "",
+  val destinationDetail: String = "",
+  val returnToTarget: String = "",
+  val previousCondition: String = "",
+  val newCondition: String = "",
+  val relatedRequestId: String = "",
+  val notes: String = "",
+  val performedByEmail: String = "",
+  val performedByName: String = "",
+  val createdAtMillis: Long = 0L,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+  @get:Exclude
+  val resolvedMovementType: InventoryMovementType
+    get() = InventoryMovementType.fromRaw(movementType)
+
+  @get:Exclude
+  val resolvedDestinationType: InventoryDestinationType
+    get() = InventoryDestinationType.fromRaw(destinationType)
+
+  @get:Exclude
+  val resolvedCategory: InventoryCategory
+    get() = InventoryCategory.fromRaw(itemCategory)
+
+  @get:Exclude
+  val resolvedUnit: InventoryUnit
+    get() = InventoryUnit.fromRaw(unit)
+}
+
+@Keep
+@IgnoreExtraProperties
+data class InventoryRequestLine(
+  val id: String = "",
+  val isNewItemRequest: Boolean = false,
+  val inventoryItemId: String = "",
+  val name: String = "",
+  val code: String = "",
+  val category: String = InventoryCategory.CONSUMIBLES.name,
+  val unit: String = InventoryUnit.UNID.code,
+  val brand: String = "",
+  val requestedQty: Double = 1.0,
+  val approvedQty: Double = 0.0,
+  val notes: String = "",
+) {
+  @get:Exclude
+  val resolvedCategory: InventoryCategory
+    get() = InventoryCategory.fromRaw(category)
+
+  @get:Exclude
+  val resolvedUnit: InventoryUnit
+    get() = InventoryUnit.fromRaw(unit)
+
+  fun toMap(): Map<String, Any> = mapOf(
+    "id" to id.trim().take(64),
+    "isNewItemRequest" to isNewItemRequest,
+    "inventoryItemId" to inventoryItemId.trim().take(128),
+    "name" to name.trim().take(80),
+    "code" to code.trim().take(40),
+    "category" to resolvedCategory.name,
+    "unit" to resolvedUnit.code,
+    "brand" to brand.trim().take(60),
+    "requestedQty" to requestedQty.coerceIn(0.01, 1_000_000.0),
+    "approvedQty" to approvedQty.coerceIn(0.0, 1_000_000.0),
+    "notes" to notes.trim().take(200),
+  )
+}
+
+@Keep
+@IgnoreExtraProperties
+data class InventoryRequest(
+  @DocumentId val id: String = "",
+  val ownerId: String = "",
+  val projectId: String = "",
+  val projectName: String = "",
+  val projectCode: String = "",
+  val turbineNumber: String = "",
+  val memberEmails: List<String> = emptyList(),
+  val editorEmails: List<String> = emptyList(),
+  val bodegueroEmails: List<String> = emptyList(),
+  val supervisorEmails: List<String> = emptyList(),
+  val adminEmails: List<String> = emptyList(),
+  val requesterEmail: String = "",
+  val requesterName: String = "",
+  val requesterRole: String = "",
+  val status: String = InventoryRequestStatus.PENDING.rawValue,
+  val lines: List<InventoryRequestLine> = emptyList(),
+  val notes: String = "",
+  val resolvedByEmail: String = "",
+  val resolvedByName: String = "",
+  val resolvedByRole: String = "",
+  val resolutionNote: String = "",
+  val requestedAtMillis: Long = 0L,
+  val resolvedAtMillis: Long = 0L,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+  @get:Exclude val hasPendingWrites: Boolean = false,
+) {
+  @get:Exclude
+  val resolvedStatus: InventoryRequestStatus
+    get() = InventoryRequestStatus.fromRaw(status)
+}
+
+@Keep
+@IgnoreExtraProperties
+data class InventoryBrand(
+  @DocumentId val id: String = "",
+  val ownerId: String = "",
+  val name: String = "",
+  val nameLower: String = "",
+  val createdByEmail: String = "",
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class ConsumableUsageEntry(
+  val id: String = "",
+  val dateKey: String = "",
+  val displayDate: String = "",
+  val quantity: Double = 0.0,
+  val unit: String = InventoryUnit.UNID.code,
+  val processName: String = "",
+  val recordedByEmail: String = "",
+  val recordedByName: String = "",
+  val createdAtMillis: Long = 0L,
+) {
+  @get:Exclude
+  val resolvedUnit: InventoryUnit
+    get() = InventoryUnit.fromRaw(unit)
+
+  fun toMap(): Map<String, Any> = mapOf(
+    "id" to id.trim().take(64),
+    "dateKey" to dateKey.trim().take(16),
+    "displayDate" to displayDate.trim().take(24),
+    "quantity" to quantity.coerceAtLeast(0.0),
+    "unit" to InventoryUnit.fromRaw(unit).code,
+    "processName" to processName.trim().take(80),
+    "recordedByEmail" to recordedByEmail.trim().lowercase(Locale.ROOT).take(120),
+    "recordedByName" to recordedByName.trim().take(100),
+    "createdAtMillis" to createdAtMillis,
+  )
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ConsumableListLineItem(
+  val id: String = "",
+  val seqOrder: Int = 1,
+  val inventoryItemId: String = "",
+  val name: String = "",
+  val code: String = "",
+  val brand: String = "",
+  val photoUrl: String = "",
+  val unit: String = InventoryUnit.UNID.code,
+  val logs: List<ConsumableUsageEntry> = emptyList(),
+) {
+  @get:Exclude
+  val resolvedUnit: InventoryUnit
+    get() = InventoryUnit.fromRaw(unit)
+
+  @get:Exclude
+  val totalConsumed: Double
+    get() = logs.sumOf { it.quantity.coerceAtLeast(0.0) }
+
+  fun toMap(): Map<String, Any> = mapOf(
+    "id" to id.trim().take(64),
+    "seqOrder" to seqOrder.coerceAtLeast(1),
+    "inventoryItemId" to inventoryItemId.trim().take(128),
+    "name" to name.trim().take(80),
+    "code" to code.trim().take(40),
+    "brand" to brand.trim().take(60),
+    "photoUrl" to photoUrl.trim().take(25_000),
+    "unit" to InventoryUnit.fromRaw(unit).code,
+    "logs" to logs.take(250).map { it.toMap() },
+  )
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ConsumableList(
+  @DocumentId val id: String = "",
+  val ownerId: String = "",
+  val projectId: String = "",
+  val projectName: String = "",
+  val projectCode: String = "",
+  val turbineNumber: String = "",
+  val name: String = "",
+  val memberEmails: List<String> = emptyList(),
+  val editorEmails: List<String> = emptyList(),
+  val bodegueroEmails: List<String> = emptyList(),
+  val supervisorEmails: List<String> = emptyList(),
+  val adminEmails: List<String> = emptyList(),
+  val items: List<ConsumableListLineItem> = emptyList(),
+  val deleted: Boolean = false,
+  val createdByEmail: String = "",
+  val updatedByEmail: String = "",
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+  @get:Exclude val hasPendingWrites: Boolean = false,
+)
+
+fun eligibleConsumableProjectsForUser(
+  projects: List<Project>,
+  capabilities: EffectiveUserCapabilities,
+  emailLower: String,
+  uid: String,
+): List<Project> {
+  val active = projects.filter { !it.deleted }
+  val preview = capabilities.activePreview
+  if (preview != null) {
+    if (preview.simulatedRole == CollaboratorRole.VIEWER || preview.simulatedAdminTier == AdminTier.CORPORATE) {
+      return emptyList()
+    }
+    return active
+  }
+  if (capabilities.isBodegueroEffective) return active
+  if (capabilities.effectiveAdminTier == AdminTier.CORPORATE) return emptyList()
+  val cleanEmail = emailLower.trim().lowercase(Locale.ROOT)
+  return active.filter { p ->
+    val role = p.roleFor(cleanEmail, uid)
+    val tier = p.adminTierForEmail(cleanEmail)
+    when (role) {
+      CollaboratorRole.OWNER,
+      CollaboratorRole.SUPERVISOR,
+      CollaboratorRole.BODEGUERO,
+      CollaboratorRole.EDITOR -> true
+      CollaboratorRole.ADMIN -> tier != AdminTier.CORPORATE
+      CollaboratorRole.VIEWER, null -> capabilities.isPlatinumEffective && p.isAdmin(cleanEmail, uid)
+    }
+  }
+}
+
+fun canUserAccessConsumableLists(
+  projects: List<Project>,
+  capabilities: EffectiveUserCapabilities,
+  emailLower: String,
+  uid: String,
+): Boolean {
+  val preview = capabilities.activePreview
+  if (preview != null) {
+    return preview.simulatedRole != CollaboratorRole.VIEWER &&
+      preview.simulatedAdminTier != AdminTier.CORPORATE &&
+      projects.any { !it.deleted }
+  }
+  if (capabilities.isBodegueroEffective) return projects.any { !it.deleted }
+  if (capabilities.effectiveAdminTier == AdminTier.CORPORATE) return false
+  return eligibleConsumableProjectsForUser(projects, capabilities, emailLower, uid).isNotEmpty() ||
+    capabilities.isPlatinumEffective
+}
+
+data class InventoryAccessProfile(
+  val isWarehouseManager: Boolean,
+  val isProjectUser: Boolean,
+  val canViewWarehouseStock: Boolean,
+  val canEditWarehouse: Boolean,
+  val canRegisterMovements: Boolean,
+  val canApproveRequests: Boolean,
+  val canRequestViaCart: Boolean,
+  val canAccessConsumableLists: Boolean,
+)
+
+fun resolveInventoryAccessProfile(
+  projects: List<Project>,
+  capabilities: EffectiveUserCapabilities,
+  emailLower: String,
+  uid: String,
+): InventoryAccessProfile {
+  val preview = capabilities.activePreview
+  if (preview != null) {
+    val isCorp = preview.simulatedAdminTier == AdminTier.CORPORATE
+    val isViewer = preview.simulatedRole == CollaboratorRole.VIEWER
+    val isPlat = preview.simulatedAdminTier == AdminTier.PLATINUM
+    val isBod = preview.simulatedRole == CollaboratorRole.BODEGUERO
+    val isMgr = !isCorp && (isPlat || isBod)
+    val canProj = !isCorp && !isViewer && projects.any { !it.deleted }
+    return InventoryAccessProfile(
+      isWarehouseManager = isMgr,
+      isProjectUser = canProj && !isMgr,
+      canViewWarehouseStock = !isCorp,
+      canEditWarehouse = isMgr,
+      canRegisterMovements = isMgr,
+      canApproveRequests = isMgr,
+      canRequestViaCart = !isCorp && !isViewer && projects.any { !it.deleted },
+      canAccessConsumableLists = !isCorp && !isViewer && projects.any { !it.deleted },
+    )
+  }
+
+  val isBod = capabilities.isBodegueroEffective
+  val isCorpOnly = capabilities.effectiveAdminTier == AdminTier.CORPORATE && !isBod
+  val isMgr = isBod || (!isCorpOnly && capabilities.isPlatinumEffective)
+  val eligibleProjects = eligibleConsumableProjectsForUser(projects, capabilities, emailLower, uid)
+  val canRequest = !isCorpOnly && (eligibleProjects.isNotEmpty() || capabilities.isPlatinumEffective || isBod)
+  val canConsumables = canUserAccessConsumableLists(projects, capabilities, emailLower, uid)
+  return InventoryAccessProfile(
+    isWarehouseManager = isMgr,
+    isProjectUser = !isMgr && eligibleProjects.isNotEmpty(),
+    canViewWarehouseStock = !isCorpOnly,
+    canEditWarehouse = isMgr,
+    canRegisterMovements = isMgr,
+    canApproveRequests = isMgr,
+    canRequestViaCart = canRequest,
+    canAccessConsumableLists = canConsumables,
+  )
 }
 
 data class WorkspaceAdminsConfig(
   val approverEmails: List<String> = emptyList(),
   val platinumEmails: List<String> = emptyList(),
+  val bodegueroEmails: List<String> = emptyList(),
   val sourceProjectId: String = "",
 )

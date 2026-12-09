@@ -1,6 +1,7 @@
 package com.example.export
 
 import android.content.Context
+import com.example.model.AdminTier
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceModality
@@ -23,8 +24,11 @@ import com.example.model.formatExcelTimeNoLeadingZero
 import com.example.model.formatLunchWindow
 import com.example.model.formatRecordLocationSummary
 import com.example.model.normalizePersonNameForDedup
+import com.example.model.normalizeUserCode
+import com.example.model.resolveCanonicalPersonKey
 import com.example.model.resolveDominantDisplacedProject
 import com.example.model.resolveProfileDisplayName
+import com.example.model.resolveWorkerProfileForIdentity
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
@@ -59,6 +63,7 @@ object AttendanceExcelExporter {
     val displayName: String,
     val projectDates: MutableSet<String> = linkedSetOf(),
     val bodegaDates: MutableSet<String> = linkedSetOf(),
+    val oficinaDates: MutableSet<String> = linkedSetOf(),
     val workedDates: MutableSet<String> = linkedSetOf(),
     val casaDates: MutableSet<String> = linkedSetOf(),
     var totalMinutes: Int = 0,
@@ -136,18 +141,25 @@ object AttendanceExcelExporter {
     val activeRecords = rawActiveRecords.map { rec ->
       val recEmail = rec.normalizedEmail
       val rawKey = recEmail.ifBlank { rec.userId.trim() }
-      val matchedByEmail = recEmail.takeIf { it.isNotBlank() }?.let { profilesByEmail[it] }
-      val candidateName = bestMemberName(rec, workerProfiles, projects)
+      val matchedDirect = resolveWorkerProfileForIdentity(
+        workerProfiles = workerProfiles,
+        email = recEmail,
+        userCode = rec.userCode,
+        uid = rec.userId,
+      )
+      val candidateName = matchedDirect?.bestDisplayName()?.takeIf { it.isNotBlank() }
+        ?: bestMemberName(rec, workerProfiles, projects)
       val normName = normalizePersonName(candidateName)
-      val matchedByName = if (matchedByEmail == null && normName.isNotBlank()) {
+      val matchedByName = if (matchedDirect == null && normName.isNotBlank()) {
         uniqueProfileByName[normName]
       } else {
         null
       }
-      val canonicalProfile = matchedByEmail ?: matchedByName
-      val canonicalEmail = canonicalProfile?.normalizedEmail?.takeIf { it.isNotBlank() } ?: rawKey
+      val canonicalProfile = matchedDirect ?: matchedByName
+      val canonicalEmail = canonicalProfile?.normalizedEmail?.takeIf { it.isNotBlank() }
+        ?: resolveCanonicalPersonKey(rec.userId, recEmail, rec.userCode, workerProfiles).ifBlank { rawKey }
       val resolvedName = canonicalProfile?.bestDisplayName()?.takeIf { it.isNotBlank() } ?: candidateName
-      val resolvedCode = canonicalProfile?.userCode?.trim().orEmpty()
+      val resolvedCode = canonicalProfile?.normalizedUserCode?.takeIf { it.isNotBlank() } ?: rec.normalizedUserCode
 
       if (canonicalEmail.isNotBlank()) {
         val existing = activeMembersWithMarks[canonicalEmail]
@@ -165,14 +177,45 @@ object AttendanceExcelExporter {
         }
       }
 
-      if (canonicalEmail.isNotBlank() && (recEmail != canonicalEmail || rec.userName.isBlank())) {
+      if (canonicalEmail.isNotBlank() &&
+        (recEmail != canonicalEmail || rec.userName.isBlank() || (resolvedCode.isNotBlank() && rec.normalizedUserCode.isBlank()))
+      ) {
         rec.copy(
           userId = if (recEmail == canonicalEmail) rec.userId else "",
           userEmail = canonicalEmail,
           userName = resolvedName,
+          userCode = resolvedCode,
         )
       } else {
         rec
+      }
+    }
+
+    // Seed all Corporativo and Bodeguero (official or temporary) fichas so they always appear in Excel exports
+    val seededRoleMembers = workerProfiles.mapNotNull { wp ->
+      val isCorpOrBod = wp.resolvedAdminTier == AdminTier.CORPORATE ||
+        wp.resolvedRole == CollaboratorRole.BODEGUERO ||
+        wp.temporaryWarehouseKeeper
+      if (!isCorpOrBod) return@mapNotNull null
+      val key = wp.normalizedEmail.ifBlank {
+        resolveCanonicalPersonKey(email = wp.email, userCode = wp.userCode, workerProfiles = workerProfiles)
+      }
+      if (key.isBlank()) return@mapNotNull null
+      KnownMember(
+        key = key,
+        userId = "",
+        email = key,
+        displayName = wp.bestDisplayName().ifBlank { key.substringBefore("@") },
+        userCode = wp.normalizedUserCode,
+      )
+    }
+    val seededRoleMemberKeys = seededRoleMembers.map { it.key }.toSet()
+    seededRoleMembers.forEach { seeded ->
+      val existing = activeMembersWithMarks[seeded.key]
+      if (existing == null) {
+        activeMembersWithMarks[seeded.key] = seeded
+      } else if (existing.userCode.isBlank() && seeded.userCode.isNotBlank()) {
+        activeMembersWithMarks[seeded.key] = existing.copy(userCode = seeded.userCode)
       }
     }
 
@@ -180,8 +223,10 @@ object AttendanceExcelExporter {
       allRecords = activeRecords,
       policy = defaultPolicy,
       policyByProject = policyByProject,
+      workerProfiles = workerProfiles,
     )
 
+    val fallbackMonthKey = asOfDateKey.take(7).ifBlank { currentTodayDateKey().take(7) }
     val byMonth = activeRecords
       .groupBy { it.monthKey }
       .toSortedMap(compareByDescending { it })
@@ -189,7 +234,13 @@ object AttendanceExcelExporter {
     val usedNames = linkedSetOf<String>()
     val sheets = mutableListOf<SheetSpec>()
 
-    if (byMonth.isEmpty() || activeMembersWithMarks.isEmpty()) {
+    val effectiveMonths: Map<String, List<AttendanceRecord>> = when {
+      byMonth.isNotEmpty() -> byMonth
+      seededRoleMembers.isNotEmpty() -> mapOf(fallbackMonthKey to emptyList())
+      else -> emptyMap()
+    }
+
+    if (effectiveMonths.isEmpty() || activeMembersWithMarks.isEmpty()) {
       sheets.add(
         SheetSpec(
           sheetName = uniqueSheetName("Sin registros", usedNames),
@@ -201,11 +252,11 @@ object AttendanceExcelExporter {
         )
       )
     } else {
-      byMonth.entries.forEach { (monthKey, monthRecords) ->
+      effectiveMonths.entries.forEach { (monthKey, monthRecords) ->
         val titleMonth = formatSpanishMonthTitle(monthKey)
         val monthMembers = linkedMapOf<String, KnownMember>()
         monthRecords.forEach { rec ->
-          val key = rec.normalizedEmail.ifBlank { rec.userId.trim() }
+          val key = resolveCanonicalPersonKey(rec.userId, rec.normalizedEmail, rec.userCode, workerProfiles)
           if (key.isNotBlank()) {
             val known = activeMembersWithMarks[key]
             monthMembers.putIfAbsent(
@@ -224,11 +275,11 @@ object AttendanceExcelExporter {
         val filledMonthRecords = mutableListOf<AttendanceRecord>()
         monthMembers.values.forEach { member ->
           val memberMonthRecs = monthRecords.filter {
-            it.belongsToUser(member.userId, member.email)
+            it.belongsToUser(member.userId, member.email, member.userCode, workerProfiles)
           }
           if (memberMonthRecs.isEmpty()) return@forEach
           val memberAllRecs = activeRecords.filter {
-            it.belongsToUser(member.userId, member.email)
+            it.belongsToUser(member.userId, member.email, member.userCode, workerProfiles)
           }
           val displacedProject = resolveDominantDisplacedProject(
             userRecordsInMonth = memberMonthRecs,
@@ -268,18 +319,19 @@ object AttendanceExcelExporter {
               workerProfiles = workerProfiles,
               projects = projects,
               codeCatalog = codeCatalog,
+              seededMembers = seededRoleMembers,
             ),
           )
         )
       }
 
-      // Per-user illustrative profile & color-coded calendar sheets (only members with >= 1 attendance mark)
-      val monthKeysDesc = byMonth.keys.toList()
+      // Per-user illustrative profile & color-coded calendar sheets (members with >= 1 mark, plus all Corporativo/Bodeguero fichas)
+      val monthKeysDesc = effectiveMonths.keys.toList()
       val orderedMembers = activeMembersWithMarks.values.sortedBy { it.displayName.lowercase(Locale.ROOT) }
       orderedMembers.forEach { member ->
         val statsPerMonth = monthKeysDesc.mapNotNull { mKey ->
           val hasInMonth = activeRecords.any {
-            it.monthKey == mKey && it.belongsToUser(member.userId, member.email)
+            it.monthKey == mKey && it.belongsToUser(member.userId, member.email, member.userCode, workerProfiles)
           }
           if (!hasInMonth) return@mapNotNull null
           computeUserMonthlyProfileStats(
@@ -293,7 +345,28 @@ object AttendanceExcelExporter {
             asOfDateKey = asOfDateKey,
             projects = projects,
             workerProfiles = workerProfiles,
+            targetUserCode = member.userCode,
           )
+        }.ifEmpty {
+          if (member.key in seededRoleMemberKeys) {
+            listOf(
+              computeUserMonthlyProfileStats(
+                allRecords = activeRecords,
+                monthKey = monthKeysDesc.firstOrNull() ?: fallbackMonthKey,
+                targetUserId = member.userId,
+                targetUserEmail = member.email,
+                targetDisplayName = member.displayName,
+                defaultPolicy = defaultPolicy,
+                policyByProject = policyByProject,
+                asOfDateKey = asOfDateKey,
+                projects = projects,
+                workerProfiles = workerProfiles,
+                targetUserCode = member.userCode,
+              )
+            )
+          } else {
+            emptyList()
+          }
         }
         if (statsPerMonth.isNotEmpty()) {
           sheets.add(
@@ -342,6 +415,7 @@ object AttendanceExcelExporter {
     workerProfiles: List<WorkerProfile> = emptyList(),
     projects: List<Project> = emptyList(),
     codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
+    seededMembers: List<KnownMember> = emptyList(),
   ): String {
     val projectsById = projects.associateBy { it.id }
     val sb = StringBuilder(16384)
@@ -455,6 +529,7 @@ object AttendanceExcelExporter {
               when (workType) {
                 AttendanceWorkType.PROYECTO -> rollup.projectDates.add(rec.dateKey)
                 AttendanceWorkType.BODEGA -> rollup.bodegaDates.add(rec.dateKey)
+                AttendanceWorkType.OFICINA -> rollup.oficinaDates.add(rec.dateKey)
                 else -> Unit
               }
             }
@@ -532,6 +607,11 @@ object AttendanceExcelExporter {
       }
     }
 
+    // Ensure Corporativo & Bodeguero workers appear in the Summary Table even with 0 marks
+    seededMembers.forEach { seeded ->
+      rollups.putIfAbsent(seeded.key, PersonRollup(displayName = seeded.displayName))
+    }
+
     // Blank spacer before bottom summary table
     rowIndex++
 
@@ -546,12 +626,13 @@ object AttendanceExcelExporter {
       )
     })
 
-    // Bottom Summary Table Headers (includes Standby)
+    // Bottom Summary Table Headers (includes Días Oficina & Standby)
     val summaryHeaderRow = rowIndex++
     val summaryHeaders = listOf(
       "Integrante",
       "Días Proyecto",
       "Días Bodega",
+      "Días Oficina",
       "Días Casa",
       "Días trabajados",
       "Total (h)",
@@ -579,13 +660,14 @@ object AttendanceExcelExporter {
           append(inlineStrCell(col = 1, row = r, value = p.displayName, style = 0))
           append(integerCell(col = 2, row = r, value = p.projectDates.size, style = 0))
           append(integerCell(col = 3, row = r, value = p.bodegaDates.size, style = 0))
-          append(integerCell(col = 4, row = r, value = p.casaDates.size, style = 0))
-          append(integerCell(col = 5, row = r, value = p.workedDaysCount, style = 0))
-          append(numberCell(col = 6, row = r, value = p.totalMinutes / 60.0, style = 3))
-          append(numberCell(col = 7, row = r, value = p.normalMinutes / 60.0, style = 3))
-          append(numberCell(col = 8, row = r, value = p.overtime50Minutes / 60.0, style = 3))
-          append(numberCell(col = 9, row = r, value = p.overtime100Minutes / 60.0, style = 3))
-          append(numberCell(col = 10, row = r, value = p.standbyMinutes / 60.0, style = 3))
+          append(integerCell(col = 4, row = r, value = p.oficinaDates.size, style = 0))
+          append(integerCell(col = 5, row = r, value = p.casaDates.size, style = 0))
+          append(integerCell(col = 6, row = r, value = p.workedDaysCount, style = 0))
+          append(numberCell(col = 7, row = r, value = p.totalMinutes / 60.0, style = 3))
+          append(numberCell(col = 8, row = r, value = p.normalMinutes / 60.0, style = 3))
+          append(numberCell(col = 9, row = r, value = p.overtime50Minutes / 60.0, style = 3))
+          append(numberCell(col = 10, row = r, value = p.overtime100Minutes / 60.0, style = 3))
+          append(numberCell(col = 11, row = r, value = p.standbyMinutes / 60.0, style = 3))
         }
       })
     }
@@ -595,6 +677,7 @@ object AttendanceExcelExporter {
     val totalRow = rowIndex
     val sumProjDays = sortedRollups.sumOf { it.projectDates.size }
     val sumBodDays = sortedRollups.sumOf { it.bodegaDates.size }
+    val sumOficinaDays = sortedRollups.sumOf { it.oficinaDates.size }
     val sumCasaDays = sortedRollups.sumOf { it.casaDates.size }
     val sumWorkedDays = sortedRollups.sumOf { it.workedDaysCount }
     val sumTotalHours = sortedRollups.sumOf { it.totalMinutes } / 60.0
@@ -609,13 +692,14 @@ object AttendanceExcelExporter {
           append(inlineStrCell(col = 1, row = totalRow, value = "TOTAL EQUIPO", style = 5))
           append(formulaIntegerCell(col = 2, row = totalRow, formula = "SUM(B$summaryStartRow:B$summaryEndRow)", cached = sumProjDays, style = 5))
           append(formulaIntegerCell(col = 3, row = totalRow, formula = "SUM(C$summaryStartRow:C$summaryEndRow)", cached = sumBodDays, style = 5))
-          append(formulaIntegerCell(col = 4, row = totalRow, formula = "SUM(D$summaryStartRow:D$summaryEndRow)", cached = sumCasaDays, style = 5))
-          append(formulaIntegerCell(col = 5, row = totalRow, formula = "SUM(E$summaryStartRow:E$summaryEndRow)", cached = sumWorkedDays, style = 5))
-          append(formulaNumberCell(col = 6, row = totalRow, formula = "SUM(F$summaryStartRow:F$summaryEndRow)", cached = sumTotalHours, style = 4))
-          append(formulaNumberCell(col = 7, row = totalRow, formula = "SUM(G$summaryStartRow:G$summaryEndRow)", cached = sumNormalHours, style = 4))
-          append(formulaNumberCell(col = 8, row = totalRow, formula = "SUM(H$summaryStartRow:H$summaryEndRow)", cached = sumExtra50Hours, style = 4))
-          append(formulaNumberCell(col = 9, row = totalRow, formula = "SUM(I$summaryStartRow:I$summaryEndRow)", cached = sumExtra100Hours, style = 4))
-          append(formulaNumberCell(col = 10, row = totalRow, formula = "SUM(J$summaryStartRow:J$summaryEndRow)", cached = sumStandbyHours, style = 4))
+          append(formulaIntegerCell(col = 4, row = totalRow, formula = "SUM(D$summaryStartRow:D$summaryEndRow)", cached = sumOficinaDays, style = 5))
+          append(formulaIntegerCell(col = 5, row = totalRow, formula = "SUM(E$summaryStartRow:E$summaryEndRow)", cached = sumCasaDays, style = 5))
+          append(formulaIntegerCell(col = 6, row = totalRow, formula = "SUM(F$summaryStartRow:F$summaryEndRow)", cached = sumWorkedDays, style = 5))
+          append(formulaNumberCell(col = 7, row = totalRow, formula = "SUM(G$summaryStartRow:G$summaryEndRow)", cached = sumTotalHours, style = 4))
+          append(formulaNumberCell(col = 8, row = totalRow, formula = "SUM(H$summaryStartRow:H$summaryEndRow)", cached = sumNormalHours, style = 4))
+          append(formulaNumberCell(col = 9, row = totalRow, formula = "SUM(I$summaryStartRow:I$summaryEndRow)", cached = sumExtra50Hours, style = 4))
+          append(formulaNumberCell(col = 10, row = totalRow, formula = "SUM(J$summaryStartRow:J$summaryEndRow)", cached = sumExtra100Hours, style = 4))
+          append(formulaNumberCell(col = 11, row = totalRow, formula = "SUM(K$summaryStartRow:K$summaryEndRow)", cached = sumStandbyHours, style = 4))
         }
       } else {
         buildString {
@@ -624,11 +708,12 @@ object AttendanceExcelExporter {
           append(integerCell(col = 3, row = totalRow, value = 0, style = 5))
           append(integerCell(col = 4, row = totalRow, value = 0, style = 5))
           append(integerCell(col = 5, row = totalRow, value = 0, style = 5))
-          append(numberCell(col = 6, row = totalRow, value = 0.0, style = 4))
+          append(integerCell(col = 6, row = totalRow, value = 0, style = 5))
           append(numberCell(col = 7, row = totalRow, value = 0.0, style = 4))
           append(numberCell(col = 8, row = totalRow, value = 0.0, style = 4))
           append(numberCell(col = 9, row = totalRow, value = 0.0, style = 4))
           append(numberCell(col = 10, row = totalRow, value = 0.0, style = 4))
+          append(numberCell(col = 11, row = totalRow, value = 0.0, style = 4))
         }
       }
     })
@@ -702,6 +787,7 @@ object AttendanceExcelExporter {
         "Standby (h)",
         "Días Proyecto",
         "Días Bodega",
+        "Días Oficina",
         "Días Casa",
         "Días 100%",
       )
@@ -724,8 +810,9 @@ object AttendanceExcelExporter {
           append(numberCell(col = 6, row = kpiValRow, value = stats.standbyMinutes / 60.0, style = 4))
           append(integerCell(col = 7, row = kpiValRow, value = stats.projectDaysCount, style = 5))
           append(integerCell(col = 8, row = kpiValRow, value = stats.bodegaDaysCount, style = 5))
-          append(integerCell(col = 9, row = kpiValRow, value = stats.casaDaysCount, style = 5))
-          append(integerCell(col = 10, row = kpiValRow, value = stats.extra100DaysCount, style = 5))
+          append(integerCell(col = 9, row = kpiValRow, value = stats.oficinaDaysCount, style = 5))
+          append(integerCell(col = 10, row = kpiValRow, value = stats.casaDaysCount, style = 5))
+          append(integerCell(col = 11, row = kpiValRow, value = stats.extra100DaysCount, style = 5))
         }
       })
 
@@ -1030,19 +1117,21 @@ object AttendanceExcelExporter {
   private fun bestMemberCode(
     record: AttendanceRecord,
     workerProfiles: List<WorkerProfile> = emptyList(),
-    projects: List<Project> = emptyList(),
+    @Suppress("UNUSED_PARAMETER") projects: List<Project> = emptyList(),
   ): String {
-    val cleanEmail = record.normalizedEmail
-    val cleanUid = record.userId.trim()
-    val direct = workerProfiles.firstOrNull { p ->
-      (cleanEmail.isNotBlank() && p.normalizedEmail == cleanEmail) ||
-        (cleanUid.isNotBlank() && p.normalizedEmail.equals(cleanUid, ignoreCase = true))
-    }
-    if (direct != null) return direct.userCode.trim()
+    val recCode = normalizeUserCode(record.userCode)
+    val direct = resolveWorkerProfileForIdentity(
+      workerProfiles = workerProfiles,
+      email = record.normalizedEmail,
+      userCode = recCode,
+      uid = record.userId,
+    )
+    if (direct != null && direct.normalizedUserCode.isNotBlank()) return direct.normalizedUserCode
+    if (recCode.isNotBlank()) return recCode
     val normName = normalizePersonName(bestMemberName(record, workerProfiles, projects))
     if (normName.isNotBlank()) {
       val nameMatches = workerProfiles.filter { normalizePersonName(it.bestDisplayName()) == normName }
-      if (nameMatches.size == 1) return nameMatches.first().userCode.trim()
+      if (nameMatches.size == 1) return nameMatches.first().normalizedUserCode
     }
     return ""
   }

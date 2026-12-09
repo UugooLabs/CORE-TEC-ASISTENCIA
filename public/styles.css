@@ -1880,4 +1880,314 @@ button {
   object-fit: cover;
 }
 
+.inv-meta-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.inv-area-tag,
+.inv-brand-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inv-area-tag {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.inv-brand-tag {
+  background: var(--surface-variant);
+  color: var(--text);
+  border: 1px solid var(--outline-variant);
+}
+
+/* Consumable Lists View */
+.cl-list-card {
+  cursor: pointer;
+  transition: transform 0.12s, border-color 0.15s;
+}
+
+.cl-list-card:active {
+  transform: scale(0.99);
+}
+
+.cl-line-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cl-seq-badge {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 12px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.cl-thumb {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 20px;
+}
+
+.cl-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.cl-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.chip.is-unit-chip {
+  font-size: 11.5px;
+  min-height: 30px;
+  padding: 3px 9px;
+  background: var(--surface-variant);
+}
+
+.cl-days-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cl-day-box {
+  background: var(--surface-variant);
+  border: 1px solid var(--outline-variant);
+  border-radius: 12px;
+  padding: 8px 10px;
+}
+
+.cl-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cl-log-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--outline-variant);
+}
+
+.cl-log-row:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.cl-proc-pill {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.cl-log-del-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--outline-variant);
+  color: var(--error);
+  font-size: 12px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cl-pick-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  width: 100%;
+}
+
+.cl-pick-row.is-selected {
+  border-color: var(--primary);
+  background: var(--primary-container);
+}
+
+.cl-pick-row.is-disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* Differentiated Bodega Central & Project Inventory */
+.inv-tabs-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  background: var(--surface-variant);
+  padding: 4px;
+  border-radius: 14px;
+  border: 1px solid var(--outline-variant);
+}
+
+.inv-tab-btn {
+  min-height: 40px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inv-tab-btn.active {
+  background: var(--surface);
+  color: var(--primary);
+  box-shadow: var(--shadow);
+}
+
+.inv-alert-strip {
+  background: var(--surface);
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  border-radius: 16px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inv-controlled-pill {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  background: rgba(49, 46, 129, 0.92);
+  color: #FFFFFF;
+}
+
+.inv-cond-pill {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+.inv-cond-good {
+  background: #DCFCE7;
+  color: #166534;
+}
+
+.inv-cond-warn {
+  background: #FEF3C7;
+  color: #92400E;
+}
+
+.inv-cond-danger {
+  background: #FEE2E2;
+  color: #991B1B;
+}
+
+[data-theme="dark"] .inv-cond-good {
+  background: #14532D;
+  color: #BBF7D0;
+}
+
+[data-theme="dark"] .inv-cond-warn {
+  background: #78350F;
+  color: #FDE68A;
+}
+
+[data-theme="dark"] .inv-cond-danger {
+  background: #7F1D1D;
+  color: #FECACA;
+}
+
+.inv-mov-actions-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.inv-mov-actions-3 .btn {
+  padding: 0 4px;
+  font-size: 11px;
+  min-height: 34px;
+}
+
+.inv-mov-card,
+.inv-req-card {
+  background: var(--surface);
+  border: 1px solid var(--outline-variant);
+  border-radius: 16px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-shadow: var(--shadow);
+}
+
+.inv-req-card.is-pending {
+  border-color: rgba(217, 119, 6, 0.6);
+}
+
+.inv-req-line-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+
 

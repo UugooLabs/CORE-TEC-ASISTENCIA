@@ -64,7 +64,11 @@ class TelegramDailyJobService : JobService() {
                 repo.observeAllProjectsAttendance(activeProjects, email).first()
               }.orEmpty()
               val standalone = withTimeoutOrNull(10_000L) {
-                repo.observeStandaloneAttendance(email, includeAdminManaged = true).first()
+                repo.observeStandaloneAttendance(
+                  email,
+                  includeAdminManaged = true,
+                  includeWorkspaceUnfiltered = true,
+                ).first()
               }.orEmpty()
               val combinedAttendance = (attendance + standalone)
                 .distinctBy { "${it.projectId}_${it.id}" }
@@ -72,9 +76,18 @@ class TelegramDailyJobService : JobService() {
               val profiles = withTimeoutOrNull(12_000L) {
                 repo.observeWorkerProfiles(email, includeAdminManaged = true).first()
               }.orEmpty()
-              val approvals = withTimeoutOrNull(12_000L) {
+              val projectApprovals = withTimeoutOrNull(12_000L) {
                 repo.observeAllProjectsApprovalRequests(activeProjects, email).first()
               }.orEmpty()
+              val standaloneApprovals = withTimeoutOrNull(10_000L) {
+                repo.observeStandaloneApprovalRequests(
+                  email,
+                  includeAdminManaged = true,
+                  includeWorkspaceUnfiltered = true,
+                ).first()
+              }.orEmpty()
+              val approvals = (projectApprovals + standaloneApprovals)
+                .distinctBy { "${it.projectId}_${it.id}" }
               val schedulePolicies = withTimeoutOrNull(8_000L) {
                 repo.observeWorkspaceSchedules().first()
               }.orEmpty()

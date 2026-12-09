@@ -16,15 +16,31 @@ import com.example.model.AttendanceRecord
 import com.example.model.AttendanceWorkType
 import com.example.model.BackupRecord
 import com.example.model.CollaboratorRole
+import com.example.model.ConsumableList
+import com.example.model.ConsumableListLineItem
+import com.example.model.ConsumableUsageEntry
 import com.example.model.CrewMember
 import com.example.model.CustomAttendanceActivity
 import com.example.model.DeletedTaskEntry
+import com.example.model.InventoryArea
+import com.example.model.InventoryBrand
 import com.example.model.InventoryCategory
+import com.example.model.InventoryCondition
+import com.example.model.InventoryControlReason
+import com.example.model.InventoryControlType
+import com.example.model.InventoryDestinationType
 import com.example.model.InventoryItem
+import com.example.model.InventoryMovement
+import com.example.model.InventoryMovementType
+import com.example.model.InventoryRequest
+import com.example.model.InventoryRequestLine
+import com.example.model.InventoryRequestStatus
+import com.example.model.InventoryUnit
 import com.example.model.MemberProfile
 import com.example.model.NewTaskSpec
 import com.example.model.OvertimePolicy
 import com.example.model.Project
+import com.example.model.ProjectInventoryItem
 import com.example.model.ProjectSummaryMetrics
 import com.example.model.ProjectTask
 import com.example.model.ProjectType
@@ -38,9 +54,12 @@ import com.example.model.attendanceMemberKeyId
 import com.example.model.calculateHoistPercent
 import com.example.model.calculateStagesProgress
 import com.example.model.computeProjectSummary
+import com.example.model.formatInventoryQuantity
 import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.normalizePersonNameForDedup
 import com.example.model.normalizeTaskStagesForSave
+import com.example.model.normalizeUserCode
+import com.example.model.resolveWorkerProfileForIdentity
 import com.example.model.sanitizeIsoDateKey
 import com.example.model.STANDALONE_BODEGA_PROJECT_ID
 import com.example.model.STANDALONE_OFICINA_PROJECT_ID
@@ -198,6 +217,11 @@ class TurbineWorkRepository(
     else projectsCollection().document(projectId).collection("approvalRequests")
   private fun workerProfilesCollection() = db.collection("workerProfiles")
   private fun inventoryItemsCollection() = db.collection("inventoryItems")
+  private fun inventoryBrandsCollection() = db.collection("inventoryBrands")
+  private fun inventoryMovementsCollection() = db.collection("inventoryMovements")
+  private fun inventoryRequestsCollection() = db.collection("inventoryRequests")
+  private fun projectInventoryCollection(projectId: String) = projectsCollection().document(projectId).collection("projectInventory")
+  private fun consumableListsCollection(projectId: String) = projectsCollection().document(projectId).collection("consumableLists")
   private fun backupsCollection(uid: String) = db.collection("users").document(uid).collection("backups")
 
   fun observeProjects(userId: String, userEmail: String): Flow<List<Project>> = flow {
@@ -309,6 +333,32 @@ class TurbineWorkRepository(
       }
     }
     return out.toList().take(30)
+  }
+
+  private fun collectWorkspaceBodegueros(
+    projects: List<Project>,
+    fichas: List<WorkerProfile> = emptyList(),
+  ): List<String> {
+    val out = LinkedHashSet<String>()
+    projects.filter { !it.deleted }.forEach { proj ->
+      proj.bodegueroEmails.forEach { em ->
+        val clean = em.trim().lowercase(Locale.ROOT)
+        if (clean.contains("@")) out.add(clean)
+      }
+      proj.memberProfiles.forEach { mp ->
+        val clean = mp.email.trim().lowercase(Locale.ROOT)
+        if (clean.contains("@") && CollaboratorRole.fromRaw(mp.role) == CollaboratorRole.BODEGUERO) {
+          out.add(clean)
+        }
+      }
+    }
+    fichas.forEach { wp ->
+      val clean = wp.normalizedEmail
+      if (clean.contains("@") && (wp.resolvedRole == CollaboratorRole.BODEGUERO || wp.temporaryWarehouseKeeper)) {
+        out.add(clean)
+      }
+    }
+    return out.toList().sorted().take(60)
   }
 
   private fun computeViewerEmailsForProfile(
@@ -460,6 +510,19 @@ class TurbineWorkRepository(
       require(cleanName.isNotEmpty()) {
         "El nombre del integrante es obligatorio."
       }
+      val rawUserCode = profile.userCode.trim().take(30)
+      val cleanNormCode = normalizeUserCode(rawUserCode)
+      if (cleanNormCode.isNotBlank()) {
+        val collidingFicha = knownFichas.firstOrNull { wp ->
+          wp.normalizedUserCode == cleanNormCode &&
+            wp.normalizedEmail != cleanEmail &&
+            (cleanPrevEmail.isBlank() || wp.normalizedEmail != cleanPrevEmail) &&
+            (profile.id.isBlank() || wp.id != profile.id)
+        }
+        require(collidingFicha == null) {
+          "El código \"$rawUserCode\" ya está asignado a ${collidingFicha?.bestDisplayName()}."
+        }
+      }
 
       // Auto-resolve Google profile photo from project members or signed-in user when photo is blank
       val autoGooglePhoto = if (cleanEmail == actorEmail) {
@@ -555,6 +618,7 @@ class TurbineWorkRepository(
           oldEmail = cleanPrevEmail,
           newEmail = cleanEmail,
           newDisplayName = cleanName,
+          newUserCode = rawUserCode,
           oldProfileId = profile.id.trim(),
           newProfileDocId = docId,
           eligibleAdminProjects = eligibleAdminProjects,
@@ -572,7 +636,8 @@ class TurbineWorkRepository(
           "photoUrl" to cleanPhoto,
           "role" to targetRole.name,
           "adminTier" to targetAdminTier.name,
-          "userCode" to profile.userCode.trim().take(30),
+          "temporaryWarehouseKeeper" to profile.temporaryWarehouseKeeper,
+          "userCode" to rawUserCode,
           "irataLevel" to profile.irataLevel.trim().take(40),
           "irataRenewalDate" to profile.irataRenewalDate.trim().take(32),
           "gwoCert" to profile.gwoCert.trim().take(80),
@@ -595,7 +660,8 @@ class TurbineWorkRepository(
           "photoUrl" to cleanPhoto,
           "role" to targetRole.name,
           "adminTier" to targetAdminTier.name,
-          "userCode" to profile.userCode.trim().take(30),
+          "temporaryWarehouseKeeper" to profile.temporaryWarehouseKeeper,
+          "userCode" to rawUserCode,
           "irataLevel" to profile.irataLevel.trim().take(40),
           "irataRenewalDate" to profile.irataRenewalDate.trim().take(32),
           "gwoCert" to profile.gwoCert.trim().take(80),
@@ -621,7 +687,16 @@ class TurbineWorkRepository(
           oldEmail = cleanPrevEmail,
           newEmail = cleanEmail,
           newDisplayName = cleanName,
+          newUserCode = rawUserCode,
           projects = updatedProjectsAfterMigration,
+        )
+      } else {
+        propagateWorkerIdentityUpdates(
+          actorEmail = actorEmail,
+          targetEmail = cleanEmail,
+          newDisplayName = cleanName,
+          newUserCode = rawUserCode,
+          projects = eligibleAdminProjects,
         )
       }
 
@@ -672,7 +747,7 @@ class TurbineWorkRepository(
           .filterNot { it.email.equals(cleanEmail, ignoreCase = true) } + updatedMember
         val updatedCrewRoster = (
           proj.crewRoster.filterNot { it.normalizedEmail == cleanEmail } +
-            CrewMember(email = cleanEmail, displayName = cleanName)
+            CrewMember(email = cleanEmail, displayName = cleanName, userCode = rawUserCode)
           ).take(60)
 
         val newMembers = if (alreadyMember) {
@@ -1200,6 +1275,7 @@ class TurbineWorkRepository(
     parentAdminEmails: List<String>,
     parentAdminTiers: Map<String, String>? = null,
     isStandalone: Boolean,
+    newUserCode: String = "",
   ) {
     val newDocRef = col.document(newDocId)
     val existingTarget = runCatching { newDocRef.get().await() }.getOrNull()
@@ -1213,11 +1289,13 @@ class TurbineWorkRepository(
     } else {
       oldRec.markedByName
     }
+    val resolvedCode = newUserCode.trim().ifBlank { oldRec.userCode.trim() }.take(30)
     if (existingTarget?.exists() != true) {
       val payload = buildMap<String, Any> {
         put("ownerId", oldRec.ownerId)
         put("userId", newUserId)
         put("userEmail", newEmail)
+        put("userCode", resolvedCode)
         put("userName", newUserName.ifBlank { oldRec.userName }.take(100))
         if (migratedMarkedByEmail.isNotBlank()) put("markedByEmail", migratedMarkedByEmail)
         if (migratedMarkedByName.isNotBlank()) put("markedByName", migratedMarkedByName)
@@ -1257,6 +1335,9 @@ class TurbineWorkRepository(
         "userName" to newUserName.ifBlank { existingTarget.getString("userName").orEmpty() }.take(100),
         "updatedAt" to FieldValue.serverTimestamp(),
       )
+      if (resolvedCode.isNotBlank()) {
+        updates["userCode"] = resolvedCode
+      }
       if (existingTarget.getString("entryTime").orEmpty().isBlank() && oldRec.entryTime.isNotBlank()) {
         updates["entryTime"] = oldRec.entryTime
       }
@@ -1285,6 +1366,7 @@ class TurbineWorkRepository(
     oldEmail: String,
     newEmail: String,
     newDisplayName: String,
+    newUserCode: String = "",
     oldProfileId: String,
     newProfileDocId: String,
     eligibleAdminProjects: List<Project>,
@@ -1318,6 +1400,7 @@ class TurbineWorkRepository(
               parentSupervisorEmails = proj.supervisorEmails,
               parentAdminEmails = proj.resolvedAdminEmails(),
               isStandalone = false,
+              newUserCode = newUserCode,
             )
           }
         }
@@ -1359,6 +1442,7 @@ class TurbineWorkRepository(
             parentAdminEmails = replacedAdmins,
             parentAdminTiers = replacedTiers,
             isStandalone = true,
+            newUserCode = newUserCode,
           )
         }
       }
@@ -1495,9 +1579,11 @@ class TurbineWorkRepository(
     oldEmail: String,
     newEmail: String,
     newDisplayName: String,
+    newUserCode: String = "",
     projects: List<Project>,
   ) {
     val migratedName = newDisplayName.trim().ifBlank { newEmail.substringBefore("@") }.take(100)
+    val cleanNewCode = newUserCode.trim().take(30)
     projects.forEach { proj ->
       val touchesProject = proj.ownerEmail.equals(oldEmail, ignoreCase = true) ||
         proj.memberEmails.any { it.equals(oldEmail, ignoreCase = true) } ||
@@ -1571,14 +1657,47 @@ class TurbineWorkRepository(
             val updatedMembers = rawMembers.map { entry ->
               val em = (entry["email"] as? String).orEmpty().trim().lowercase(Locale.ROOT)
               val dn = (entry["displayName"] as? String).orEmpty()
+              val uc = (entry["userCode"] as? String).orEmpty()
               if (em == oldEmail) {
-                mapOf("email" to newEmail, "displayName" to migratedName.ifBlank { dn })
+                buildMap<String, Any> {
+                  put("email", newEmail)
+                  put("displayName", migratedName.ifBlank { dn })
+                  val resolvedCode = cleanNewCode.ifBlank { uc }
+                  if (resolvedCode.isNotBlank()) put("userCode", resolvedCode)
+                }
               } else {
-                mapOf("email" to em, "displayName" to dn)
+                buildMap<String, Any> {
+                  put("email", em)
+                  put("displayName", dn)
+                  if (uc.isNotBlank()) put("userCode", uc)
+                }
               }
             }
             val updates = mutableMapOf<String, Any>(
               "members" to updatedMembers,
+              "memberEmails" to replacedProj.memberEmails,
+              "editorEmails" to replacedProj.editorEmails,
+              "bodegueroEmails" to replacedProj.bodegueroEmails,
+              "supervisorEmails" to replacedProj.supervisorEmails,
+              "adminEmails" to projectAdmins,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            if (createdBy == oldEmail) {
+              updates["createdByEmail"] = newEmail
+            }
+            batch.update(d.reference, updates)
+          }
+          batch.commit().await()
+        }
+      }
+
+      runCatching {
+        val consumableDocs = consumableListsCollection(proj.id).whereArrayContains("memberEmails", actorEmail).get().await().documents
+        consumableDocs.chunked(350).forEach { chunk ->
+          val batch = db.batch()
+          chunk.forEach { d ->
+            val createdBy = (d.getString("createdByEmail") ?: "").trim().lowercase(Locale.ROOT)
+            val updates = mutableMapOf<String, Any>(
               "memberEmails" to replacedProj.memberEmails,
               "editorEmails" to replacedProj.editorEmails,
               "bodegueroEmails" to replacedProj.bodegueroEmails,
@@ -1629,6 +1748,49 @@ class TurbineWorkRepository(
         }
       }
 
+      runCatching {
+        val projInvDocs = projectInventoryCollection(proj.id).whereArrayContains("memberEmails", actorEmail).get().await().documents
+        projInvDocs.chunked(350).forEach { chunk ->
+          val batch = db.batch()
+          chunk.forEach { d ->
+            batch.update(
+              d.reference,
+              mapOf(
+                "memberEmails" to replacedProj.memberEmails,
+                "editorEmails" to replacedProj.editorEmails,
+                "bodegueroEmails" to replacedProj.bodegueroEmails,
+                "supervisorEmails" to replacedProj.supervisorEmails,
+                "adminEmails" to projectAdmins,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            )
+          }
+          batch.commit().awaitQueued()
+        }
+      }
+
+      runCatching {
+        val invReqDocs = inventoryRequestsCollection().whereArrayContains("memberEmails", actorEmail).get().await().documents
+          .filter { it.getString("projectId") == proj.id }
+        invReqDocs.chunked(350).forEach { chunk ->
+          val batch = db.batch()
+          chunk.forEach { d ->
+            batch.update(
+              d.reference,
+              mapOf(
+                "memberEmails" to replacedProj.memberEmails,
+                "editorEmails" to replacedProj.editorEmails,
+                "bodegueroEmails" to replacedProj.bodegueroEmails,
+                "supervisorEmails" to replacedProj.supervisorEmails,
+                "adminEmails" to projectAdmins,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            )
+          }
+          batch.commit().awaitQueued()
+        }
+      }
+
       // Parent project doc LAST
       runCatching {
         val projUpdates = buildMap<String, Any> {
@@ -1646,6 +1808,193 @@ class TurbineWorkRepository(
           put("updatedAt", FieldValue.serverTimestamp())
         }
         projectRef.update(projUpdates).awaitQueued()
+      }
+    }
+  }
+
+  private suspend fun propagateWorkerIdentityUpdates(
+    actorEmail: String,
+    targetEmail: String,
+    newDisplayName: String,
+    newUserCode: String,
+    projects: List<Project>,
+  ) {
+    val cleanEmail = targetEmail.trim().lowercase(Locale.ROOT)
+    val cleanName = newDisplayName.trim().take(100)
+    val rawCode = newUserCode.trim().take(30)
+    val cleanNormCode = normalizeUserCode(rawCode)
+    if (cleanEmail.isBlank() || cleanName.isBlank()) return
+
+    projects.forEach { proj ->
+      val hasIdentityMatch =
+        proj.memberEmails.any { it.equals(cleanEmail, ignoreCase = true) } ||
+          proj.memberProfiles.any { it.email.equals(cleanEmail, ignoreCase = true) } ||
+          proj.crewRoster.any {
+            it.normalizedEmail == cleanEmail ||
+              (cleanNormCode.isNotBlank() && it.normalizedUserCode == cleanNormCode)
+          }
+      if (!hasIdentityMatch) return@forEach
+
+      runCatching {
+        val attDocs = attendanceCollection(proj.id)
+          .whereArrayContains("memberEmails", actorEmail)
+          .get()
+          .await()
+          .documents
+        attDocs.filter { d ->
+          val uEmail = (d.getString("userEmail") ?: "").trim().lowercase(Locale.ROOT)
+          val uCode = normalizeUserCode(d.getString("userCode") ?: "")
+          uEmail == cleanEmail || (cleanNormCode.isNotBlank() && uCode == cleanNormCode)
+        }.chunked(350).forEach { chunk ->
+          val batch = db.batch()
+          chunk.forEach { d ->
+            val uEmail = (d.getString("userEmail") ?: "").trim().lowercase(Locale.ROOT)
+            val mEmail = (d.getString("markedByEmail") ?: "").trim().lowercase(Locale.ROOT)
+            val updates = mutableMapOf<String, Any>(
+              "userName" to cleanName,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            if (rawCode.isNotBlank() && uEmail == cleanEmail) updates["userCode"] = rawCode
+            if (mEmail == cleanEmail) updates["markedByName"] = cleanName
+            batch.update(d.reference, updates)
+          }
+          batch.commit().await()
+        }
+      }
+
+      runCatching {
+        val crewDocs = crewsCollection(proj.id)
+          .whereArrayContains("memberEmails", actorEmail)
+          .get()
+          .await()
+          .documents
+        crewDocs.chunked(350).forEach { chunk ->
+          val batch = db.batch()
+          var dirty = false
+          chunk.forEach { d ->
+            @Suppress("UNCHECKED_CAST")
+            val rawMembers = (d.get("members") as? List<Map<String, Any?>>).orEmpty()
+            var memberChanged = false
+            val updatedMembers = rawMembers.map { entry ->
+              val em = (entry["email"] as? String).orEmpty().trim().lowercase(Locale.ROOT)
+              val dn = (entry["displayName"] as? String).orEmpty()
+              val uc = (entry["userCode"] as? String).orEmpty()
+              val isMatch = em == cleanEmail || (cleanNormCode.isNotBlank() && normalizeUserCode(uc) == cleanNormCode)
+              if (isMatch && (dn != cleanName || (rawCode.isNotBlank() && uc != rawCode))) {
+                memberChanged = true
+                buildMap<String, Any> {
+                  put("email", em.ifBlank { cleanEmail })
+                  put("displayName", cleanName)
+                  val nextCode = rawCode.ifBlank { uc }
+                  if (nextCode.isNotBlank()) put("userCode", nextCode)
+                }
+              } else {
+                buildMap<String, Any> {
+                  put("email", em)
+                  put("displayName", dn)
+                  if (uc.isNotBlank()) put("userCode", uc)
+                }
+              }
+            }
+            if (memberChanged) {
+              dirty = true
+              batch.update(
+                d.reference,
+                mapOf(
+                  "members" to updatedMembers,
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+              )
+            }
+          }
+          if (dirty) batch.commit().await()
+        }
+      }
+
+      runCatching {
+        val appDocs = approvalsCollection(proj.id)
+          .whereArrayContains("memberEmails", actorEmail)
+          .get()
+          .await()
+          .documents
+        appDocs.filter { d ->
+          val tgtEmail = (d.getString("targetUserEmail") ?: "").trim().lowercase(Locale.ROOT)
+          val tgtCode = normalizeUserCode(d.getString("targetUserCode") ?: "")
+          val reqEmail = (d.getString("requesterEmail") ?: "").trim().lowercase(Locale.ROOT)
+          tgtEmail == cleanEmail || reqEmail == cleanEmail || (cleanNormCode.isNotBlank() && tgtCode == cleanNormCode)
+        }.chunked(350).forEach { chunk ->
+          val batch = db.batch()
+          chunk.forEach { d ->
+            val tgtEmail = (d.getString("targetUserEmail") ?: "").trim().lowercase(Locale.ROOT)
+            val tgtCode = normalizeUserCode(d.getString("targetUserCode") ?: "")
+            val reqEmail = (d.getString("requesterEmail") ?: "").trim().lowercase(Locale.ROOT)
+            val updates = mutableMapOf<String, Any>(
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            if (tgtEmail == cleanEmail || (cleanNormCode.isNotBlank() && tgtCode == cleanNormCode)) {
+              updates["targetUserName"] = cleanName
+              if (rawCode.isNotBlank()) updates["targetUserCode"] = rawCode
+            }
+            if (reqEmail == cleanEmail) updates["requesterName"] = cleanName
+            batch.update(d.reference, updates)
+          }
+          batch.commit().await()
+        }
+      }
+    }
+
+    runCatching {
+      val sAttDocs = standaloneAttendanceCollection()
+        .whereArrayContains("adminEmails", actorEmail)
+        .get()
+        .await()
+        .documents
+      sAttDocs.filter { d ->
+        val uEmail = (d.getString("userEmail") ?: "").trim().lowercase(Locale.ROOT)
+        val uCode = normalizeUserCode(d.getString("userCode") ?: "")
+        uEmail == cleanEmail || (cleanNormCode.isNotBlank() && uCode == cleanNormCode)
+      }.chunked(350).forEach { chunk ->
+        val batch = db.batch()
+        chunk.forEach { d ->
+          val updates = mutableMapOf<String, Any>(
+            "userName" to cleanName,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+          if (rawCode.isNotBlank()) updates["userCode"] = rawCode
+          batch.update(d.reference, updates)
+        }
+        batch.commit().await()
+      }
+    }
+
+    runCatching {
+      val sAppDocs = standaloneApprovalsCollection()
+        .whereArrayContains("adminEmails", actorEmail)
+        .get()
+        .await()
+        .documents
+      sAppDocs.filter { d ->
+        val tgtEmail = (d.getString("targetUserEmail") ?: "").trim().lowercase(Locale.ROOT)
+        val tgtCode = normalizeUserCode(d.getString("targetUserCode") ?: "")
+        val reqEmail = (d.getString("requesterEmail") ?: "").trim().lowercase(Locale.ROOT)
+        tgtEmail == cleanEmail || reqEmail == cleanEmail || (cleanNormCode.isNotBlank() && tgtCode == cleanNormCode)
+      }.chunked(350).forEach { chunk ->
+        val batch = db.batch()
+        chunk.forEach { d ->
+          val tgtEmail = (d.getString("targetUserEmail") ?: "").trim().lowercase(Locale.ROOT)
+          val tgtCode = normalizeUserCode(d.getString("targetUserCode") ?: "")
+          val reqEmail = (d.getString("requesterEmail") ?: "").trim().lowercase(Locale.ROOT)
+          val updates = mutableMapOf<String, Any>(
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+          if (tgtEmail == cleanEmail || (cleanNormCode.isNotBlank() && tgtCode == cleanNormCode)) {
+            updates["targetUserName"] = cleanName
+            if (rawCode.isNotBlank()) updates["targetUserCode"] = rawCode
+          }
+          if (reqEmail == cleanEmail) updates["requesterName"] = cleanName
+          batch.update(d.reference, updates)
+        }
+        batch.commit().await()
       }
     }
   }
@@ -2136,7 +2485,29 @@ class TurbineWorkRepository(
       .get()
       .await()
       .documents
-    val childDocs = taskDocs + attDocs + crewDocs + approvalDocs
+    val consumableDocs = runCatching {
+      consumableListsCollection(projectId)
+        .whereArrayContains("memberEmails", actorEmail)
+        .get()
+        .await()
+        .documents
+    }.getOrDefault(emptyList())
+    val projInvDocs = runCatching {
+      projectInventoryCollection(projectId)
+        .whereArrayContains("memberEmails", actorEmail)
+        .get()
+        .await()
+        .documents
+    }.getOrDefault(emptyList())
+    val invReqDocs = runCatching {
+      inventoryRequestsCollection()
+        .whereArrayContains("memberEmails", actorEmail)
+        .get()
+        .await()
+        .documents
+        .filter { it.getString("projectId") == projectId }
+    }.getOrDefault(emptyList())
+    val childDocs = taskDocs + attDocs + crewDocs + approvalDocs + consumableDocs + projInvDocs + invReqDocs
 
     val projectRef = projectsCollection().document(projectId)
     val projectUpdate = buildMap<String, Any> {
@@ -3326,6 +3697,7 @@ class TurbineWorkRepository(
               "photoUrl" to wp.photoUrl.trim().take(80_000),
               "role" to wp.resolvedRole.name,
               "adminTier" to wp.resolvedAdminTier.name,
+              "temporaryWarehouseKeeper" to wp.temporaryWarehouseKeeper,
               "userCode" to wp.userCode.trim().take(30),
               "irataLevel" to wp.irataLevel.trim().take(40),
               "irataRenewalDate" to wp.irataRenewalDate.trim().take(32),
@@ -3359,6 +3731,7 @@ class TurbineWorkRepository(
                 "photoUrl" to wp.photoUrl.trim().take(80_000),
                 "role" to wp.resolvedRole.name,
                 "adminTier" to wp.resolvedAdminTier.name,
+                "temporaryWarehouseKeeper" to wp.temporaryWarehouseKeeper,
                 "userCode" to wp.userCode.trim().take(30),
                 "irataLevel" to wp.irataLevel.trim().take(40),
                 "irataRenewalDate" to wp.irataRenewalDate.trim().take(32),
@@ -3987,9 +4360,15 @@ class TurbineWorkRepository(
               ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) }
               ?.distinct()
               ?: emptyList()
+            @Suppress("UNCHECKED_CAST")
+            val bodegueros = (snapshot.get("bodegueroEmails") as? List<*>)
+              ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) }
+              ?.distinct()
+              ?: emptyList()
             WorkspaceAdminsConfig(
               approverEmails = approvers,
               platinumEmails = platinums,
+              bodegueroEmails = bodegueros,
               sourceProjectId = snapshot.getString("sourceProjectId").orEmpty().trim(),
             )
           }
@@ -4014,6 +4393,7 @@ class TurbineWorkRepository(
     } ?: return
 
     val platinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, currentFichas)
+    val bodegueros = collectWorkspaceBodegueros(adminProjects, currentFichas)
     val approvers = buildSet {
       add(actorEmail)
       addAll(platinumAdmins)
@@ -4035,7 +4415,7 @@ class TurbineWorkRepository(
     if (approvers.isEmpty()) return
 
     val platinums = platinumAdmins.map { it.trim().lowercase(Locale.ROOT) }.filter { it.contains("@") }.distinct().sorted().take(30)
-    val signature = "${sourceProject.id}|${approvers.joinToString(",")}|${platinums.joinToString(",")}"
+    val signature = "${sourceProject.id}|${approvers.joinToString(",")}|${platinums.joinToString(",")}|${bodegueros.joinToString(",")}"
     if (lastSyncedWorkspaceAdminsSignature == signature) return
 
     val path = "workspaceConfig/admins"
@@ -4053,8 +4433,17 @@ class TurbineWorkRepository(
           ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT) }
           ?.sorted()
           ?: emptyList()
+        @Suppress("UNCHECKED_CAST")
+        val existingBodegueros = (existing.get("bodegueroEmails") as? List<*>)
+          ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT) }
+          ?.sorted()
+          ?: emptyList()
         val existingSource = existing.getString("sourceProjectId").orEmpty().trim()
-        if (existingApprovers == approvers && existingPlatinums == platinums && existingSource == sourceProject.id) {
+        if (existingApprovers == approvers &&
+          existingPlatinums == platinums &&
+          existingBodegueros == bodegueros &&
+          existingSource == sourceProject.id
+        ) {
           lastSyncedWorkspaceAdminsSignature = signature
           return
         }
@@ -4063,6 +4452,7 @@ class TurbineWorkRepository(
             "sourceProjectId" to sourceProject.id,
             "approverEmails" to approvers,
             "platinumEmails" to platinums,
+            "bodegueroEmails" to bodegueros,
             "updatedByEmail" to actorEmail.take(120),
             "updatedAt" to FieldValue.serverTimestamp(),
           )
@@ -4074,6 +4464,7 @@ class TurbineWorkRepository(
             "sourceProjectId" to sourceProject.id,
             "approverEmails" to approvers,
             "platinumEmails" to platinums,
+            "bodegueroEmails" to bodegueros,
             "updatedByEmail" to actorEmail.take(120),
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp(),
@@ -4111,7 +4502,67 @@ class TurbineWorkRepository(
     )
   }
 
-  suspend fun saveInventoryItem(item: InventoryItem): Result<String> {
+  fun observeInventoryBrands(): Flow<List<InventoryBrand>> = flow {
+    val uid = auth.currentUser?.uid ?: run {
+      emit(emptyList())
+      return@flow
+    }
+    val path = "inventoryBrands"
+    emitAll(
+      inventoryBrandsCollection()
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snapshot ->
+          snapshot.documents.mapNotNull { doc ->
+            doc.toObject(InventoryBrand::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+              ?.copy(id = doc.id)
+          }.sortedBy { it.name.lowercase(Locale.ROOT) }
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.LIST, path, uid)
+          emit(emptyList())
+        }
+    )
+  }
+
+  private suspend fun saveInventoryBrandInternal(brandName: String, uid: String, actorEmail: String) {
+    val cleanBrand = brandName.trim().take(60)
+    if (cleanBrand.isBlank()) return
+    val nameLower = cleanBrand.lowercase(Locale.ROOT)
+    val slug = nameLower.replace(Regex("[^a-z0-9_-]"), "_").take(80).ifBlank { "brand" }
+    val brandId = "br_$slug"
+    val ref = inventoryBrandsCollection().document(brandId)
+    val existing = getDocumentCacheFirstOrNull(ref)
+    if (existing == null || !existing.exists()) {
+      runCatching {
+        ref.set(
+          mapOf(
+            "ownerId" to uid,
+            "name" to cleanBrand,
+            "nameLower" to nameLower,
+            "createdByEmail" to actorEmail.take(120),
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+      }
+    }
+  }
+
+  private fun roundQty2(q: Double): Double =
+    (kotlin.math.round(q.coerceIn(0.0, 1_000_000.0) * 100.0) / 100.0)
+
+  private fun resolveConditionForCategory(rawCondition: String?, category: InventoryCategory): String {
+    if (category == InventoryCategory.CONSUMIBLES) return ""
+    return (InventoryCondition.fromRaw(rawCondition) ?: InventoryCondition.BUENO).rawValue
+  }
+
+  private fun normalizeExpiryAlertDays(rawDays: Int): Int =
+    rawDays.coerceIn(1, 365)
+
+  suspend fun saveInventoryItem(
+    item: InventoryItem,
+    actorName: String = "",
+  ): Result<String> {
     val cleanId = item.id.trim().take(64).ifBlank { UUID.randomUUID().toString().replace("-", "").take(20) }
     val path = "inventoryItems/$cleanId"
     return try {
@@ -4120,8 +4571,19 @@ class TurbineWorkRepository(
       val cleanName = item.name.trim().take(80)
       require(cleanName.isNotEmpty()) { "El nombre del ítem es obligatorio." }
       val cleanCode = item.code.trim().take(40)
-      val cleanCategory = item.resolvedCategory.name
-      val cleanQuantity = item.quantity.coerceIn(0, 1_000_000)
+      val catEnum = item.resolvedCategory
+      val cleanCategory = catEnum.name
+      val cleanQuantity = roundQty2(item.quantity)
+      val cleanUnit = InventoryUnit.fromRaw(item.unit).code
+      val cleanBrand = item.brand.trim().take(60)
+      val cleanArea = InventoryArea.fromRaw(item.area).rawValue
+      val cleanCondition = resolveConditionForCategory(item.condition, catEnum)
+      val cleanControlType = item.resolvedControlType.rawValue
+      val cleanControlReason = item.resolvedControlReason.rawValue
+      val cleanMinStock = roundQty2(item.minStock)
+      val cleanMfgDate = sanitizeIsoDateKey(item.manufacturingDate)
+      val cleanExpDate = sanitizeIsoDateKey(item.expiryDate)
+      val cleanAlertDays = normalizeExpiryAlertDays(item.expiryAlertDays)
       val cleanPhoto = item.photoUrl.trim().take(450_000)
       val cleanNotes = item.notes.trim().take(200)
 
@@ -4134,6 +4596,16 @@ class TurbineWorkRepository(
             "code" to cleanCode,
             "category" to cleanCategory,
             "quantity" to cleanQuantity,
+            "unit" to cleanUnit,
+            "brand" to cleanBrand,
+            "area" to cleanArea,
+            "condition" to cleanCondition,
+            "controlType" to cleanControlType,
+            "controlReason" to cleanControlReason,
+            "minStock" to cleanMinStock,
+            "manufacturingDate" to cleanMfgDate,
+            "expiryDate" to cleanExpDate,
+            "expiryAlertDays" to cleanAlertDays,
             "photoUrl" to cleanPhoto,
             "notes" to cleanNotes,
             "updatedByEmail" to actorEmail.take(120),
@@ -4141,13 +4613,25 @@ class TurbineWorkRepository(
           )
         ).awaitQueued()
       } else {
-        docRef.set(
+        val batch = db.batch()
+        batch.set(
+          docRef,
           mapOf(
             "ownerId" to uid,
             "name" to cleanName,
             "code" to cleanCode,
             "category" to cleanCategory,
             "quantity" to cleanQuantity,
+            "unit" to cleanUnit,
+            "brand" to cleanBrand,
+            "area" to cleanArea,
+            "condition" to cleanCondition,
+            "controlType" to cleanControlType,
+            "controlReason" to cleanControlReason,
+            "minStock" to cleanMinStock,
+            "manufacturingDate" to cleanMfgDate,
+            "expiryDate" to cleanExpDate,
+            "expiryAlertDays" to cleanAlertDays,
             "photoUrl" to cleanPhoto,
             "notes" to cleanNotes,
             "createdByEmail" to actorEmail.take(120),
@@ -4155,7 +4639,44 @@ class TurbineWorkRepository(
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp(),
           )
-        ).awaitQueued()
+        )
+        if (cleanQuantity > 0.0) {
+          val movId = "mov_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+          val cleanActorName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100)
+          batch.set(
+            inventoryMovementsCollection().document(movId),
+            mapOf(
+              "ownerId" to uid,
+              "movementType" to InventoryMovementType.INGRESO.rawValue,
+              "inventoryItemId" to cleanId,
+              "itemName" to cleanName,
+              "itemCode" to cleanCode,
+              "itemCategory" to cleanCategory,
+              "unit" to cleanUnit,
+              "brand" to cleanBrand,
+              "quantity" to cleanQuantity,
+              "destinationType" to InventoryDestinationType.BODEGA.rawValue,
+              "projectId" to "",
+              "projectName" to "",
+              "projectCode" to "",
+              "destinationDetail" to cleanArea,
+              "returnToTarget" to "",
+              "previousCondition" to "",
+              "newCondition" to cleanCondition,
+              "relatedRequestId" to "",
+              "notes" to (cleanNotes.ifBlank { "Ingreso inicial al catálogo de Bodega" }).take(240),
+              "performedByEmail" to actorEmail.take(120),
+              "performedByName" to cleanActorName,
+              "createdAtMillis" to System.currentTimeMillis(),
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          )
+        }
+        batch.commit().awaitQueued()
+      }
+      if (cleanBrand.isNotBlank()) {
+        saveInventoryBrandInternal(cleanBrand, uid, actorEmail)
       }
       Result.success(cleanId)
     } catch (e: CancellationException) {
@@ -4166,14 +4687,14 @@ class TurbineWorkRepository(
     }
   }
 
-  suspend fun updateInventoryQuantity(itemId: String, newQuantity: Int): Result<Unit> {
+  suspend fun updateInventoryQuantity(itemId: String, newQuantity: Double): Result<Unit> {
     val cleanId = itemId.trim()
     val path = "inventoryItems/$cleanId"
     return try {
       requireUserId()
       val actorEmail = requireUserEmail()
       require(cleanId.isNotBlank()) { "Ítem inválido." }
-      val clamped = newQuantity.coerceIn(0, 1_000_000)
+      val clamped = roundQty2(newQuantity)
       inventoryItemsCollection().document(cleanId).update(
         mapOf(
           "quantity" to clamped,
@@ -4202,6 +4723,1426 @@ class TurbineWorkRepository(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  fun observeInventoryMovements(): Flow<List<InventoryMovement>> = flow {
+    val uid = auth.currentUser?.uid ?: run {
+      emit(emptyList())
+      return@flow
+    }
+    val path = "inventoryMovements"
+    emitAll(
+      inventoryMovementsCollection()
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snapshot ->
+          snapshot.documents.mapNotNull { doc ->
+            doc.toObject(InventoryMovement::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+              ?.copy(id = doc.id)
+          }.sortedByDescending { it.createdAtMillis }
+            .take(300)
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.LIST, path, uid)
+          emit(emptyList())
+        }
+    )
+  }
+
+  fun observeProjectInventory(
+    projectId: String,
+    userEmail: String,
+    includeAllWarehouse: Boolean,
+  ): Flow<List<ProjectInventoryItem>> = flow {
+    val uid = requireUserId()
+    val emailLower = userEmail.trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() } ?: requireUserEmail()
+    val path = "projects/$projectId/projectInventory"
+    val baseQuery = if (includeAllWarehouse) {
+      projectInventoryCollection(projectId)
+    } else {
+      projectInventoryCollection(projectId).whereArrayContains("memberEmails", emailLower)
+    }
+    emitAll(
+      baseQuery
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snapshot ->
+          snapshot.documents.mapNotNull { doc ->
+            doc.toObject(ProjectInventoryItem::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+              ?.copy(id = doc.id, hasPendingWrites = doc.metadata.hasPendingWrites())
+          }.filter { it.quantity > 0.0 || it.resolvedCategory != InventoryCategory.CONSUMIBLES }
+            .sortedBy { it.name.lowercase(Locale.ROOT) }
+        }
+        .catch { error ->
+          if (includeAllWarehouse) {
+            emitAll(
+              projectInventoryCollection(projectId)
+                .whereArrayContains("memberEmails", emailLower)
+                .snapshots(MetadataChanges.INCLUDE)
+                .map { snapshot ->
+                  snapshot.documents.mapNotNull { doc ->
+                    doc.toObject(ProjectInventoryItem::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                      ?.copy(id = doc.id, hasPendingWrites = doc.metadata.hasPendingWrites())
+                  }.sortedBy { it.name.lowercase(Locale.ROOT) }
+                }
+                .catch { fallbackErr ->
+                  logFlowError(fallbackErr, OperationType.LIST, path, uid)
+                  emit(emptyList())
+                }
+            )
+          } else {
+            logFlowError(error, OperationType.LIST, path, uid)
+            emit(emptyList())
+          }
+        }
+    )
+  }
+
+  fun observeAllProjectsInventory(
+    projects: List<Project>,
+    userEmail: String,
+    includeAllWarehouse: Boolean,
+  ): Flow<List<ProjectInventoryItem>> {
+    val active = projects.filter { !it.deleted }
+    if (active.isEmpty()) return flowOf(emptyList())
+    val perProject = active.map { proj ->
+      observeProjectInventory(proj.id, userEmail, includeAllWarehouse)
+    }
+    return combine(perProject) { arrays ->
+      arrays.flatMap { it }
+        .sortedWith(compareBy<ProjectInventoryItem> { it.projectName.lowercase(Locale.ROOT) }.thenBy { it.name.lowercase(Locale.ROOT) })
+    }
+  }
+
+  fun observeInventoryRequests(
+    userEmail: String,
+    includeAllWarehouse: Boolean,
+  ): Flow<List<InventoryRequest>> = flow {
+    val uid = auth.currentUser?.uid ?: run {
+      emit(emptyList())
+      return@flow
+    }
+    val cleanEmail = userEmail.trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() } ?: run {
+      emit(emptyList())
+      return@flow
+    }
+    val path = "inventoryRequests"
+    val ownFlow = inventoryRequestsCollection()
+      .whereEqualTo("requesterEmail", cleanEmail)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap ->
+        snap.documents.mapNotNull { doc ->
+          doc.toObject(InventoryRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.copy(id = doc.id, hasPendingWrites = doc.metadata.hasPendingWrites())
+        }
+      }
+      .catch { err ->
+        logFlowError(err, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
+
+    val memberFlow = inventoryRequestsCollection()
+      .whereArrayContains("memberEmails", cleanEmail)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap ->
+        snap.documents.mapNotNull { doc ->
+          doc.toObject(InventoryRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.copy(id = doc.id, hasPendingWrites = doc.metadata.hasPendingWrites())
+        }
+      }
+      .catch { err ->
+        logFlowError(err, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
+
+    val allFlow = if (includeAllWarehouse) {
+      inventoryRequestsCollection()
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snap ->
+          snap.documents.mapNotNull { doc ->
+            doc.toObject(InventoryRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+              ?.copy(id = doc.id, hasPendingWrites = doc.metadata.hasPendingWrites())
+          }
+        }
+        .catch { err ->
+          logFlowError(err, OperationType.LIST, path, uid)
+          emit(emptyList())
+        }
+    } else {
+      flowOf(emptyList())
+    }
+
+    emitAll(
+      combine(ownFlow, memberFlow, allFlow) { own, member, all ->
+        (all + member + own)
+          .distinctBy { it.id }
+          .sortedByDescending { it.requestedAtMillis }
+      }
+    )
+  }
+
+  private fun buildProjectInventoryPayloadMap(
+    uid: String,
+    project: Project,
+    invId: String,
+    name: String,
+    code: String,
+    category: InventoryCategory,
+    quantity: Double,
+    unit: InventoryUnit,
+    brand: String,
+    photoUrl: String,
+    condition: String,
+    controlType: InventoryControlType,
+    controlReason: InventoryControlReason,
+    manufacturingDate: String,
+    expiryDate: String,
+    expiryAlertDays: Int,
+    notes: String,
+    movementId: String,
+    actorEmail: String,
+    existingOwnerId: String? = null,
+    includeCreatedAt: Boolean = true,
+  ): Map<String, Any> = buildMap {
+    put("ownerId", existingOwnerId?.takeIf { it.isNotBlank() } ?: project.ownerId.ifBlank { uid })
+    put("projectId", project.id)
+    put("projectName", project.name.trim().ifBlank { "Proyecto" }.take(120))
+    put("projectCode", project.code.trim().take(30))
+    put("inventoryItemId", invId)
+    put("name", name.trim().take(80))
+    put("code", code.trim().take(40))
+    put("category", category.name)
+    put("quantity", roundQty2(quantity))
+    put("unit", unit.code)
+    put("brand", brand.trim().take(60))
+    put("photoUrl", photoUrl.trim().take(450_000))
+    put("condition", resolveConditionForCategory(condition, category))
+    put("controlType", controlType.rawValue)
+    put("controlReason", controlReason.rawValue)
+    put("manufacturingDate", sanitizeIsoDateKey(manufacturingDate))
+    put("expiryDate", sanitizeIsoDateKey(expiryDate))
+    put("expiryAlertDays", normalizeExpiryAlertDays(expiryAlertDays))
+    put("notes", notes.trim().take(200))
+    put("memberEmails", project.memberEmails.ifEmpty { listOf(actorEmail) })
+    put("editorEmails", project.editorEmails.ifEmpty { listOf(actorEmail) })
+    if (project.bodegueroEmails.isNotEmpty()) put("bodegueroEmails", project.bodegueroEmails)
+    if (project.supervisorEmails.isNotEmpty()) put("supervisorEmails", project.supervisorEmails)
+    val admins = project.resolvedAdminEmails()
+    if (admins.isNotEmpty()) put("adminEmails", admins)
+    put("lastMovementId", movementId.take(128))
+    put("updatedByEmail", actorEmail.take(120))
+    if (includeCreatedAt) {
+      put("createdAt", FieldValue.serverTimestamp())
+    }
+    put("updatedAt", FieldValue.serverTimestamp())
+  }
+
+  suspend fun registerWarehouseIngreso(
+    item: InventoryItem,
+    addQuantity: Double,
+    newCondition: InventoryCondition? = null,
+    notes: String = "",
+    actorName: String = "",
+  ): Result<Unit> {
+    val path = "inventoryItems/${item.id}"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanAdd = roundQty2(addQuantity)
+      require(item.id.isNotBlank()) { "Ítem inválido." }
+      require(cleanAdd > 0.0) { "La cantidad de ingreso debe ser mayor a cero." }
+
+      val docRef = inventoryItemsCollection().document(item.id)
+      val snap = getDocumentCacheFirstOrNull(docRef)
+      val currentQty = snap?.getDouble("quantity") ?: item.quantity
+      val nextQty = roundQty2(currentQty + cleanAdd)
+      val catEnum = item.resolvedCategory
+      val prevCond = if (catEnum == InventoryCategory.CONSUMIBLES) {
+        ""
+      } else {
+        resolveConditionForCategory(snap?.getString("condition") ?: item.condition, catEnum)
+      }
+      val nextCond = if (catEnum == InventoryCategory.CONSUMIBLES) {
+        ""
+      } else {
+        resolveConditionForCategory(newCondition?.rawValue ?: prevCond, catEnum)
+      }
+
+      val movId = "mov_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+      val cleanActorName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100)
+      val batch = db.batch()
+      batch.update(
+        docRef,
+        mapOf(
+          "quantity" to nextQty,
+          "condition" to nextCond,
+          "updatedByEmail" to actorEmail.take(120),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      )
+      batch.set(
+        inventoryMovementsCollection().document(movId),
+        mapOf(
+          "ownerId" to uid,
+          "movementType" to InventoryMovementType.INGRESO.rawValue,
+          "inventoryItemId" to item.id,
+          "itemName" to item.name.trim().take(80),
+          "itemCode" to item.code.trim().take(40),
+          "itemCategory" to catEnum.name,
+          "unit" to item.resolvedUnit.code,
+          "brand" to item.brand.trim().take(60),
+          "quantity" to cleanAdd,
+          "destinationType" to InventoryDestinationType.BODEGA.rawValue,
+          "projectId" to "",
+          "projectName" to "",
+          "projectCode" to "",
+          "destinationDetail" to item.resolvedArea.rawValue,
+          "returnToTarget" to "",
+          "previousCondition" to prevCond,
+          "newCondition" to nextCond,
+          "relatedRequestId" to "",
+          "notes" to notes.trim().ifBlank { "Reposición de stock en Bodega" }.take(240),
+          "performedByEmail" to actorEmail.take(120),
+          "performedByName" to cleanActorName,
+          "createdAtMillis" to System.currentTimeMillis(),
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      )
+      batch.commit().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun registerWarehouseEgreso(
+    item: InventoryItem,
+    project: Project?,
+    destinationType: InventoryDestinationType,
+    destinationDetail: String = "",
+    outQuantity: Double,
+    notes: String = "",
+    actorName: String = "",
+  ): Result<Unit> {
+    val path = "inventoryItems/${item.id}"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanOut = roundQty2(outQuantity)
+      require(item.id.isNotBlank()) { "Ítem inválido." }
+      require(cleanOut > 0.0) { "La cantidad de egreso debe ser mayor a cero." }
+      if (destinationType == InventoryDestinationType.PROYECTO) {
+        require(project != null) { "Selecciona el proyecto destino del egreso." }
+      }
+
+      val docRef = inventoryItemsCollection().document(item.id)
+      val snap = getDocumentCacheFirstOrNull(docRef)
+      val currentQty = (snap?.getDouble("quantity") ?: item.quantity).coerceAtLeast(0.0)
+      require(cleanOut <= currentQty + 1e-6) {
+        "Stock insuficiente en Bodega (disponible: ${formatInventoryQuantity(currentQty)} ${item.resolvedUnit.shortLabel})."
+      }
+      val nextBodegaQty = roundQty2((currentQty - cleanOut).coerceAtLeast(0.0))
+      val catEnum = item.resolvedCategory
+      val cleanCond = resolveConditionForCategory(snap?.getString("condition") ?: item.condition, catEnum)
+      val movId = "mov_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+      val cleanActorName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100)
+
+      val batch = db.batch()
+      batch.update(
+        docRef,
+        mapOf(
+          "quantity" to nextBodegaQty,
+          "updatedByEmail" to actorEmail.take(120),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      )
+
+      if (destinationType == InventoryDestinationType.PROYECTO && project != null) {
+        val projInvRef = projectInventoryCollection(project.id).document(item.id)
+        val projSnap = getDocumentCacheFirstOrNull(projInvRef)
+        val existingProjQty = projSnap?.getDouble("quantity")?.coerceAtLeast(0.0) ?: 0.0
+        val nextProjQty = roundQty2(existingProjQty + cleanOut)
+        val existingProjOwner = projSnap?.getString("ownerId").orEmpty()
+        val payload = buildProjectInventoryPayloadMap(
+          uid = uid,
+          project = project,
+          invId = item.id,
+          name = item.name,
+          code = item.code,
+          category = catEnum,
+          quantity = nextProjQty,
+          unit = item.resolvedUnit,
+          brand = item.brand,
+          photoUrl = item.photoUrl,
+          condition = cleanCond,
+          controlType = item.resolvedControlType,
+          controlReason = item.resolvedControlReason,
+          manufacturingDate = item.manufacturingDate,
+          expiryDate = item.expiryDate,
+          expiryAlertDays = item.expiryAlertDays,
+          notes = notes.trim().ifBlank { item.notes },
+          movementId = movId,
+          actorEmail = actorEmail,
+          existingOwnerId = existingProjOwner,
+          includeCreatedAt = projSnap?.exists() != true,
+        )
+        if (projSnap?.exists() == true) {
+          batch.update(projInvRef, payload)
+        } else {
+          batch.set(projInvRef, payload)
+        }
+      }
+
+      val destLabel = when (destinationType) {
+        InventoryDestinationType.PROYECTO -> project?.name.orEmpty().trim().take(120)
+        InventoryDestinationType.OTRO -> destinationDetail.trim().ifBlank { "Otro destino" }.take(120)
+        InventoryDestinationType.BODEGA -> "Bodega"
+      }
+      batch.set(
+        inventoryMovementsCollection().document(movId),
+        mapOf(
+          "ownerId" to uid,
+          "movementType" to InventoryMovementType.EGRESO.rawValue,
+          "inventoryItemId" to item.id,
+          "itemName" to item.name.trim().take(80),
+          "itemCode" to item.code.trim().take(40),
+          "itemCategory" to catEnum.name,
+          "unit" to item.resolvedUnit.code,
+          "brand" to item.brand.trim().take(60),
+          "quantity" to cleanOut,
+          "destinationType" to destinationType.rawValue,
+          "projectId" to (project?.id.orEmpty().take(128)),
+          "projectName" to (project?.name.orEmpty().trim().take(120)),
+          "projectCode" to (project?.code.orEmpty().trim().take(30)),
+          "destinationDetail" to destLabel,
+          "returnToTarget" to "",
+          "previousCondition" to cleanCond,
+          "newCondition" to cleanCond,
+          "relatedRequestId" to "",
+          "notes" to notes.trim().take(240),
+          "performedByEmail" to actorEmail.take(120),
+          "performedByName" to cleanActorName,
+          "createdAtMillis" to System.currentTimeMillis(),
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      )
+      batch.commit().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun registerWarehouseDevolucion(
+    item: InventoryItem?,
+    project: Project?,
+    projectInvItem: ProjectInventoryItem?,
+    returnQuantity: Double,
+    returnToTarget: String,
+    newCondition: InventoryCondition? = null,
+    notes: String = "",
+    actorName: String = "",
+  ): Result<Unit> {
+    val invId = item?.id?.takeIf { it.isNotBlank() } ?: projectInvItem?.inventoryItemId.orEmpty()
+    val path = "inventoryItems/$invId"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      require(invId.isNotBlank()) { "Ítem inválido para devolución." }
+      val cleanQty = roundQty2(returnQuantity)
+      require(cleanQty > 0.0) { "La cantidad de devolución debe ser mayor a cero." }
+      val normalizedTarget = if (returnToTarget.trim().uppercase(Locale.ROOT) == "PROYECTO") "PROYECTO" else "BODEGA"
+      if (normalizedTarget == "PROYECTO") {
+        require(project != null) { "Selecciona el proyecto donde queda el ítem." }
+      }
+
+      val catEnum = item?.resolvedCategory ?: projectInvItem?.resolvedCategory ?: InventoryCategory.REPUESTO_OTRO
+      val supportsCond = catEnum != InventoryCategory.CONSUMIBLES
+      val prevCond = if (!supportsCond) "" else resolveConditionForCategory(
+        projectInvItem?.condition?.ifBlank { item?.condition } ?: item?.condition,
+        catEnum
+      )
+      val resolvedNewCond = if (!supportsCond) "" else resolveConditionForCategory(
+        newCondition?.rawValue ?: prevCond,
+        catEnum
+      )
+
+      val itemName = (item?.name ?: projectInvItem?.name.orEmpty()).trim().take(80)
+      val itemCode = (item?.code ?: projectInvItem?.code.orEmpty()).trim().take(40)
+      val itemUnit = item?.resolvedUnit ?: projectInvItem?.resolvedUnit ?: InventoryUnit.UNID
+      val itemBrand = (item?.brand ?: projectInvItem?.brand.orEmpty()).trim().take(60)
+      val movId = "mov_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+      val cleanActorName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100)
+
+      val batch = db.batch()
+      if (normalizedTarget == "BODEGA") {
+        val invRef = inventoryItemsCollection().document(invId)
+        val invSnap = getDocumentCacheFirstOrNull(invRef)
+        if (invSnap?.exists() == true) {
+          val baseQty = (invSnap.getDouble("quantity") ?: item?.quantity ?: 0.0).coerceAtLeast(0.0)
+          batch.update(
+            invRef,
+            mapOf(
+              "quantity" to roundQty2(baseQty + cleanQty),
+              "condition" to resolvedNewCond,
+              "updatedByEmail" to actorEmail.take(120),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          )
+        }
+        if (project != null && projectInvItem != null) {
+          val projInvRef = projectInventoryCollection(project.id).document(invId)
+          val projSnap = getDocumentCacheFirstOrNull(projInvRef)
+          val currentProjQty = (projSnap?.getDouble("quantity") ?: projectInvItem.quantity).coerceAtLeast(0.0)
+          val nextProjQty = roundQty2((currentProjQty - cleanQty).coerceAtLeast(0.0))
+          if (projSnap?.exists() == true) {
+            if (nextProjQty <= 0.0001) {
+              batch.delete(projInvRef)
+            } else {
+              batch.update(
+                projInvRef,
+                mapOf(
+                  "quantity" to nextProjQty,
+                  "lastMovementId" to movId,
+                  "updatedByEmail" to actorEmail.take(120),
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                )
+              )
+            }
+          }
+        }
+      } else if (project != null) {
+        val projInvRef = projectInventoryCollection(project.id).document(invId)
+        val projSnap = getDocumentCacheFirstOrNull(projInvRef)
+        val existingQty = projSnap?.getDouble("quantity")?.coerceAtLeast(0.0)
+          ?: projectInvItem?.quantity?.coerceAtLeast(0.0)
+          ?: cleanQty
+        val finalProjQty = if (existingQty > 0.0) existingQty else cleanQty
+        val payload = buildProjectInventoryPayloadMap(
+          uid = uid,
+          project = project,
+          invId = invId,
+          name = itemName,
+          code = itemCode,
+          category = catEnum,
+          quantity = finalProjQty,
+          unit = itemUnit,
+          brand = itemBrand,
+          photoUrl = item?.photoUrl ?: projectInvItem?.photoUrl.orEmpty(),
+          condition = resolvedNewCond,
+          controlType = item?.resolvedControlType ?: projectInvItem?.resolvedControlType ?: InventoryControlType.NORMAL,
+          controlReason = item?.resolvedControlReason ?: InventoryControlReason.NONE,
+          manufacturingDate = item?.manufacturingDate ?: projectInvItem?.manufacturingDate.orEmpty(),
+          expiryDate = item?.expiryDate ?: projectInvItem?.expiryDate.orEmpty(),
+          expiryAlertDays = item?.expiryAlertDays ?: projectInvItem?.expiryAlertDays ?: 30,
+          notes = notes.trim().ifBlank { projectInvItem?.notes ?: item?.notes.orEmpty() },
+          movementId = movId,
+          actorEmail = actorEmail,
+          existingOwnerId = projSnap?.getString("ownerId"),
+          includeCreatedAt = projSnap?.exists() != true,
+        )
+        if (projSnap?.exists() == true) {
+          batch.update(projInvRef, payload)
+        } else {
+          batch.set(projInvRef, payload)
+        }
+      }
+
+      val destType = if (normalizedTarget == "BODEGA") InventoryDestinationType.BODEGA else InventoryDestinationType.PROYECTO
+      batch.set(
+        inventoryMovementsCollection().document(movId),
+        mapOf(
+          "ownerId" to uid,
+          "movementType" to InventoryMovementType.DEVOLUCION.rawValue,
+          "inventoryItemId" to invId,
+          "itemName" to itemName,
+          "itemCode" to itemCode,
+          "itemCategory" to catEnum.name,
+          "unit" to itemUnit.code,
+          "brand" to itemBrand,
+          "quantity" to cleanQty,
+          "destinationType" to destType.rawValue,
+          "projectId" to (project?.id.orEmpty().take(128)),
+          "projectName" to (project?.name.orEmpty().trim().take(120)),
+          "projectCode" to (project?.code.orEmpty().trim().take(30)),
+          "destinationDetail" to if (normalizedTarget == "BODEGA") "Vuelve a Bodega" else "Queda en Proyecto (${project?.name.orEmpty()})",
+          "returnToTarget" to normalizedTarget,
+          "previousCondition" to prevCond,
+          "newCondition" to resolvedNewCond,
+          "relatedRequestId" to "",
+          "notes" to notes.trim().take(240),
+          "performedByEmail" to actorEmail.take(120),
+          "performedByName" to cleanActorName,
+          "createdAtMillis" to System.currentTimeMillis(),
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      )
+      batch.commit().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun submitInventoryCartRequest(
+    project: Project,
+    turbineNumber: String,
+    lines: List<InventoryRequestLine>,
+    notes: String,
+    requesterName: String,
+    requesterRole: String,
+  ): Result<String> {
+    val cleanId = "req_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    val path = "inventoryRequests/$cleanId"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val validLines = lines
+        .filter { it.name.trim().isNotEmpty() && it.requestedQty > 0.0 }
+        .take(50)
+      require(validLines.isNotEmpty()) { "El carrito no tiene ítems válidos." }
+
+      val cleanName = requesterName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100)
+      val payload = buildMap<String, Any> {
+        put("ownerId", uid)
+        put("projectId", project.id)
+        put("projectName", project.name.trim().ifBlank { "Proyecto" }.take(120))
+        put("projectCode", project.code.trim().take(30))
+        put("turbineNumber", turbineNumber.trim().take(60))
+        put("memberEmails", project.memberEmails.ifEmpty { listOf(actorEmail) })
+        put("editorEmails", project.editorEmails.ifEmpty { listOf(actorEmail) })
+        if (project.bodegueroEmails.isNotEmpty()) put("bodegueroEmails", project.bodegueroEmails)
+        if (project.supervisorEmails.isNotEmpty()) put("supervisorEmails", project.supervisorEmails)
+        val admins = project.resolvedAdminEmails()
+        if (admins.isNotEmpty()) put("adminEmails", admins)
+        put("requesterEmail", actorEmail.take(120))
+        put("requesterName", cleanName)
+        put("requesterRole", requesterRole.trim().take(30))
+        put("status", InventoryRequestStatus.PENDING.rawValue)
+        put("lines", validLines.map { it.copy(approvedQty = 0.0).toMap() })
+        put("notes", notes.trim().take(300))
+        put("resolvedByEmail", "")
+        put("resolvedByName", "")
+        put("resolvedByRole", "")
+        put("resolutionNote", "")
+        put("requestedAtMillis", System.currentTimeMillis())
+        put("resolvedAtMillis", 0L)
+        put("createdAt", FieldValue.serverTimestamp())
+        put("updatedAt", FieldValue.serverTimestamp())
+      }
+      inventoryRequestsCollection().document(cleanId).set(payload).awaitQueued()
+      Result.success(cleanId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun cancelInventoryCartRequest(requestId: String): Result<Unit> {
+    val cleanId = requestId.trim()
+    val path = "inventoryRequests/$cleanId"
+    return try {
+      requireUserId()
+      require(cleanId.isNotBlank()) { "Solicitud inválida." }
+      inventoryRequestsCollection().document(cleanId).delete().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun resolveInventoryCartRequest(
+    request: InventoryRequest,
+    approvedQtyByLineId: Map<String, Double>,
+    rejectRequest: Boolean,
+    resolutionNote: String,
+    actorName: String,
+    actorRole: String,
+    currentCatalog: List<InventoryItem>,
+    activeProjects: List<Project>,
+  ): Result<Unit> {
+    val path = "inventoryRequests/${request.id}"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      require(request.id.isNotBlank()) { "Solicitud inválida." }
+      val cleanActorName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100)
+      val cleanResNote = resolutionNote.trim().take(300)
+      val nowMillis = System.currentTimeMillis()
+
+      if (rejectRequest) {
+        inventoryRequestsCollection().document(request.id).update(
+          mapOf(
+            "status" to InventoryRequestStatus.REJECTED.rawValue,
+            "lines" to request.lines.map { it.copy(approvedQty = 0.0).toMap() },
+            "resolvedByEmail" to actorEmail.take(120),
+            "resolvedByName" to cleanActorName,
+            "resolvedByRole" to actorRole.trim().take(30),
+            "resolutionNote" to cleanResNote,
+            "resolvedAtMillis" to nowMillis,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+        return Result.success(Unit)
+      }
+
+      val targetProject = activeProjects.firstOrNull { it.id == request.projectId }
+        ?: getDocumentCacheFirstOrNull(projectsCollection().document(request.projectId))
+          ?.toObject(Project::class.java)
+        ?: Project(
+          id = request.projectId,
+          ownerId = request.ownerId,
+          name = request.projectName,
+          code = request.projectCode,
+          memberEmails = request.memberEmails,
+          editorEmails = request.editorEmails,
+          bodegueroEmails = request.bodegueroEmails,
+          supervisorEmails = request.supervisorEmails,
+          adminEmails = request.adminEmails,
+        )
+
+      val batch = db.batch()
+      val updatedLines = mutableListOf<InventoryRequestLine>()
+      var anyDispatched = false
+      var anyShortfall = false
+
+      for (line in request.lines) {
+        val desiredQty = roundQty2(approvedQtyByLineId[line.id] ?: line.requestedQty)
+        if (desiredQty <= 0.0) {
+          updatedLines.add(line.copy(approvedQty = 0.0))
+          if (line.requestedQty > 0.0) anyShortfall = true
+          continue
+        }
+
+        if (line.isNewItemRequest) {
+          val newInvId = UUID.randomUUID().toString().replace("-", "").take(20)
+          val catEnum = line.resolvedCategory
+          val unitEnum = line.resolvedUnit
+          val cleanCond = resolveConditionForCategory(InventoryCondition.NUEVO.rawValue, catEnum)
+          val invRef = inventoryItemsCollection().document(newInvId)
+          batch.set(
+            invRef,
+            mapOf(
+              "ownerId" to uid,
+              "name" to line.name.trim().take(80),
+              "code" to line.code.trim().take(40),
+              "category" to catEnum.name,
+              "quantity" to 0.0,
+              "unit" to unitEnum.code,
+              "brand" to line.brand.trim().take(60),
+              "area" to InventoryArea.BODEGA.rawValue,
+              "condition" to cleanCond,
+              "controlType" to InventoryControlType.NORMAL.rawValue,
+              "controlReason" to "",
+              "minStock" to 0.0,
+              "manufacturingDate" to "",
+              "expiryDate" to "",
+              "expiryAlertDays" to 30,
+              "photoUrl" to "",
+              "notes" to line.notes.trim().ifBlank { "Alta desde solicitud de proyecto" }.take(200),
+              "createdByEmail" to actorEmail.take(120),
+              "updatedByEmail" to actorEmail.take(120),
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          )
+
+          val ingMovId = "mov_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+          batch.set(
+            inventoryMovementsCollection().document(ingMovId),
+            mapOf(
+              "ownerId" to uid,
+              "movementType" to InventoryMovementType.INGRESO.rawValue,
+              "inventoryItemId" to newInvId,
+              "itemName" to line.name.trim().take(80),
+              "itemCode" to line.code.trim().take(40),
+              "itemCategory" to catEnum.name,
+              "unit" to unitEnum.code,
+              "brand" to line.brand.trim().take(60),
+              "quantity" to desiredQty,
+              "destinationType" to InventoryDestinationType.BODEGA.rawValue,
+              "projectId" to "",
+              "projectName" to "",
+              "projectCode" to "",
+              "destinationDetail" to "Alta por solicitud de proyecto",
+              "returnToTarget" to "",
+              "previousCondition" to "",
+              "newCondition" to cleanCond,
+              "relatedRequestId" to request.id,
+              "notes" to cleanResNote.ifBlank { "Ingreso de nuevo ítem solicitado" }.take(240),
+              "performedByEmail" to actorEmail.take(120),
+              "performedByName" to cleanActorName,
+              "createdAtMillis" to nowMillis,
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          )
+
+          val egrMovId = "mov_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+          val projInvRef = projectInventoryCollection(targetProject.id).document(newInvId)
+          batch.set(
+            projInvRef,
+            buildProjectInventoryPayloadMap(
+              uid = uid,
+              project = targetProject,
+              invId = newInvId,
+              name = line.name,
+              code = line.code,
+              category = catEnum,
+              quantity = desiredQty,
+              unit = unitEnum,
+              brand = line.brand,
+              photoUrl = "",
+              condition = cleanCond,
+              controlType = InventoryControlType.NORMAL,
+              controlReason = InventoryControlReason.NONE,
+              manufacturingDate = "",
+              expiryDate = "",
+              expiryAlertDays = 30,
+              notes = line.notes,
+              movementId = egrMovId,
+              actorEmail = actorEmail,
+              includeCreatedAt = true,
+            )
+          )
+          batch.set(
+            inventoryMovementsCollection().document(egrMovId),
+            mapOf(
+              "ownerId" to uid,
+              "movementType" to InventoryMovementType.EGRESO.rawValue,
+              "inventoryItemId" to newInvId,
+              "itemName" to line.name.trim().take(80),
+              "itemCode" to line.code.trim().take(40),
+              "itemCategory" to catEnum.name,
+              "unit" to unitEnum.code,
+              "brand" to line.brand.trim().take(60),
+              "quantity" to desiredQty,
+              "destinationType" to InventoryDestinationType.PROYECTO.rawValue,
+              "projectId" to targetProject.id,
+              "projectName" to targetProject.name.trim().take(120),
+              "projectCode" to targetProject.code.trim().take(30),
+              "destinationDetail" to targetProject.name.trim().take(120),
+              "returnToTarget" to "",
+              "previousCondition" to cleanCond,
+              "newCondition" to cleanCond,
+              "relatedRequestId" to request.id,
+              "notes" to cleanResNote.ifBlank { "Despacho de carrito aprobado" }.take(240),
+              "performedByEmail" to actorEmail.take(120),
+              "performedByName" to cleanActorName,
+              "createdAtMillis" to (nowMillis + 1L),
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          )
+          anyDispatched = true
+          if (desiredQty + 1e-6 < line.requestedQty) anyShortfall = true
+          updatedLines.add(line.copy(inventoryItemId = newInvId, approvedQty = desiredQty))
+        } else {
+          val invId = line.inventoryItemId.trim()
+          val catalogMatch = currentCatalog.firstOrNull { it.id == invId }
+          val invRef = inventoryItemsCollection().document(invId)
+          val invSnap = getDocumentCacheFirstOrNull(invRef)
+          val currentStock = (invSnap?.getDouble("quantity") ?: catalogMatch?.quantity ?: 0.0).coerceAtLeast(0.0)
+          val dispatchQty = roundQty2(minOf(desiredQty, currentStock))
+          if (dispatchQty <= 0.0) {
+            updatedLines.add(line.copy(approvedQty = 0.0))
+            anyShortfall = true
+            continue
+          }
+          val catEnum = catalogMatch?.resolvedCategory ?: line.resolvedCategory
+          val unitEnum = catalogMatch?.resolvedUnit ?: line.resolvedUnit
+          val cleanCond = resolveConditionForCategory(
+            invSnap?.getString("condition") ?: catalogMatch?.condition,
+            catEnum
+          )
+          val nextBodegaQty = roundQty2((currentStock - dispatchQty).coerceAtLeast(0.0))
+          batch.update(
+            invRef,
+            mapOf(
+              "quantity" to nextBodegaQty,
+              "updatedByEmail" to actorEmail.take(120),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          )
+
+          val egrMovId = "mov_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+          val projInvRef = projectInventoryCollection(targetProject.id).document(invId)
+          val projSnap = getDocumentCacheFirstOrNull(projInvRef)
+          val existingProjQty = projSnap?.getDouble("quantity")?.coerceAtLeast(0.0) ?: 0.0
+          val nextProjQty = roundQty2(existingProjQty + dispatchQty)
+          val projPayload = buildProjectInventoryPayloadMap(
+            uid = uid,
+            project = targetProject,
+            invId = invId,
+            name = catalogMatch?.name?.ifBlank { line.name } ?: line.name,
+            code = catalogMatch?.code ?: line.code,
+            category = catEnum,
+            quantity = nextProjQty,
+            unit = unitEnum,
+            brand = catalogMatch?.brand ?: line.brand,
+            photoUrl = catalogMatch?.photoUrl.orEmpty(),
+            condition = cleanCond,
+            controlType = catalogMatch?.resolvedControlType ?: InventoryControlType.NORMAL,
+            controlReason = catalogMatch?.resolvedControlReason ?: InventoryControlReason.NONE,
+            manufacturingDate = catalogMatch?.manufacturingDate.orEmpty(),
+            expiryDate = catalogMatch?.expiryDate.orEmpty(),
+            expiryAlertDays = catalogMatch?.expiryAlertDays ?: 30,
+            notes = catalogMatch?.notes ?: line.notes,
+            movementId = egrMovId,
+            actorEmail = actorEmail,
+            existingOwnerId = projSnap?.getString("ownerId"),
+            includeCreatedAt = projSnap?.exists() != true,
+          )
+          if (projSnap?.exists() == true) {
+            batch.update(projInvRef, projPayload)
+          } else {
+            batch.set(projInvRef, projPayload)
+          }
+
+          batch.set(
+            inventoryMovementsCollection().document(egrMovId),
+            mapOf(
+              "ownerId" to uid,
+              "movementType" to InventoryMovementType.EGRESO.rawValue,
+              "inventoryItemId" to invId,
+              "itemName" to (catalogMatch?.name ?: line.name).trim().take(80),
+              "itemCode" to (catalogMatch?.code ?: line.code).trim().take(40),
+              "itemCategory" to catEnum.name,
+              "unit" to unitEnum.code,
+              "brand" to (catalogMatch?.brand ?: line.brand).trim().take(60),
+              "quantity" to dispatchQty,
+              "destinationType" to InventoryDestinationType.PROYECTO.rawValue,
+              "projectId" to targetProject.id,
+              "projectName" to targetProject.name.trim().take(120),
+              "projectCode" to targetProject.code.trim().take(30),
+              "destinationDetail" to targetProject.name.trim().take(120),
+              "returnToTarget" to "",
+              "previousCondition" to cleanCond,
+              "newCondition" to cleanCond,
+              "relatedRequestId" to request.id,
+              "notes" to cleanResNote.ifBlank { "Despacho de carrito aprobado" }.take(240),
+              "performedByEmail" to actorEmail.take(120),
+              "performedByName" to cleanActorName,
+              "createdAtMillis" to nowMillis,
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          )
+          anyDispatched = true
+          if (dispatchQty + 1e-6 < line.requestedQty) anyShortfall = true
+          updatedLines.add(line.copy(approvedQty = dispatchQty))
+        }
+      }
+
+      require(anyDispatched) {
+        "No hay stock disponible ni cantidades aprobadas mayores a cero para despachar."
+      }
+
+      val finalStatus = if (anyShortfall) {
+        InventoryRequestStatus.PARTIAL_DISPATCHED.rawValue
+      } else {
+        InventoryRequestStatus.APPROVED_DISPATCHED.rawValue
+      }
+
+      batch.update(
+        inventoryRequestsCollection().document(request.id),
+        mapOf(
+          "status" to finalStatus,
+          "lines" to updatedLines.map { it.toMap() },
+          "resolvedByEmail" to actorEmail.take(120),
+          "resolvedByName" to cleanActorName,
+          "resolvedByRole" to actorRole.trim().take(30),
+          "resolutionNote" to cleanResNote,
+          "resolvedAtMillis" to nowMillis,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      )
+      batch.commit().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  fun observeProjectConsumableLists(
+    projectId: String,
+    userEmail: String,
+    includeAllWarehouse: Boolean = false,
+  ): Flow<List<ConsumableList>> = flow {
+    val uid = requireUserId()
+    val emailLower = userEmail.trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() } ?: requireUserEmail()
+    val path = "projects/$projectId/consumableLists"
+    val baseQuery = if (includeAllWarehouse) {
+      consumableListsCollection(projectId)
+    } else {
+      consumableListsCollection(projectId).whereArrayContains("memberEmails", emailLower)
+    }
+    emitAll(
+      baseQuery
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snapshot ->
+          snapshot.documents.mapNotNull { doc ->
+            doc.toObject(ConsumableList::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+              ?.copy(id = doc.id, hasPendingWrites = doc.metadata.hasPendingWrites())
+          }.filter { !it.deleted }
+            .sortedByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
+        }
+        .catch { error ->
+          if (includeAllWarehouse) {
+            emitAll(
+              consumableListsCollection(projectId)
+                .whereArrayContains("memberEmails", emailLower)
+                .snapshots(MetadataChanges.INCLUDE)
+                .map { snapshot ->
+                  snapshot.documents.mapNotNull { doc ->
+                    doc.toObject(ConsumableList::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                      ?.copy(id = doc.id, hasPendingWrites = doc.metadata.hasPendingWrites())
+                  }.filter { !it.deleted }
+                    .sortedByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { fallbackErr ->
+                  logFlowError(fallbackErr, OperationType.LIST, path, uid)
+                  emit(emptyList())
+                }
+            )
+          } else {
+            logFlowError(error, OperationType.LIST, path, uid)
+            emit(emptyList())
+          }
+        }
+    )
+  }
+
+  fun observeAllProjectsConsumableLists(
+    projects: List<Project>,
+    userEmail: String,
+    includeAllWarehouse: Boolean = false,
+  ): Flow<List<ConsumableList>> {
+    val active = projects.filter { !it.deleted }
+    if (active.isEmpty()) return flowOf(emptyList())
+    val perProjectFlows = active.map { project ->
+      observeProjectConsumableLists(project.id, userEmail, includeAllWarehouse)
+    }
+    return combine(perProjectFlows) { arrays ->
+      arrays.flatMap { it }
+        .sortedByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
+    }
+  }
+
+  suspend fun createConsumableList(
+    project: Project,
+    name: String,
+    turbineNumber: String = "",
+  ): Result<String> {
+    val uid = auth.currentUser?.uid
+      ?: return Result.failure(IllegalStateException("Debes iniciar sesión con Google para continuar."))
+    val cleanId = UUID.randomUUID().toString().replace("-", "").take(20)
+    val docRef = consumableListsCollection(project.id).document(cleanId)
+    return try {
+      val actorEmail = requireUserEmail()
+      val cleanName = name.trim().take(100)
+      require(cleanName.isNotEmpty()) { "Ingresa un nombre para la lista." }
+      val cleanTurbine = turbineNumber.trim().take(60)
+      val payload = buildMap<String, Any> {
+        put("ownerId", project.ownerId.ifBlank { uid })
+        put("projectId", project.id)
+        put("projectName", project.name.trim().take(120))
+        put("projectCode", project.code.trim().take(30))
+        put("turbineNumber", cleanTurbine)
+        put("name", cleanName)
+        put("memberEmails", project.memberEmails)
+        put("editorEmails", project.editorEmails)
+        if (project.bodegueroEmails.isNotEmpty()) put("bodegueroEmails", project.bodegueroEmails)
+        if (project.supervisorEmails.isNotEmpty()) put("supervisorEmails", project.supervisorEmails)
+        val admins = project.resolvedAdminEmails()
+        if (admins.isNotEmpty()) put("adminEmails", admins)
+        put("items", emptyList<Map<String, Any>>())
+        put("deleted", false)
+        put("createdByEmail", actorEmail)
+        put("updatedByEmail", actorEmail)
+        put("createdAt", FieldValue.serverTimestamp())
+        put("updatedAt", FieldValue.serverTimestamp())
+      }
+      docRef.set(payload).awaitQueued()
+      Result.success(cleanId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docRef.path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun updateConsumableListMeta(
+    projectId: String,
+    listId: String,
+    name: String,
+    turbineNumber: String,
+  ): Result<Unit> {
+    val path = "projects/$projectId/consumableLists/$listId"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanName = name.trim().take(100)
+      require(cleanName.isNotEmpty()) { "Ingresa un nombre para la lista." }
+      consumableListsCollection(projectId).document(listId).update(
+        mapOf(
+          "name" to cleanName,
+          "turbineNumber" to turbineNumber.trim().take(60),
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteConsumableList(projectId: String, listId: String): Result<Unit> {
+    val path = "projects/$projectId/consumableLists/$listId"
+    return try {
+      requireUserId()
+      consumableListsCollection(projectId).document(listId).delete().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun addItemsToConsumableList(
+    list: ConsumableList,
+    selectedItems: List<InventoryItem>,
+  ): Result<Unit> {
+    val path = "projects/${list.projectId}/consumableLists/${list.id}"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      val existingInvIds = list.items.map { it.inventoryItemId }.toSet()
+      val additions = selectedItems
+        .filter { it.id.isNotBlank() && it.id !in existingInvIds }
+        .map { inv ->
+          val compactPhoto = inv.photoUrl.trim().let { raw ->
+            when {
+              raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) -> raw.take(500)
+              raw.length <= 15_000 -> raw
+              else -> ""
+            }
+          }
+          ConsumableListLineItem(
+            id = UUID.randomUUID().toString().replace("-", "").take(16),
+            seqOrder = 1,
+            inventoryItemId = inv.id,
+            name = inv.name.trim().take(80),
+            code = inv.code.trim().take(40),
+            brand = inv.brand.trim().take(60),
+            photoUrl = compactPhoto,
+            unit = inv.resolvedUnit.code,
+            logs = emptyList(),
+          )
+        }
+      if (additions.isEmpty()) return Result.success(Unit)
+      val merged = (list.items + additions).take(120).mapIndexed { index, line ->
+        line.copy(seqOrder = index + 1)
+      }
+      consumableListsCollection(list.projectId).document(list.id).update(
+        mapOf(
+          "items" to merged.map { it.toMap() },
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun removeItemFromConsumableList(
+    list: ConsumableList,
+    lineItemId: String,
+  ): Result<Unit> {
+    val path = "projects/${list.projectId}/consumableLists/${list.id}"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      val updated = list.items
+        .filterNot { it.id == lineItemId }
+        .mapIndexed { index, line -> line.copy(seqOrder = index + 1) }
+      consumableListsCollection(list.projectId).document(list.id).update(
+        mapOf(
+          "items" to updated.map { it.toMap() },
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun changeConsumableLineUnit(
+    list: ConsumableList,
+    lineItemId: String,
+    newUnit: InventoryUnit,
+  ): Result<Unit> {
+    val path = "projects/${list.projectId}/consumableLists/${list.id}"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      var targetInvId = ""
+      val updated = list.items.mapIndexed { index, line ->
+        if (line.id == lineItemId) {
+          targetInvId = line.inventoryItemId
+          line.copy(seqOrder = index + 1, unit = newUnit.code)
+        } else {
+          line.copy(seqOrder = index + 1)
+        }
+      }
+      consumableListsCollection(list.projectId).document(list.id).update(
+        mapOf(
+          "items" to updated.map { it.toMap() },
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      if (targetInvId.isNotBlank()) {
+        val projInvRef = projectInventoryCollection(list.projectId).document(targetInvId)
+        val projSnap = getDocumentCacheFirstOrNull(projInvRef)
+        if (projSnap?.exists() == true) {
+          runCatching {
+            projInvRef.update(
+              mapOf(
+                "unit" to newUnit.code,
+                "updatedByEmail" to actorEmail,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            ).awaitQueued()
+          }
+        } else {
+          val invRef = inventoryItemsCollection().document(targetInvId)
+          val snap = getDocumentCacheFirstOrNull(invRef)
+          if (snap?.exists() == true) {
+            runCatching {
+              invRef.update(
+                mapOf(
+                  "unit" to newUnit.code,
+                  "updatedByEmail" to actorEmail,
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                )
+              ).awaitQueued()
+            }
+          }
+        }
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun recordConsumableUsage(
+    list: ConsumableList,
+    lineItemId: String,
+    dateKey: String,
+    displayDate: String,
+    quantity: Double,
+    unit: InventoryUnit,
+    processName: String,
+    actorName: String,
+    currentInventoryQtyHint: Double? = null,
+  ): Result<Unit> {
+    val path = "projects/${list.projectId}/consumableLists/${list.id}"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanQty = roundQty2(quantity)
+      require(cleanQty > 0.0) { "Ingresa una cantidad mayor a cero." }
+      val cleanDateKey = sanitizeIsoDateKey(dateKey)
+      require(cleanDateKey.isNotBlank()) { "Fecha inválida." }
+      val entry = ConsumableUsageEntry(
+        id = UUID.randomUUID().toString().replace("-", "").take(16),
+        dateKey = cleanDateKey,
+        displayDate = displayDate.trim().ifBlank { cleanDateKey }.take(24),
+        quantity = cleanQty,
+        unit = unit.code,
+        processName = processName.trim().take(80),
+        recordedByEmail = actorEmail,
+        recordedByName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100),
+        createdAtMillis = System.currentTimeMillis(),
+      )
+      var targetInvId = ""
+      val updatedItems = list.items.mapIndexed { index, line ->
+        if (line.id == lineItemId) {
+          targetInvId = line.inventoryItemId
+          line.copy(
+            seqOrder = index + 1,
+            unit = unit.code,
+            logs = (line.logs + entry).take(250),
+          )
+        } else {
+          line.copy(seqOrder = index + 1)
+        }
+      }
+      consumableListsCollection(list.projectId).document(list.id).update(
+        mapOf(
+          "items" to updatedItems.map { it.toMap() },
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+
+      if (targetInvId.isNotBlank()) {
+        val projInvRef = projectInventoryCollection(list.projectId).document(targetInvId)
+        val projSnap = getDocumentCacheFirstOrNull(projInvRef)
+        if (projSnap?.exists() == true) {
+          val baseStock = (projSnap.getDouble("quantity") ?: currentInventoryQtyHint ?: 0.0).coerceAtLeast(0.0)
+          val nextStock = roundQty2((baseStock - cleanQty).coerceAtLeast(0.0))
+          runCatching {
+            projInvRef.update(
+              mapOf(
+                "quantity" to nextStock,
+                "unit" to unit.code,
+                "updatedByEmail" to actorEmail,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            ).awaitQueued()
+          }
+        } else {
+          val invRef = inventoryItemsCollection().document(targetInvId)
+          val snap = getDocumentCacheFirstOrNull(invRef)
+          if (snap?.exists() == true) {
+            val baseStock = (snap.getDouble("quantity") ?: currentInventoryQtyHint ?: 0.0).coerceAtLeast(0.0)
+            val nextStock = roundQty2((baseStock - cleanQty).coerceAtLeast(0.0))
+            runCatching {
+              invRef.update(
+                mapOf(
+                  "quantity" to nextStock,
+                  "unit" to unit.code,
+                  "updatedByEmail" to actorEmail,
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                )
+              ).awaitQueued()
+            }
+          }
+        }
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteConsumableUsageLog(
+    list: ConsumableList,
+    lineItemId: String,
+    logId: String,
+    restoreInventoryStock: Boolean = true,
+  ): Result<Unit> {
+    val path = "projects/${list.projectId}/consumableLists/${list.id}"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      var targetInvId = ""
+      var restoredQty = 0.0
+      val updatedItems = list.items.mapIndexed { index, line ->
+        if (line.id == lineItemId) {
+          targetInvId = line.inventoryItemId
+          val removed = line.logs.firstOrNull { it.id == logId }
+          if (removed != null) restoredQty = removed.quantity.coerceAtLeast(0.0)
+          line.copy(
+            seqOrder = index + 1,
+            logs = line.logs.filterNot { it.id == logId },
+          )
+        } else {
+          line.copy(seqOrder = index + 1)
+        }
+      }
+      consumableListsCollection(list.projectId).document(list.id).update(
+        mapOf(
+          "items" to updatedItems.map { it.toMap() },
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+
+      if (restoreInventoryStock && restoredQty > 0.0 && targetInvId.isNotBlank()) {
+        val projInvRef = projectInventoryCollection(list.projectId).document(targetInvId)
+        val projSnap = getDocumentCacheFirstOrNull(projInvRef)
+        if (projSnap?.exists() == true) {
+          val baseStock = (projSnap.getDouble("quantity") ?: 0.0).coerceAtLeast(0.0)
+          val nextStock = roundQty2(baseStock + restoredQty)
+          runCatching {
+            projInvRef.update(
+              mapOf(
+                "quantity" to nextStock,
+                "updatedByEmail" to actorEmail,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            ).awaitQueued()
+          }
+        } else {
+          val invRef = inventoryItemsCollection().document(targetInvId)
+          val snap = getDocumentCacheFirstOrNull(invRef)
+          if (snap?.exists() == true) {
+            val baseStock = (snap.getDouble("quantity") ?: 0.0).coerceAtLeast(0.0)
+            val nextStock = roundQty2(baseStock + restoredQty)
+            runCatching {
+              invRef.update(
+                mapOf(
+                  "quantity" to nextStock,
+                  "updatedByEmail" to actorEmail,
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                )
+              ).awaitQueued()
+            }
+          }
+        }
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
       Result.failure(e)
     }
   }
@@ -4253,7 +6194,7 @@ class TurbineWorkRepository(
         .map { member ->
           val cleanEmail = member.normalizedEmail.ifBlank { member.displayName.trim().lowercase(Locale.ROOT) }.take(120)
           val cleanLabel = member.displayName.trim().ifBlank { cleanEmail.substringBefore("@") }.take(100)
-          CrewMember(email = cleanEmail, displayName = cleanLabel)
+          CrewMember(email = cleanEmail, displayName = cleanLabel, userCode = member.userCode.trim().take(30))
         }
         .filter { it.email.isNotBlank() }
         .distinctBy { it.email }
@@ -4301,14 +6242,14 @@ class TurbineWorkRepository(
       project.crewRoster.forEach { m ->
         val key = m.normalizedEmail.ifBlank { m.displayName.trim().lowercase(Locale.ROOT) }.take(120)
         if (key.isNotBlank()) {
-          merged[key] = CrewMember(email = key, displayName = m.displayName.trim().take(100))
+          merged[key] = CrewMember(email = key, displayName = m.displayName.trim().take(100), userCode = m.userCode.trim().take(30))
         }
       }
       newMembers.forEach { m ->
         val key = m.normalizedEmail.ifBlank { m.displayName.trim().lowercase(Locale.ROOT) }.take(120)
         val label = m.displayName.trim().ifBlank { key.substringBefore("@") }.take(100)
         if (key.isNotBlank() && !merged.containsKey(key)) {
-          merged[key] = CrewMember(email = key, displayName = label)
+          merged[key] = CrewMember(email = key, displayName = label, userCode = m.userCode.trim().take(30))
         }
       }
       val finalList = merged.values.take(60)
@@ -4458,19 +6399,28 @@ class TurbineWorkRepository(
           val targetEmail = member.normalizedEmail
             .ifBlank { member.displayName.trim().lowercase(Locale.ROOT) }
             .take(120)
-          CrewMember(email = targetEmail, displayName = member.displayName.trim().take(100))
+          val matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, member.userCode)
+          CrewMember(
+            email = matchedWp?.normalizedEmail?.ifBlank { targetEmail } ?: targetEmail,
+            displayName = member.displayName.trim().take(100),
+            userCode = matchedWp?.userCode?.trim()?.ifBlank { member.userCode.trim() }?.take(30) ?: member.userCode.trim().take(30),
+          )
         }
         .filter { it.email.isNotBlank() }
         .distinctBy { it.email }
         .take(30)
-        .ifEmpty { listOf(CrewMember(email = actorEmail, displayName = actorName)) }
+        .ifEmpty {
+          val selfWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, actorEmail)
+          listOf(CrewMember(email = actorEmail, displayName = actorName, userCode = selfWp?.userCode?.trim().orEmpty().take(30)))
+        }
 
       val batch = db.batch()
       val resultingRecords = ArrayList<AttendanceRecord>(cleanMembers.size)
       cleanMembers.forEach { member ->
         val targetEmail = member.email
-        val fichaName = knownWorkerProfiles
-          .firstOrNull { it.normalizedEmail == targetEmail }
+        val targetCode = member.userCode.trim().take(30)
+        val matchedFicha = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, targetCode)
+        val fichaName = matchedFicha
           ?.displayName
           ?.trim()
           ?.takeIf { it.isNotBlank() && !it.contains("@") }
@@ -4485,12 +6435,19 @@ class TurbineWorkRepository(
           ?: if (targetEmail == actorEmail) actorName else targetEmail.substringBefore("@"))
           .trim()
           .take(100)
+        val resolvedMemberUserCode = targetCode
+          .ifBlank { matchedFicha?.userCode?.trim().orEmpty() }
+          .take(30)
 
-        val existingRec = existingRecordsForDate.firstOrNull { rec ->
-          rec.projectId == project.id &&
-            rec.dateKey == dateKey &&
-            (rec.normalizedEmail == targetEmail || (targetEmail == actorEmail && rec.userId == uid))
-        }
+        val uidForMember = if (targetEmail == actorEmail) uid else ""
+        val existingRec = existingRecordsForDate
+          .filter { rec ->
+            rec.projectId == project.id &&
+              rec.dateKey == dateKey &&
+              rec.belongsToUser(uidForMember, targetEmail, resolvedMemberUserCode, knownWorkerProfiles)
+          }
+          .sortedByDescending { it.entryTime.isNotBlank() && it.exitTime.isBlank() }
+          .firstOrNull()
         val docId = existingRec?.id?.takeIf { it.isNotBlank() } ?: attendanceDocId(targetEmail, dateKey)
         val docRef = attendanceCollection(project.id).document(docId)
         val snap = getDocumentCacheFirstOrNull(docRef)
@@ -4526,9 +6483,13 @@ class TurbineWorkRepository(
         val effectiveAdmins = project.adminEmails.ifEmpty { listOf(actorEmail) }.distinct().take(30)
         val effectiveMembers = (project.memberEmails + targetEmail + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
         val effectiveEditors = (project.editorEmails + targetEmail).filter { it.isNotBlank() }.distinct().take(30)
-        val targetUserId = existingRec?.userId?.takeIf { it.isNotBlank() }
-          ?: snap?.getString("userId")?.takeIf { it.isNotBlank() }
-          ?: if (targetEmail == actorEmail) uid else attendanceMemberKeyId(targetEmail)
+        val targetUserId = if (targetEmail == actorEmail) {
+          uid
+        } else {
+          existingRec?.userId?.takeIf { it.isNotBlank() }
+            ?: snap?.getString("userId")?.takeIf { it.isNotBlank() }
+            ?: attendanceMemberKeyId(targetEmail)
+        }
 
         if (!docExists) {
           val resultingManualTime = if (workType == AttendanceWorkType.CASA) false else manualTime
@@ -4542,6 +6503,9 @@ class TurbineWorkRepository(
             put("ownerId", project.ownerId.ifBlank { uid })
             put("userId", targetUserId)
             put("userEmail", targetEmail)
+            if (resolvedMemberUserCode.isNotBlank()) {
+              put("userCode", resolvedMemberUserCode)
+            }
             put("userName", resolvedName)
             put("markedByEmail", actorEmail)
             put("markedByName", actorName)
@@ -4590,6 +6554,7 @@ class TurbineWorkRepository(
             ownerId = project.ownerId.ifBlank { uid },
             userId = targetUserId,
             userEmail = targetEmail,
+            userCode = resolvedMemberUserCode,
             userName = resolvedName,
             markedByEmail = actorEmail,
             markedByName = actorName,
@@ -4628,6 +6593,8 @@ class TurbineWorkRepository(
           val isOpenShiftUpdateOnly = !isApproverAdmin && existingExit.isEmpty()
           val nameToStore = (fichaName ?: profileName ?: existingName.takeIf { it.isNotBlank() && !it.contains("@") } ?: resolvedName).trim().take(100)
           val updates = mutableMapOf<String, Any>(
+            "userId" to targetUserId,
+            "userEmail" to targetEmail,
             "userName" to nameToStore,
             "markedByEmail" to actorEmail,
             "markedByName" to actorName,
@@ -4638,6 +6605,9 @@ class TurbineWorkRepository(
             "monthKey" to monthKey,
             "updatedAt" to FieldValue.serverTimestamp(),
           )
+          if (resolvedMemberUserCode.isNotBlank()) {
+            updates["userCode"] = resolvedMemberUserCode
+          }
           if (!isOpenShiftUpdateOnly) {
             updates["workType"] = workType.name
             updates["customActivityId"] = cleanCustomId
@@ -4728,6 +6698,7 @@ class TurbineWorkRepository(
             ownerId = project.ownerId.ifBlank { uid },
             userId = targetUserId,
             userEmail = targetEmail,
+            userCode = resolvedMemberUserCode.ifBlank { existingRec?.userCode.orEmpty() },
             userName = nameToStore,
             markedByEmail = actorEmail,
             markedByName = actorName,
@@ -5302,12 +7273,20 @@ class TurbineWorkRepository(
           val targetEmail = member.normalizedEmail
             .ifBlank { member.displayName.trim().lowercase(Locale.ROOT) }
             .take(120)
-          CrewMember(email = targetEmail, displayName = member.displayName.trim().take(100))
+          val matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, member.userCode)
+          CrewMember(
+            email = matchedWp?.normalizedEmail?.ifBlank { targetEmail } ?: targetEmail,
+            displayName = member.displayName.trim().take(100),
+            userCode = matchedWp?.userCode?.trim()?.ifBlank { member.userCode.trim() }?.take(30) ?: member.userCode.trim().take(30),
+          )
         }
         .filter { it.email.isNotBlank() }
         .distinctBy { it.email }
         .take(30)
-        .ifEmpty { listOf(CrewMember(email = actorEmail, displayName = actorName)) }
+        .ifEmpty {
+          val selfWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, actorEmail)
+          listOf(CrewMember(email = actorEmail, displayName = actorName, userCode = selfWp?.userCode?.trim().orEmpty().take(30)))
+        }
 
       val effectiveAdmins = project.adminEmails.ifEmpty { listOf(actorEmail) }.distinct().take(30)
       val effectiveMembers = (project.memberEmails + actorEmail + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
@@ -5316,8 +7295,9 @@ class TurbineWorkRepository(
       val batch = db.batch()
       cleanMembers.forEach { member ->
         val targetEmail = member.email
-        val fichaName = knownWorkerProfiles
-          .firstOrNull { it.normalizedEmail == targetEmail }
+        val targetCode = member.userCode.trim().take(30)
+        val matchedFicha = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, targetCode)
+        val fichaName = matchedFicha
           ?.displayName
           ?.trim()
           ?.takeIf { it.isNotBlank() && !it.contains("@") }
@@ -5332,6 +7312,7 @@ class TurbineWorkRepository(
           ?: if (targetEmail == actorEmail) actorName else targetEmail.substringBefore("@"))
           .trim()
           .take(100)
+        val resolvedTargetCode = targetCode.ifBlank { matchedFicha?.userCode?.trim().orEmpty() }.take(30)
 
         val docRef = approvalsCollection(project.id).document()
         val payload = buildMap<String, Any> {
@@ -5361,6 +7342,9 @@ class TurbineWorkRepository(
           put("requesterRole", requesterRole.name)
           put("targetRecordId", targetRecordId.take(160))
           put("targetUserEmail", targetEmail)
+          if (resolvedTargetCode.isNotBlank()) {
+            put("targetUserCode", resolvedTargetCode)
+          }
           put("targetUserName", resolvedTargetName)
           put("workType", workType.name)
           if (cleanCustomId.isNotBlank()) {
@@ -5492,7 +7476,18 @@ class TurbineWorkRepository(
           val cleanExit = if (wt == AttendanceWorkType.CASA) "" else request.exitTime.trim().take(16)
           val resolvedModality = if (wt == AttendanceWorkType.PROYECTO) request.resolvedModality else AttendanceModality.NORMAL
           val resolvedHoliday = if (wt == AttendanceWorkType.CASA) false else request.holiday
-          val resolvedTargetName = request.targetUserName.trim().ifBlank { targetEmail.substringBefore("@") }.take(100)
+          val resolvedTargetName = resolveWorkerProfileForIdentity(
+            knownWorkerProfiles,
+            targetEmail,
+            request.userCode,
+          )?.bestDisplayName()?.takeIf { it.isNotBlank() }
+            ?: request.targetUserName.trim().ifBlank { targetEmail.substringBefore("@") }.take(100)
+          val resolvedTargetCode = request.userCode.trim()
+            .ifBlank {
+              resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, request.userCode)
+                ?.userCode?.trim().orEmpty()
+            }
+            .take(30)
           val markerEmail = request.requesterEmail.trim().lowercase(Locale.ROOT).ifBlank { actorEmail }
           val markerName = request.requesterName.trim().ifBlank { actorName }.take(100)
           val existingManualTime = snap?.getBoolean("manualTime") == true
@@ -5534,6 +7529,9 @@ class TurbineWorkRepository(
               put("ownerId", project.ownerId.ifBlank { uid })
               put("userId", targetUid)
               put("userEmail", targetEmail)
+              if (resolvedTargetCode.isNotBlank()) {
+                put("userCode", resolvedTargetCode)
+              }
               put("userName", resolvedTargetName)
               put("markedByEmail", markerEmail)
               put("markedByName", markerName)
@@ -5581,6 +7579,7 @@ class TurbineWorkRepository(
             batch.set(attRef, attPayload)
           } else {
             val attUpdates = mutableMapOf<String, Any>(
+              "userEmail" to targetEmail,
               "userName" to resolvedTargetName,
               "markedByEmail" to markerEmail,
               "markedByName" to markerName,
@@ -5594,6 +7593,9 @@ class TurbineWorkRepository(
               "manualTime" to effectiveManualTime,
               "updatedAt" to FieldValue.serverTimestamp(),
             )
+            if (resolvedTargetCode.isNotBlank()) {
+              attUpdates["userCode"] = resolvedTargetCode
+            }
             if (wt == AttendanceWorkType.CASA) {
               resEntry = ""
               resLunch = ""

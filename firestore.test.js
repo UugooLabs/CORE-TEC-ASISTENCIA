@@ -2303,8 +2303,11 @@ test("workspaceConfig/admins empowers Platinum & Gold to inspect all Corporate s
   await assertFails(daveDb.collection("standaloneAttendance").get());
 });
 
-test("inventoryItems supports collaborative CRUD for verified workspace members and validates fields and delete permissions", async () => {
+test("inventoryItems restricts Central Bodega management to Platinum/Bodeguero while letting Technicians/Gold update Consumables stock", async () => {
+  const BOD_UID = "bod_inv_uid";
+  const BOD_EMAIL = "bodinv@example.com";
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bodDb = testEnv.authenticatedContext(BOD_UID, { email: BOD_EMAIL, email_verified: true }).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
   const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
   const unauthDb = testEnv.unauthenticatedContext().firestore();
@@ -2312,7 +2315,7 @@ test("inventoryItems supports collaborative CRUD for verified workspace members 
 
   await assertSucceeds(
     aliceDb.collection("projects").doc("proj_inv_ref").set(
-      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL], [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL], [ALICE_EMAIL, BOB_EMAIL], ts)
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL, BOD_EMAIL], [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL], [ALICE_EMAIL, BOB_EMAIL], ts)
     )
   );
   await assertSucceeds(
@@ -2321,6 +2324,7 @@ test("inventoryItems supports collaborative CRUD for verified workspace members 
       sourceProjectId: "proj_inv_ref",
       approverEmails: [ALICE_EMAIL, BOB_EMAIL],
       platinumEmails: [ALICE_EMAIL],
+      bodegueroEmails: [BOD_EMAIL],
       updatedByEmail: BOB_EMAIL,
       createdAt: ts,
       updatedAt: ts,
@@ -2333,6 +2337,12 @@ test("inventoryItems supports collaborative CRUD for verified workspace members 
     code: "EPP-101",
     category: "EPP",
     quantity: 4,
+    condition: "NUEVO",
+    controlType: "CONTROLADO",
+    controlReason: "BOTH",
+    minStock: 2,
+    expiryDate: "2027-06-30",
+    expiryAlertDays: 30,
     photoUrl: "",
     notes: "Bodega central",
     createdByEmail: email,
@@ -2344,29 +2354,717 @@ test("inventoryItems supports collaborative CRUD for verified workspace members 
   // Unauthenticated access denied
   await assertFails(unauthDb.collection("inventoryItems").get());
 
-  // Invalid category or negative stock fails
+  // Invalid category or negative stock fails even for Platinum/Bodeguero
   await assertFails(
-    daveDb.collection("inventoryItems").doc("bad_cat").set({ ...validItem(DAVE_UID, DAVE_EMAIL), category: "OTRO_MALO" })
+    aliceDb.collection("inventoryItems").doc("bad_cat").set({ ...validItem(ALICE_UID, ALICE_EMAIL), category: "OTRO_MALO" })
   );
   await assertFails(
-    daveDb.collection("inventoryItems").doc("bad_qty").set({ ...validItem(DAVE_UID, DAVE_EMAIL), quantity: -2 })
+    bodDb.collection("inventoryItems").doc("bad_qty").set({ ...validItem(BOD_UID, BOD_EMAIL), quantity: -2 })
   );
 
-  // Technician Bob/Dave can create, read, and update quantity collaboratively
-  await assertSucceeds(daveDb.collection("inventoryItems").doc("item_epp_1").set(validItem(DAVE_UID, DAVE_EMAIL)));
-  await assertSucceeds(bobDb.collection("inventoryItems").get());
+  // Technician (Dave) & Gold (Bob) cannot create non-warehouse catalog items once workspaceConfig/admins exists
+  await assertFails(daveDb.collection("inventoryItems").doc("item_epp_dave").set(validItem(DAVE_UID, DAVE_EMAIL)));
+  await assertFails(bobDb.collection("inventoryItems").doc("item_epp_bob").set(validItem(BOB_UID, BOB_EMAIL)));
+
+  // Bodeguero (bodDb) and Platinum (aliceDb) can create, read, update, and delete Central Bodega items
+  await assertSucceeds(bodDb.collection("inventoryItems").doc("item_epp_1").set(validItem(BOD_UID, BOD_EMAIL)));
+  await assertSucceeds(daveDb.collection("inventoryItems").get());
   await assertSucceeds(
-    bobDb.collection("inventoryItems").doc("item_epp_1").update({
+    aliceDb.collection("inventoryItems").doc("item_epp_1").update({
       quantity: 3,
+      condition: "BUENO",
+      updatedByEmail: ALICE_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Technician (Dave) & Gold (Bob) CANNOT edit EPP quantity directly; non-manager cannot delete
+  await assertFails(
+    daveDb.collection("inventoryItems").doc("item_epp_1").update({
+      quantity: 1,
+      updatedByEmail: DAVE_EMAIL,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(bobDb.collection("inventoryItems").doc("item_epp_1").delete());
+
+  // Bodeguero can delete Central Bodega items
+  await assertSucceeds(bodDb.collection("inventoryItems").doc("item_epp_1").delete());
+});
+
+test("Inventory unit/brand/area, inventoryBrands, and project consumableLists enforce Firestore rules", async () => {
+  const CORP_UID = "corp_cons_uid";
+  const CORP_EMAIL = "corpcons@example.com";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL, CORP_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL, CORP_EMAIL];
+  const admins = [ALICE_EMAIL, CORP_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [CORP_EMAIL]: "CORPORATE" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_cons_1").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers)
+    )
+  );
+
+  // 1. Inventory item supports float quantities, unit (m2, lt, kg...), brand, and area ('Bodega'...)
+  await assertSucceeds(
+    bobDb.collection("inventoryItems").doc("inv_resina").set({
+      ownerId: BOB_UID,
+      name: "Resina Epóxica Estructural",
+      code: "RES-01",
+      category: "CONSUMIBLES",
+      quantity: 25.5,
+      unit: "lt",
+      brand: "Sika",
+      area: "Bodega",
+      photoUrl: "",
+      notes: "Tambor sellado",
+      createdByEmail: BOB_EMAIL,
+      updatedByEmail: BOB_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Invalid unit or invalid area is rejected
+  await assertFails(
+    bobDb.collection("inventoryItems").doc("inv_bad_unit").set({
+      ownerId: BOB_UID,
+      name: "Resina",
+      code: "R-2",
+      category: "CONSUMIBLES",
+      quantity: 5,
+      unit: "galon_invalido",
+      brand: "Sika",
+      area: "Bodega",
+      photoUrl: "",
+      notes: "",
+      createdByEmail: BOB_EMAIL,
+      updatedByEmail: BOB_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    bobDb.collection("inventoryItems").doc("inv_bad_area").set({
+      ownerId: BOB_UID,
+      name: "Resina",
+      code: "R-3",
+      category: "CONSUMIBLES",
+      quantity: 5,
+      unit: "lt",
+      brand: "Sika",
+      area: "Sucursal_Mala",
+      photoUrl: "",
+      notes: "",
+      createdByEmail: BOB_EMAIL,
+      updatedByEmail: BOB_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 2. inventoryBrands collection allows verified members to save reusable brands
+  await assertSucceeds(
+    bobDb.collection("inventoryBrands").doc("br_sika").set({
+      ownerId: BOB_UID,
+      name: "Sika",
+      nameLower: "sika",
+      createdByEmail: BOB_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(carolDb.collection("inventoryBrands").get());
+
+  // 3. consumableLists subcollection allows assigned Editors/Technicians/Admins and blocks Invitado (Carol) and Corporate Admin
+  const validList = (ownerUid, creatorEmail) => ({
+    ownerId: ownerUid,
+    projectId: "proj_cons_1",
+    projectName: "San Pedro II - Reparación",
+    projectCode: "PRJ-042",
+    turbineNumber: "WTG-08",
+    name: "Consumos Laminación Día 1",
+    memberEmails: members,
+    editorEmails: editors,
+    bodegueroEmails: [],
+    supervisorEmails: [],
+    adminEmails: admins,
+    items: [
+      {
+        id: "cli_1",
+        seqOrder: 1,
+        inventoryItemId: "inv_resina",
+        name: "Resina Epóxica Estructural",
+        code: "RES-01",
+        brand: "Sika",
+        photoUrl: "",
+        unit: "lt",
+        logs: [],
+      },
+    ],
+    deleted: false,
+    createdByEmail: creatorEmail,
+    updatedByEmail: creatorEmail,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  // Invitado (Carol) cannot create a consumable list; Corporate Admin cannot create either
+  await assertFails(
+    carolDb.collection("projects").doc("proj_cons_1").collection("consumableLists").doc("cl_bad_carol").set(validList(ALICE_UID, CAROL_EMAIL))
+  );
+  await assertFails(
+    corpDb.collection("projects").doc("proj_cons_1").collection("consumableLists").doc("cl_bad_corp").set(validList(ALICE_UID, CORP_EMAIL))
+  );
+
+  // Técnico Bob creates a consumable list and records daily usage with process + decimal quantity
+  const listRef = bobDb.collection("projects").doc("proj_cons_1").collection("consumableLists").doc("cl_laminacion");
+  await assertSucceeds(listRef.set(validList(ALICE_UID, BOB_EMAIL)));
+
+  await assertSucceeds(
+    listRef.update({
+      items: [
+        {
+          id: "cli_1",
+          seqOrder: 1,
+          inventoryItemId: "inv_resina",
+          name: "Resina Epóxica Estructural",
+          code: "RES-01",
+          brand: "Sika",
+          photoUrl: "",
+          unit: "kg",
+          logs: [
+            {
+              id: "log_1",
+              dateKey: "2026-12-08",
+              displayDate: "08/12/2026",
+              quantity: 2.5,
+              unit: "kg",
+              processName: "Laminación de Pala",
+              recordedByEmail: BOB_EMAIL,
+              recordedByName: "Bob",
+              createdAtMillis: Date.now(),
+            },
+          ],
+        },
+      ],
       updatedByEmail: BOB_EMAIL,
       updatedAt: new Date(Date.now() - 1000),
     })
   );
 
-  // Carol (non-author, non-approver) cannot delete; Approver Admin (Alice/Bob) or author (Dave) can delete
-  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
-  await assertFails(carolDb.collection("inventoryItems").doc("item_epp_1").delete());
-  await assertSucceeds(bobDb.collection("inventoryItems").doc("item_epp_1").delete());
+  // Stock deducts from inventoryItems cleanly
+  await assertSucceeds(
+    bobDb.collection("inventoryItems").doc("inv_resina").update({
+      quantity: 23.0,
+      unit: "kg",
+      updatedByEmail: BOB_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Corporate Admin cannot update consumableLists even though email is in adminEmails
+  await assertFails(
+    corpDb.collection("projects").doc("proj_cons_1").collection("consumableLists").doc("cl_laminacion").update({
+      name: "Cambio no permitido",
+      updatedByEmail: CORP_EMAIL,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Invitado (Carol) can read project consumableLists as member, cannot update or delete
+  await assertSucceeds(carolDb.collection("projects").doc("proj_cons_1").collection("consumableLists").doc("cl_laminacion").get());
+  await assertFails(carolDb.collection("projects").doc("proj_cons_1").collection("consumableLists").doc("cl_laminacion").delete());
+
+  // Creator (Bob) or approver Admin (Alice) can delete consumable list
+  await assertSucceeds(bobDb.collection("projects").doc("proj_cons_1").collection("consumableLists").doc("cl_laminacion").delete());
 });
 
+test("Differentiated warehouse movements, projectInventory, cart requests, and consumables condition exclusion enforce Firestore rules", async () => {
+  const BOD_UID = "bod_diff_uid";
+  const BOD_EMAIL = "boddiff@example.com";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bodDb = testEnv.authenticatedContext(BOD_UID, { email: BOD_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL, CAROL_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL];
+  const admins = [ALICE_EMAIL, BOB_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [BOB_EMAIL]: "NORMAL" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_wh_1").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers)
+    )
+  );
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_wh_1",
+      approverEmails: [ALICE_EMAIL, BOB_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      bodegueroEmails: [BOD_EMAIL],
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 1. Consumables MUST reject non-empty condition in inventoryItems, projectInventory, and inventoryMovements
+  await assertFails(
+    bodDb.collection("inventoryItems").doc("bad_cons_cond").set({
+      ownerId: BOD_UID,
+      name: "Resina epóxica",
+      code: "RES-99",
+      category: "CONSUMIBLES",
+      quantity: 10,
+      unit: "lt",
+      condition: "BUENO",
+      photoUrl: "",
+      notes: "",
+      createdByEmail: BOD_EMAIL,
+      updatedByEmail: BOD_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Valid consumable has condition == ""
+  await assertSucceeds(
+    bodDb.collection("inventoryItems").doc("inv_cons_ok").set({
+      ownerId: BOD_UID,
+      name: "Resina epóxica",
+      code: "RES-99",
+      category: "CONSUMIBLES",
+      quantity: 20,
+      unit: "lt",
+      condition: "",
+      controlType: "CONTROLADO",
+      controlReason: "STOCK",
+      minStock: 5,
+      expiryDate: "2027-01-15",
+      expiryAlertDays: 30,
+      photoUrl: "",
+      notes: "",
+      createdByEmail: BOD_EMAIL,
+      updatedByEmail: BOD_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 2. Bodeguero logs INGRESO / EGRESO / DEVOLUCION movements (immutable ledger); Technician cannot create/delete movements
+  const validMovement = (movType, extra = {}) => ({
+    ownerId: BOD_UID,
+    movementType: movType,
+    inventoryItemId: "inv_taladro_1",
+    itemName: "Taladro Bosch",
+    itemCode: "HER-09",
+    itemCategory: "HERRAMIENTAS",
+    unit: "Unid",
+    brand: "Bosch",
+    quantity: 2,
+    destinationType: "PROYECTO",
+    projectId: "proj_wh_1",
+    projectName: "Parque WTG Norte",
+    projectCode: "PRJ-01",
+    destinationDetail: "Parque WTG Norte",
+    returnToTarget: "",
+    previousCondition: "NUEVO",
+    newCondition: "NUEVO",
+    notes: "Despacho a obra",
+    performedByEmail: BOD_EMAIL,
+    performedByName: "Bodeguero",
+    createdAtMillis: Date.now(),
+    createdAt: ts,
+    updatedAt: ts,
+    ...extra,
+  });
+
+  await assertFails(
+    daveDb.collection("inventoryMovements").doc("mov_bad_dave").set(
+      validMovement("INGRESO", { ownerId: DAVE_UID, performedByEmail: DAVE_EMAIL, destinationType: "BODEGA" })
+    )
+  );
+  await assertFails(
+    bodDb.collection("inventoryMovements").doc("mov_bad_cons_cond").set(
+      validMovement("INGRESO", { itemCategory: "CONSUMIBLES", newCondition: "DANADO", destinationType: "BODEGA" })
+    )
+  );
+  await assertSucceeds(bodDb.collection("inventoryMovements").doc("mov_egr_1").set(validMovement("EGRESO")));
+  await assertSucceeds(
+    bodDb.collection("inventoryMovements").doc("mov_dev_1").set(
+      validMovement("DEVOLUCION", { returnToTarget: "BODEGA", previousCondition: "BUENO", newCondition: "REGULAR" })
+    )
+  );
+  // Ledger is immutable (no update or delete)
+  await assertFails(bodDb.collection("inventoryMovements").doc("mov_egr_1").update({ quantity: 5 }));
+  await assertFails(aliceDb.collection("inventoryMovements").doc("mov_egr_1").delete());
+
+  // 3. projectInventory: Bodeguero can create even without direct project membership; Technician/Gold can read & update Consumables stock only
+  const projInvRef = aliceDb.collection("projects").doc("proj_wh_1").collection("projectInventory").doc("inv_taladro_1");
+  await assertSucceeds(
+    bodDb.collection("projects").doc("proj_wh_1").collection("projectInventory").doc("inv_taladro_1").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_wh_1",
+      projectName: "Parque WTG Norte",
+      projectCode: "PRJ-01",
+      inventoryItemId: "inv_taladro_1",
+      name: "Taladro Bosch",
+      code: "HER-09",
+      category: "HERRAMIENTAS",
+      quantity: 2,
+      unit: "Unid",
+      brand: "Bosch",
+      photoUrl: "",
+      condition: "BUENO",
+      controlType: "CONTROLADO",
+      controlReason: "MAINTENANCE",
+      notes: "",
+      memberEmails: members,
+      editorEmails: editors,
+      bodegueroEmails: [],
+      supervisorEmails: [],
+      adminEmails: admins,
+      lastMovementId: "mov_egr_1",
+      updatedByEmail: BOD_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  // Bodeguero can read projectInventory across workspace
+  await assertSucceeds(bodDb.collection("projects").doc("proj_wh_1").collection("projectInventory").get());
+  // Technician can read assigned projectInventory, but cannot edit HERRAMIENTAS qty directly
+  await assertSucceeds(projInvRef.get());
+  await assertFails(
+    daveDb.collection("projects").doc("proj_wh_1").collection("projectInventory").doc("inv_taladro_1").update({
+      quantity: 10,
+      updatedByEmail: DAVE_EMAIL,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  // Bodeguero CAN update non-consumable projectInventory items (qty + condition)
+  await assertSucceeds(
+    bodDb.collection("projects").doc("proj_wh_1").collection("projectInventory").doc("inv_taladro_1").update({
+      quantity: 1,
+      condition: "REGULAR",
+      updatedByEmail: BOD_EMAIL,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  // Reject non-empty condition on CONSUMIBLES in projectInventory
+  await assertFails(
+    bodDb.collection("projects").doc("proj_wh_1").collection("projectInventory").doc("inv_cons_ok").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_wh_1",
+      projectName: "Parque WTG Norte",
+      inventoryItemId: "inv_cons_ok",
+      name: "Resina epóxica",
+      category: "CONSUMIBLES",
+      quantity: 5,
+      unit: "lt",
+      condition: "NUEVO",
+      memberEmails: members,
+      editorEmails: editors,
+      updatedByEmail: BOD_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  // Bodeguero creates valid CONSUMIBLES projectInventory (condition == ""), and Technician deducts stock cleanly
+  await assertSucceeds(
+    bodDb.collection("projects").doc("proj_wh_1").collection("projectInventory").doc("inv_cons_ok").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_wh_1",
+      projectName: "Parque WTG Norte",
+      inventoryItemId: "inv_cons_ok",
+      name: "Resina epóxica",
+      category: "CONSUMIBLES",
+      quantity: 5,
+      unit: "lt",
+      condition: "",
+      memberEmails: members,
+      editorEmails: editors,
+      updatedByEmail: BOD_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    daveDb.collection("projects").doc("proj_wh_1").collection("projectInventory").doc("inv_cons_ok").update({
+      quantity: 3.5,
+      unit: "lt",
+      updatedByEmail: DAVE_EMAIL,
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  // 4. inventoryRequests (cart): Technician/Gold creates PENDING & can cancel own; Guest blocked; Bodeguero resolves
+  const reqPayload = (uid, email) => ({
+    ownerId: uid,
+    projectId: "proj_wh_1",
+    projectName: "Parque WTG Norte",
+    projectCode: "PRJ-01",
+    turbineNumber: "WTG-04",
+    memberEmails: members,
+    editorEmails: editors,
+    bodegueroEmails: [],
+    supervisorEmails: [],
+    adminEmails: admins,
+    requesterEmail: email,
+    requesterName: "Solicitante",
+    requesterRole: "Técnico",
+    status: "PENDING",
+    lines: [{ id: "l1", isNewItemRequest: false, inventoryItemId: "inv_cons_ok", name: "Resina epóxica", unit: "lt", requestedQty: 4, approvedQty: 0 }],
+    notes: "Urgente turno mañana",
+    requestedAtMillis: Date.now(),
+    resolvedAtMillis: 0,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  await assertFails(carolDb.collection("inventoryRequests").doc("req_carol").set(reqPayload(CAROL_UID, CAROL_EMAIL)));
+  await assertSucceeds(daveDb.collection("inventoryRequests").doc("req_dave_1").set(reqPayload(DAVE_UID, DAVE_EMAIL)));
+  await assertSucceeds(bobDb.collection("inventoryRequests").doc("req_bob_1").set(reqPayload(BOB_UID, BOB_EMAIL)));
+
+  // Technician & Gold CANNOT approve/dispatch requests
+  await assertFails(
+    bobDb.collection("inventoryRequests").doc("req_dave_1").update({
+      status: "APPROVED_DISPATCHED",
+      resolvedByEmail: BOB_EMAIL,
+      resolvedByName: "Gold",
+      resolvedByRole: "Admin Gold",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Bodeguero reads and approves/dispatches Technician's request
+  await assertSucceeds(bodDb.collection("inventoryRequests").get());
+  await assertSucceeds(
+    bodDb.collection("inventoryRequests").doc("req_dave_1").update({
+      status: "APPROVED_DISPATCHED",
+      lines: [{ id: "l1", isNewItemRequest: false, inventoryItemId: "inv_cons_ok", name: "Resina epóxica", unit: "lt", requestedQty: 4, approvedQty: 4 }],
+      resolvedByEmail: BOD_EMAIL,
+      resolvedByName: "Bodeguero",
+      resolvedByRole: "Bodeguero",
+      resolutionNote: "Despachado",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Already resolved request cannot be deleted by requester, whereas requester's own PENDING request can be cancelled
+  await assertFails(daveDb.collection("inventoryRequests").doc("req_dave_1").delete());
+  await assertSucceeds(bobDb.collection("inventoryRequests").doc("req_bob_1").delete());
+});
+
+test("temporaryWarehouseKeeper grants Central Bodega & dispatch powers to Corporativo without granting admin approval rights", async () => {
+  const CORP_TEMP_UID = "corp_temp_bod_uid";
+  const CORP_TEMP_EMAIL = "corptemp@example.com";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const corpTempDb = testEnv.authenticatedContext(CORP_TEMP_UID, { email: CORP_TEMP_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, CORP_TEMP_EMAIL, DAVE_EMAIL];
+  const editors = [ALICE_EMAIL, CORP_TEMP_EMAIL, DAVE_EMAIL];
+  const admins = [ALICE_EMAIL, CORP_TEMP_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [CORP_TEMP_EMAIL]: "CORPORATE" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_temp_bod").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers)
+    )
+  );
+  // bodegueroEmails contains the temporary Bodeguero synced by Platinum/Gold
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_temp_bod",
+      approverEmails: [ALICE_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      bodegueroEmails: [CORP_TEMP_EMAIL],
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // WorkerProfile stores temporaryWarehouseKeeper = true and userCode
+  await assertSucceeds(
+    aliceDb.collection("workerProfiles").doc("wp_corp_temp").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_temp_bod",
+      adminEmails: [ALICE_EMAIL],
+      email: CORP_TEMP_EMAIL,
+      displayName: "Sofia Bodega Temp",
+      userCode: "CORP-TEMP-1",
+      photoUrl: "",
+      role: "ADMIN",
+      adminTier: "CORPORATE",
+      temporaryWarehouseKeeper: true,
+      irataLevel: "",
+      irataRenewalDate: "",
+      gwoCert: "",
+      gwoRenewalDate: "",
+      driverLicense: "",
+      notes: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Temporary Bodeguero CAN manage Central Bodega items & ledger movements
+  await assertSucceeds(
+    corpTempDb.collection("inventoryItems").doc("inv_temp_tool").set({
+      ownerId: CORP_TEMP_UID,
+      name: "Llave Dinamométrica",
+      code: "HER-55",
+      category: "HERRAMIENTAS",
+      quantity: 3,
+      unit: "Unid",
+      condition: "NUEVO",
+      controlType: "CONTROLADO",
+      controlReason: "MAINTENANCE",
+      minStock: 1,
+      photoUrl: "",
+      notes: "",
+      createdByEmail: CORP_TEMP_EMAIL,
+      updatedByEmail: CORP_TEMP_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    corpTempDb.collection("inventoryMovements").doc("mov_temp_1").set({
+      ownerId: CORP_TEMP_UID,
+      movementType: "EGRESO",
+      inventoryItemId: "inv_temp_tool",
+      itemName: "Llave Dinamométrica",
+      itemCode: "HER-55",
+      itemCategory: "HERRAMIENTAS",
+      unit: "Unid",
+      brand: "",
+      quantity: 1,
+      destinationType: "PROYECTO",
+      projectId: "proj_temp_bod",
+      projectName: "Parque Norte",
+      projectCode: "PRJ-042",
+      destinationDetail: "Parque Norte",
+      returnToTarget: "",
+      previousCondition: "NUEVO",
+      newCondition: "NUEVO",
+      notes: "",
+      performedByEmail: CORP_TEMP_EMAIL,
+      performedByName: "Sofia Bodega Temp",
+      createdAtMillis: Date.now(),
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Technician creates cart request -> Temporary Bodeguero CAN approve/dispatch it
+  await assertSucceeds(
+    daveDb.collection("inventoryRequests").doc("req_dave_temp").set({
+      ownerId: DAVE_UID,
+      projectId: "proj_temp_bod",
+      projectName: "Parque Norte",
+      projectCode: "PRJ-042",
+      turbineNumber: "WTG-01",
+      memberEmails: members,
+      editorEmails: editors,
+      bodegueroEmails: [],
+      supervisorEmails: [],
+      adminEmails: admins,
+      requesterEmail: DAVE_EMAIL,
+      requesterName: "Dave",
+      requesterRole: "Técnico",
+      status: "PENDING",
+      lines: [{ id: "l1", isNewItemRequest: false, inventoryItemId: "inv_temp_tool", name: "Llave Dinamométrica", unit: "Unid", requestedQty: 1, approvedQty: 0 }],
+      notes: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    corpTempDb.collection("inventoryRequests").doc("req_dave_temp").update({
+      status: "APPROVED_DISPATCHED",
+      lines: [{ id: "l1", isNewItemRequest: false, inventoryItemId: "inv_temp_tool", name: "Llave Dinamométrica", unit: "Unid", requestedQty: 1, approvedQty: 1 }],
+      resolvedByEmail: CORP_TEMP_EMAIL,
+      resolvedByName: "Sofia Bodega Temp",
+      resolvedByRole: "Corporativo · Bodeguero temp.",
+      resolutionNote: "Entregado",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Corporativo + Bodeguero temporal STILL CANNOT approve/reject attendance approvalRequests
+  await assertSucceeds(
+    daveDb.collection("projects").doc("proj_temp_bod").collection("approvalRequests").doc("att_req_1").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_temp_bod",
+      projectName: "Parque Norte",
+      projectCode: "PRJ-042",
+      memberEmails: members,
+      editorEmails: editors,
+      bodegueroEmails: [],
+      supervisorEmails: [],
+      adminEmails: admins,
+      requestType: "MANUAL_ENTRY",
+      status: "PENDING",
+      requesterEmail: DAVE_EMAIL,
+      requesterName: "Dave",
+      requesterRole: "EDITOR",
+      targetRecordId: "",
+      targetUserEmail: DAVE_EMAIL,
+      targetUserName: "Dave",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      dateKey: "2026-12-08",
+      displayDate: "08/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      originalSummary: "",
+      holiday: false,
+      note: "",
+      resolvedByEmail: "",
+      resolvedByName: "",
+      resolvedByRole: "",
+      resolutionNote: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    corpTempDb.collection("projects").doc("proj_temp_bod").collection("approvalRequests").doc("att_req_1").update({
+      status: "APPROVED",
+      resolvedByEmail: CORP_TEMP_EMAIL,
+      resolvedByName: "Sofia",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+});
 

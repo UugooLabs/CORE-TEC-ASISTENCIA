@@ -186,6 +186,7 @@ object BackupCodec {
         aObj.put("userId", rec.userId.take(128))
         aObj.put("userEmail", rec.normalizedEmail.ifBlank { rec.userId }.take(120))
         aObj.put("userName", rec.userName.trim().take(100))
+        if (rec.normalizedUserCode.isNotBlank()) aObj.put("userCode", rec.normalizedUserCode)
         aObj.put("markedByEmail", rec.markedByEmail.trim().lowercase(Locale.ROOT).take(120))
         aObj.put("markedByName", rec.markedByName.trim().take(100))
         aObj.put("markedAtMillis", rec.markedAtMillis.coerceAtLeast(0L))
@@ -220,11 +221,11 @@ object BackupCodec {
         cObj.put("name", crew.name.trim().take(60))
         val memArr = JSONArray()
         crew.members.take(30).forEach { m ->
-          memArr.put(
-            JSONObject()
-              .put("email", m.normalizedEmail.ifBlank { m.displayName.lowercase(Locale.ROOT) }.take(120))
-              .put("displayName", m.displayName.trim().take(100))
-          )
+          val mObj = JSONObject()
+            .put("email", m.normalizedEmail.ifBlank { m.displayName.lowercase(Locale.ROOT) }.take(120))
+            .put("displayName", m.displayName.trim().take(100))
+          if (m.normalizedUserCode.isNotBlank()) mObj.put("userCode", m.normalizedUserCode)
+          memArr.put(mObj)
         }
         cObj.put("members", memArr)
         crewsArr.put(cObj)
@@ -257,6 +258,7 @@ object BackupCodec {
           .put("role", wp.resolvedRole.name)
           .put("adminTier", wp.resolvedAdminTier.name)
           .put("userCode", wp.userCode.trim().take(30))
+          .put("temporaryWarehouseKeeper", wp.temporaryWarehouseKeeper)
           .put("irataLevel", wp.irataLevel.trim().take(40))
           .put("irataRenewalDate", wp.irataRenewalDate.trim().take(32))
           .put("gwoCert", wp.gwoCert.trim().take(80))
@@ -350,6 +352,7 @@ object BackupCodec {
             userId = aObj.optString("userId", "").trim().take(128),
             userEmail = email,
             userName = aObj.optString("userName", "").trim().take(100),
+            userCode = aObj.optString("userCode", "").trim().uppercase(Locale.ROOT).take(30),
             markedByEmail = aObj.optString("markedByEmail", "").trim().lowercase(Locale.ROOT).take(120),
             markedByName = aObj.optString("markedByName", "").trim().take(100),
             markedAtMillis = aObj.optLong("markedAtMillis", 0L).coerceAtLeast(0L),
@@ -447,6 +450,7 @@ object BackupCodec {
           role = CollaboratorRole.fromRaw(wObj.optString("role", CollaboratorRole.EDITOR.name)).name,
           adminTier = AdminTier.fromRaw(wObj.optString("adminTier", AdminTier.NORMAL.name)).name,
           userCode = wObj.optString("userCode", "").trim().take(30),
+          temporaryWarehouseKeeper = wObj.optBoolean("temporaryWarehouseKeeper", false),
           irataLevel = wObj.optString("irataLevel", "").trim().take(40),
           irataRenewalDate = wObj.optString("irataRenewalDate", "").trim().take(32),
           gwoCert = wObj.optString("gwoCert", "").trim().take(80),
@@ -508,6 +512,7 @@ object BackupCodec {
               put("userId", rec.userId.take(128))
               put("userEmail", rec.normalizedEmail.ifBlank { rec.userId }.take(120))
               put("userName", rec.userName.trim().take(100))
+              if (rec.normalizedUserCode.isNotBlank()) put("userCode", rec.normalizedUserCode)
               put("markedByEmail", rec.markedByEmail.trim().lowercase(Locale.ROOT).take(120))
               put("markedByName", rec.markedByName.trim().take(100))
               put("markedAtMillis", rec.markedAtMillis.coerceAtLeast(0L))
@@ -558,6 +563,7 @@ object BackupCodec {
               "role" to wp.resolvedRole.name,
               "adminTier" to wp.resolvedAdminTier.name,
               "userCode" to wp.userCode.trim().take(30),
+              "temporaryWarehouseKeeper" to wp.temporaryWarehouseKeeper,
               "irataLevel" to wp.irataLevel.trim().take(40),
               "irataRenewalDate" to wp.irataRenewalDate.trim().take(32),
               "gwoCert" to wp.gwoCert.trim().take(80),
@@ -588,6 +594,7 @@ object BackupCodec {
       CrewMember(
         email = em.take(120),
         displayName = ((m["displayName"] as? String) ?: em.substringBefore("@")).trim().take(100),
+        userCode = ((m["userCode"] as? String) ?: "").trim().uppercase(Locale.ROOT).take(30),
       )
     }
 
@@ -637,6 +644,7 @@ object BackupCodec {
         userId = (a["userId"] as? String)?.trim().orEmpty().take(128),
         userEmail = email.take(120),
         userName = ((a["userName"] as? String) ?: "").trim().take(100),
+        userCode = ((a["userCode"] as? String) ?: "").trim().uppercase(Locale.ROOT).take(30),
         markedByEmail = ((a["markedByEmail"] as? String) ?: "").trim().lowercase(Locale.ROOT).take(120),
         markedByName = ((a["markedByName"] as? String) ?: "").trim().take(100),
         markedAtMillis = (a["markedAtMillis"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
@@ -673,6 +681,7 @@ object BackupCodec {
         CrewMember(
           email = em.take(120),
           displayName = ((m["displayName"] as? String) ?: em.substringBefore("@")).trim().take(100),
+          userCode = ((m["userCode"] as? String) ?: "").trim().uppercase(Locale.ROOT).take(30),
         )
       }
       if (members.isEmpty()) return@mapNotNull null
@@ -707,6 +716,7 @@ object BackupCodec {
         role = CollaboratorRole.fromRaw((w["role"] as? String).orEmpty()).name,
         adminTier = AdminTier.fromRaw((w["adminTier"] as? String).orEmpty()).name,
         userCode = ((w["userCode"] as? String) ?: "").trim().take(30),
+        temporaryWarehouseKeeper = w["temporaryWarehouseKeeper"] as? Boolean ?: false,
         irataLevel = ((w["irataLevel"] as? String) ?: "").trim().take(40),
         irataRenewalDate = ((w["irataRenewalDate"] as? String) ?: "").trim().take(32),
         gwoCert = ((w["gwoCert"] as? String) ?: "").trim().take(80),
@@ -778,6 +788,7 @@ object BackupCodec {
         CrewMember(
           email = key.take(120),
           displayName = dn.ifBlank { key.substringBefore("@") }.take(100),
+          userCode = obj.optString("userCode", "").trim().uppercase(Locale.ROOT).take(30),
         )
       )
     }

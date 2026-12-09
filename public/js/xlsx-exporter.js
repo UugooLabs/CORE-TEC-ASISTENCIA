@@ -13,11 +13,14 @@ import {
   formatLunchWindow,
   formatRecordLocationSummary,
   normalizeEmail,
+  normalizeUserCode,
   recordBelongsToUser,
   recordDurationMinutes,
+  resolveCanonicalPersonKey,
   resolveDominantDisplacedProject,
   resolveProfileDisplayName,
   resolveRoleLabel,
+  resolveWorkerProfileForIdentity,
   resolvedCodeForRecord,
   resolvedPlaceForRecord,
 } from './models.js';
@@ -108,14 +111,23 @@ function normalizePersonName(raw) {
   return String(raw || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-function bestMemberCode(emailOrKey, workerProfiles) {
-  const clean = normalizeEmail(emailOrKey);
+function bestMemberCode(recOrKey, workerProfiles) {
+  if (typeof recOrKey === 'object' && recOrKey !== null) {
+    const matched = resolveWorkerProfileForIdentity(
+      workerProfiles,
+      recOrKey.userEmail,
+      recOrKey.userCode,
+      recOrKey.userId,
+    );
+    return normalizeUserCode(matched?.userCode || recOrKey.userCode || '');
+  }
+  const clean = normalizeEmail(recOrKey);
   if (!clean) return '';
   const w = (workerProfiles || []).find((p) => normalizeEmail(p.email) === clean);
-  return String(w?.userCode || '').trim();
+  return normalizeUserCode(w?.userCode || '');
 }
 
-function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, projects, codeCatalog = null) {
+function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, projects, codeCatalog = null, seededMembers = []) {
   const projectsById = new Map((projects || []).map((p) => [p.id, p]));
   const parts = [];
   parts.push('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>');
@@ -157,9 +169,10 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
         rec.markedByEmail === 'sistema';
       const isStandby = !isCasa && !isAutoDisplaced && wt === 'PROYECTO' && mod === 'STANDBY';
       const hasWorkedTime = !isCasa && !isAutoDisplaced;
-      const memberKey = normalizeEmail(rec.userEmail) || rec.userId || resolveProfileDisplayName(rec.userEmail, rec.userName, workerProfiles, projects);
+      const memberKey = resolveCanonicalPersonKey(rec.userId, rec.userEmail, rec.userCode, workerProfiles) ||
+        resolveProfileDisplayName(rec.userEmail, rec.userName, workerProfiles, projects);
       const memberName = resolveProfileDisplayName(normalizeEmail(rec.userEmail) || rec.userId, rec.userName, workerProfiles, projects) || 'Integrante';
-      const memberCode = bestMemberCode(rec.userEmail || rec.userId, workerProfiles);
+      const memberCode = bestMemberCode(rec, workerProfiles);
       const mins = hasWorkedTime ? recordDurationMinutes(rec) : 0;
       const bd = !hasWorkedTime
         ? { normalMinutes: 0, overtime50Minutes: 0, overtime100Minutes: 0, standbyMinutes: 0 }
@@ -173,6 +186,7 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
           displayName: memberName,
           projectDates: new Set(),
           bodegaDates: new Set(),
+          oficinaDates: new Set(),
           workedDates: new Set(),
           casaDates: new Set(),
           totalMinutes: 0,
@@ -190,6 +204,7 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
           ro.workedDates.add(rec.dateKey);
           if (wt === 'PROYECTO') ro.projectDates.add(rec.dateKey);
           if (wt === 'BODEGA') ro.bodegaDates.add(rec.dateKey);
+          if (wt === 'OFICINA') ro.oficinaDates.add(rec.dateKey);
         }
       }
       if (hasWorkedTime) {
@@ -251,12 +266,30 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
     }
   }
 
+  for (const seeded of seededMembers || []) {
+    if (!rollups.has(seeded.key)) {
+      rollups.set(seeded.key, {
+        displayName: seeded.displayName,
+        projectDates: new Set(),
+        bodegaDates: new Set(),
+        oficinaDates: new Set(),
+        workedDates: new Set(),
+        casaDates: new Set(),
+        totalMinutes: 0,
+        normalMinutes: 0,
+        overtime50Minutes: 0,
+        overtime100Minutes: 0,
+        standbyMinutes: 0,
+      });
+    }
+  }
+
   rowIndex++; // blank row
   parts.push(`<row r="${rowIndex}">${inlineStrCell(1, rowIndex, 'Resumen de horas por integrante (en horas)', 1)}</row>`);
   rowIndex++;
 
   const sumHeaders = [
-    'Integrante', 'Días Proyecto', 'Días Bodega', 'Días Casa', 'Días trabajados',
+    'Integrante', 'Días Proyecto', 'Días Bodega', 'Días Oficina', 'Días Casa', 'Días trabajados',
     'Total (h)', 'Normales (h)', 'Extra 50% (h)', 'Extra 100% (h)', 'Standby (h)',
   ];
   parts.push(`<row r="${rowIndex}">${sumHeaders.map((h, i) => inlineStrCell(i + 1, rowIndex, h, 2)).join('')}</row>`);
@@ -273,13 +306,14 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
         inlineStrCell(1, r, p.displayName, 0) +
         integerCell(2, r, p.projectDates.size, 0) +
         integerCell(3, r, p.bodegaDates.size, 0) +
-        integerCell(4, r, p.casaDates.size, 0) +
-        integerCell(5, r, p.workedDates.size, 0) +
-        numberCell(6, r, p.totalMinutes / 60, 3) +
-        numberCell(7, r, p.normalMinutes / 60, 3) +
-        numberCell(8, r, p.overtime50Minutes / 60, 3) +
-        numberCell(9, r, p.overtime100Minutes / 60, 3) +
-        numberCell(10, r, p.standbyMinutes / 60, 3) +
+        integerCell(4, r, p.oficinaDates.size, 0) +
+        integerCell(5, r, p.casaDates.size, 0) +
+        integerCell(6, r, p.workedDates.size, 0) +
+        numberCell(7, r, p.totalMinutes / 60, 3) +
+        numberCell(8, r, p.normalMinutes / 60, 3) +
+        numberCell(9, r, p.overtime50Minutes / 60, 3) +
+        numberCell(10, r, p.overtime100Minutes / 60, 3) +
+        numberCell(11, r, p.standbyMinutes / 60, 3) +
         '</row>'
     );
   }
@@ -292,13 +326,14 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
         inlineStrCell(1, totRow, 'TOTAL EQUIPO', 5) +
         formulaIntCell(2, totRow, `SUM(B${sumStart}:B${sumEnd})`, sortedRollups.reduce((s, p) => s + p.projectDates.size, 0), 5) +
         formulaIntCell(3, totRow, `SUM(C${sumStart}:C${sumEnd})`, sortedRollups.reduce((s, p) => s + p.bodegaDates.size, 0), 5) +
-        formulaIntCell(4, totRow, `SUM(D${sumStart}:D${sumEnd})`, sortedRollups.reduce((s, p) => s + p.casaDates.size, 0), 5) +
-        formulaIntCell(5, totRow, `SUM(E${sumStart}:E${sumEnd})`, sortedRollups.reduce((s, p) => s + p.workedDates.size, 0), 5) +
-        formulaNumCell(6, totRow, `SUM(F${sumStart}:F${sumEnd})`, sortedRollups.reduce((s, p) => s + p.totalMinutes / 60, 0), 4) +
-        formulaNumCell(7, totRow, `SUM(G${sumStart}:G${sumEnd})`, sortedRollups.reduce((s, p) => s + p.normalMinutes / 60, 0), 4) +
-        formulaNumCell(8, totRow, `SUM(H${sumStart}:H${sumEnd})`, sortedRollups.reduce((s, p) => s + p.overtime50Minutes / 60, 0), 4) +
-        formulaNumCell(9, totRow, `SUM(I${sumStart}:I${sumEnd})`, sortedRollups.reduce((s, p) => s + p.overtime100Minutes / 60, 0), 4) +
-        formulaNumCell(10, totRow, `SUM(J${sumStart}:J${sumEnd})`, sortedRollups.reduce((s, p) => s + p.standbyMinutes / 60, 0), 4) +
+        formulaIntCell(4, totRow, `SUM(D${sumStart}:D${sumEnd})`, sortedRollups.reduce((s, p) => s + p.oficinaDates.size, 0), 5) +
+        formulaIntCell(5, totRow, `SUM(E${sumStart}:E${sumEnd})`, sortedRollups.reduce((s, p) => s + p.casaDates.size, 0), 5) +
+        formulaIntCell(6, totRow, `SUM(F${sumStart}:F${sumEnd})`, sortedRollups.reduce((s, p) => s + p.workedDates.size, 0), 5) +
+        formulaNumCell(7, totRow, `SUM(G${sumStart}:G${sumEnd})`, sortedRollups.reduce((s, p) => s + p.totalMinutes / 60, 0), 4) +
+        formulaNumCell(8, totRow, `SUM(H${sumStart}:H${sumEnd})`, sortedRollups.reduce((s, p) => s + p.normalMinutes / 60, 0), 4) +
+        formulaNumCell(9, totRow, `SUM(I${sumStart}:I${sumEnd})`, sortedRollups.reduce((s, p) => s + p.overtime50Minutes / 60, 0), 4) +
+        formulaNumCell(10, totRow, `SUM(J${sumStart}:J${sumEnd})`, sortedRollups.reduce((s, p) => s + p.overtime100Minutes / 60, 0), 4) +
+        formulaNumCell(11, totRow, `SUM(K${sumStart}:K${sumEnd})`, sortedRollups.reduce((s, p) => s + p.standbyMinutes / 60, 0), 4) +
         '</row>'
     );
   }
@@ -342,7 +377,7 @@ function buildUserProfileWorksheetXml(member, statsPerMonth) {
     rowIndex++;
     parts.push(`<row r="${rowIndex}">${inlineStrCell(1, rowIndex, formatSpanishMonthTitle(stats.monthKey), 1)}</row>`);
     rowIndex++;
-    const kpiHeaders = ['Total mes (h)', 'Extra 50% (h)', 'Extra 100% (h)', 'Standby (h)', 'Días Proyecto', 'Días Bodega', 'Días Casa'];
+    const kpiHeaders = ['Total mes (h)', 'Extra 50% (h)', 'Extra 100% (h)', 'Standby (h)', 'Días Proyecto', 'Días Bodega', 'Días Oficina', 'Días Casa'];
     parts.push(`<row r="${rowIndex}">${kpiHeaders.map((h, i) => inlineStrCell(i + 1, rowIndex, h, 2)).join('')}</row>`);
     rowIndex++;
     parts.push(
@@ -353,7 +388,8 @@ function buildUserProfileWorksheetXml(member, statsPerMonth) {
         numberCell(4, rowIndex, stats.standbyMinutes / 60, 4) +
         integerCell(5, rowIndex, stats.projectDaysCount, 5) +
         integerCell(6, rowIndex, stats.bodegaDaysCount, 5) +
-        integerCell(7, rowIndex, stats.casaDaysCount, 5) +
+        integerCell(7, rowIndex, stats.oficinaDaysCount || 0, 5) +
+        integerCell(8, rowIndex, stats.casaDaysCount, 5) +
         '</row>'
     );
     rowIndex++;
@@ -714,14 +750,24 @@ export function buildWorkbookUint8Array({
   const activeRecords = rawActiveRecords.map((rec) => {
     const recEmail = normalizeEmail(rec.userEmail);
     const rawKey = recEmail || String(rec.userId || '').trim();
-    const matchedByEmail = recEmail ? profilesByEmail.get(recEmail) : null;
-    const candidateName = resolveProfileDisplayName(rawKey, rec.userName, workerProfiles, projects);
+    const matchedDirect = resolveWorkerProfileForIdentity(
+      workerProfiles,
+      recEmail,
+      rec.userCode,
+      rec.userId,
+    );
+    const candidateName =
+      String(matchedDirect?.displayName || '').trim() ||
+      resolveProfileDisplayName(rawKey, rec.userName, workerProfiles, projects);
     const normName = normalizePersonName(candidateName);
-    const matchedByName = !matchedByEmail && normName ? uniqueProfileByName.get(normName) : null;
-    const canonicalProfile = matchedByEmail || matchedByName || null;
-    const canonicalEmail = normalizeEmail(canonicalProfile?.email) || rawKey;
+    const matchedByName = !matchedDirect && normName ? uniqueProfileByName.get(normName) : null;
+    const canonicalProfile = matchedDirect || matchedByName || null;
+    const canonicalEmail =
+      normalizeEmail(canonicalProfile?.email) ||
+      resolveCanonicalPersonKey(rec.userId, recEmail, rec.userCode, workerProfiles) ||
+      rawKey;
     const resolvedName = String(canonicalProfile?.displayName || '').trim() || candidateName;
-    const resolvedCode = String(canonicalProfile?.userCode || '').trim();
+    const resolvedCode = normalizeUserCode(canonicalProfile?.userCode || rec.userCode || '');
 
     if (canonicalEmail) {
       const existing = activeMembersWithMarks.get(canonicalEmail);
@@ -740,23 +786,57 @@ export function buildWorkbookUint8Array({
       }
     }
 
-    if (canonicalEmail && (recEmail !== canonicalEmail || !rec.userName)) {
+    if (
+      canonicalEmail &&
+      (recEmail !== canonicalEmail || !rec.userName || (resolvedCode && !normalizeUserCode(rec.userCode)))
+    ) {
       return {
         ...rec,
         userId: recEmail === canonicalEmail ? (rec.userId || '') : '',
         userEmail: canonicalEmail,
         userName: resolvedName,
+        userCode: resolvedCode,
       };
     }
     return rec;
   });
 
-  const overtimeMap = computeRecordOvertimeMap(activeRecords, defaultPolicy, policyByProject);
+  // Seed all Corporativo and Bodeguero (official or temporary) fichas so they always appear in Excel exports
+  const seededRoleMembers = [];
+  for (const w of workerProfiles || []) {
+    const roleUpper = String(w?.role || '').trim().toUpperCase();
+    const tierUpper = String(w?.adminTier || '').trim().toUpperCase();
+    const isCorpOrBod = tierUpper === 'CORPORATE' || roleUpper === 'BODEGUERO' || !!w?.temporaryWarehouseKeeper;
+    if (!isCorpOrBod) continue;
+    const key = normalizeEmail(w?.email) || resolveCanonicalPersonKey('', w?.email, w?.userCode, workerProfiles);
+    if (!key) continue;
+    const seeded = {
+      key,
+      userId: '',
+      email: key,
+      displayName: String(w?.displayName || '').trim() || key.split('@')[0],
+      userCode: normalizeUserCode(w?.userCode || ''),
+    };
+    seededRoleMembers.push(seeded);
+    const existing = activeMembersWithMarks.get(key);
+    if (!existing) {
+      activeMembersWithMarks.set(key, seeded);
+    } else if (!existing.userCode && seeded.userCode) {
+      activeMembersWithMarks.set(key, { ...existing, userCode: seeded.userCode });
+    }
+  }
+  const seededRoleMemberKeys = new Set(seededRoleMembers.map((s) => s.key));
 
+  const overtimeMap = computeRecordOvertimeMap(activeRecords, defaultPolicy, policyByProject, workerProfiles);
+
+  const fallbackMonthKey = String(asOfDateKey || currentTodayDateKey()).slice(0, 7);
   const byMonth = new Map();
   for (const r of activeRecords) {
     if (!byMonth.has(r.monthKey)) byMonth.set(r.monthKey, []);
     byMonth.get(r.monthKey).push(r);
+  }
+  if (byMonth.size === 0 && seededRoleMembers.length > 0 && fallbackMonthKey) {
+    byMonth.set(fallbackMonthKey, []);
   }
   const monthKeysDesc = [...byMonth.keys()].sort((a, b) => b.localeCompare(a));
 
@@ -774,7 +854,7 @@ export function buildWorkbookUint8Array({
       const titleMonth = formatSpanishMonthTitle(mKey);
       const monthMembers = new Map();
       for (const rec of monthRecs) {
-        const key = normalizeEmail(rec.userEmail) || rec.userId;
+        const key = resolveCanonicalPersonKey(rec.userId, rec.userEmail, rec.userCode, workerProfiles);
         if (key && !monthMembers.has(key)) {
           monthMembers.set(
             key,
@@ -783,16 +863,16 @@ export function buildWorkbookUint8Array({
               userId: rec.userId || '',
               email: normalizeEmail(rec.userEmail) || rec.userId,
               displayName: resolveProfileDisplayName(key, rec.userName, workerProfiles, projects),
-              userCode: bestMemberCode(key, workerProfiles),
+              userCode: bestMemberCode(rec, workerProfiles),
             }
           );
         }
       }
       const filled = [];
       for (const m of monthMembers.values()) {
-        const mRecs = monthRecs.filter((r) => recordBelongsToUser(r, m.userId, m.email));
+        const mRecs = monthRecs.filter((r) => recordBelongsToUser(r, m.userId, m.email, m.userCode, workerProfiles));
         if (mRecs.length === 0) continue;
-        const mAllRecs = activeRecords.filter((r) => recordBelongsToUser(r, m.userId, m.email));
+        const mAllRecs = activeRecords.filter((r) => recordBelongsToUser(r, m.userId, m.email, m.userCode, workerProfiles));
         const displacedProject = resolveDominantDisplacedProject(mRecs, projects, mAllRecs);
         const wpMatch = (workerProfiles || []).find((w) => normalizeEmail(w.email) === m.email) || null;
         filled.push(...buildMonthRecordsWithAutoCasa(mKey, mRecs, m.email, m.displayName, asOfDateKey, displacedProject, wpMatch, projects, mAllRecs));
@@ -807,14 +887,14 @@ export function buildWorkbookUint8Array({
       );
       sheets.push({
         sheetName: uniqueSheetName(titleMonth, usedNames),
-        xml: buildMonthlyWorksheetXml(`Reporte de Asistencia · ${titleMonth}`, filled, overtimeMap, workerProfiles, projects, codeCatalog),
+        xml: buildMonthlyWorksheetXml(`Reporte de Asistencia · ${titleMonth}`, filled, overtimeMap, workerProfiles, projects, codeCatalog, seededRoleMembers),
       });
     }
 
     const orderedMembers = [...activeMembersWithMarks.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
     for (const m of orderedMembers) {
-      const statsPerMonth = monthKeysDesc
-        .filter((mKey) => activeRecords.some((r) => r.monthKey === mKey && recordBelongsToUser(r, m.userId, m.email)))
+      let statsPerMonth = monthKeysDesc
+        .filter((mKey) => activeRecords.some((r) => r.monthKey === mKey && recordBelongsToUser(r, m.userId, m.email, m.userCode, workerProfiles)))
         .map((mKey) =>
           computeUserMonthlyProfileStats({
             allRecords: activeRecords,
@@ -822,6 +902,7 @@ export function buildWorkbookUint8Array({
             targetUserId: m.userId,
             targetUserEmail: m.email,
             targetDisplayName: m.displayName,
+            targetUserCode: m.userCode,
             defaultPolicy,
             policyByProject,
             asOfDateKey,
@@ -829,6 +910,23 @@ export function buildWorkbookUint8Array({
             workerProfiles,
           })
         );
+      if (statsPerMonth.length === 0 && seededRoleMemberKeys.has(m.key)) {
+        statsPerMonth = [
+          computeUserMonthlyProfileStats({
+            allRecords: activeRecords,
+            monthKey: monthKeysDesc[0] || fallbackMonthKey,
+            targetUserId: m.userId,
+            targetUserEmail: m.email,
+            targetDisplayName: m.displayName,
+            targetUserCode: m.userCode,
+            defaultPolicy,
+            policyByProject,
+            asOfDateKey,
+            projects,
+            workerProfiles,
+          }),
+        ];
+      }
       if (statsPerMonth.length > 0) {
         sheets.push({
           sheetName: uniqueSheetName(`Ficha - ${m.displayName}`, usedNames),

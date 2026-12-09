@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avance-wtg-pwa-v24';
+const CACHE_NAME = 'avance-wtg-pwa-v27';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -15,6 +15,8 @@ const APP_SHELL = [
   '/js/xlsx-exporter.js',
   '/js/repository.js',
   '/js/ui-helpers.js',
+  '/js/views-consumables.js',
+  '/js/views-inventory-modals.js',
   '/js/views-inventory.js',
   '/js/views-projects.js',
   '/js/views-attendance.js',

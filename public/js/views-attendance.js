@@ -325,7 +325,7 @@ export function renderAttendanceTab(state) {
       r.monthKey === monthKey &&
       r.workType !== 'CASA' &&
       (!!r.entryTime || !!r.exitTime) &&
-      recordBelongsToUser(r, state.userUid, state.userEmail)
+      recordBelongsToUser(r, state.userUid, state.userEmail, '', state.workerProfiles)
   );
   const myOwnWorkedDays = new Set(myOwnWorkedRecs.map((r) => r.dateKey)).size;
   const myOwnWorkedMins = myOwnWorkedRecs.reduce((s, r) => s + recordDurationMinutes(r), 0);
@@ -334,7 +334,8 @@ export function renderAttendanceTab(state) {
     allRecords,
     monthKey,
     state.userEmail,
-    state.userUid
+    state.userUid,
+    state.workerProfiles
   );
 
   const exportMonthsCount = new Set(
@@ -752,7 +753,7 @@ function renderAttendanceRow(rec, bd, state) {
   const mins = recordDurationMinutes(rec);
   const loc = formatRecordLocationSummary(rec);
   const personName = resolveProfileDisplayName(rec.userEmail, rec.userName, state.workerProfiles, state.projects);
-  const isOwn = recordBelongsToUser(rec, state.userUid, state.userEmail);
+  const isOwn = recordBelongsToUser(rec, state.userUid, state.userEmail, '', state.workerProfiles);
   const isMarkedByOtherByMe =
     !isOwn &&
     !!state.userEmail &&
@@ -1137,16 +1138,20 @@ function openCrewConfirmModal({
       const getChosenMembers = () =>
         [...chosen].map((em) => memberMap.get(em) || { email: em, displayName: em.split('@')[0] });
 
+      const findMemberRecord = (m) => {
+        const uid = m.email === state.userEmail ? state.userUid : '';
+        const matches = existingForDate.filter((r) =>
+          recordBelongsToUser(r, uid, m.email, m.userCode || '', state.workerProfiles)
+        );
+        return matches.find((r) => !!r.entryTime && !r.exitTime) || matches[0] || null;
+      };
+
       const getMembersWithoutEntry = () => {
         if (isEntry || workType === 'CASA') return [];
-        return getChosenMembers().filter(
-          (m) =>
-            !existingForDate.some(
-              (r) =>
-                recordBelongsToUser(r, m.email === state.userEmail ? state.userUid : '', m.email) &&
-                !!String(r.entryTime || '').trim()
-            )
-        );
+        return getChosenMembers().filter((m) => {
+          const matched = findMemberRecord(m);
+          return !matched || !String(matched.entryTime || '').trim();
+        });
       };
 
       const syncDynamicSections = () => {
@@ -1381,7 +1386,7 @@ function openCrewConfirmModal({
         try {
           if (!isApprover) {
             const needAdminEdit = chosenList.filter((m) => {
-              const ex = existingForDate.find((r) => normalizeEmail(r.userEmail) === m.email);
+              const ex = findMemberRecord(m);
               if (!ex) return false;
               return isEntry ? !!ex.entryTime : !!ex.exitTime;
             });
@@ -1397,7 +1402,7 @@ function openCrewConfirmModal({
                 dateKey: confirmDateKey,
                 displayDate: confirmDisplayDate,
                 monthKey: confirmMonthKey,
-                entryTime: isEntry ? finalTime : (existingForDate[0]?.entryTime || ''),
+                entryTime: isEntry ? finalTime : (findMemberRecord(needAdminEdit[0])?.entryTime || ''),
                 exitTime: isEntry ? '' : finalTime,
                 holiday: !!state.attHoliday,
                 manualTime: isManualTime,
@@ -1441,7 +1446,7 @@ function openCrewConfirmModal({
               showToast(`Solicitud de hora manual enviada a Supervisor o Administrativo${offlineNote}`);
               return;
             }
-            if (!isSupervisor && (isEntry || rest.some((m) => !existingForDate.find((r) => normalizeEmail(r.userEmail) === m.email && r.entryTime)))) {
+            if (!isSupervisor && (isEntry || rest.some((m) => !findMemberRecord(m)?.entryTime))) {
               await submitAttendanceApprovalRequests({
                 project,
                 requestType: 'ENTRY',
