@@ -46,6 +46,7 @@ import {
   normalizeEmail,
   normalizePersonNameForDedup,
   normalizeStagesForSave,
+  normalizeTimeHhMm,
   normalizeUserCode,
   recordBelongsToUser,
   resolveProfileDisplayName,
@@ -1022,7 +1023,6 @@ async function commitTeamChange(project, {
   changedMemberAdminTier = null,
   skipWorkerProfileSync = false,
 }) {
-  const batch = writeBatch(db);
   const projRef = doc(db, 'projects', project.id);
   const projUpdate = {
     memberEmails,
@@ -1037,7 +1037,6 @@ async function commitTeamChange(project, {
   if (Array.isArray(crewRoster)) {
     projUpdate.crewRoster = crewRoster.slice(0, 60);
   }
-  batch.update(projRef, projUpdate);
 
   const teamSync = {
     memberEmails,
@@ -1049,6 +1048,7 @@ async function commitTeamChange(project, {
   };
 
   const { uid, email } = requireUser();
+  const childRefs = [];
   let taskDocs = [];
   for (const sub of ['tasks', 'attendance', 'crews', 'approvalRequests', 'consumableLists', 'projectInventory']) {
     try {
@@ -1056,7 +1056,7 @@ async function commitTeamChange(project, {
         query(collection(db, 'projects', project.id, sub), where('memberEmails', 'array-contains', email))
       );
       if (sub === 'tasks') taskDocs = snap.docs;
-      snap.docs.forEach((d) => batch.update(d.ref, teamSync));
+      snap.docs.forEach((d) => childRefs.push(d.ref));
     } catch {}
   }
   for (const tDoc of taskDocs) {
@@ -1064,7 +1064,7 @@ async function commitTeamChange(project, {
       const vnSnap = await getDocsCacheFirst(
         collection(db, 'projects', project.id, 'tasks', tDoc.id, 'voiceNotes')
       );
-      vnSnap.docs.forEach((vnDoc) => batch.update(vnDoc.ref, teamSync));
+      vnSnap.docs.forEach((vnDoc) => childRefs.push(vnDoc.ref));
     } catch {}
   }
   try {
@@ -1073,9 +1073,20 @@ async function commitTeamChange(project, {
     );
     reqSnap.docs
       .filter((d) => d.data()?.projectId === project.id)
-      .forEach((d) => batch.update(d.ref, teamSync));
+      .forEach((d) => childRefs.push(d.ref));
   } catch {}
-  await commitWriteQueued(batch.commit());
+  if (childRefs.length === 0) {
+    const batch = writeBatch(db);
+    batch.update(projRef, projUpdate);
+    await commitWriteQueued(batch.commit());
+  } else {
+    for (let i = 0; i < childRefs.length; i += 350) {
+      const batch = writeBatch(db);
+      if (i === 0) batch.update(projRef, projUpdate);
+      childRefs.slice(i, i + 350).forEach((ref) => batch.update(ref, teamSync));
+      await commitWriteQueued(batch.commit());
+    }
+  }
 
   if (!skipWorkerProfileSync) {
     try {
@@ -1783,6 +1794,20 @@ export async function submitAttendanceApprovalRequests({
     })
     .filter((m) => !!m.email);
 
+  const cleanEntry = wtKey === 'CASA' ? '' : normalizeTimeHhMm(entryTime);
+  const cleanLunch = wtKey === 'CASA' ? '' : normalizeTimeHhMm(lunchTime);
+  const cleanExit = wtKey === 'CASA' ? '' : normalizeTimeHhMm(exitTime);
+  const effectiveAdmins = (project.adminEmails || [])
+    .map(normalizeEmail)
+    .filter(Boolean)
+    .slice(0, 30);
+  const effectiveMembers = isStandalone
+    ? [...new Set([actorEmail, ...effectiveAdmins].filter(Boolean))].slice(0, 30)
+    : (project.memberEmails?.length ? project.memberEmails : [actorEmail]);
+  const effectiveEditors = isStandalone
+    ? [...new Set([...(project.editorEmails || []), actorEmail].filter(Boolean))].slice(0, 30)
+    : (project.editorEmails?.length ? project.editorEmails : [actorEmail]);
+
   const batch = writeBatch(db);
   for (const m of cleanMembers) {
     const reqRef = isStandalone
@@ -1794,8 +1819,8 @@ export async function submitAttendanceApprovalRequests({
       projectId: project.id,
       projectName: resolvedPlace,
       projectCode: resolvedCode,
-      memberEmails: project.memberEmails?.length ? project.memberEmails : [actorEmail],
-      editorEmails: project.editorEmails?.length ? project.editorEmails : [actorEmail],
+      memberEmails: effectiveMembers,
+      editorEmails: effectiveEditors,
       requestType,
       status: 'PENDING',
       requesterEmail: actorEmail,
@@ -1811,9 +1836,9 @@ export async function submitAttendanceApprovalRequests({
       dateKey,
       displayDate: String(displayDate || '').slice(0, 20),
       monthKey,
-      entryTime: String(entryTime || '').trim().slice(0, 16),
-      lunchTime: String(lunchTime || '').trim().slice(0, 16),
-      exitTime: String(exitTime || '').trim().slice(0, 16),
+      entryTime: cleanEntry,
+      lunchTime: cleanLunch,
+      exitTime: cleanExit,
       originalSummary: String(originalSummary || '').trim().slice(0, 180),
       holiday: !!holiday,
       manualTime: !!manualTime,
@@ -1829,7 +1854,7 @@ export async function submitAttendanceApprovalRequests({
     };
     if ((project.bodegueroEmails || []).length > 0) payload.bodegueroEmails = project.bodegueroEmails;
     if ((project.supervisorEmails || []).length > 0) payload.supervisorEmails = project.supervisorEmails;
-    if ((project.adminEmails || []).length > 0) payload.adminEmails = project.adminEmails;
+    if (effectiveAdmins.length > 0) payload.adminEmails = effectiveAdmins;
     if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
       payload.adminTiers = project.adminTiers;
     }
@@ -1858,7 +1883,7 @@ export async function attachExitToPendingApprovalRequest({
   if (!project?.id || !request?.id) {
     throw new Error('Solicitud pendiente inválida.');
   }
-  const cleanExit = String(exitTime || '').trim().slice(0, 16);
+  const cleanExit = normalizeTimeHhMm(exitTime);
   if (!cleanExit) {
     throw new Error('Hora de salida inválida.');
   }
@@ -1866,7 +1891,7 @@ export async function attachExitToPendingApprovalRequest({
   const reqRef = isStandalone
     ? doc(db, 'standaloneApprovals', request.id)
     : doc(db, 'projects', project.id, 'approvalRequests', request.id);
-  const cleanLunch = String(lunchTime || '').trim().slice(0, 16) || String(request.lunchTime || '').trim().slice(0, 16);
+  const cleanLunch = normalizeTimeHhMm(lunchTime) || normalizeTimeHhMm(request.lunchTime);
   const effectiveHoliday = holiday === null || holiday === undefined ? !!request.holiday : !!holiday;
   const effectiveManual = !!request.manualTime || !!manualTime;
   const effectiveNote = String(note || '').trim().slice(0, 200) || String(request.note || '').trim().slice(0, 200);
@@ -1958,15 +1983,15 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
             : labelForWorkType(codeCatalog, wt, cleanCustomId)
         ).slice(0, 80);
   const resolvedModality = isStandalone ? 'NORMAL' : clampModalityForWorkType(wt, request.modality);
-  const cleanEntry = wt === 'CASA' ? '' : String(request.entryTime || '').trim();
-  const cleanLunch = wt === 'CASA' ? '' : String(request.lunchTime || '').trim();
-  const cleanExit = wt === 'CASA' ? '' : String(request.exitTime || '').trim();
+  const cleanEntry = wt === 'CASA' ? '' : normalizeTimeHhMm(request.entryTime);
+  const cleanLunch = wt === 'CASA' ? '' : normalizeTimeHhMm(request.lunchTime);
+  const cleanExit = wt === 'CASA' ? '' : normalizeTimeHhMm(request.exitTime);
   const markerEmail = normalizeEmail(request.requesterEmail) || actorEmail;
   const markerName = String(request.requesterName || actorName).slice(0, 100);
 
   if (snap?.exists?.() !== true) {
     const attPayload = {
-      ownerId: request.ownerId || project.ownerId || uid,
+      ownerId: isStandalone ? (request.ownerId || project.ownerId || uid) : (project.ownerId || request.ownerId || uid),
       userId: targetEmail === actorEmail ? uid : attendanceMemberKeyId(targetEmail),
       userEmail: targetEmail,
       ...(targetUserCode ? { userCode: targetUserCode } : {}),
@@ -3166,17 +3191,36 @@ let lastWorkspaceAdminsSig = '';
 
 async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas) {
   if (!isDeviceOnline() || !uid || !actorEmail || !eligible || eligible.length === 0) return;
-  const platinumAdmins = collectWorkspacePlatinumAdmins(eligible, currentFichas);
+  const platinumAdmins = collectWorkspacePlatinumAdmins(eligible, currentFichas).slice(0, 50);
   const bodegueros = collectWorkspaceBodegueros(eligible, currentFichas);
   const approverAdmins = collectWorkspaceApproverAdmins(eligible, currentFichas);
   const actorIsApprover = eligible.some((p) => adminTierForEmail(p, actorEmail) !== 'CORPORATE');
   if (!actorIsApprover || approverAdmins.length === 0) return;
 
-  const adminsSig = `${eligible[0].id}|${platinumAdmins.join(',')}|${approverAdmins.join(',')}|${bodegueros.join(',')}`;
+  const isActorPlatinum =
+    eligible.some(
+      (p) =>
+        p.ownerId === uid ||
+        normalizeEmail(p.ownerEmail) === actorEmail ||
+        adminTierForEmail(p, actorEmail) === 'PLATINUM'
+    ) ||
+    (currentFichas || []).some(
+      (wp) =>
+        normalizeEmail(wp?.email) === actorEmail &&
+        (wp?.role === 'ADMIN' || wp?.role === 'OWNER') &&
+        String(wp?.adminTier || '').toUpperCase() === 'PLATINUM'
+    );
+
+  const adminsSig = `${eligible[0].id}|${platinumAdmins.join(',')}|${approverAdmins.join(',')}|${bodegueros.join(',')}|${isActorPlatinum}`;
   if (adminsSig === lastWorkspaceAdminsSig) return;
   try {
     const adminsRef = doc(db, 'workspaceConfig', 'admins');
-    const snap = await getDocCacheFirst(adminsRef);
+    let snap = null;
+    try {
+      snap = await getDoc(adminsRef);
+    } catch {
+      snap = await getDocCacheFirst(adminsRef);
+    }
     const existingApp = snap?.exists?.()
       ? (snap.data()?.approverEmails || []).map(normalizeEmail).filter(Boolean)
       : [];
@@ -3186,15 +3230,24 @@ async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas
     const existingBod = snap?.exists?.()
       ? (snap.data()?.bodegueroEmails || []).map(normalizeEmail).filter(Boolean)
       : [];
+    const finalApp = isActorPlatinum
+      ? approverAdmins
+      : [...new Set([...existingApp, ...approverAdmins])].sort().slice(0, 60);
+    const finalPlat = isActorPlatinum
+      ? platinumAdmins
+      : [...new Set([...existingPlat, ...platinumAdmins])].sort().slice(0, 50);
+    const finalBod = isActorPlatinum
+      ? bodegueros
+      : [...new Set([...existingBod, ...bodegueros])].sort().slice(0, 60);
     const sameApp =
-      existingApp.length === approverAdmins.length &&
-      approverAdmins.every((em) => existingApp.includes(em));
+      existingApp.length === finalApp.length &&
+      finalApp.every((em) => existingApp.includes(em));
     const samePlat =
-      existingPlat.length === platinumAdmins.length &&
-      platinumAdmins.every((em) => existingPlat.includes(em));
+      existingPlat.length === finalPlat.length &&
+      finalPlat.every((em) => existingPlat.includes(em));
     const sameBod =
-      existingBod.length === bodegueros.length &&
-      bodegueros.every((em) => existingBod.includes(em));
+      existingBod.length === finalBod.length &&
+      finalBod.every((em) => existingBod.includes(em));
     if (snap?.exists?.() !== true) {
       await commitWriteQueued(
         setDoc(adminsRef, {
@@ -3212,9 +3265,9 @@ async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas
       await commitWriteQueued(
         updateDoc(adminsRef, {
           sourceProjectId: eligible[0].id,
-          approverEmails: approverAdmins,
-          platinumEmails: platinumAdmins,
-          bodegueroEmails: bodegueros,
+          approverEmails: finalApp,
+          platinumEmails: finalPlat,
+          bodegueroEmails: finalBod,
           updatedByEmail: actorEmail,
           updatedAt: serverTimestamp(),
         })

@@ -572,11 +572,19 @@ fun createStandaloneAttendanceProject(
   val id = if (isCorporate) STANDALONE_OFICINA_PROJECT_ID else STANDALONE_BODEGA_PROJECT_ID
   val workType = if (isCorporate) AttendanceWorkType.OFICINA else AttendanceWorkType.BODEGA
   val cleanOwner = ownerEmail.trim().lowercase(Locale.ROOT)
-  val cleanAdmins = adminEmails
+  val rawAdmins = adminEmails
     .map { it.trim().lowercase(Locale.ROOT) }
     .filter { it.isNotBlank() }
     .distinct()
-  val mergedMembers = (listOf(cleanOwner) + cleanAdmins).filter { it.isNotBlank() }.distinct()
+  val cleanAdmins = if (cleanOwner.isNotBlank() && cleanOwner !in rawAdmins) {
+    rawAdmins.take(29)
+  } else {
+    rawAdmins.take(30)
+  }
+  val mergedMembers = (listOf(cleanOwner) + cleanAdmins)
+    .filter { it.isNotBlank() }
+    .distinct()
+    .take(30)
   return Project(
     id = id,
     ownerId = ownerId,
@@ -588,7 +596,10 @@ fun createStandaloneAttendanceProject(
     editorEmails = listOf(cleanOwner).filter { it.isNotBlank() },
     bodegueroEmails = if (!isCorporate && cleanOwner.isNotBlank()) listOf(cleanOwner) else emptyList(),
     adminEmails = cleanAdmins,
-    adminTiers = adminTiers,
+    adminTiers = adminTiers.entries
+      .filter { it.key.isNotBlank() }
+      .take(30)
+      .associate { it.key.trim().lowercase(Locale.ROOT) to it.value },
   )
 }
 
@@ -1406,12 +1417,23 @@ data class UserMonthlyProfileStats(
   val filledRecords: List<AttendanceRecord>,
 )
 
+fun normalizeTimeHhMm(raw: String): String {
+  val clean = raw.trim()
+  if (clean.isEmpty()) return ""
+  val parts = clean.split(":")
+  if (parts.size != 2 && parts.size != 3) return ""
+  val h = parts[0].toIntOrNull() ?: return ""
+  val m = parts[1].toIntOrNull() ?: return ""
+  if (h !in 0..23 || m !in 0..59) return ""
+  return "%02d:%02d".format(Locale.US, h, m)
+}
+
 fun parseTimeToMinutes(hhmm: String): Int? {
-  val parts = hhmm.trim().split(":")
-  if (parts.size != 2) return null
+  val norm = normalizeTimeHhMm(hhmm)
+  if (norm.isEmpty()) return null
+  val parts = norm.split(":")
   val h = parts[0].toIntOrNull() ?: return null
   val m = parts[1].toIntOrNull() ?: return null
-  if (h !in 0..23 || m !in 0..59) return null
   return h * 60 + m
 }
 

@@ -178,14 +178,20 @@ function resolveStandaloneAdminContext(state, activeProjects) {
     const clean = normalizeEmail(em);
     if (!clean) continue;
     adminEmailsSet.add(clean);
-    if (!adminTiers[clean]) adminTiers[clean] = 'NORMAL';
+    const prevRank = ADMIN_TIERS[adminTiers[clean]]?.rank || 0;
+    if ((ADMIN_TIERS['NORMAL']?.rank || 0) > prevRank) adminTiers[clean] = 'NORMAL';
   }
   if (state.capabilities?.isCorporateSolo && state.userEmail) {
     adminEmailsSet.add(state.userEmail);
-    adminTiers[state.userEmail] = 'CORPORATE';
+    if (!adminTiers[state.userEmail]) adminTiers[state.userEmail] = 'CORPORATE';
   }
+  const prioritizedAdmins = [...adminEmailsSet].sort((a, b) => {
+    const ra = ADMIN_TIERS[adminTiers[a]]?.rank || 0;
+    const rb = ADMIN_TIERS[adminTiers[b]]?.rank || 0;
+    return rb - ra;
+  });
   return {
-    adminEmails: [...adminEmailsSet].slice(0, 30),
+    adminEmails: prioritizedAdmins.slice(0, 30),
     adminTiers,
   };
 }
@@ -2158,8 +2164,9 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
       body.querySelector('#edit-att-form').onsubmit = async (ev) => {
         ev.preventDefault();
         const { workType: wt, customActivityId: customId } = parseWtChoice(wtEl.value);
-        const entryVal = String(body.querySelector('#ea-entry').value || '').trim();
-        const exitVal = String(body.querySelector('#ea-exit').value || '').trim();
+        const entryVal = wt === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#ea-entry').value);
+        const lunchVal = wt === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#ea-lunch').value);
+        const exitVal = wt === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#ea-exit').value);
         if (wt !== 'CASA' && exitVal && !entryVal) {
           return showToast('Debes ingresar hora de entrada antes de registrar la salida.');
         }
@@ -2174,7 +2181,7 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
               displayDate: rec.displayDate,
               monthKey: rec.monthKey,
               entryTime: entryVal,
-              lunchTime: body.querySelector('#ea-lunch').value,
+              lunchTime: lunchVal,
               exitTime: exitVal,
               workType: wt,
               customActivityId: customId,
@@ -2198,9 +2205,9 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
               dateKey: rec.dateKey,
               displayDate: rec.displayDate,
               monthKey: rec.monthKey,
-              entryTime: body.querySelector('#ea-entry').value,
-              lunchTime: body.querySelector('#ea-lunch').value,
-              exitTime: body.querySelector('#ea-exit').value,
+              entryTime: entryVal,
+              lunchTime: lunchVal,
+              exitTime: exitVal,
               holiday: !!rec.holiday,
               manualTime: !!rec.manualTime,
               note: body.querySelector('#ea-note').value,

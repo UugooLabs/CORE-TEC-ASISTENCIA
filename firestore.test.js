@@ -3688,3 +3688,170 @@ test("Repair TaskStage rules allow plannedDate and calendar workDays while prese
     })
   );
 });
+
+test("Approval inbox parity: VIEWER/Invitado submits project request matching parent memberEmails/editorEmails, and Gold/Platinum workspace approver reads & resolves standaloneApprovals", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const supDb = testEnv.authenticatedContext(SUP_UID, { email: SUP_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 2000);
+
+  const members = [ALICE_EMAIL, DAVE_EMAIL, SUP_EMAIL, CAROL_EMAIL];
+  const editors = [ALICE_EMAIL, DAVE_EMAIL, SUP_EMAIL]; // Carol is VIEWER (Invitado)
+  const admins = [ALICE_EMAIL, DAVE_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [DAVE_EMAIL]: "NORMAL" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_inbox_par").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [SUP_EMAIL], adminTiers)
+    )
+  );
+
+  const baseReq = {
+    ownerId: ALICE_UID,
+    projectId: "proj_inbox_par",
+    projectName: "San Pedro II",
+    projectCode: "PRJ-042",
+    requestType: "ENTRY",
+    status: "PENDING",
+    requesterEmail: CAROL_EMAIL,
+    requesterName: "Carol",
+    requesterRole: "VIEWER",
+    targetUserEmail: CAROL_EMAIL,
+    targetUserName: "Carol",
+    targetUserCode: "COD-CAROL",
+    workType: "PROYECTO",
+    modality: "NORMAL",
+    dateKey: "2026-12-10",
+    displayDate: "10/12/2026",
+    monthKey: "2026-12",
+    entryTime: "08:05",
+    lunchTime: "",
+    exitTime: "",
+    holiday: false,
+    note: "",
+    requestedAtMillis: Date.now(),
+    resolvedAtMillis: 0,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  // Mutating parent editorEmails to include VIEWER Carol fails matchesParentMember
+  await assertFails(
+    carolDb.collection("projects").doc("proj_inbox_par").collection("approvalRequests").doc("req_carol_bad").set({
+      ...baseReq,
+      memberEmails: members,
+      editorEmails: [...editors, CAROL_EMAIL],
+      adminEmails: admins,
+    })
+  );
+
+  // Preserving exact parent memberEmails/editorEmails allows VIEWER Carol to create request
+  const carolReqRef = carolDb.collection("projects").doc("proj_inbox_par").collection("approvalRequests").doc("req_carol_ok");
+  await assertSucceeds(
+    carolReqRef.set({
+      ...baseReq,
+      memberEmails: members,
+      editorEmails: editors,
+      supervisorEmails: [SUP_EMAIL],
+      adminEmails: admins,
+    })
+  );
+
+  // Supervisor reads project pending requests and approves Carol's ENTRY
+  await assertSucceeds(
+    supDb.collection("projects").doc("proj_inbox_par").collection("approvalRequests")
+      .where("memberEmails", "array-contains", SUP_EMAIL)
+      .get()
+  );
+  await assertSucceeds(
+    supDb.collection("projects").doc("proj_inbox_par").collection("approvalRequests").doc("req_carol_ok").update({
+      status: "APPROVED",
+      resolvedByEmail: SUP_EMAIL,
+      resolvedByName: "Sup",
+      resolvedByRole: "SUPERVISOR",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Workspace admins doc grants Platinum (Alice) and Gold (Dave) workspace-wide approval rights
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_inbox_par",
+      approverEmails: [ALICE_EMAIL, DAVE_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      bodegueroEmails: [BOB_EMAIL],
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Non-normalized entryTime ("8:05") fails regex validation
+  await assertFails(
+    bobDb.collection("standaloneApprovals").doc("sa_bob_bad_time").set({
+      ...baseReq,
+      ownerId: BOB_UID,
+      projectId: "standalone_bodega",
+      projectName: "Bodega Central",
+      projectCode: "",
+      requesterEmail: BOB_EMAIL,
+      requesterName: "Bob",
+      requesterRole: "BODEGUERO",
+      targetUserEmail: BOB_EMAIL,
+      targetUserName: "Bob",
+      workType: "BODEGA",
+      memberEmails: [BOB_EMAIL],
+      editorEmails: [BOB_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      entryTime: "8:05",
+    })
+  );
+
+  // Valid normalized standalone request submitted by Bodeguero Bob (even if adminEmails lacks Dave)
+  await assertSucceeds(
+    bobDb.collection("standaloneApprovals").doc("sa_bob_inbox").set({
+      ...baseReq,
+      ownerId: BOB_UID,
+      projectId: "standalone_bodega",
+      projectName: "Bodega Central",
+      projectCode: "",
+      requesterEmail: BOB_EMAIL,
+      requesterName: "Bob",
+      requesterRole: "BODEGUERO",
+      targetUserEmail: BOB_EMAIL,
+      targetUserName: "Bob",
+      workType: "BODEGA",
+      memberEmails: [BOB_EMAIL],
+      editorEmails: [BOB_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      entryTime: "08:05",
+    })
+  );
+
+  // Gold workspace approver Dave reads unfiltered pending standaloneApprovals and approves it
+  await assertSucceeds(
+    daveDb.collection("standaloneApprovals").where("status", "==", "PENDING").get()
+  );
+  await assertSucceeds(
+    daveDb.collection("standaloneApprovals").doc("sa_bob_inbox").update({
+      status: "APPROVED",
+      resolvedByEmail: DAVE_EMAIL,
+      resolvedByName: "Dave",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+
+  // Regular VIEWER Carol cannot read Bob's standalone approval request
+  await assertFails(
+    carolDb.collection("standaloneApprovals").doc("sa_bob_inbox").get()
+  );
+});
+

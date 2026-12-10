@@ -265,7 +265,13 @@ class ProjectsViewModel(
   private val isAdminForStandaloneFlows: StateFlow<Boolean> =
     combine(projectsState, workerProfilesState, workspaceAdminsConfig) { state, fichas, adminsCfg ->
       val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
-      if (activeProjects.any { it.isAdmin(currentUserEmail, currentUserId) }) return@combine true
+      if (activeProjects.any {
+          it.isAdmin(currentUserEmail, currentUserId) &&
+            it.adminTierForEmail(currentUserEmail) != AdminTier.CORPORATE
+        }
+      ) {
+        return@combine true
+      }
       val cleanSelf = currentUserEmail.trim().lowercase(Locale.ROOT)
       val selfFicha = fichas.firstOrNull { it.normalizedEmail == cleanSelf }
       val isFichaApprover = selfFicha != null &&
@@ -731,18 +737,21 @@ class ProjectsViewModel(
       }
     }
     viewModelScope.launch {
-      combine(projectsState, workerProfilesState) { state, fichas ->
-        val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
-        activeProjects to fichas
-      }.collect { (activeProjects, fichas) ->
-        if (fichas.isNotEmpty()) {
+      combine(rawProjectsState, rawWorkerProfilesState) { projState, fichasState ->
+        Triple(
+          (projState as? UiState.Success)?.data?.filter { !it.deleted } ?: emptyList(),
+          fichasState is UiState.Success,
+          (fichasState as? UiState.Success)?.data ?: emptyList(),
+        )
+      }.collect { (activeProjects, fichasLoaded, fichas) ->
+        if (fichasLoaded && fichas.isNotEmpty()) {
           repository.syncCurrentUserGooglePhotoInWorkerProfile(fichas)
         }
-        if (activeProjects.isNotEmpty()) {
+        if (activeProjects.isNotEmpty() && fichasLoaded) {
           repository.syncWorkspaceAdminsConfig(activeProjects, fichas)
-        }
-        if (activeProjects.isNotEmpty() && fichas.isNotEmpty()) {
-          repository.syncAdminFichasAccess(activeProjects, fichas)
+          if (fichas.isNotEmpty()) {
+            repository.syncAdminFichasAccess(activeProjects, fichas)
+          }
         }
       }
     }
@@ -1172,16 +1181,53 @@ class ProjectsViewModel(
 
   fun standaloneAdminEmails(): List<String> {
     val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
-    val projectAdmins = activeProjects.flatMap { it.resolvedAdminEmails() }
-    val fichaAdmins = workerProfilesState.value
+    val fichas = workerProfilesState.value
+    val platinumAdmins = (
+      workspaceAdminsConfig.value.platinumEmails +
+        activeProjects.flatMap { proj ->
+          proj.resolvedAdminEmails().filter { em -> proj.adminTierForEmail(em) == AdminTier.PLATINUM } +
+            listOf(proj.ownerEmail)
+        } +
+        fichas
+          .filter { it.resolvedRole.isAdminRole && it.resolvedAdminTier == AdminTier.PLATINUM }
+          .map { it.normalizedEmail }
+      )
+    val workspaceApprovers = workspaceAdminsConfig.value.approverEmails
+    val projectNonCorporateAdmins = activeProjects.flatMap { proj ->
+      proj.resolvedAdminEmails().filter { em ->
+        proj.adminTierForEmail(em) != AdminTier.CORPORATE
+      }
+    }
+    val fichaNonCorporateAdmins = fichas
       .filter { it.resolvedRole.isAdminRole && it.resolvedAdminTier != AdminTier.CORPORATE }
       .map { it.normalizedEmail }
-    val referencedAdmins = workerProfilesState.value.flatMap { it.adminEmails }
-    val workspaceApprovers = workspaceAdminsConfig.value.approverEmails
-    return (projectAdmins + fichaAdmins + referencedAdmins + workspaceApprovers)
+    val corporateProjectAdmins = activeProjects.flatMap { proj ->
+      proj.resolvedAdminEmails().filter { em ->
+        proj.adminTierForEmail(em) == AdminTier.CORPORATE
+      }
+    }
+    val referencedAdmins = fichas.flatMap { it.adminEmails }
+    return (
+      platinumAdmins +
+        workspaceApprovers +
+        projectNonCorporateAdmins +
+        fichaNonCorporateAdmins +
+        referencedAdmins +
+        corporateProjectAdmins
+      )
       .map { it.trim().lowercase(Locale.ROOT) }
-      .filter { it.isNotBlank() }
+      .filter { it.contains("@") }
       .distinct()
+      .take(30)
+  }
+
+  private fun standaloneAdminTiers(isCorporate: Boolean): Map<String, String> {
+    val cleanSelf = currentUserEmail.trim().lowercase(Locale.ROOT)
+    return if (isCorporate && cleanSelf.contains("@")) {
+      mapOf(cleanSelf to AdminTier.CORPORATE.name)
+    } else {
+      emptyMap()
+    }
   }
 
   fun standaloneProjectForCurrentUser(isCorporate: Boolean = effectiveCapabilities.value.isCorporateSolo): Project =
@@ -1190,28 +1236,35 @@ class ProjectsViewModel(
       ownerId = currentUserId,
       ownerEmail = currentUserEmail,
       adminEmails = standaloneAdminEmails(),
+      adminTiers = standaloneAdminTiers(isCorporate),
       codeCatalog = workspaceCodeCatalog.value,
     )
 
-  fun standaloneScheduleTarget(targetId: String): Project =
-    createStandaloneAttendanceProject(
-      isCorporate = targetId == STANDALONE_OFICINA_PROJECT_ID,
+  fun standaloneScheduleTarget(targetId: String): Project {
+    val isCorp = targetId == STANDALONE_OFICINA_PROJECT_ID
+    return createStandaloneAttendanceProject(
+      isCorporate = isCorp,
       ownerId = currentUserId,
       ownerEmail = currentUserEmail,
       adminEmails = standaloneAdminEmails(),
+      adminTiers = standaloneAdminTiers(isCorp),
       codeCatalog = workspaceCodeCatalog.value,
     )
+  }
 
   fun resolveProjectForRecordOrRequest(
     projectId: String,
     extraAdminEmails: List<String> = emptyList(),
   ): Project? =
     findProject(projectId) ?: if (isStandaloneAttendanceProjectId(projectId)) {
+      val cleanExtra = extraAdminEmails
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .filter { it.contains("@") }
       createStandaloneAttendanceProject(
         isCorporate = projectId == STANDALONE_OFICINA_PROJECT_ID,
         ownerId = currentUserId,
         ownerEmail = currentUserEmail,
-        adminEmails = (standaloneAdminEmails() + extraAdminEmails).distinct(),
+        adminEmails = (standaloneAdminEmails() + cleanExtra).distinct().take(30),
         codeCatalog = workspaceCodeCatalog.value,
       )
     } else {

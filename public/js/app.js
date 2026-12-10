@@ -419,7 +419,9 @@ function syncProjectListeners(projects) {
     });
   }
 
-  syncAdminFichasAccess(projects.filter((p) => !p.deleted), state.workerProfiles).catch(() => {});
+  if (state.projectsLoaded && state.workerProfilesLoaded) {
+    syncAdminFichasAccess(projects.filter((p) => !p.deleted), state.workerProfiles).catch(() => {});
+  }
   syncProjectInventoryListeners(projects);
   syncTaskVoiceNoteListeners();
   refreshStandaloneSubscriptions();
@@ -614,9 +616,10 @@ function refreshStandaloneSubscriptions() {
   );
   const workspaceApprover = (state.workspaceAdmins?.approverEmails || []).includes(email);
   const realApproverAdmin = projectApprover || fichaIsApprover || workspaceApprover;
+  const standaloneSubKey = `${realApproverAdmin}|${workspaceApprover}`;
 
-  if (lastStandaloneAdminFlag !== realApproverAdmin) {
-    lastStandaloneAdminFlag = realApproverAdmin;
+  if (lastStandaloneAdminFlag !== standaloneSubKey) {
+    lastStandaloneAdminFlag = standaloneSubKey;
     unsubStandaloneAtt();
     unsubStandaloneApp();
     unsubStandaloneAtt = observeStandaloneAttendance(
@@ -627,7 +630,7 @@ function refreshStandaloneSubscriptions() {
         render();
       },
       () => {},
-      realApproverAdmin
+      workspaceApprover
     );
     unsubStandaloneApp = observeStandaloneApprovalRequests(
       email,
@@ -638,7 +641,7 @@ function refreshStandaloneSubscriptions() {
         render();
       },
       () => {},
-      realApproverAdmin
+      workspaceApprover
     );
   }
   refreshWarehouseSubscriptions();
@@ -1143,7 +1146,9 @@ function startUserSubscriptions(user, email) {
     state.workerProfilesLoaded = true;
     recomputeCapabilities();
     syncCurrentUserGooglePhotoInWorkerProfile(profiles).catch(() => {});
-    syncAdminFichasAccess(state.projects.filter((p) => !p.deleted), profiles).catch(() => {});
+    if (state.projectsLoaded && state.workerProfilesLoaded) {
+      syncAdminFichasAccess(state.projects.filter((p) => !p.deleted), profiles).catch(() => {});
+    }
     refreshStandaloneSubscriptions();
     render();
   });

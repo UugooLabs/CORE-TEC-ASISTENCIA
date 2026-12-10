@@ -64,6 +64,7 @@ import com.example.model.formatInventoryQuantity
 import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.normalizePersonNameForDedup
 import com.example.model.normalizeTaskStagesForSave
+import com.example.model.normalizeTimeHhMm
 import com.example.model.normalizeUserCode
 import com.example.model.resolveWorkerProfileForIdentity
 import com.example.model.sanitizeIsoDateKey
@@ -4619,6 +4620,7 @@ class TurbineWorkRepository(
     adminProjects: List<Project>,
     currentFichas: List<WorkerProfile> = emptyList(),
   ) {
+    if (!isDeviceOnlineNow()) return
     val uid = auth.currentUser?.uid ?: return
     val actorEmail = auth.currentUser?.email?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return
     val sourceProject = adminProjects.firstOrNull { proj ->
@@ -4627,9 +4629,19 @@ class TurbineWorkRepository(
         proj.adminTierForEmail(actorEmail) != AdminTier.CORPORATE
     } ?: return
 
+    val isActorPlatinum = adminProjects.any { proj ->
+      !proj.deleted && (
+        proj.ownerId == uid ||
+          proj.ownerEmail.equals(actorEmail, ignoreCase = true) ||
+          proj.adminTierForEmail(actorEmail) == AdminTier.PLATINUM
+        )
+    } || currentFichas.firstOrNull { it.normalizedEmail == actorEmail }?.let { wp ->
+      wp.resolvedRole.isAdminRole && wp.resolvedAdminTier == AdminTier.PLATINUM
+    } == true
+
     val platinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, currentFichas)
-    val bodegueros = collectWorkspaceBodegueros(adminProjects, currentFichas)
-    val approvers = buildSet {
+    val computedBodegueros = collectWorkspaceBodegueros(adminProjects, currentFichas)
+    val computedApprovers = buildSet {
       add(actorEmail)
       addAll(platinumAdmins)
       adminProjects.filter { !it.deleted }.forEach { proj ->
@@ -4647,36 +4659,63 @@ class TurbineWorkRepository(
         }
       }
     }.toList().sorted().take(60)
-    if (approvers.isEmpty()) return
+    if (computedApprovers.isEmpty()) return
 
-    val platinums = platinumAdmins.map { it.trim().lowercase(Locale.ROOT) }.filter { it.contains("@") }.distinct().sorted().take(30)
-    val signature = "${sourceProject.id}|${approvers.joinToString(",")}|${platinums.joinToString(",")}|${bodegueros.joinToString(",")}"
+    val computedPlatinums = platinumAdmins
+      .map { it.trim().lowercase(Locale.ROOT) }
+      .filter { it.contains("@") }
+      .distinct()
+      .sorted()
+      .take(50)
+    val signature = "${sourceProject.id}|${computedApprovers.joinToString(",")}|${computedPlatinums.joinToString(",")}|${computedBodegueros.joinToString(",")}|$isActorPlatinum"
     if (lastSyncedWorkspaceAdminsSignature == signature) return
 
     val path = "workspaceConfig/admins"
     runCatching {
       val docRef = workspaceConfigCollection().document("admins")
-      val existing = getDocumentCacheFirstOrNull(docRef)
+      val existing = runCatching { docRef.get().await() }.getOrNull()
+        ?: getDocumentCacheFirstOrNull(docRef)
       if (existing?.exists() == true) {
         @Suppress("UNCHECKED_CAST")
         val existingApprovers = (existing.get("approverEmails") as? List<*>)
           ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT) }
+          ?.filter { it.contains("@") }
+          ?.distinct()
           ?.sorted()
           ?: emptyList()
         @Suppress("UNCHECKED_CAST")
         val existingPlatinums = (existing.get("platinumEmails") as? List<*>)
           ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT) }
+          ?.filter { it.contains("@") }
+          ?.distinct()
           ?.sorted()
           ?: emptyList()
         @Suppress("UNCHECKED_CAST")
         val existingBodegueros = (existing.get("bodegueroEmails") as? List<*>)
           ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT) }
+          ?.filter { it.contains("@") }
+          ?.distinct()
           ?.sorted()
           ?: emptyList()
+        val finalApprovers = if (isActorPlatinum) {
+          computedApprovers
+        } else {
+          (existingApprovers + computedApprovers).distinct().sorted().take(60)
+        }
+        val finalPlatinums = if (isActorPlatinum) {
+          computedPlatinums
+        } else {
+          (existingPlatinums + computedPlatinums).distinct().sorted().take(50)
+        }
+        val finalBodegueros = if (isActorPlatinum) {
+          computedBodegueros
+        } else {
+          (existingBodegueros + computedBodegueros).distinct().sorted().take(60)
+        }
         val existingSource = existing.getString("sourceProjectId").orEmpty().trim()
-        if (existingApprovers == approvers &&
-          existingPlatinums == platinums &&
-          existingBodegueros == bodegueros &&
+        if (existingApprovers == finalApprovers &&
+          existingPlatinums == finalPlatinums &&
+          existingBodegueros == finalBodegueros &&
           existingSource == sourceProject.id
         ) {
           lastSyncedWorkspaceAdminsSignature = signature
@@ -4685,9 +4724,9 @@ class TurbineWorkRepository(
         docRef.update(
           mapOf(
             "sourceProjectId" to sourceProject.id,
-            "approverEmails" to approvers,
-            "platinumEmails" to platinums,
-            "bodegueroEmails" to bodegueros,
+            "approverEmails" to finalApprovers,
+            "platinumEmails" to finalPlatinums,
+            "bodegueroEmails" to finalBodegueros,
             "updatedByEmail" to actorEmail.take(120),
             "updatedAt" to FieldValue.serverTimestamp(),
           )
@@ -4697,9 +4736,9 @@ class TurbineWorkRepository(
           mapOf(
             "ownerId" to uid,
             "sourceProjectId" to sourceProject.id,
-            "approverEmails" to approvers,
-            "platinumEmails" to platinums,
-            "bodegueroEmails" to bodegueros,
+            "approverEmails" to computedApprovers,
+            "platinumEmails" to computedPlatinums,
+            "bodegueroEmails" to computedBodegueros,
             "updatedByEmail" to actorEmail.take(120),
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp(),
@@ -7338,9 +7377,9 @@ class TurbineWorkRepository(
         val snap = getDocumentCacheFirstOrNull(docRef)
         val docExists = (snap?.exists() == true) || existingRec != null
 
-        val cleanEntry = if (workType == AttendanceWorkType.CASA) "" else entryTime?.trim().orEmpty()
-        val cleanExit = if (workType == AttendanceWorkType.CASA) "" else exitTime?.trim().orEmpty()
-        val cleanLunch = if (workType == AttendanceWorkType.CASA) "" else lunchTime?.trim()?.take(16).orEmpty()
+        val cleanEntry = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(entryTime.orEmpty())
+        val cleanExit = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(exitTime.orEmpty())
+        val cleanLunch = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(lunchTime.orEmpty())
         val existingEntry = (snap?.getString("entryTime")?.trim().orEmpty())
           .ifBlank { existingRec?.entryTime?.trim().orEmpty() }
         val existingLunch = (snap?.getString("lunchTime")?.trim().orEmpty())
@@ -7365,9 +7404,22 @@ class TurbineWorkRepository(
         } else {
           AttendanceModality.NORMAL
         }
-        val effectiveAdmins = project.adminEmails.ifEmpty { listOf(actorEmail) }.distinct().take(30)
-        val effectiveMembers = (project.memberEmails + targetEmail + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
-        val effectiveEditors = (project.editorEmails + targetEmail).filter { it.isNotBlank() }.distinct().take(30)
+        val isStandaloneAtt = isStandaloneAttendanceProjectId(project.id)
+        val effectiveAdmins = project.adminEmails
+          .map { it.trim().lowercase(Locale.ROOT) }
+          .filter { it.isNotBlank() }
+          .distinct()
+          .take(30)
+        val effectiveMembers = if (isStandaloneAtt) {
+          (listOf(actorEmail, targetEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
+        } else {
+          project.memberEmails.ifEmpty { listOf(targetEmail) }
+        }
+        val effectiveEditors = if (isStandaloneAtt) {
+          (project.editorEmails + targetEmail).filter { it.isNotBlank() }.distinct().take(30)
+        } else {
+          project.editorEmails.ifEmpty { listOf(targetEmail) }
+        }
         val targetUserId = if (targetEmail == actorEmail) {
           uid
         } else {
@@ -7385,7 +7437,7 @@ class TurbineWorkRepository(
           val resExitLat = if (exitTime != null && workType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLat else null
           val resExitLon = if (exitTime != null && workType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLon else null
           val payload = buildMap<String, Any> {
-            put("ownerId", project.ownerId.ifBlank { uid })
+            put("ownerId", if (isStandaloneAtt) uid else project.ownerId.ifBlank { uid })
             put("userId", targetUserId)
             put("userEmail", targetEmail)
             if (resolvedMemberUserCode.isNotBlank()) {
@@ -7414,7 +7466,7 @@ class TurbineWorkRepository(
             if (effectiveAdmins.isNotEmpty()) {
               put("adminEmails", effectiveAdmins)
             }
-            if (isStandaloneAttendanceProjectId(project.id) && project.adminTiers.isNotEmpty()) {
+            if (isStandaloneAtt && project.adminTiers.isNotEmpty()) {
               put("adminTiers", project.adminTiers)
             }
             put("dateKey", dateKey)
@@ -8171,9 +8223,24 @@ class TurbineWorkRepository(
           listOf(CrewMember(email = actorEmail, displayName = actorName, userCode = selfWp?.userCode?.trim().orEmpty().take(30)))
         }
 
-      val effectiveAdmins = project.adminEmails.ifEmpty { listOf(actorEmail) }.distinct().take(30)
-      val effectiveMembers = (project.memberEmails + actorEmail + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
-      val effectiveEditors = (project.editorEmails + actorEmail).filter { it.isNotBlank() }.distinct().take(30)
+      val normalizedEntry = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(entryTime)
+      val normalizedLunch = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(lunchTime)
+      val normalizedExit = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(exitTime)
+      val effectiveAdmins = project.adminEmails
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .take(30)
+      val effectiveMembers = if (isStandalone) {
+        (listOf(actorEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
+      } else {
+        project.memberEmails.ifEmpty { listOf(actorEmail) }
+      }
+      val effectiveEditors = if (isStandalone) {
+        (project.editorEmails + actorEmail).filter { it.isNotBlank() }.distinct().take(30)
+      } else {
+        project.editorEmails.ifEmpty { listOf(actorEmail) }
+      }
 
       val batch = db.batch()
       cleanMembers.forEach { member ->
@@ -8237,9 +8304,9 @@ class TurbineWorkRepository(
           put("dateKey", dateKey.take(20))
           put("displayDate", displayDate.take(20))
           put("monthKey", monthKey.take(20))
-          put("entryTime", entryTime.trim().take(16))
-          put("lunchTime", lunchTime.trim().take(16))
-          put("exitTime", exitTime.trim().take(16))
+          put("entryTime", normalizedEntry)
+          put("lunchTime", normalizedLunch)
+          put("exitTime", normalizedExit)
           put("originalSummary", originalSummary.trim().take(180))
           put("holiday", holiday)
           put("manualTime", manualTime)
@@ -8286,10 +8353,10 @@ class TurbineWorkRepository(
       requireUserId()
       requireUserEmail()
       require(request.id.isNotBlank()) { "Solicitud pendiente inválida." }
-      val cleanExit = exitTime.trim().take(16)
+      val cleanExit = normalizeTimeHhMm(exitTime)
       require(cleanExit.isNotBlank()) { "Hora de salida inválida." }
       val reqRef = approvalsCollection(project.id).document(request.id)
-      val cleanLunch = lunchTime.trim().take(16).ifBlank { request.lunchTime.trim().take(16) }
+      val cleanLunch = normalizeTimeHhMm(lunchTime).ifBlank { normalizeTimeHhMm(request.lunchTime) }
       val effectiveHoliday = holiday ?: request.holiday
       val effectiveManual = request.manualTime || manualTime
       val effectiveNote = note.trim().take(200).ifBlank { request.note.trim().take(200) }
@@ -8402,9 +8469,9 @@ class TurbineWorkRepository(
             wt.isFixedActivity -> request.projectName.trim().ifBlank { wt.excelLabel }.take(80)
             else -> project.name.ifBlank { "Proyecto" }.take(80)
           }
-          val cleanEntry = if (wt == AttendanceWorkType.CASA) "" else request.entryTime.trim().take(16)
-          val cleanLunch = if (wt == AttendanceWorkType.CASA) "" else request.lunchTime.trim().take(16)
-          val cleanExit = if (wt == AttendanceWorkType.CASA) "" else request.exitTime.trim().take(16)
+          val cleanEntry = if (wt == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(request.entryTime)
+          val cleanLunch = if (wt == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(request.lunchTime)
+          val cleanExit = if (wt == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(request.exitTime)
           val resolvedModality = if (wt == AttendanceWorkType.PROYECTO) request.resolvedModality else AttendanceModality.NORMAL
           val resolvedHoliday = if (wt == AttendanceWorkType.CASA) false else request.holiday
           val resolvedTargetName = resolveWorkerProfileForIdentity(
@@ -8433,9 +8500,21 @@ class TurbineWorkRepository(
           val targetUid = snap?.getString("userId")?.takeIf { it.isNotBlank() }
             ?: if (targetEmail == actorEmail) uid else attendanceMemberKeyId(targetEmail)
           val isStandalone = isStandaloneAttendanceProjectId(project.id)
-          val effectiveAdmins = project.adminEmails.ifEmpty { listOf(actorEmail) }.distinct().take(30)
-          val effectiveMembers = (project.memberEmails + targetEmail + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
-          val effectiveEditors = (project.editorEmails + targetEmail).filter { it.isNotBlank() }.distinct().take(30)
+          val effectiveAdmins = project.adminEmails
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(30)
+          val effectiveMembers = if (isStandalone) {
+            (listOf(targetEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
+          } else {
+            project.memberEmails.ifEmpty { listOf(targetEmail) }
+          }
+          val effectiveEditors = if (isStandalone) {
+            (project.editorEmails + targetEmail).filter { it.isNotBlank() }.distinct().take(30)
+          } else {
+            project.editorEmails.ifEmpty { listOf(targetEmail) }
+          }
 
           val batch = db.batch()
           val resEntry: String
@@ -8457,7 +8536,7 @@ class TurbineWorkRepository(
               }
             }
             val attPayload = buildMap<String, Any> {
-              put("ownerId", project.ownerId.ifBlank { uid })
+              put("ownerId", if (isStandalone) request.ownerId.ifBlank { project.ownerId.ifBlank { uid } } else project.ownerId.ifBlank { uid })
               put("userId", targetUid)
               put("userEmail", targetEmail)
               if (resolvedTargetCode.isNotBlank()) {

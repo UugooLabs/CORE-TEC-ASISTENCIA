@@ -2640,3 +2640,37 @@ test('Repair stage calendar workDays, optional future plannedDate, and executive
   assert.ok(read('public', 'js', 'views-projects.js').includes('openRepairProgressExcelModal'));
 });
 
+test('Standalone attendance project and normalizeTimeHhMm enforce 30-member caps and HH:mm formatting', async () => {
+  const { normalizeTimeHhMm, createStandaloneAttendanceProject } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  assert.equal(normalizeTimeHhMm('8:5'), '08:05');
+  assert.equal(normalizeTimeHhMm('08:30:45'), '08:30');
+  assert.equal(normalizeTimeHhMm(' 23:59 '), '23:59');
+  assert.equal(normalizeTimeHhMm('25:00'), '');
+  assert.equal(normalizeTimeHhMm(''), '');
+
+  const manyAdmins = Array.from({ length: 42 }, (_, i) => `admin${i}@example.com`);
+  const tiers = Object.fromEntries(manyAdmins.map((em, i) => [em, i === 0 ? 'PLATINUM' : 'NORMAL']));
+  const proj = createStandaloneAttendanceProject({
+    isCorporate: false,
+    ownerId: 'uid_1',
+    ownerEmail: 'user@example.com',
+    adminEmails: manyAdmins,
+    adminTiers: tiers,
+  });
+  assert.ok(proj.adminEmails.length <= 30);
+  assert.ok(proj.memberEmails.length <= 30);
+  assert.ok(proj.editorEmails.length <= 30);
+  assert.ok(Object.keys(proj.adminTiers).length <= 30);
+  assert.ok(proj.memberEmails.includes('user@example.com'));
+
+  // Regression guard for JS approver inbox & chunked sync
+  assert.ok(read('public', 'js', 'app.js').includes('const standaloneSubKey = `${realApproverAdmin}|${workspaceApprover}`'));
+  assert.ok(read('public', 'js', 'repository.js').includes('getDocCacheFirst'));
+  assert.ok(read('public', 'js', 'repository.js').includes('childRefs.slice(i, i + 350)'));
+});
+
+

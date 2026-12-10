@@ -3280,4 +3280,28 @@ Lote</t></si>
     assertEquals(true, sheet3Future.contains("Planificado (Tentativo)"))
     assertEquals(true, sheet3Future.contains("22/12/2026"))
   }
+
+  @Test
+  fun normalizeTimeHhMmAndStandaloneProjectCaps_enforceValidFormatAnd30MemberLimit() {
+    assertEquals("08:05", com.example.model.normalizeTimeHhMm("8:5"))
+    assertEquals("08:30", com.example.model.normalizeTimeHhMm("08:30:59"))
+    assertEquals("23:59", com.example.model.normalizeTimeHhMm(" 23:59 "))
+    assertEquals("", com.example.model.normalizeTimeHhMm("24:00"))
+    assertEquals("", com.example.model.normalizeTimeHhMm(""))
+
+    val manyAdmins = (1..42).map { "admin$it@example.com" }
+    val tiers = manyAdmins.associateWith { "NORMAL" }
+    val proj = com.example.model.createStandaloneAttendanceProject(
+      isCorporate = false,
+      ownerId = "uid_bod_1",
+      ownerEmail = "bodeguero@example.com",
+      adminEmails = manyAdmins,
+      adminTiers = tiers,
+    )
+    assertEquals(true, proj.adminEmails.size <= 30)
+    assertEquals(true, proj.memberEmails.size <= 30)
+    assertEquals(true, proj.editorEmails.size <= 30)
+    assertEquals(true, proj.adminTiers.size <= 30)
+    assertEquals(true, proj.memberEmails.contains("bodeguero@example.com"))
+  }
 }

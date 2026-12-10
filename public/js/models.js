@@ -212,9 +212,20 @@ export function createStandaloneAttendanceProject({
   const id = isCorporate ? STANDALONE_OFICINA_PROJECT_ID : STANDALONE_BODEGA_PROJECT_ID;
   const wtKey = isCorporate ? 'OFICINA' : 'BODEGA';
   const cleanOwnerEmail = normalizeEmail(ownerEmail);
-  const mergedAdmins = [...new Set((adminEmails || []).map(normalizeEmail).filter(Boolean))];
+  const rawAdmins = [...new Set((adminEmails || []).map(normalizeEmail).filter(Boolean))];
+  const mergedAdmins =
+    cleanOwnerEmail && !rawAdmins.includes(cleanOwnerEmail)
+      ? rawAdmins.slice(0, 29)
+      : rawAdmins.slice(0, 30);
   const memberEmails = [...new Set([cleanOwnerEmail, ...mergedAdmins].filter(Boolean))].slice(0, 30);
-  const editorEmails = cleanOwnerEmail ? [cleanOwnerEmail, ...mergedAdmins.filter((e) => e !== cleanOwnerEmail)].slice(0, 30) : memberEmails;
+  const editorEmails = cleanOwnerEmail
+    ? [cleanOwnerEmail, ...mergedAdmins.filter((e) => e !== cleanOwnerEmail)].slice(0, 30)
+    : memberEmails;
+  const cappedTiers = {};
+  for (const [k, v] of Object.entries(adminTiers || {}).slice(0, 30)) {
+    const cleanKey = normalizeEmail(k);
+    if (cleanKey) cappedTiers[cleanKey] = v;
+  }
   return {
     id,
     ownerId: String(ownerId || '').trim(),
@@ -226,7 +237,7 @@ export function createStandaloneAttendanceProject({
     memberEmails,
     editorEmails,
     adminEmails: mergedAdmins,
-    adminTiers: { ...(adminTiers || {}) },
+    adminTiers: cappedTiers,
     bodegueroEmails: [],
     supervisorEmails: [],
     deleted: false,
