@@ -722,6 +722,25 @@ data class WorkspaceCodeCatalog(
   }
 }
 
+data class AttendanceMarkingSettings(
+  val showViaje: Boolean = true,
+  val showCongreso: Boolean = true,
+  val showCurso: Boolean = true,
+) {
+  fun isWorkTypeEnabled(workType: AttendanceWorkType): Boolean = when (workType) {
+    AttendanceWorkType.VIAJE -> showViaje
+    AttendanceWorkType.CONGRESO -> showCongreso
+    AttendanceWorkType.CURSO -> showCurso
+    else -> true
+  }
+
+  fun toFirestoreMap(): Map<String, Any> = mapOf(
+    "showViaje" to showViaje,
+    "showCongreso" to showCongreso,
+    "showCurso" to showCurso,
+  )
+}
+
 enum class AttendanceWorkType(
   val label: String,
   val excelLabel: String,
@@ -757,13 +776,23 @@ enum class AttendanceWorkType(
     val bodegueroSoloTypes: List<AttendanceWorkType> = listOf(BODEGA, VIAJE, CURSO, CONGRESO)
     val pastSelectableTypes: List<AttendanceWorkType> = listOf(PROYECTO, OFICINA, BODEGA, VIAJE, CURSO, CONGRESO)
 
-    fun selectableTypesFor(isCorporateSolo: Boolean, isBodegueroSolo: Boolean, includeProyecto: Boolean = true): List<AttendanceWorkType> =
+    fun selectableTypesFor(
+      isCorporateSolo: Boolean,
+      isBodegueroSolo: Boolean,
+      includeProyecto: Boolean = true,
+      markingSettings: AttendanceMarkingSettings = AttendanceMarkingSettings(),
+    ): List<AttendanceWorkType> =
       when {
         isCorporateSolo -> corporateSoloTypes
         isBodegueroSolo -> bodegueroSoloTypes
         includeProyecto -> listOf(PROYECTO, BODEGA, VIAJE, CURSO, CONGRESO)
         else -> todaySelectableFixedTypes
-      }
+      }.filter { markingSettings.isWorkTypeEnabled(it) }
+
+    fun pastSelectableTypesFor(
+      markingSettings: AttendanceMarkingSettings = AttendanceMarkingSettings(),
+    ): List<AttendanceWorkType> =
+      pastSelectableTypes.filter { markingSettings.isWorkTypeEnabled(it) }
 
     fun fromRaw(raw: String): AttendanceWorkType =
       entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: PROYECTO
@@ -1216,18 +1245,27 @@ data class OvertimePolicy(
   }
 
   fun summaryScheduleLabel(): String {
-    if (!useDailySchedule) return "Jornada: ${weeklyStandardHours}h/sem"
+    if (!useDailySchedule) return "Horario configurado"
     val monToThuSameWindow = monWindow.isNotBlank() &&
       monWindow == tueWindow && tueWindow == wedWindow && wedWindow == thuWindow
-    val totalStr = formatDurationMinutes(configuredWeeklyScheduleMinutes)
+    val satSuffix = satWindow.trim().takeIf { it.isNotBlank() }?.let { " · S ${it.replace("-", "–")}" }.orEmpty()
+    val sunSuffix = sunWindow.trim().takeIf { it.isNotBlank() }?.let { " · D ${it.replace("-", "–")}" }.orEmpty()
     if (monToThuSameWindow && friWindow.isNotBlank()) {
-      return "Horario: L-J ${monWindow.replace("-", "–")} · V ${friWindow.replace("-", "–")} ($totalStr)"
+      return "Horario: L-J ${monWindow.replace("-", "–")} · V ${friWindow.replace("-", "–")}$satSuffix$sunSuffix"
     }
-    val monToThuSame = monMinutes == tueMinutes && tueMinutes == wedMinutes && wedMinutes == thuMinutes
-    return if (monToThuSame) {
-      "Horario: L-J ${formatShortHoursMinutes(monMinutes)} · V ${formatShortHoursMinutes(friMinutes)} ($totalStr)"
+    val parts = buildList {
+      if (monWindow.isNotBlank()) add("L ${monWindow.replace("-", "–")}")
+      if (tueWindow.isNotBlank()) add("M ${tueWindow.replace("-", "–")}")
+      if (wedWindow.isNotBlank()) add("X ${wedWindow.replace("-", "–")}")
+      if (thuWindow.isNotBlank()) add("J ${thuWindow.replace("-", "–")}")
+      if (friWindow.isNotBlank()) add("V ${friWindow.replace("-", "–")}")
+      if (satWindow.isNotBlank()) add("S ${satWindow.replace("-", "–")}")
+      if (sunWindow.isNotBlank()) add("D ${sunWindow.replace("-", "–")}")
+    }
+    return if (parts.isNotEmpty()) {
+      "Horario: ${parts.joinToString(" · ")}"
     } else {
-      "Horario diario ($totalStr/sem)"
+      "Horario diario configurado"
     }
   }
 
@@ -1393,6 +1431,7 @@ enum class CalendarDayCategory(val label: String) {
   CURSO("Curso"),
   CONGRESO("Congreso"),
   CASA("Casa"),
+  PROJECT_CASA_SPLIT("Proyecto / Casa"),
   FUTURE("Pendiente"),
 }
 
@@ -1445,6 +1484,7 @@ data class UserMonthlyProfileStats(
   val cursoDaysCount: Int = 0,
   val congresoDaysCount: Int = 0,
   val oficinaDaysCount: Int = 0,
+  val standbyDaysCount: Int = 0,
   val weeklyBreakdown: List<WeeklyAttendanceSummary>,
   val calendarDays: List<CalendarDayEntry>,
   val filledRecords: List<AttendanceRecord>,
@@ -1877,7 +1917,6 @@ fun dayRateLabelForRecord(record: AttendanceRecord, policy: OvertimePolicy): Str
 
 fun excelDayTypeLabel(record: AttendanceRecord): String {
   if (record.resolvedWorkType == AttendanceWorkType.CASA) return "Casa"
-  if (record.holiday) return "Feriado"
   val cal = parseDateKeyCalendar(record.dateKey) ?: return "Normal"
   return when (cal.get(Calendar.DAY_OF_WEEK)) {
     Calendar.SATURDAY -> "Sábado"
@@ -2526,16 +2565,8 @@ fun computeUserMonthlyProfileStats(
 
     val category = when {
       workedRecs.isNotEmpty() -> {
-        val has100Day = extra100Mins > 0 || workedRecs.any { rec ->
-          rec.resolvedModality != AttendanceModality.STANDBY &&
-            isRecord100PercentDay(
-              rec,
-              policyByProject[policyProjectKeyForRecord(rec)] ?: policyByProject[rec.projectId] ?: defaultPolicy,
-            )
-        }
         val hasStandby = workedRecs.any { it.resolvedModality == AttendanceModality.STANDBY }
         when {
-          has100Day -> CalendarDayCategory.WORK_100
           hasStandby -> CalendarDayCategory.STANDBY
           workedRecs.any { it.resolvedWorkType == AttendanceWorkType.PROYECTO } -> CalendarDayCategory.PROJECT
           workedRecs.any { it.resolvedWorkType == AttendanceWorkType.OFICINA } -> CalendarDayCategory.OFICINA
@@ -2548,7 +2579,7 @@ fun computeUserMonthlyProfileStats(
       }
       day <= cutoffDay && globalWindow.containsDate(dateKey) -> {
         if (displacedProject != null && (displacedWindow == null || displacedWindow.containsDate(dateKey))) {
-          CalendarDayCategory.PROJECT
+          CalendarDayCategory.PROJECT_CASA_SPLIT
         } else {
           CalendarDayCategory.CASA
         }
@@ -2630,7 +2661,7 @@ fun computeUserMonthlyProfileStats(
       day.records.none { it.resolvedWorkType == AttendanceWorkType.PROYECTO }
   }
   val casaDays = calendarDays.count { it.category == CalendarDayCategory.CASA }
-  val extra100Days = workedDays.count { it.category == CalendarDayCategory.WORK_100 }
+  val standbyDays = workedDays.count { it.category == CalendarDayCategory.STANDBY }
   val completedShifts = userMonthRecords.count {
     it.resolvedWorkType != AttendanceWorkType.CASA && it.entryTime.isNotBlank() && it.exitTime.isNotBlank()
   }
@@ -2649,7 +2680,7 @@ fun computeUserMonthlyProfileStats(
     projectDaysCount = projectDays,
     bodegaDaysCount = bodegaDays,
     casaDaysCount = casaDays,
-    extra100DaysCount = extra100Days,
+    extra100DaysCount = 0,
     completedShiftsCount = completedShifts,
     projectMinutes = projectMins,
     bodegaMinutes = bodegaMins,
@@ -2662,6 +2693,7 @@ fun computeUserMonthlyProfileStats(
     cursoDaysCount = cursoDays,
     congresoDaysCount = congresoDays,
     oficinaDaysCount = oficinaDays,
+    standbyDaysCount = standbyDays,
     weeklyBreakdown = weeklyBreakdown,
     calendarDays = calendarDays,
     filledRecords = filledRecords,
@@ -2734,9 +2766,6 @@ fun buildAttendanceWhatsAppMessage(
       }
     }
     appendLine("Modalidad: ${(if (workType == AttendanceWorkType.PROYECTO) modality else AttendanceModality.NORMAL).label}")
-  }
-  if (isHoliday) {
-    appendLine("Día: Feriado")
   }
   if (latitude != null && longitude != null) {
     val latStr = String.format(Locale.US, "%.6f", latitude)
@@ -2831,9 +2860,6 @@ fun buildAttendanceTelegramHtmlMessage(
     if (isManualTime) {
       appendLine("Registro: Hora manual")
     }
-  }
-  if (isHoliday) {
-    appendLine("Día: Feriado")
   }
   if (latitude != null && longitude != null) {
     val latStr = String.format(Locale.US, "%.6f", latitude)
@@ -2981,6 +3007,12 @@ fun predefinedProjectCrewMembers(
 
   project.memberProfiles.forEach { prof ->
     putPredefined(prof.email, prof.displayName)
+  }
+  project.supervisorEmails.forEach { email ->
+    putPredefined(email)
+  }
+  project.bodegueroEmails.forEach { email ->
+    putPredefined(email)
   }
   project.memberEmails.forEach { email ->
     putPredefined(email)
@@ -4773,5 +4805,374 @@ fun buildInventoryItemGroups(
     }
   }
   return result
+}
+
+fun isOfficialBodegueroMember(
+  project: Project? = null,
+  email: String,
+  workerProfiles: List<WorkerProfile> = emptyList(),
+): Boolean {
+  val clean = email.trim().lowercase(Locale.ROOT)
+  if (clean.isBlank()) return false
+  val profile = resolveWorkerProfileForIdentity(workerProfiles, clean)
+  if (profile?.temporaryWarehouseKeeper == true) return false
+  if (project != null && (project.isAdmin(clean, "__no_uid__") || project.isSupervisor(clean))) return false
+  if (profile?.resolvedRole == CollaboratorRole.BODEGUERO) return true
+  if (profile?.resolvedRole?.isAdminRole == true || profile?.resolvedRole?.isSupervisorRole == true) return false
+  return project != null &&
+    project.isBodeguero(clean) &&
+    profile?.resolvedRole != CollaboratorRole.EDITOR &&
+    profile?.resolvedRole != CollaboratorRole.VIEWER
+}
+
+data class AttendanceHistoryGroup(
+  val groupKey: String,
+  val dateKey: String,
+  val displayDate: String,
+  val projectId: String,
+  val projectName: String,
+  val projectCode: String,
+  val workType: AttendanceWorkType,
+  val customActivityId: String,
+  val modality: AttendanceModality,
+  val entryTime: String,
+  val exitTime: String,
+  val lunchTime: String,
+  val markedByName: String,
+  val markedByEmail: String,
+  val entryCoordsLabel: String?,
+  val exitCoordsLabel: String?,
+  val hasManualTime: Boolean,
+  val isAutoCasa: Boolean,
+  val records: List<AttendanceRecord>,
+) {
+  val isGroup: Boolean get() = records.size > 1
+}
+
+fun groupAttendanceRecordsForHistory(
+  records: List<AttendanceRecord>,
+): List<AttendanceHistoryGroup> {
+  if (records.isEmpty()) return emptyList()
+  data class MutableBucket(
+    val key: String,
+    val records: MutableList<AttendanceRecord> = mutableListOf(),
+  )
+
+  val buckets = mutableListOf<MutableBucket>()
+  val bucketIndexByKey = mutableMapOf<String, Int>()
+
+  fun exactCrewKey(rec: AttendanceRecord, overrideWorkType: String? = null, overrideModality: String? = null): String {
+    val wt = overrideWorkType ?: rec.resolvedWorkType.name
+    val mod = overrideModality ?: rec.resolvedModality.name
+    val marker = rec.markedByEmail.trim().lowercase(Locale.ROOT)
+    return listOf(
+      rec.dateKey.trim(),
+      rec.projectId.trim(),
+      wt,
+      rec.customActivityId.trim(),
+      mod,
+      normalizeTimeHhMm(rec.entryTime),
+      normalizeTimeHhMm(rec.lunchTime),
+      normalizeTimeHhMm(rec.exitTime),
+      marker,
+      if (rec.id.startsWith("auto_")) "AUTO" else "REAL",
+    ).joinToString("|")
+  }
+
+  // First pass: place non-bodeguero records (plus standalone bodega records) into buckets.
+  val deferredProjectBodega = mutableListOf<AttendanceRecord>()
+  records.forEach { rec ->
+    val isRealProjectBodega =
+      !rec.id.startsWith("auto_") &&
+        rec.projectId.isNotBlank() &&
+        !isStandaloneAttendanceProjectId(rec.projectId) &&
+        rec.resolvedWorkType == AttendanceWorkType.BODEGA
+    if (isRealProjectBodega) {
+      deferredProjectBodega.add(rec)
+    } else {
+      val k = exactCrewKey(rec)
+      val existingIdx = bucketIndexByKey[k]
+      if (existingIdx != null) {
+        buckets[existingIdx].records.add(rec)
+      } else {
+        bucketIndexByKey[k] = buckets.size
+        buckets.add(MutableBucket(key = k, records = mutableListOf(rec)))
+      }
+    }
+  }
+
+  // Second pass: attach project-level Bodega records from official bodegueros into matching PROYECTO crew bucket if timestamps & marker align.
+  deferredProjectBodega.forEach { rec ->
+    val candidateNormal = exactCrewKey(rec, AttendanceWorkType.PROYECTO.name, AttendanceModality.NORMAL.name)
+    val candidateStandby = exactCrewKey(rec, AttendanceWorkType.PROYECTO.name, AttendanceModality.STANDBY.name)
+    val matchIdx = bucketIndexByKey[candidateNormal] ?: bucketIndexByKey[candidateStandby]
+    if (matchIdx != null) {
+      buckets[matchIdx].records.add(rec)
+    } else {
+      val k = exactCrewKey(rec)
+      val existingIdx = bucketIndexByKey[k]
+      if (existingIdx != null) {
+        buckets[existingIdx].records.add(rec)
+      } else {
+        bucketIndexByKey[k] = buckets.size
+        buckets.add(MutableBucket(key = k, records = mutableListOf(rec)))
+      }
+    }
+  }
+
+  return buckets.map { bucket ->
+    val sortedRecs = bucket.records.sortedWith(
+      compareBy<AttendanceRecord> {
+        if (it.resolvedWorkType == AttendanceWorkType.PROYECTO) 0 else 1
+      }.thenBy { it.userName.ifBlank { it.normalizedEmail }.lowercase(Locale.ROOT) }
+    )
+    val lead = sortedRecs.first()
+    val leadEntryCoord = sortedRecs.firstNotNullOfOrNull { formatCoordinatesLabel(it.entryLat, it.entryLon) }
+    val leadExitCoord = sortedRecs.firstNotNullOfOrNull { formatCoordinatesLabel(it.exitLat, it.exitLon) }
+    AttendanceHistoryGroup(
+      groupKey = bucket.key,
+      dateKey = lead.dateKey,
+      displayDate = lead.displayDate,
+      projectId = lead.projectId,
+      projectName = lead.projectName,
+      projectCode = lead.projectCode,
+      workType = lead.resolvedWorkType,
+      customActivityId = lead.customActivityId,
+      modality = lead.resolvedModality,
+      entryTime = lead.entryTime,
+      exitTime = lead.exitTime,
+      lunchTime = lead.lunchTime,
+      markedByName = lead.markedByName,
+      markedByEmail = lead.markedByEmail,
+      entryCoordsLabel = leadEntryCoord,
+      exitCoordsLabel = leadExitCoord,
+      hasManualTime = sortedRecs.any { it.manualTime },
+      isAutoCasa = sortedRecs.all { it.id.startsWith("auto_") },
+      records = sortedRecs,
+    )
+  }.sortedWith(
+    compareByDescending<AttendanceHistoryGroup> { it.dateKey }
+      .thenByDescending { it.records.maxOfOrNull { r -> r.resolvedMarkedAtMillis } ?: 0L }
+  )
+}
+
+data class GeneralCalendarMemberStatus(
+  val email: String,
+  val displayName: String,
+  val photoUrl: String = "",
+  val userCode: String = "",
+  val isMarking: Boolean,
+  val hasRealRecord: Boolean = false,
+  val hasPendingRequest: Boolean = false,
+  val isCompleted: Boolean = false,
+  val workType: AttendanceWorkType = AttendanceWorkType.PROYECTO,
+  val modality: AttendanceModality = AttendanceModality.NORMAL,
+  val entryTime: String = "",
+  val exitTime: String = "",
+  val placeLabel: String = "",
+  val statusLabel: String = "",
+  val profile: WorkerProfile? = null,
+)
+
+data class GeneralAttendanceDayOverview(
+  val dateKey: String,
+  val displayDate: String,
+  val markingMembers: List<GeneralCalendarMemberStatus>,
+  val unmarkedMembers: List<GeneralCalendarMemberStatus>,
+)
+
+data class GeneralCalendarDaySummary(
+  val dateKey: String,
+  val markingCount: Int,
+  val pendingCount: Int,
+  val unmarkedCount: Int,
+)
+
+private fun isGloballyAttendanceExemptForRoster(
+  email: String,
+  activeProjects: List<Project>,
+): Boolean {
+  val clean = email.trim().lowercase(Locale.ROOT)
+  if (clean.isBlank()) return false
+  val memberProjects = activeProjects.filter { p ->
+    p.ownerEmail.equals(clean, ignoreCase = true) ||
+      p.adminEmails.any { it.equals(clean, ignoreCase = true) } ||
+      p.supervisorEmails.any { it.equals(clean, ignoreCase = true) } ||
+      p.bodegueroEmails.any { it.equals(clean, ignoreCase = true) } ||
+      p.editorEmails.any { it.equals(clean, ignoreCase = true) } ||
+      p.memberEmails.any { it.equals(clean, ignoreCase = true) }
+  }
+  return memberProjects.isNotEmpty() && memberProjects.all { it.isAttendanceExempt(clean) }
+}
+
+private fun approvalRequestMatchesMemberOnDate(
+  req: AttendanceApprovalRequest,
+  dateKey: String,
+  memberEmail: String,
+  memberCode: String,
+): Boolean {
+  if (req.status.trim().uppercase(Locale.ROOT) != ApprovalStatus.PENDING.name) return false
+  if (req.dateKey != dateKey) return false
+  val reqType = req.resolvedType
+  if (reqType == ApprovalRequestType.DELETE_ATTENDANCE) return false
+  val targetClean = req.targetUserEmail.trim().lowercase(Locale.ROOT)
+  val targetCode = normalizeUserCode(req.userCode)
+  if (targetClean.isNotBlank() && targetClean == memberEmail) return true
+  if (memberCode.isNotBlank() && targetCode.isNotBlank() && targetCode == memberCode) return true
+  if (targetClean.isBlank() && req.requesterEmail.equals(memberEmail, ignoreCase = true)) return true
+  return false
+}
+
+fun buildGeneralAttendanceDayOverview(
+  dateKey: String,
+  workerProfiles: List<WorkerProfile>,
+  projects: List<Project>,
+  allRecords: List<AttendanceRecord>,
+  allApprovalRequests: List<AttendanceApprovalRequest>,
+  codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
+): GeneralAttendanceDayOverview {
+  val activeProjects = projects.filter { !it.deleted }
+  val projectsById = activeProjects.associateBy { it.id }
+  val eligibleProfiles = workerProfiles
+    .filter { it.hasValidAttendanceFicha }
+    .distinctBy { it.normalizedEmail }
+    .sortedBy { it.bestDisplayName().lowercase(Locale.ROOT) }
+
+  val dayRecords = allRecords.filter { rec ->
+    rec.dateKey == dateKey &&
+      !rec.id.startsWith("auto_") &&
+      (rec.entryTime.isNotBlank() || rec.exitTime.isNotBlank() || rec.resolvedWorkType == AttendanceWorkType.CASA)
+  }
+  val dayPending = allApprovalRequests.filter { req ->
+    req.status.trim().uppercase(Locale.ROOT) == ApprovalStatus.PENDING.name &&
+      req.dateKey == dateKey &&
+      req.resolvedType != ApprovalRequestType.DELETE_ATTENDANCE
+  }
+
+  val markingList = mutableListOf<GeneralCalendarMemberStatus>()
+  val unmarkedList = mutableListOf<GeneralCalendarMemberStatus>()
+
+  eligibleProfiles.forEach { profile ->
+    val email = profile.normalizedEmail
+    val code = profile.normalizedUserCode
+    val isExempt = isGloballyAttendanceExemptForRoster(email, activeProjects)
+    val userRecs = dayRecords.filter {
+      it.belongsToUser(uid = "", emailLower = email, targetUserCode = code, workerProfiles = eligibleProfiles)
+    }
+    val userPending = dayPending.filter { req ->
+      approvalRequestMatchesMemberOnDate(req, dateKey, email, code)
+    }
+
+    if (userRecs.isNotEmpty() || userPending.isNotEmpty()) {
+      val leadRec = userRecs.firstOrNull { it.resolvedWorkType != AttendanceWorkType.CASA } ?: userRecs.firstOrNull()
+      val leadReq = userPending.firstOrNull()
+      val wt = leadRec?.resolvedWorkType ?: leadReq?.resolvedWorkType ?: AttendanceWorkType.PROYECTO
+      val mod = leadRec?.resolvedModality ?: leadReq?.resolvedModality ?: AttendanceModality.NORMAL
+      val entry = leadRec?.entryTime?.ifBlank { leadReq?.entryTime.orEmpty() } ?: leadReq?.entryTime.orEmpty()
+      val exit = leadRec?.exitTime?.ifBlank { leadReq?.exitTime.orEmpty() } ?: leadReq?.exitTime.orEmpty()
+      val place = when {
+        leadRec != null -> leadRec.resolvedPlaceName(projectsById, codeCatalog)
+        leadReq != null -> {
+          val reqWt = leadReq.resolvedWorkType
+          when (reqWt) {
+            AttendanceWorkType.PROYECTO -> projectsById[leadReq.projectId]?.name?.ifBlank { leadReq.projectName } ?: leadReq.projectName.ifBlank { "Proyecto" }
+            AttendanceWorkType.CUSTOM -> codeCatalog.findCustom(leadReq.customActivityId)?.label?.ifBlank { leadReq.projectName } ?: leadReq.projectName
+            else -> codeCatalog.labelFor(reqWt)
+          }
+        }
+        else -> ""
+      }
+      val hasPending = userPending.isNotEmpty()
+      val hasReal = userRecs.isNotEmpty()
+      val isCompleted = hasReal && (
+        wt == AttendanceWorkType.CASA || (entry.isNotBlank() && exit.isNotBlank())
+      )
+      val statusLabel = when {
+        hasReal && hasPending -> "${wt.excelLabel} · Solicitud pendiente"
+        !hasReal && hasPending -> "Solicitud pendiente (${leadReq?.resolvedType?.label ?: "Ingreso"})"
+        wt == AttendanceWorkType.CASA -> "En casa"
+        entry.isNotBlank() && exit.isNotBlank() -> "$entry – $exit"
+        entry.isNotBlank() -> "En turno · Ingreso $entry"
+        else -> wt.excelLabel
+      }
+      markingList.add(
+        GeneralCalendarMemberStatus(
+          email = email,
+          displayName = profile.bestDisplayName(),
+          photoUrl = profile.photoUrl,
+          userCode = profile.normalizedUserCode,
+          isMarking = true,
+          hasRealRecord = hasReal,
+          hasPendingRequest = hasPending,
+          isCompleted = isCompleted,
+          workType = wt,
+          modality = mod,
+          entryTime = entry,
+          exitTime = exit,
+          placeLabel = place,
+          statusLabel = statusLabel,
+          profile = profile,
+        )
+      )
+    } else if (!isExempt) {
+      unmarkedList.add(
+        GeneralCalendarMemberStatus(
+          email = email,
+          displayName = profile.bestDisplayName(),
+          photoUrl = profile.photoUrl,
+          userCode = profile.normalizedUserCode,
+          isMarking = false,
+          statusLabel = "Sin registro",
+          profile = profile,
+        )
+      )
+    }
+  }
+
+  return GeneralAttendanceDayOverview(
+    dateKey = dateKey,
+    displayDate = formatIsoDateShortDisplay(dateKey).ifBlank { dateKey },
+    markingMembers = markingList,
+    unmarkedMembers = unmarkedList,
+  )
+}
+
+fun buildGeneralCalendarMonthSummary(
+  monthKey: String,
+  workerProfiles: List<WorkerProfile>,
+  projects: List<Project>,
+  allRecords: List<AttendanceRecord>,
+  allApprovalRequests: List<AttendanceApprovalRequest>,
+  codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
+): Map<String, GeneralCalendarDaySummary> {
+  val parts = monthKey.split("-")
+  val year = parts.getOrNull(0)?.toIntOrNull() ?: return emptyMap()
+  val month = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(1, 12) ?: return emptyMap()
+  val cal = Calendar.getInstance().apply {
+    clear()
+    set(Calendar.YEAR, year)
+    set(Calendar.MONTH, month - 1)
+    set(Calendar.DAY_OF_MONTH, 1)
+  }
+  val maxDays = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+  val out = LinkedHashMap<String, GeneralCalendarDaySummary>(maxDays)
+  for (day in 1..maxDays) {
+    val dk = "%04d-%02d-%02d".format(Locale.US, year, month, day)
+    val overview = buildGeneralAttendanceDayOverview(
+      dateKey = dk,
+      workerProfiles = workerProfiles,
+      projects = projects,
+      allRecords = allRecords,
+      allApprovalRequests = allApprovalRequests,
+      codeCatalog = codeCatalog,
+    )
+    out[dk] = GeneralCalendarDaySummary(
+      dateKey = dk,
+      markingCount = overview.markingMembers.size,
+      pendingCount = overview.markingMembers.count { it.hasPendingRequest && !it.hasRealRecord },
+      unmarkedCount = overview.unmarkedMembers.size,
+    )
+  }
+  return out
 }
 

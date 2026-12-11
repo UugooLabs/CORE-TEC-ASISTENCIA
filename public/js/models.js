@@ -183,10 +183,46 @@ export function isStandaloneAttendanceProjectId(projectId) {
   return projectId === STANDALONE_OFICINA_PROJECT_ID || projectId === STANDALONE_BODEGA_PROJECT_ID;
 }
 
-export function selectableWorkTypesFor(isCorporateSolo = false, isBodegueroSolo = false, includeProyecto = true) {
-  if (isCorporateSolo) return [...CORPORATE_SOLO_WORK_TYPES];
-  if (isBodegueroSolo) return [...BODEGUERO_SOLO_WORK_TYPES];
-  return includeProyecto ? [...PAST_WORK_TYPES] : [...TODAY_FIXED_WORK_TYPES];
+export function defaultAttendanceMarkingSettings() {
+  return {
+    showViaje: true,
+    showCongreso: true,
+    showCurso: true,
+  };
+}
+
+export function normalizeAttendanceMarkingSettings(raw) {
+  return {
+    showViaje: raw?.showViaje !== false,
+    showCongreso: raw?.showCongreso !== false,
+    showCurso: raw?.showCurso !== false,
+  };
+}
+
+export function isWorkTypeEnabledBySettings(workType, markingSettings = defaultAttendanceMarkingSettings()) {
+  const s = normalizeAttendanceMarkingSettings(markingSettings);
+  const wt = String(workType || 'PROYECTO').trim().toUpperCase();
+  if (wt === 'VIAJE') return s.showViaje;
+  if (wt === 'CONGRESO') return s.showCongreso;
+  if (wt === 'CURSO') return s.showCurso;
+  return true;
+}
+
+export function selectableWorkTypesFor(
+  isCorporateSolo = false,
+  isBodegueroSolo = false,
+  includeProyecto = true,
+  markingSettings = defaultAttendanceMarkingSettings()
+) {
+  let list;
+  if (isCorporateSolo) list = [...CORPORATE_SOLO_WORK_TYPES];
+  else if (isBodegueroSolo) list = [...BODEGUERO_SOLO_WORK_TYPES];
+  else list = includeProyecto ? [...PAST_WORK_TYPES] : [...TODAY_FIXED_WORK_TYPES];
+  return list.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings));
+}
+
+export function pastSelectableTypesFor(markingSettings = defaultAttendanceMarkingSettings()) {
+  return PAST_WORK_TYPES.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings));
 }
 
 export function allowsCrewSelectionForWorkType(workType) {
@@ -1316,20 +1352,8 @@ export function computeUserMonthlyProfileStats({
 
     let category = 'FUTURE';
     if (workedRecs.length > 0) {
-      const has100 =
-        extra100Mins > 0 ||
-        workedRecs.some(
-          (r) => {
-            const pKey = policyProjectKeyForRecord(r);
-            return (
-              clampModalityForWorkType(r.workType, r.modality) !== 'STANDBY' &&
-              isRecord100PercentDay(r, normalizePolicy(policyByProject[pKey] || policyByProject[r.projectId] || defaultPolicy))
-            );
-          }
-        );
       const hasStandby = workedRecs.some((r) => clampModalityForWorkType(r.workType, r.modality) === 'STANDBY');
-      if (has100) category = 'WORK_100';
-      else if (hasStandby) category = 'STANDBY';
+      if (hasStandby) category = 'STANDBY';
       else if (workedRecs.some((r) => (r.workType || 'PROYECTO') === 'PROYECTO')) category = 'PROJECT';
       else if (workedRecs.some((r) => r.workType === 'OFICINA')) category = 'OFICINA';
       else if (workedRecs.some((r) => r.workType === 'BODEGA')) category = 'BODEGA';
@@ -1341,7 +1365,7 @@ export function computeUserMonthlyProfileStats({
     } else if (d <= cutoff && globalWindow.containsDate(dk)) {
       category =
         displacedProject && (!displacedWindow || displacedWindow.containsDate(dk))
-          ? 'PROJECT'
+          ? 'PROJECT_CASA_SPLIT'
           : 'CASA';
     }
 
@@ -1392,7 +1416,11 @@ export function computeUserMonthlyProfileStats({
     bodegaDaysCount: workedDays.filter((d) => d.records.some((r) => r.workType === 'BODEGA') && d.records.every((r) => r.workType !== 'PROYECTO')).length,
     oficinaDaysCount: workedDays.filter((d) => d.records.some((r) => r.workType === 'OFICINA') && d.records.every((r) => r.workType !== 'PROYECTO')).length,
     casaDaysCount: calendarDays.filter((d) => d.category === 'CASA').length,
-    extra100DaysCount: workedDays.filter((d) => d.category === 'WORK_100').length,
+    standbyDaysCount: workedDays.filter((d) => d.category === 'STANDBY').length,
+    viajeDaysCount: workedDays.filter((d) => d.records.some((r) => r.workType === 'VIAJE') && d.records.every((r) => r.workType !== 'PROYECTO')).length,
+    cursoDaysCount: workedDays.filter((d) => d.records.some((r) => r.workType === 'CURSO') && d.records.every((r) => r.workType !== 'PROYECTO')).length,
+    congresoDaysCount: workedDays.filter((d) => d.records.some((r) => r.workType === 'CONGRESO') && d.records.every((r) => r.workType !== 'PROYECTO')).length,
+    extra100DaysCount: 0,
     totalMinutes: calendarDays.reduce((s, d) => s + d.totalMinutes, 0),
     normalMinutes: calendarDays.reduce((s, d) => s + d.normalMinutes, 0),
     overtime50Minutes: calendarDays.reduce((s, d) => s + d.overtime50Minutes, 0),
@@ -1456,7 +1484,6 @@ export function buildAttendanceWhatsAppMessage({
     }
     lines.push(`Modalidad: ${MODALITIES[resolvedModality]?.label || 'Normal'}`);
   }
-  if (isHoliday) lines.push('Día: Feriado');
   if (latitude != null && longitude != null) {
     const latStr = Number(latitude).toFixed(6);
     const lonStr = Number(longitude).toFixed(6);
@@ -1536,7 +1563,6 @@ export function buildAttendanceTelegramHtmlMessage({
       lines.push('Registro: Hora manual');
     }
   }
-  if (isHoliday) lines.push('Día: Feriado');
   if (latitude != null && longitude != null) {
     const latStr = Number(latitude).toFixed(6);
     const lonStr = Number(longitude).toFixed(6);
@@ -1673,6 +1699,8 @@ export function predefinedProjectCrewMembers(
     }
   };
   (project?.memberProfiles || []).forEach((mp) => put(mp.email, mp.displayName));
+  (project?.supervisorEmails || []).forEach((em) => put(em));
+  (project?.bodegueroEmails || []).forEach((em) => put(em));
   (project?.memberEmails || []).forEach((em) => put(em));
   (project?.crewRoster || []).forEach((m) => put(m.email, m.displayName, m.userCode));
   (extraMembers || []).forEach((m) => put(m.email, m.displayName, m.userCode));
@@ -3102,6 +3130,326 @@ export function buildInventoryItemGroups(items = [], groupSimilar = true) {
     }
   }
   return result;
+}
+
+export function isOfficialBodegueroMember(project = null, email = '', workerProfiles = []) {
+  const clean = normalizeEmail(email);
+  if (!clean) return false;
+  const profile = resolveWorkerProfileForIdentity(workerProfiles, clean);
+  if (profile?.temporaryWarehouseKeeper) return false;
+  if (project) {
+    if (isProjectAdmin(project, clean) || isProjectSupervisor(project, clean)) return false;
+  }
+  const role = String(profile?.role || '').trim().toUpperCase();
+  if (role === 'BODEGUERO') return true;
+  if (role === 'ADMIN' || role === 'OWNER' || role === 'SUPERVISOR') return false;
+  return !!project &&
+    isProjectBodeguero(project, clean) &&
+    role !== 'EDITOR' &&
+    role !== 'VIEWER';
+}
+
+export function groupAttendanceRecordsForHistory(records = []) {
+  if (!Array.isArray(records) || records.length === 0) return [];
+  const buckets = [];
+  const bucketIndexByKey = new Map();
+
+  const exactCrewKey = (rec, overrideWorkType = null, overrideModality = null) => {
+    const wt = String(overrideWorkType || rec?.workType || 'PROYECTO').trim().toUpperCase();
+    const mod = wt === 'PROYECTO'
+      ? clampModalityForWorkType('PROYECTO', overrideModality || rec?.modality)
+      : 'NORMAL';
+    return [
+      String(rec?.dateKey || '').trim(),
+      String(rec?.projectId || '').trim(),
+      wt,
+      String(rec?.customActivityId || '').trim(),
+      mod,
+      normalizeTimeHhMm(rec?.entryTime),
+      normalizeTimeHhMm(rec?.lunchTime),
+      normalizeTimeHhMm(rec?.exitTime),
+      normalizeEmail(rec?.markedByEmail),
+      String(rec?.id || '').startsWith('auto_') ? 'AUTO' : 'REAL',
+    ].join('|');
+  };
+
+  const deferredProjectBodega = [];
+  for (const rec of records) {
+    const wt = String(rec?.workType || 'PROYECTO').trim().toUpperCase();
+    const isRealProjBod =
+      !String(rec?.id || '').startsWith('auto_') &&
+      !!rec?.projectId &&
+      !isStandaloneAttendanceProjectId(rec.projectId) &&
+      wt === 'BODEGA';
+    if (isRealProjBod) {
+      deferredProjectBodega.push(rec);
+    } else {
+      const k = exactCrewKey(rec);
+      if (bucketIndexByKey.has(k)) {
+        buckets[bucketIndexByKey.get(k)].records.push(rec);
+      } else {
+        bucketIndexByKey.set(k, buckets.length);
+        buckets.push({ key: k, records: [rec] });
+      }
+    }
+  }
+
+  for (const rec of deferredProjectBodega) {
+    const candNormal = exactCrewKey(rec, 'PROYECTO', 'NORMAL');
+    const candStandby = exactCrewKey(rec, 'PROYECTO', 'STANDBY');
+    const matchIdx = bucketIndexByKey.has(candNormal)
+      ? bucketIndexByKey.get(candNormal)
+      : bucketIndexByKey.get(candStandby);
+    if (matchIdx !== undefined) {
+      buckets[matchIdx].records.push(rec);
+    } else {
+      const k = exactCrewKey(rec);
+      if (bucketIndexByKey.has(k)) {
+        buckets[bucketIndexByKey.get(k)].records.push(rec);
+      } else {
+        bucketIndexByKey.set(k, buckets.length);
+        buckets.push({ key: k, records: [rec] });
+      }
+    }
+  }
+
+  return buckets
+    .map((bucket) => {
+      const sortedRecs = [...bucket.records].sort((a, b) => {
+        const aProj = String(a?.workType || 'PROYECTO').toUpperCase() === 'PROYECTO' ? 0 : 1;
+        const bProj = String(b?.workType || 'PROYECTO').toUpperCase() === 'PROYECTO' ? 0 : 1;
+        if (aProj !== bProj) return aProj - bProj;
+        return String(a?.userName || a?.userEmail || '').localeCompare(String(b?.userName || b?.userEmail || ''));
+      });
+      const lead = sortedRecs[0];
+      return {
+        groupKey: bucket.key,
+        dateKey: lead.dateKey || '',
+        displayDate: lead.displayDate || formatIsoDateShortDisplay(lead.dateKey) || lead.dateKey || '',
+        projectId: lead.projectId || '',
+        projectName: lead.projectName || '',
+        projectCode: lead.projectCode || '',
+        workType: String(lead.workType || 'PROYECTO').toUpperCase(),
+        customActivityId: lead.customActivityId || '',
+        modality: clampModalityForWorkType(lead.workType, lead.modality),
+        entryTime: lead.entryTime || '',
+        exitTime: lead.exitTime || '',
+        lunchTime: lead.lunchTime || '',
+        markedByName: lead.markedByName || '',
+        markedByEmail: lead.markedByEmail || '',
+        hasManualTime: sortedRecs.some((r) => !!r.manualTime),
+        isAutoCasa: sortedRecs.every((r) => String(r.id || '').startsWith('auto_')),
+        isGroup: sortedRecs.length > 1,
+        records: sortedRecs,
+      };
+    })
+    .sort((a, b) => {
+      const dateCmp = String(b.dateKey || '').localeCompare(String(a.dateKey || ''));
+      if (dateCmp !== 0) return dateCmp;
+      const aMax = Math.max(...a.records.map((r) => Number(r.markedAtMillis || 0)));
+      const bMax = Math.max(...b.records.map((r) => Number(r.markedAtMillis || 0)));
+      return bMax - aMax;
+    });
+}
+
+function isGloballyAttendanceExemptForRoster(email, activeProjects = []) {
+  const clean = normalizeEmail(email);
+  if (!clean) return false;
+  const memberProjects = activeProjects.filter(
+    (p) =>
+      normalizeEmail(p.ownerEmail) === clean ||
+      (p.adminEmails || []).some((e) => normalizeEmail(e) === clean) ||
+      (p.supervisorEmails || []).some((e) => normalizeEmail(e) === clean) ||
+      (p.bodegueroEmails || []).some((e) => normalizeEmail(e) === clean) ||
+      (p.editorEmails || []).some((e) => normalizeEmail(e) === clean) ||
+      (p.memberEmails || []).some((e) => normalizeEmail(e) === clean)
+  );
+  return memberProjects.length > 0 && memberProjects.every((p) => isProjectAttendanceExempt(p, clean));
+}
+
+function approvalRequestMatchesMemberOnDate(req, dateKey, memberEmail, memberCode) {
+  if (String(req?.status || '').trim().toUpperCase() !== 'PENDING') return false;
+  if (req?.dateKey !== dateKey) return false;
+  const reqType = String(req?.requestType || 'ENTRY').trim().toUpperCase();
+  if (reqType === 'DELETE_ATTENDANCE') return false;
+  const targetClean = normalizeEmail(req?.targetUserEmail);
+  const targetCode = normalizeUserCode(req?.userCode);
+  if (targetClean && targetClean === memberEmail) return true;
+  if (memberCode && targetCode && targetCode === memberCode) return true;
+  if (!targetClean && normalizeEmail(req?.requesterEmail) === memberEmail) return true;
+  return false;
+}
+
+export function hasPendingEntryApprovalForDate({
+  approvalRequests = [],
+  dateKey = '',
+  userEmail = '',
+  userCode = '',
+} = {}) {
+  const cleanEmail = normalizeEmail(userEmail);
+  const cleanCode = normalizeUserCode(userCode);
+  if (!dateKey || (!cleanEmail && !cleanCode)) return false;
+  return (approvalRequests || []).some((req) => {
+    if (!req || req.dateKey !== dateKey) return false;
+    if (String(req.status || '').trim().toUpperCase() !== 'PENDING') return false;
+    const reqType = String(req.requestType || 'ENTRY').trim().toUpperCase();
+    if (reqType !== 'ENTRY' && reqType !== 'MANUAL_ENTRY' && reqType !== 'PAST_DATE') return false;
+    return approvalRequestMatchesMemberOnDate(req, dateKey, cleanEmail, cleanCode);
+  });
+}
+
+export function buildGeneralAttendanceDayOverview({
+  dateKey,
+  workerProfiles = [],
+  projects = [],
+  allRecords = [],
+  allApprovalRequests = [],
+  codeCatalog = null,
+}) {
+  const activeProjects = (projects || []).filter((p) => !p.deleted);
+  const projectsById = new Map(activeProjects.map((p) => [p.id, p]));
+  const seenEmails = new Set();
+  const eligibleProfiles = [];
+  for (const prof of workerProfiles || []) {
+    if (!hasValidAttendanceFicha(prof)) continue;
+    const em = normalizeEmail(prof.email);
+    if (!em || seenEmails.has(em)) continue;
+    seenEmails.add(em);
+    eligibleProfiles.push(prof);
+  }
+  eligibleProfiles.sort((a, b) => String(a.displayName || a.email).localeCompare(String(b.displayName || b.email)));
+
+  const dayRecords = (allRecords || []).filter(
+    (r) =>
+      r?.dateKey === dateKey &&
+      !String(r?.id || '').startsWith('auto_') &&
+      (!!String(r?.entryTime || '').trim() ||
+        !!String(r?.exitTime || '').trim() ||
+        String(r?.workType || '').toUpperCase() === 'CASA')
+  );
+  const dayPending = (allApprovalRequests || []).filter(
+    (req) =>
+      String(req?.status || '').trim().toUpperCase() === 'PENDING' &&
+      req?.dateKey === dateKey &&
+      String(req?.requestType || 'ENTRY').trim().toUpperCase() !== 'DELETE_ATTENDANCE'
+  );
+
+  const markingMembers = [];
+  const unmarkedMembers = [];
+
+  for (const profile of eligibleProfiles) {
+    const email = normalizeEmail(profile.email);
+    const code = normalizeUserCode(profile.userCode);
+    const displayName = profile.displayName?.trim() || email.split('@')[0];
+    const isExempt = isGloballyAttendanceExemptForRoster(email, activeProjects);
+
+    const userRecs = dayRecords.filter((r) =>
+      recordBelongsToUser(r, '', email, code, eligibleProfiles)
+    );
+    const userPending = dayPending.filter((req) =>
+      approvalRequestMatchesMemberOnDate(req, dateKey, email, code)
+    );
+
+    if (userRecs.length > 0 || userPending.length > 0) {
+      const leadRec = userRecs.find((r) => String(r.workType || '').toUpperCase() !== 'CASA') || userRecs[0] || null;
+      const leadReq = userPending[0] || null;
+      const wt = String(leadRec?.workType || leadReq?.workType || 'PROYECTO').toUpperCase();
+      const mod = clampModalityForWorkType(wt, leadRec?.modality || leadReq?.modality);
+      const entryTime = String(leadRec?.entryTime || leadReq?.entryTime || '').trim();
+      const exitTime = String(leadRec?.exitTime || leadReq?.exitTime || '').trim();
+      const placeLabel = leadRec
+        ? resolvedPlaceForRecord(leadRec, projectsById, codeCatalog)
+        : leadReq
+        ? resolvedPlaceForRecord(leadReq, projectsById, codeCatalog)
+        : '';
+      const hasPendingRequest = userPending.length > 0;
+      const hasRealRecord = userRecs.length > 0;
+      const isCompleted = hasRealRecord && (wt === 'CASA' || (!!entryTime && !!exitTime));
+      const wtLabel = WORK_TYPES[wt]?.excelLabel || wt;
+      let statusLabel = wtLabel;
+      if (hasRealRecord && hasPendingRequest) statusLabel = `${wtLabel} · Solicitud pendiente`;
+      else if (!hasRealRecord && hasPendingRequest) {
+        statusLabel = `Solicitud (${APPROVAL_TYPES[leadReq?.requestType]?.label || 'Ingreso'})`;
+      } else if (wt === 'CASA') statusLabel = 'En casa';
+      else if (entryTime && exitTime) statusLabel = `${entryTime} – ${exitTime}`;
+      else if (entryTime) statusLabel = `Ingreso ${entryTime}`;
+
+      markingMembers.push({
+        email,
+        displayName,
+        photoUrl: profile.photoUrl || '',
+        userCode: code,
+        isMarking: true,
+        hasRealRecord,
+        hasPendingRequest,
+        isCompleted,
+        workType: wt,
+        modality: mod,
+        entryTime,
+        exitTime,
+        placeLabel,
+        statusLabel,
+        profile,
+      });
+    } else if (!isExempt) {
+      unmarkedMembers.push({
+        email,
+        displayName,
+        photoUrl: profile.photoUrl || '',
+        userCode: code,
+        isMarking: false,
+        hasRealRecord: false,
+        hasPendingRequest: false,
+        isCompleted: false,
+        workType: 'PROYECTO',
+        modality: 'NORMAL',
+        entryTime: '',
+        exitTime: '',
+        placeLabel: '',
+        statusLabel: 'Sin registro',
+        profile,
+      });
+    }
+  }
+
+  return {
+    dateKey,
+    displayDate: formatIsoDateShortDisplay(dateKey) || dateKey,
+    markingMembers,
+    unmarkedMembers,
+  };
+}
+
+export function buildGeneralCalendarMonthMap({
+  monthKey,
+  workerProfiles = [],
+  projects = [],
+  allRecords = [],
+  allApprovalRequests = [],
+  codeCatalog = null,
+}) {
+  const [y, m] = String(monthKey || '').split('-').map(Number);
+  const map = new Map();
+  if (!y || !m) return map;
+  const maxDays = new Date(y, m, 0).getDate();
+  for (let d = 1; d <= maxDays; d++) {
+    const dk = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const overview = buildGeneralAttendanceDayOverview({
+      dateKey: dk,
+      workerProfiles,
+      projects,
+      allRecords,
+      allApprovalRequests,
+      codeCatalog,
+    });
+    map.set(dk, {
+      dateKey: dk,
+      markingCount: overview.markingMembers.length,
+      pendingCount: overview.markingMembers.filter((u) => u.hasPendingRequest && !u.hasRealRecord).length,
+      unmarkedCount: overview.unmarkedMembers.length,
+    });
+  }
+  return map;
 }
 
 

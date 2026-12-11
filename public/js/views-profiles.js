@@ -7,6 +7,7 @@ import {
   COLLABORATOR_ROLES,
   EDITABLE_BUILT_IN_WORK_TYPES,
   ROLE_PREVIEW_OPTIONS,
+  STANDALONE_BODEGA_PROJECT_ID,
   STANDALONE_OFICINA_PROJECT_ID,
   WORK_TYPES,
   approvalNotificationKey,
@@ -19,10 +20,10 @@ import {
   defaultReminderConfig,
   effectiveIsApproverAdmin,
   effectiveIsSupervisor,
-  formatDurationMinutes,
-  formatHoursDecimal,
   formatIsoDateShortDisplay,
+  formatLunchWindow,
   formatMonthTitleEs,
+  formatRecordLocationSummary,
   isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
   labelForWorkType,
@@ -31,8 +32,12 @@ import {
   normalizeEmail,
   normalizePolicy,
   normalizeReminderConfig,
+  predefinedProjectCrewMembers,
   resolveConciseCargoLabel,
   resolveProfileDisplayName,
+  resolveWorkerProfileForIdentity,
+  resolvedCodeForRecord,
+  resolvedPlaceForRecord,
   roleForProject,
   sanitizeIsoDateKey,
 } from './models.js';
@@ -66,6 +71,7 @@ import {
   renderAvatar,
   showToast,
 } from './ui-helpers.js';
+import { openPastDateModal } from './views-attendance.js';
 import { openTrashProjectsModal } from './views-projects.js';
 
 function shiftProfileMonthKey(monthKey, delta) {
@@ -138,6 +144,27 @@ export function renderProfilesTab(state) {
 
   const pendingCount = inboxRequests.filter((r) => canResolveApprovalRequest(r, activeProjects, caps, state)).length;
 
+  const activeInboxFilter = state.inboxHistoryFilter || 'ALL';
+  const matchesInboxFilter = (req) => {
+    if (activeInboxFilter === 'ALL') return true;
+    const wt = String(req?.workType || 'PROYECTO').trim().toUpperCase();
+    if (activeInboxFilter === 'OFICINA') return wt === 'OFICINA' || req?.projectId === STANDALONE_OFICINA_PROJECT_ID;
+    if (activeInboxFilter === 'BODEGA') return wt === 'BODEGA' || req?.projectId === STANDALONE_BODEGA_PROJECT_ID;
+    if (activeInboxFilter === 'PROYECTO') {
+      return !isStandaloneAttendanceProjectId(req?.projectId) && wt !== 'OFICINA' && wt !== 'BODEGA';
+    }
+    return true;
+  };
+  const pendingInbox = inboxRequests.filter((r) => r.status === 'PENDING');
+  const resolvedInboxAll = inboxRequests.filter((r) => r.status !== 'PENDING');
+  const filteredResolvedInbox = resolvedInboxAll.filter(matchesInboxFilter);
+  const inboxFilterTabs = [
+    { id: 'ALL', label: 'Todos' },
+    { id: 'PROYECTO', label: 'Proyecto' },
+    { id: 'OFICINA', label: 'Oficina' },
+    { id: 'BODEGA', label: 'Bodega' },
+  ];
+
   const renderInboxSection = () => `
     <div class="card">
       <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-inbox">
@@ -149,17 +176,36 @@ export function renderProfilesTab(state) {
       </button>
       ${
         state.inboxExpanded
-          ? `<div style="margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;">
+          ? `<div style="margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;" class="list-stack">
               ${
-                inboxRequests.length === 0
-                  ? `<div class="muted" style="text-align:center;padding:14px;">Sin solicitudes registradas.</div>`
-                  : `<div class="list-stack">
-                      ${inboxRequests
-                        .slice(0, 30)
+                pendingInbox.length > 0
+                  ? `<div class="list-stack">
+                      ${pendingInbox
                         .map((r) => renderApprovalCard(r, activeProjects, caps, state))
                         .join('')}
                     </div>`
+                  : ''
               }
+              <div>
+                <div style="font-weight:800;font-size:13px;margin-bottom:6px;">Historial reciente (${filteredResolvedInbox.length})</div>
+                <div class="chips-row" style="margin-bottom:8px;">
+                  ${inboxFilterTabs
+                    .map(
+                      (tab) => `<button type="button" class="chip ${activeInboxFilter === tab.id ? 'selected' : ''}" data-action="set-inbox-filter" data-filter="${tab.id}">${esc(tab.label)}</button>`
+                    )
+                    .join('')}
+                </div>
+                ${
+                  filteredResolvedInbox.length === 0
+                    ? `<div class="muted" style="text-align:center;padding:12px;">Sin solicitudes en esta categoría.</div>`
+                    : `<div class="list-stack">
+                        ${filteredResolvedInbox
+                          .slice(0, 30)
+                          .map((r) => renderApprovalCard(r, activeProjects, caps, state))
+                          .join('')}
+                      </div>`
+                }
+              </div>
             </div>`
           : ''
       }
@@ -319,7 +365,7 @@ export function renderProfilesTab(state) {
             <div style="min-width:0;flex:1;">
               <div style="font-weight:800;font-size:13.5px;">📅 Mi Ficha Laboral · ${esc(selfMonthTitle)}</div>
               <div class="muted" style="font-size:12px;">
-                ${esc(formatDurationMinutes(selfStats.totalMinutes))} · Proy ${selfStats.projectDaysCount}d · Bod ${selfStats.bodegaDaysCount}d · Casa ${selfStats.casaDaysCount}d
+                Proy ${selfStats.projectDaysCount}d · Bod ${selfStats.bodegaDaysCount}d · Casa ${selfStats.casaDaysCount}d${selfStats.standbyDaysCount > 0 ? ` · SB ${selfStats.standbyDaysCount}d` : ''}
               </div>
             </div>
             <span style="font-size:14px;font-weight:800;margin-left:8px;">${state.selfLaborFichaExpanded ? '▲' : '▼'}</span>
@@ -332,24 +378,13 @@ export function renderProfilesTab(state) {
                     <div class="att-month-title" style="font-size:14px;">${esc(selfMonthTitle)}</div>
                     <button type="button" class="att-month-nav-btn" data-action="next-prof-month" aria-label="Mes siguiente">▶</button>
                   </div>
-                  <div class="kpi-grid">
-                    <div class="kpi-box"><div class="kpi-label">Total</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.totalMinutes))}</div></div>
-                    <div class="kpi-box"><div class="kpi-label">Extra 50%</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.overtime50Minutes))}</div></div>
-                    <div class="kpi-box"><div class="kpi-label">Extra 100%</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.overtime100Minutes))}</div></div>
-                    <div class="kpi-box"><div class="kpi-label">Standby</div><div class="kpi-value">${esc(formatHoursDecimal(selfStats.standbyMinutes))}</div></div>
-                  </div>
-                  <div class="card-subtle">
-                    <div style="font-weight:700;font-size:12.5px;margin-bottom:4px;">Horas por semana</div>
-                    ${selfStats.weeklyBreakdown
-                      .map(
-                        (w) => `<div class="row-between" style="font-size:12px;padding:3px 0;border-bottom:1px solid var(--outline-variant);">
-                          <span>${esc(w.weekLabel)}</span>
-                          <strong>${esc(formatHoursDecimal(w.totalMinutes))}</strong>
-                        </div>`
-                      )
-                      .join('')}
-                  </div>
-                  <button class="btn btn-secondary btn-sm btn-block" data-action="open-ficha" data-email="${esc(state.userEmail)}">Ver ficha y calendario completo</button>
+                  ${renderProfileCalendarBlockHtml(selfStats, state, activeProjects, {
+                    selectedDateKey: state.selfCalSelectedDateKey || '',
+                    calAction: 'select-self-cal-day',
+                    detailId: 'self-cal-day-detail',
+                    targetEmail: state.userEmail,
+                  })}
+                  <button class="btn btn-secondary btn-sm btn-block" data-action="open-ficha" data-email="${esc(state.userEmail)}">Ver ficha completa</button>
                 </div>`
               : ''
           }
@@ -1277,6 +1312,9 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
       setState?.({ activePreviewId: pid === 'ADMIN_PLATINUM' || !pid ? null : pid });
     } else if (action === 'toggle-inbox') {
       setState?.({ inboxExpanded: !state.inboxExpanded });
+    } else if (action === 'set-inbox-filter') {
+      const nextFilter = btn.dataset.filter || 'ALL';
+      setState?.({ inboxHistoryFilter: nextFilter });
     } else if (action === 'toggle-fichas') {
       setState?.({ fichasExpanded: !state.fichasExpanded });
     } else if (action === 'toggle-settings-codes') {
@@ -1318,6 +1356,14 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
       showToast('Recordatorios restablecidos (10/5/0/10/20 min)');
     } else if (action === 'toggle-self-labor-ficha') {
       setState?.({ selfLaborFichaExpanded: !state.selfLaborFichaExpanded });
+    } else if (action === 'select-self-cal-day') {
+      const dk = btn.dataset.calDate || '';
+      const nextDk = state.selfCalSelectedDateKey === dk ? '' : dk;
+      setState?.({ selfCalSelectedDateKey: nextDk });
+    } else if (action === 'cal-register-hours') {
+      const dk = btn.dataset.calDate || '';
+      const targetEmail = normalizeEmail(btn.dataset.targetEmail || state.userEmail);
+      launchRegisterHoursFromCalendar(dk, targetEmail, state, activeProjects);
     } else if (action === 'add-custom-activity') {
       openAddCustomActivityModal(state, activeProjects);
     } else if (action === 'delete-custom-activity') {
@@ -1687,6 +1733,162 @@ function openBackupRecoveryModal({ title, subtitle, projectNames, onConfirm }) {
   );
 }
 
+const CAL_CATEGORY_META = {
+  PROJECT: { label: 'Proyecto', shortTag: 'Proy' },
+  WORK_100: { label: 'Proyecto', shortTag: 'Proy' },
+  PROJECT_CASA_SPLIT: { label: 'Proyecto (sin horas) / Casa', shortTag: 'P/C' },
+  STANDBY: { label: 'Standby', shortTag: 'SB' },
+  OFICINA: { label: 'Oficina (005)', shortTag: 'Ofic' },
+  BODEGA: { label: 'Bodega (002)', shortTag: 'Bod' },
+  VIAJE: { label: 'Viaje (003)', shortTag: 'Viaje' },
+  CURSO: { label: 'Curso (004)', shortTag: 'Curso' },
+  CONGRESO: { label: 'Congreso (006)', shortTag: 'Cong' },
+  CUSTOM: { label: 'Actividad', shortTag: 'Act.' },
+  CASA: { label: 'En casa (001)', shortTag: 'Casa' },
+  FUTURE: { label: 'Sin marcar', shortTag: '' },
+};
+
+function launchRegisterHoursFromCalendar(dateKey, targetEmail, state, activeProjects) {
+  if (!dateKey || dateKey > currentTodayDateKey()) {
+    showToast('No puedes registrar horas en fechas futuras');
+    return;
+  }
+  const cleanTarget = normalizeEmail(targetEmail || state.userEmail);
+  const targetProf = resolveWorkerProfileForIdentity(state.workerProfiles, cleanTarget);
+  const memberObj = {
+    email: cleanTarget,
+    displayName: targetProf?.displayName || cleanTarget.split('@')[0],
+    userCode: targetProf?.userCode || '',
+  };
+  const isSoloRestricted = !!state.capabilities?.isSoloRestrictedAttendance;
+  const isCorp = !!state.capabilities?.isCorporateSolo;
+  const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
+  const realProj =
+    activeProjects.find((p) => p.id === state.selectedAttendanceProjectId) ||
+    activeProjects.find((p) => (p.memberEmails || []).some((e) => normalizeEmail(e) === cleanTarget)) ||
+    activeProjects[0] ||
+    null;
+  const targetProject = isSoloRestricted || !realProj
+    ? createStandaloneAttendanceProject({
+        isCorporate: isCorp || (!realProj && targetProf?.role !== 'BODEGUERO'),
+        ownerId: state.userUid,
+        ownerEmail: state.userEmail,
+        adminEmails: [state.userEmail],
+        adminTiers: {},
+        codeCatalog,
+      })
+    : realProj;
+  const roster = isSoloRestricted
+    ? [memberObj]
+    : predefinedProjectCrewMembers(targetProject, [memberObj], state.workerProfiles, state.userEmail, state.userDisplayName, !!state.workerProfilesLoaded);
+  const isApprover = isSoloRestricted ? false : effectiveIsApproverAdmin(targetProject, state.capabilities, state.userEmail, state.userUid);
+  const myRole = isSoloRestricted ? (isCorp ? 'ADMIN' : 'BODEGUERO') : roleForProject(targetProject, state.userEmail, state.userUid);
+  openPastDateModal(targetProject, [memberObj], roster, state, isApprover, myRole, {
+    initialDateKey: dateKey,
+    initialMemberEmails: [cleanTarget],
+  });
+}
+
+function renderCalendarDayDetailHtml(dayEntry, state, activeProjects, targetEmail = '') {
+  if (!dayEntry) return '';
+  const projectsById = new Map((activeProjects || []).map((p) => [p.id, p]));
+  const codeCatalog = normalizeCodeCatalog(state?.workspaceCodeCatalog);
+  const workerProfiles = state?.workerProfiles || [];
+  const catMeta = CAL_CATEGORY_META[dayEntry.category] || { label: dayEntry.category, shortTag: '' };
+  const canRegisterDate = dayEntry.dateKey <= currentTodayDateKey();
+
+  let recordsHtml = '';
+  if (!dayEntry.records || dayEntry.records.length === 0) {
+    recordsHtml = `<div class="muted" style="font-size:12px;">${
+      dayEntry.category === 'FUTURE'
+        ? 'Día futuro sin marcación aún.'
+        : dayEntry.category === 'PROJECT_CASA_SPLIT'
+        ? 'Desplazamiento en proyecto sin horas registradas aún.'
+        : 'Día en casa sin ingreso.'
+    }</div>`;
+  } else {
+    recordsHtml = dayEntry.records
+      .map((rec) => {
+        const wt = String(rec.workType || 'PROYECTO').toUpperCase();
+        const code = resolvedCodeForRecord(rec, projectsById, codeCatalog);
+        const placeName = resolvedPlaceForRecord(rec, projectsById, codeCatalog);
+        const place = code ? `[${code}] ${placeName}` : placeName;
+        const modSeg = wt === 'PROYECTO' && String(rec.modality || '').toUpperCase() === 'STANDBY' ? ' [Standby]' : '';
+        const lunchSeg = wt !== 'CASA' && rec.lunchTime ? ` · Almuerzo ${formatLunchWindow(rec.lunchTime)}` : '';
+        const mainLine =
+          wt === 'CASA'
+            ? `${place} · ${rec.note || 'Sin marca de ingreso'}`
+            : `${place}${modSeg} · Ingreso: ${rec.entryTime || '—'} · Salida: ${rec.exitTime || '—'}${lunchSeg}`;
+        const marker =
+          String(rec.markedByEmail || '').toLowerCase() === 'sistema'
+            ? rec.markedByName || 'Automático (sin ingreso)'
+            : rec.markedByEmail || rec.markedByName
+            ? resolveProfileDisplayName(rec.markedByEmail, rec.markedByName, workerProfiles, activeProjects)
+            : '';
+        const ms = Number(rec.markedAtMillis || 0) || Number(rec.updatedAtMillis || 0);
+        const tsStr = ms > 0 ? new Intl.DateTimeFormat('es-CL', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(ms)) : '';
+        const auditLine = marker || tsStr ? `${marker ? `Registrado por ${marker}` : ''}${marker && tsStr ? ' · ' : ''}${tsStr}` : '';
+        const locSummary = formatRecordLocationSummary(rec);
+        return `<div style="padding-top:4px;">
+          <div style="font-size:12.5px;font-weight:600;">${esc(mainLine)}</div>
+          ${auditLine ? `<div class="muted" style="font-size:11.5px;">${esc(auditLine)}</div>` : ''}
+          ${locSummary ? `<div style="font-size:11.5px;color:var(--primary);">📍 ${esc(locSummary)}</div>` : ''}
+        </div>`;
+      })
+      .join('');
+  }
+
+  return `<div class="card-subtle" style="margin-top:8px;border:1px solid var(--outline-variant);">
+    <div style="font-weight:800;font-size:13px;margin-bottom:4px;">${esc(dayEntry.displayDate)} · ${esc(catMeta.label)}</div>
+    ${recordsHtml}
+    ${
+      canRegisterDate
+        ? `<button type="button" class="btn btn-tonal btn-sm btn-block" style="margin-top:8px;" data-action="cal-register-hours" data-cal-date="${esc(dayEntry.dateKey)}" data-target-email="${esc(targetEmail || state?.userEmail || '')}">📅 Registrar horas en esta fecha</button>`
+        : ''
+    }
+  </div>`;
+}
+
+function renderProfileCalendarBlockHtml(stats, state, activeProjects, opts = {}) {
+  const firstDow = stats.calendarDays[0]?.dayOfWeekMondayFirst || 1;
+  const calPad = [...Array(firstDow - 1).fill(null), ...stats.calendarDays];
+  while (calPad.length % 7 !== 0) calPad.push(null);
+  const selectedDk = opts.selectedDateKey || '';
+  const selectedDay = selectedDk ? stats.calendarDays.find((d) => d.dateKey === selectedDk) || null : null;
+  const actionAttr = opts.calAction ? `data-action="${esc(opts.calAction)}"` : '';
+  const targetEmail = opts.targetEmail || '';
+
+  return `
+    <div>
+      <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Calendario del mes · ${esc(formatMonthTitleEs(stats.monthKey))} (toca un día)</div>
+      <div class="chips-row" style="margin-bottom:6px;font-size:11px;">
+        <span class="badge badge-green">Proyecto</span>
+        <span class="badge cal-PROJECT_CASA_SPLIT">Proy. s/hrs</span>
+        <span class="badge badge-oficina">Oficina</span>
+        <span class="badge badge-bodega">Bodega</span>
+        <span class="badge badge-standby">Standby</span>
+        <span class="badge badge-casa">Casa</span>
+      </div>
+      <div class="calendar-grid">
+        ${['L', 'M', 'X', 'J', 'V', 'S', 'D'].map((d) => `<div class="cal-head">${d}</div>`).join('')}
+        ${calPad
+          .map((cell) => {
+            if (!cell) return `<div class="cal-cell cal-FUTURE"></div>`;
+            const catClass = cell.category === 'WORK_100' ? 'PROJECT' : cell.category;
+            const meta = CAL_CATEGORY_META[cell.category] || { shortTag: '' };
+            const selClass = selectedDk && cell.dateKey === selectedDk ? ' is-selected' : '';
+            return `<button type="button" class="cal-cell cal-${catClass}${selClass}" data-cal-date="${esc(cell.dateKey)}" ${actionAttr}>
+              <span class="cal-day">${cell.dayOfMonth}</span>
+              ${meta.shortTag ? `<span>${esc(meta.shortTag)}</span>` : ''}
+            </button>`;
+          })
+          .join('')}
+      </div>
+      <div id="${esc(opts.detailId || 'cal-day-detail')}">${renderCalendarDayDetailHtml(selectedDay, state, activeProjects, targetEmail)}</div>
+    </div>
+  `;
+}
+
 export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
   const cleanEmail = normalizeEmail(targetEmail);
   const ficha = (state.workerProfiles || []).find((w) => normalizeEmail(w.email) === cleanEmail) || null;
@@ -1733,13 +1935,7 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
     return sFmt || eFmt ? `${base} [${sFmt || '—'} - ${eFmt || '—'}]` : base;
   });
   const detailContractEndFmt = formatIsoDateShortDisplay(ficha?.contractEndDate);
-
-  const calPad = stats ? (() => {
-    const firstDow = stats.calendarDays[0]?.dayOfWeekMondayFirst || 1;
-    const pad = [...Array(firstDow - 1).fill(null), ...stats.calendarDays];
-    while (pad.length % 7 !== 0) pad.push(null);
-    return pad;
-  })() : [];
+  let selectedDateKey = '';
 
   openModal(
     `Ficha · ${displayName}`,
@@ -1800,50 +1996,11 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
               <div class="att-month-title" style="font-size:15px;">${esc(formatMonthTitleEs(monthKey))}</div>
               <button type="button" class="att-month-nav-btn" id="ficha-next-month" aria-label="Mes siguiente">▶</button>
             </div>
-            <div class="kpi-grid">
-              <div class="kpi-box"><div class="kpi-label">Total</div><div class="kpi-value">${esc(formatHoursDecimal(stats.totalMinutes))}</div></div>
-              <div class="kpi-box"><div class="kpi-label">Extra 50%</div><div class="kpi-value">${esc(formatHoursDecimal(stats.overtime50Minutes))}</div></div>
-              <div class="kpi-box"><div class="kpi-label">Extra 100%</div><div class="kpi-value">${esc(formatHoursDecimal(stats.overtime100Minutes))}</div></div>
-              <div class="kpi-box"><div class="kpi-label">Standby</div><div class="kpi-value">${esc(formatHoursDecimal(stats.standbyMinutes))}</div></div>
-              <div class="kpi-box"><div class="kpi-label">Días Proy / Bod / Casa</div><div class="kpi-value" style="font-size:15px;">${stats.projectDaysCount} / ${stats.bodegaDaysCount} / ${stats.casaDaysCount}</div></div>
-            </div>
-
-            <div class="card-subtle">
-              <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Horas por semana</div>
-              ${stats.weeklyBreakdown
-                .map(
-                  (w) => `<div class="row-between" style="font-size:12.5px;padding:3px 0;border-bottom:1px solid var(--outline-variant);">
-                    <span>${esc(w.weekLabel)}</span>
-                    <strong>${esc(formatHoursDecimal(w.totalMinutes))}</strong>
-                  </div>`
-                )
-                .join('')}
-            </div>
-
-            <div>
-              <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Calendario del mes · ${esc(formatMonthTitleEs(monthKey))}</div>
-              <div class="calendar-grid">
-                ${['L', 'M', 'X', 'J', 'V', 'S', 'D'].map((d) => `<div class="cal-head">${d}</div>`).join('')}
-                ${calPad
-                  .map((cell) => {
-                    if (!cell) return `<div class="cal-cell cal-FUTURE"></div>`;
-                    const shortLabel =
-                      cell.category === 'CASA' ? 'Casa' :
-                      cell.category === 'FUTURE' ? '—' :
-                      cell.category === 'WORK_100' ? '100%' :
-                      cell.category === 'STANDBY' ? 'SB' :
-                      cell.category === 'OFICINA' ? 'Ofic' :
-                      cell.category === 'BODEGA' ? 'Bod' :
-                      cell.category === 'CUSTOM' ? 'Act.' :
-                      `${(cell.totalMinutes / 60).toFixed(1)}h`;
-                    return `<div class="cal-cell cal-${cell.category}">
-                      <span class="cal-day">${cell.dayOfMonth}</span>
-                      <span>${esc(shortLabel)}</span>
-                    </div>`;
-                  })
-                  .join('')}
-              </div>
-            </div>`
+            ${renderProfileCalendarBlockHtml(stats, state, activeProjects, {
+              selectedDateKey,
+              detailId: 'ficha-cal-day-detail',
+              targetEmail: cleanEmail,
+            })}`
         : ''
       }
       <div class="modal-sticky-actions">
@@ -1852,6 +2009,34 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
       </div>
     </div>`,
     (body, close) => {
+      const bindCalDetailRegisterBtn = () => {
+        body.querySelectorAll('#ficha-cal-day-detail [data-action="cal-register-hours"]').forEach((regBtn) => {
+          regBtn.addEventListener('click', () => {
+            const dk = regBtn.dataset.calDate || '';
+            const em = regBtn.dataset.targetEmail || cleanEmail;
+            close();
+            launchRegisterHoursFromCalendar(dk, em, state, activeProjects);
+          });
+        });
+      };
+      body.querySelectorAll('.cal-cell[data-cal-date]').forEach((cellBtn) => {
+        cellBtn.addEventListener('click', () => {
+          const dk = cellBtn.dataset.calDate || '';
+          selectedDateKey = selectedDateKey === dk ? '' : dk;
+          body.querySelectorAll('.cal-cell[data-cal-date]').forEach((b) => {
+            b.classList.toggle('is-selected', selectedDateKey && b.dataset.calDate === selectedDateKey);
+          });
+          const dayEntry = selectedDateKey && stats
+            ? stats.calendarDays.find((d) => d.dateKey === selectedDateKey) || null
+            : null;
+          const detailEl = body.querySelector('#ficha-cal-day-detail');
+          if (detailEl) {
+            detailEl.innerHTML = renderCalendarDayDetailHtml(dayEntry, state, activeProjects, cleanEmail);
+            bindCalDetailRegisterBtn();
+          }
+        });
+      });
+      bindCalDetailRegisterBtn();
       body.querySelector('#ficha-prev-month')?.addEventListener('click', () => {
         openWorkerFichaDetailModal(
           targetEmail,

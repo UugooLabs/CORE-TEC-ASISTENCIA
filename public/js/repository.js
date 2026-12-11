@@ -32,6 +32,7 @@ import {
   clampModalityForWorkType,
   codeForWorkType,
   computeProjectSummary,
+  defaultAttendanceMarkingSettings,
   inventoryAreaMeta,
   inventoryCategoryMeta,
   inventoryCategorySupportsCondition,
@@ -39,11 +40,13 @@ import {
   inventoryControlTypeMeta,
   inventoryUnitMeta,
   hasValidAttendanceFicha,
+  isOfficialBodegueroMember,
   isProjectAdmin,
   isProjectSupervisor,
   isStandaloneAttendanceProjectId,
   labelForWorkType,
   normalizeAppRelease,
+  normalizeAttendanceMarkingSettings,
   normalizeCodeCatalog,
   normalizeConsumableLineSequence,
   normalizeEmail,
@@ -693,6 +696,61 @@ export async function updateWorkspaceCodeCatalog(catalog, adminProjects) {
         sourceProjectId: sourceProj.id,
         activityCodes: activityCodesPayload,
         customActivities: customActivitiesPayload,
+        updatedByEmail: email,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+}
+
+export function observeWorkspaceAttendanceSettings(onData, onError) {
+  return onSnapshot(
+    doc(db, 'workspaceConfig', 'attendanceSettings'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData(normalizeAttendanceMarkingSettings(snap.data() || {}));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function updateWorkspaceAttendanceSettings(settings, adminProjects) {
+  const { uid, email } = requireUser();
+  const eligible = (adminProjects || []).filter(
+    (p) => !p.deleted && isProjectAdmin(p, email, uid) && adminTierForEmail(p, email) !== 'CORPORATE'
+  );
+  if (eligible.length === 0) {
+    throw new Error('Necesitas al menos un proyecto administrado por Platinum o Gold para guardar ajustes de marcado.');
+  }
+  const sourceProj = eligible[0];
+  const clean = normalizeAttendanceMarkingSettings(settings);
+  const ref = doc(db, 'workspaceConfig', 'attendanceSettings');
+  const snap = await getDocCacheFirst(ref);
+  if (snap?.exists?.() !== true) {
+    await commitWriteQueued(
+      setDoc(ref, {
+        ownerId: uid,
+        sourceProjectId: sourceProj.id,
+        showViaje: clean.showViaje,
+        showCongreso: clean.showCongreso,
+        showCurso: clean.showCurso,
+        updatedByEmail: email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } else {
+    await commitWriteQueued(
+      updateDoc(ref, {
+        sourceProjectId: sourceProj.id,
+        showViaje: clean.showViaje,
+        showCongreso: clean.showCongreso,
+        showCurso: clean.showCurso,
         updatedByEmail: email,
         updatedAt: serverTimestamp(),
       })
@@ -1896,6 +1954,18 @@ export async function upsertAttendanceBatch({
     const effectiveMembers = project.memberEmails?.length ? project.memberEmails : [targetEmail];
     const effectiveEditors = project.editorEmails?.length ? project.editorEmails : [targetEmail];
 
+    const isOfficialBodOverride =
+      !isStandalone && wtKey === 'PROYECTO' && isOfficialBodegueroMember(project, targetEmail, knownWorkerProfiles);
+    const memberWtKey = isOfficialBodOverride ? 'BODEGA' : wtKey;
+    const memberCustomId = isOfficialBodOverride ? '' : cleanCustomId;
+    const memberCode = isOfficialBodOverride
+      ? String(codeForWorkType(codeCatalog, 'BODEGA', '') || '').trim().slice(0, 30)
+      : resolvedCode;
+    const memberPlace = isOfficialBodOverride
+      ? String(labelForWorkType(codeCatalog, 'BODEGA', '')).slice(0, 80)
+      : resolvedPlace;
+    const memberModality = isOfficialBodOverride ? 'NORMAL' : resolvedModality;
+
     if (!docExists) {
       const payload = {
         ownerId: project.ownerId || uid,
@@ -1907,11 +1977,11 @@ export async function upsertAttendanceBatch({
         markedByName: actorName,
         markedAtMillis,
         projectId: project.id,
-        projectCode: resolvedCode,
-        projectName: resolvedPlace,
-        workType: wtKey,
-        customActivityId: cleanCustomId,
-        modality: resolvedModality,
+        projectCode: memberCode,
+        projectName: memberPlace,
+        workType: memberWtKey,
+        customActivityId: memberCustomId,
+        modality: memberModality,
         memberEmails: effectiveMembers,
         editorEmails: effectiveEditors,
         dateKey,
@@ -1920,8 +1990,8 @@ export async function upsertAttendanceBatch({
         entryTime: cleanEntry,
         lunchTime: cleanLunch,
         exitTime: cleanExit,
-        holiday: wtKey === 'CASA' ? false : !!holiday,
-        manualTime: wtKey === 'CASA' ? false : !!manualTime,
+        holiday: memberWtKey === 'CASA' ? false : !!holiday,
+        manualTime: memberWtKey === 'CASA' ? false : !!manualTime,
         note: String(note || '').trim().slice(0, 150),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1932,11 +2002,11 @@ export async function upsertAttendanceBatch({
       if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
         payload.adminTiers = project.adminTiers;
       }
-      if ((entryTime != null || wtKey === 'CASA') && validLat != null && validLon != null) {
+      if ((entryTime != null || memberWtKey === 'CASA') && validLat != null && validLon != null) {
         payload.entryLat = validLat;
         payload.entryLon = validLon;
       }
-      if (exitTime != null && wtKey !== 'CASA' && validLat != null && validLon != null) {
+      if (exitTime != null && memberWtKey !== 'CASA' && validLat != null && validLon != null) {
         payload.exitLat = validLat;
         payload.exitLon = validLon;
       }
@@ -1952,20 +2022,20 @@ export async function upsertAttendanceBatch({
       markedByEmail: actorEmail,
       markedByName: actorName,
       markedAtMillis,
-      projectCode: resolvedCode,
-      projectName: resolvedPlace,
-      modality: resolvedModality,
+      projectCode: memberCode,
+      projectName: memberPlace,
+      modality: memberModality,
       displayDate: String(displayDate || '').slice(0, 20),
       monthKey,
       updatedAt: serverTimestamp(),
     };
     if (targetCode) updates.userCode = targetCode;
     if (!isOpenShiftUpdateOnly) {
-      updates.workType = wtKey;
-      updates.customActivityId = cleanCustomId;
+      updates.workType = memberWtKey;
+      updates.customActivityId = memberCustomId;
       updates.dateKey = dateKey;
     }
-    if (wtKey === 'CASA' && !isOpenShiftUpdateOnly) {
+    if (memberWtKey === 'CASA' && !isOpenShiftUpdateOnly) {
       updates.entryTime = '';
       updates.lunchTime = '';
       updates.exitTime = '';
@@ -2003,7 +2073,7 @@ export async function upsertAttendanceBatch({
         dateKey,
         displayDate: String(displayDate || '').slice(0, 20),
         monthKey,
-        workType: updates.workType || existingData.workType || wtKey,
+        workType: updates.workType || existingData.workType || memberWtKey,
         entryTime: updates.entryTime ?? existingEntry,
         lunchTime: updates.lunchTime ?? String(existingData.lunchTime || ''),
         exitTime: updates.exitTime ?? existingExit,
@@ -2217,10 +2287,16 @@ export async function submitAttendanceApprovalRequests({
       const existingPending = (existingSnap?.docs || [])
         .map((d) => (typeof d.data === 'function' ? d.data() : d))
         .filter(
-          (req) =>
-            (req.requestType === 'ENTRY' || req.requestType === 'MANUAL_ENTRY') &&
-            (req.workType || 'PROYECTO') === wtKey &&
-            (wtKey !== 'CUSTOM' || (req.customActivityId || '') === cleanCustomId)
+          (req) => {
+            const reqWt = req.workType || 'PROYECTO';
+            const matchesActivity =
+              reqWt === wtKey || (!isStandalone && wtKey === 'PROYECTO' && reqWt === 'BODEGA');
+            return (
+              (req.requestType === 'ENTRY' || req.requestType === 'MANUAL_ENTRY') &&
+              matchesActivity &&
+              (wtKey !== 'CUSTOM' || (req.customActivityId || '') === cleanCustomId)
+            );
+          }
         );
       if (existingPending.length > 0) {
         membersToSubmit = cleanMembers.filter((m) => {
@@ -2264,11 +2340,22 @@ export async function submitAttendanceApprovalRequests({
       ? doc(collection(db, 'standaloneApprovals'))
       : doc(collection(db, 'projects', project.id, 'approvalRequests'));
     const targetName = resolveProfileDisplayName(m.email, m.displayName, knownWorkerProfiles, [project], m.userCode);
+    const isOfficialBodOverride =
+      !isStandalone && wtKey === 'PROYECTO' && isOfficialBodegueroMember(project, m.email, knownWorkerProfiles);
+    const memberWtKey = isOfficialBodOverride ? 'BODEGA' : wtKey;
+    const memberCustomId = isOfficialBodOverride ? '' : cleanCustomId;
+    const memberCode = isOfficialBodOverride
+      ? String(codeForWorkType(codeCatalog, 'BODEGA', '') || '').trim().slice(0, 30)
+      : resolvedCode;
+    const memberPlace = isOfficialBodOverride
+      ? String(labelForWorkType(codeCatalog, 'BODEGA', '')).slice(0, 80)
+      : resolvedPlace;
+    const memberModality = isOfficialBodOverride ? 'NORMAL' : effectiveModality;
     const payload = {
       ownerId: isStandalone ? uid : (project.ownerId || uid),
       projectId: project.id,
-      projectName: resolvedPlace,
-      projectCode: resolvedCode,
+      projectName: memberPlace,
+      projectCode: memberCode,
       memberEmails: effectiveMembers,
       editorEmails: effectiveEditors,
       requestType,
@@ -2280,9 +2367,9 @@ export async function submitAttendanceApprovalRequests({
       targetUserEmail: m.email,
       ...(m.userCode ? { targetUserCode: m.userCode } : {}),
       targetUserName: targetName,
-      workType: wtKey,
-      customActivityId: cleanCustomId,
-      modality: effectiveModality,
+      workType: memberWtKey,
+      customActivityId: memberCustomId,
+      modality: memberModality,
       dateKey,
       displayDate: String(displayDate || '').slice(0, 20),
       monthKey,

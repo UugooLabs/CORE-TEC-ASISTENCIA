@@ -7,42 +7,42 @@ import {
   adminTierForEmail,
   allowsCrewSelectionForWorkType,
   approvalNotificationKey,
-  buildAttendanceMemberDetailGroups,
+  buildGeneralAttendanceDayOverview,
+  buildGeneralCalendarMonthMap,
   clampModalityForWorkType,
   codeForWorkType,
-  computeRecordOvertimeMap,
-  configuredWeeklyScheduleMinutes,
   createStandaloneAttendanceProject,
   currentTimeHhMm,
   currentTodayDateKey,
+  defaultAttendanceMarkingSettings,
   defaultOvertimePolicy,
   effectiveIsApproverAdmin,
   effectiveIsSupervisor,
   effectiveRoleForProject,
   filterMyAndMarkedAttendanceRecords,
   formatDisplayDate,
-  formatDurationMinutes,
-  formatHoursDecimal,
   formatLunchWindow,
   formatRecordLocationSummary,
+  groupAttendanceRecordsForHistory,
   hasValidAttendanceFicha,
   isAttendanceEligibleIdentity,
   isAttendanceLateOver10Min,
-  isProjectAdmin,
+  isOfficialBodegueroMember,
   isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
+  isWorkTypeEnabledBySettings,
   labelForWorkType,
-  netMinutesFromGrossSpan,
+  normalizeAttendanceMarkingSettings,
   normalizeCodeCatalog,
   normalizeEmail,
   normalizePolicy,
   normalizeTimeHhMm,
   normalizeUserCode,
   parseTimeToMinutes,
+  pastSelectableTypesFor,
   pillLabelForWorkType,
   predefinedProjectCrewMembers,
   recordBelongsToUser,
-  recordDurationMinutes,
   resolveProfileDisplayName,
   resolveWorkerProfileForIdentity,
   scheduledStartMinutesForDate,
@@ -53,16 +53,17 @@ import {
   deleteAttendanceRecord,
   submitAttendanceApprovalRequests,
   updateProjectOvertimePolicy,
+  updateWorkspaceAttendanceSettings,
   updateWorkspaceSchedulePolicy,
   upsertAttendanceBatch,
 } from './repository.js';
 import {
-  captureGpsCoordinates,
   closeOverlayAlert,
   esc,
   getCachedGpsCoordinates,
   openModal,
   openOverlayAlert,
+  renderAvatar,
   requestLiveGpsFix,
   showToast,
 } from './ui-helpers.js';
@@ -134,20 +135,10 @@ function shiftMonthKey(monthKey, delta) {
 
 function summarizeScheduleLabel(policy) {
   const pol = normalizePolicy(policy || defaultOvertimePolicy());
-  const weeklyStr = formatDurationMinutes(configuredWeeklyScheduleMinutes(pol));
-  const base = pol.useDailySchedule
-    ? `L-J ${pol.monWindow || '08:00-18:00'} · V ${pol.friWindow || '08:00-13:00'} (${weeklyStr})`
-    : `${pol.weeklyStandardHours || 45}h semanales`;
-  const half = [
-    pol.saturday50 && !pol.saturday100 ? 'Sáb' : null,
-    pol.sunday50 && !pol.sunday100 ? 'Dom' : null,
-  ].filter(Boolean).join('/');
-  const special = [
-    pol.saturday100 ? 'Sáb' : null,
-    pol.sunday100 ? 'Dom' : null,
-    pol.holiday100 ? 'Fer' : null,
-  ].filter(Boolean).join('/') || 'Sin 100%';
-  return `${base}${half ? ` · 50%: ${half}` : ''} · 100%: ${special}`;
+  if (!pol.useDailySchedule) return 'Horario configurado';
+  const satSuffix = pol.satWindow ? ` · S ${pol.satWindow}` : '';
+  const sunSuffix = pol.sunWindow ? ` · D ${pol.sunWindow}` : '';
+  return `L-J ${pol.monWindow || '08:00-18:00'} · V ${pol.friWindow || '08:00-13:00'}${satSuffix}${sunSuffix}`;
 }
 
 function buildPolicyByProjectMap(activeProjects, workspaceSchedules = {}) {
@@ -257,7 +248,16 @@ export function renderAttendanceTab(state) {
   const customActivities = codeCatalog.customActivities || [];
   const clockProject = resolveClockTargetProject(state, activeProjects, codeCatalog);
 
-  const allowedWorkTypes = selectableWorkTypesFor(isCorporateSolo, isBodegueroSolo, !!selectedProject);
+  const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
+  const allowedWorkTypes = selectableWorkTypesFor(
+    isCorporateSolo,
+    isBodegueroSolo,
+    !!selectedProject,
+    markingSettings
+  );
+  const visibleTodayFixedTypes = isSoloRestricted
+    ? allowedWorkTypes
+    : TODAY_FIXED_WORK_TYPES.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings));
   const fallbackWt = isCorporateSolo ? 'OFICINA' : isBodegueroSolo ? 'BODEGA' : 'PROYECTO';
   const selectedCustomId =
     state.attWorkType === 'CUSTOM' && customActivities.some((a) => a.id === state.attCustomActivityId)
@@ -281,6 +281,19 @@ export function renderAttendanceTab(state) {
   const policyByProject = buildPolicyByProjectMap(activeProjects, state.workspaceSchedules);
 
   const isAdminPlatinumOrGold = !!state.capabilities?.canApproveAllAttendanceRequests;
+
+  const matchesProjectScopeRecord = (rec) => {
+    const recWt = String(rec?.workType || 'PROYECTO').toUpperCase();
+    if (recWt === workType) {
+      return workType !== 'CUSTOM' || rec.customActivityId === selectedCustomId;
+    }
+    return (
+      !isSoloRestricted &&
+      workType === 'PROYECTO' &&
+      recWt === 'BODEGA' &&
+      isOfficialBodegueroMember(clockProject, rec?.userEmail || rec?.targetUserEmail || rec?.requesterEmail, state.workerProfiles)
+    );
+  };
 
   const myRecentConfirmed = allApprovals
     .filter(
@@ -311,8 +324,7 @@ export function renderAttendanceTab(state) {
         (r) =>
           r.projectId === clockProject.id &&
           r.dateKey === todayKey &&
-          (r.workType || 'PROYECTO') === workType &&
-          (workType !== 'CUSTOM' || r.customActivityId === selectedCustomId)
+          matchesProjectScopeRecord(r)
       )
     : [];
   const pendingEntriesToday = clockProject
@@ -321,8 +333,7 @@ export function renderAttendanceTab(state) {
           r.projectId === clockProject.id &&
           r.dateKey === todayKey &&
           (r.requestType === 'ENTRY' || r.requestType === 'MANUAL_ENTRY') &&
-          (r.workType || 'PROYECTO') === workType &&
-          (workType !== 'CUSTOM' || r.customActivityId === selectedCustomId) &&
+          matchesProjectScopeRecord(r) &&
           !!String(r.entryTime || '').trim()
       )
     : [];
@@ -331,8 +342,7 @@ export function renderAttendanceTab(state) {
         (r) =>
           r.projectId === clockProject.id &&
           r.dateKey === todayKey &&
-          (r.workType || 'PROYECTO') === workType &&
-          (workType !== 'CUSTOM' || r.customActivityId === selectedCustomId) &&
+          matchesProjectScopeRecord(r) &&
           !!String(r.exitTime || '').trim()
       )
     : [];
@@ -375,8 +385,6 @@ export function renderAttendanceTab(state) {
     ? effectiveIsSupervisor(clockProject, state.capabilities, state.userEmail)
     : false;
 
-  const overtimeMap = computeRecordOvertimeMap(allRecords, defaultOvertimePolicy(), policyByProject);
-
   const myOwnWorkedRecs = allRecords.filter(
     (r) =>
       r.monthKey === monthKey &&
@@ -385,7 +393,6 @@ export function renderAttendanceTab(state) {
       recordBelongsToUser(r, state.userUid, state.userEmail, '', state.workerProfiles)
   );
   const myOwnWorkedDays = new Set(myOwnWorkedRecs.map((r) => r.dateKey)).size;
-  const myOwnWorkedMins = myOwnWorkedRecs.reduce((s, r) => s + recordDurationMinutes(r), 0);
 
   const myAndMarkedRecs = filterMyAndMarkedAttendanceRecords(
     allRecords,
@@ -394,6 +401,8 @@ export function renderAttendanceTab(state) {
     state.userUid,
     state.workerProfiles
   );
+  const groupedHistory = groupAttendanceRecordsForHistory(myAndMarkedRecs);
+  const expandedGroupRecords = state.attExpandedGroupRecords || {};
 
   const exportMonthsCount = new Set(
     allRecords
@@ -405,22 +414,7 @@ export function renderAttendanceTab(state) {
     ? policyByProject[selectedProject.id] || defaultOvertimePolicy()
     : defaultOvertimePolicy();
 
-  const detailResult = isAdminPlatinumOrGold
-    ? buildAttendanceMemberDetailGroups({
-        projects: activeProjects,
-        workerProfiles: state.workerProfiles,
-        allRecords,
-        monthKey,
-        defaultPolicy: defaultOvertimePolicy(),
-        policyByProject,
-        asOfDateKey: todayKey,
-      })
-    : { groups: [], overtimeMap };
-
-  const collapsedGroups = state.attCollapsedDetailGroups || {};
-  const expandedPersons = state.attExpandedDetailPersons || {};
   const recordsCollapsed = !!state.attRecordsCollapsed;
-  const detailsCollapsed = !!state.attDetailsCollapsed;
 
   const lunchBtnLabel =
     markedLunches.length > 0
@@ -490,7 +484,7 @@ export function renderAttendanceTab(state) {
               }
 
               <div class="chips-scroll" style="margin-bottom:10px;">
-                ${(isSoloRestricted ? allowedWorkTypes : TODAY_FIXED_WORK_TYPES)
+                ${visibleTodayFixedTypes
                   .map(
                     (wtKey) =>
                       `<button class="chip ${workTypeChipClass(wtKey)} ${workType === wtKey ? 'selected' : ''}" data-action="select-att-worktype" data-wt="${wtKey}">${esc(pillLabelForWorkType(codeCatalog, wtKey))}</button>`
@@ -533,14 +527,10 @@ export function renderAttendanceTab(state) {
                 </button>
               </div>
 
-              <div class="att-lunch-holiday-row" style="margin-bottom:8px;">
-                <button class="att-lunch-btn ${markedLunches.length > 0 ? 'is-active' : ''}" data-action="mark-lunch">
+              <div style="margin-bottom:8px;">
+                <button class="att-lunch-btn ${markedLunches.length > 0 ? 'is-active' : ''}" style="width:100%;" data-action="mark-lunch">
                   <span>☕</span>
                   <span>${esc(lunchBtnLabel)}</span>
-                </button>
-                <button type="button" class="att-holiday-chip ${state.attHoliday ? 'selected' : ''}" data-action="toggle-att-holiday">
-                  <span>${state.attHoliday ? '✓' : '📅'}</span>
-                  <span>${state.attHoliday ? 'Feriado 100%' : 'Feriado'}</span>
                 </button>
               </div>
 
@@ -549,13 +539,7 @@ export function renderAttendanceTab(state) {
                   ? `<div style="font-size:11.5px;color:var(--primary);font-weight:600;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
                       Hoy (${todayRecordsForScope.length}): ${esc(todaySummaryNames.join(', '))}${todayExtraCount > 0 ? ` +${todayExtraCount} más` : ''}
                     </div>`
-                  : `<div class="muted" style="font-size:11.5px;margin-bottom:8px;line-height:1.35;">
-                      ${
-                        isSoloAttendanceLocked
-                          ? 'Marcaje individual · Almuerzo no resta horas del día'
-                          : 'Toca Ingreso o Salida para elegir integrantes y confirmar · Almuerzo no resta horas del día'
-                      }
-                    </div>`
+                  : ''
               }
 
               <button class="btn btn-secondary btn-block" data-action="open-past-date">📅 Registrar fecha anterior</button>
@@ -592,17 +576,18 @@ export function renderAttendanceTab(state) {
               <div class="row-between" style="gap:10px;margin-bottom:10px;">
                 <div style="flex:1;min-width:0;">
                   <div class="section-title">Reporte general en Excel (.xlsx)</div>
-                  <div class="muted">${exportMonthsCount > 0 ? `${exportMonthsCount} ${exportMonthsCount === 1 ? 'hoja mensual' : 'hojas mensuales'} · Fichas, GPS y días en casa` : 'Genera libro por mes con horas, fichas y calendario'}</div>
+                  <div class="muted">${exportMonthsCount > 0 ? `${exportMonthsCount} ${exportMonthsCount === 1 ? 'hoja mensual' : 'hojas mensuales'} · Registros, GPS y días en casa` : 'Genera libro por mes con registros, fichas y calendario'}</div>
                 </div>
                 <button class="btn btn-primary btn-sm" data-action="export-excel">Excel</button>
               </div>
-              <button class="btn btn-secondary btn-block" data-action="config-schedule" style="justify-content:flex-start;text-align:left;padding:10px 12px;height:auto;">
+              <button class="btn btn-secondary btn-block" data-action="open-general-settings" style="justify-content:flex-start;text-align:left;padding:10px 12px;height:auto;">
                 <div style="min-width:0;width:100%;">
-                  <div style="font-weight:700;font-size:13.5px;">⚙️ Configuración de jornada laboral</div>
-                  <div class="muted" style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${selectedProject ? `${esc(selectedProject.name)} · ` : 'Oficina / Bodega · '}${esc(summarizeScheduleLabel(selectedProject ? selectedPolicy : policyByProject[STANDALONE_OFICINA_PROJECT_ID]))}</div>
+                  <div style="font-weight:700;font-size:13.5px;">⚙️ Ajustes generales asistencias</div>
+                  <div class="muted" style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(summarizeAttendanceSettings(markingSettings))} · ${esc(summarizeScheduleLabel(selectedProject ? selectedPolicy : policyByProject[STANDALONE_OFICINA_PROJECT_ID]))}</div>
                 </div>
               </button>
-            </div>`
+            </div>
+            ${renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, allApprovals, codeCatalog)}`
           : ''
       }
 
@@ -611,7 +596,7 @@ export function renderAttendanceTab(state) {
           <button class="att-month-nav-btn" data-action="prev-att-month" aria-label="Mes anterior">◀</button>
           <div class="att-month-trigger">
             <div class="att-month-title">${esc(monthTitle)}</div>
-            <div class="att-month-metrics">${myOwnWorkedDays} d trabajados · ${esc(formatDurationMinutes(myOwnWorkedMins))}</div>
+            <div class="att-month-metrics">${myOwnWorkedDays} ${myOwnWorkedDays === 1 ? 'día marcado' : 'días marcados'}</div>
             <input type="month" class="att-month-native" id="att-month-picker" value="${esc(monthKey)}" aria-label="Seleccionar mes" />
           </div>
           <button class="att-month-nav-btn" data-action="next-att-month" aria-label="Mes siguiente">▶</button>
@@ -626,158 +611,233 @@ export function renderAttendanceTab(state) {
       ${
         recordsCollapsed
           ? ''
-          : myAndMarkedRecs.length === 0
+          : groupedHistory.length === 0
             ? `<div class="card muted" style="text-align:center;padding:16px;">Sin registros tuyos ni marcados para integrantes en ${esc(monthTitle)}. Toca Ingreso o Salida arriba, o usa "Registrar fecha anterior".</div>`
             : `<div class="list-stack">
-                ${myAndMarkedRecs
-                  .map((r) => renderAttendanceRow(r, overtimeMap[`${r.projectId}_${r.id}`], state))
+                ${groupedHistory
+                  .map((group) =>
+                    group.isGroup
+                      ? renderGroupedAttendanceRow(group, state, expandedGroupRecords)
+                      : renderAttendanceRow(group.records[0], null, state)
+                  )
                   .join('')}
               </div>`
-      }
-
-      ${
-        isAdminPlatinumOrGold
-          ? `<div class="att-section-toggle" data-action="toggle-details-section">
-              <div style="min-width:0;flex:1;">
-                <div class="section-title">👥 Detalle por integrante · ${esc(monthTitle)}</div>
-                <div class="muted">${detailResult.groups.length} ${detailResult.groups.length === 1 ? 'grupo' : 'grupos'} · Proyectos, Corporativo y Bodeguero</div>
-              </div>
-              <span class="muted">${detailsCollapsed ? '▼' : '▲'}</span>
-            </div>
-            ${
-              detailsCollapsed
-                ? ''
-                : detailResult.groups.length === 0
-                  ? `<div class="card muted" style="text-align:center;padding:16px;">Sin proyectos ni grupos registrados para ${esc(monthTitle)}.</div>`
-                  : `<div class="list-stack">
-                      ${detailResult.groups
-                        .map((group) => {
-                          const isGrpCollapsed = !!collapsedGroups[group.id];
-                          const grpIcon =
-                            group.kind === 'CORPORATE' ? '🏢' :
-                            group.kind === 'BODEGUERO' ? '📦' :
-                            group.kind === 'UNASSIGNED' ? '👤' : '👥';
-                          return `<div class="card-subtle" style="padding:10px;">
-                            <div class="row-between" style="cursor:pointer;" data-action="toggle-detail-group" data-group-id="${esc(group.id)}">
-                              <div style="min-width:0;flex:1;">
-                                <div style="font-weight:800;font-size:14px;">${grpIcon} ${esc(group.title)}</div>
-                                <div class="muted">${group.members.length} ${group.members.length === 1 ? 'integrante' : 'integrantes'} · ${esc(formatDurationMinutes(group.totalMinutes))}</div>
-                              </div>
-                              <span class="muted">${isGrpCollapsed ? '▼' : '▲'}</span>
-                            </div>
-                            ${
-                              isGrpCollapsed
-                                ? ''
-                                : group.members.length === 0
-                                  ? `<div class="muted" style="margin-top:8px;">Sin integrantes asignados en este grupo.</div>`
-                                  : `<div class="list-stack" style="margin-top:10px;">
-                                      ${group.members
-                                        .map((person) => renderGroupPersonCard(group, person, state, expandedPersons))
-                                        .join('')}
-                                    </div>`
-                            }
-                          </div>`;
-                        })
-                        .join('')}
-                    </div>`
-            }`
-          : ''
       }
     </div>
   `;
 }
 
-function renderGroupPersonCard(group, person, state, expandedPersons) {
-  const expandKey = `${group.id}__${person.email}`;
-  const isExpanded = !!expandedPersons[expandKey];
-  const isSelf = normalizeEmail(person.email) === state.userEmail;
+function summarizeAttendanceSettings(markingSettings) {
+  const s = normalizeAttendanceMarkingSettings(markingSettings);
+  const enabled = [];
+  if (s.showViaje) enabled.push('Viaje');
+  if (s.showCongreso) enabled.push('Congreso');
+  if (s.showCurso) enabled.push('Curso');
+  return enabled.length === 3
+    ? 'Viaje, Congreso y Curso visibles'
+    : enabled.length === 0
+    ? 'Viaje, Congreso y Curso ocultos'
+    : `Visibles: ${enabled.join(', ')}`;
+}
+
+function renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, allApprovals, codeCatalog) {
+  const todayKey = currentTodayDateKey();
+  const genMonthKey = state.attGeneralMonthKey || todayKey.slice(0, 7);
+  const genSelectedDateKey = state.attGeneralSelectedDateKey || todayKey;
+  const monthMap = buildGeneralCalendarMonthMap({
+    monthKey: genMonthKey,
+    workerProfiles: state.workerProfiles,
+    projects: activeProjects,
+    allRecords,
+    allApprovalRequests: allApprovals,
+    codeCatalog,
+  });
+  const overview = buildGeneralAttendanceDayOverview({
+    dateKey: genSelectedDateKey,
+    workerProfiles: state.workerProfiles,
+    projects: activeProjects,
+    allRecords,
+    allApprovalRequests: allApprovals,
+    codeCatalog,
+  });
+
+  const [yNum, mNum] = genMonthKey.split('-').map(Number);
+  const totalDays = new Date(yNum || new Date().getFullYear(), mNum || 1, 0).getDate();
+  const firstJsDay = new Date(yNum || new Date().getFullYear(), (mNum || 1) - 1, 1).getDay();
+  const firstDowMon = firstJsDay === 0 ? 7 : firstJsDay;
+  const cells = [...Array(firstDowMon - 1).fill(null)];
+  for (let d = 1; d <= totalDays; d++) {
+    const dk = `${yNum}-${String(mNum).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const info = monthMap.get(dk) || { dateKey: dk, markingCount: 0, pendingCount: 0, unmarkedCount: 0 };
+    cells.push({ day: d, ...info });
+  }
+  while (cells.length % 7 !== 0) cells.push(null);
+
+  const canRegisterSelected = genSelectedDateKey <= todayKey;
+
   return `
-    <div class="card" style="padding:12px;">
-      <div class="row-between" style="gap:8px;cursor:pointer;" data-action="toggle-person-shifts" data-person-key="${esc(expandKey)}">
+    <div class="card">
+      <div class="row-between" style="gap:8px;margin-bottom:8px;">
         <div style="min-width:0;flex:1;">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <strong>${esc(person.displayName)}</strong>
-            ${isSelf ? `<span class="badge badge-green">Tú</span>` : ''}
-          </div>
-          ${person.email.includes('@') ? `<div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(person.email)}</div>` : ''}
-          <div class="muted" style="margin-top:2px;">
-            ${person.projectDaysCount}d proy · ${person.bodegaDaysCount}d bod · ${person.casaDaysCount}d casa
-          </div>
+          <div class="section-title">Calendario general de asistencia</div>
+          <div class="section-subtitle">Control diario de quienes marcan y quienes faltan</div>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-          <div style="background:rgba(57,122,80,0.14);border-radius:10px;padding:4px 8px;text-align:right;">
-            <div style="font-weight:800;font-size:13px;color:var(--primary);">${esc(formatDurationMinutes(person.totalMinutes))}</div>
-            <div class="muted" style="font-size:10px;">${esc(formatHoursDecimal(person.totalMinutes))}</div>
-          </div>
-          <span class="muted">${isExpanded ? '▲' : '▼'}</span>
-        </div>
+        ${
+          genSelectedDateKey !== todayKey || genMonthKey !== todayKey.slice(0, 7)
+            ? `<button type="button" class="btn btn-tonal btn-sm" data-action="general-cal-today">Hoy</button>`
+            : ''
+        }
       </div>
 
-      <div class="ot-strip">
-        <div class="ot-mini">
-          <div class="ot-mini-label">Normales</div>
-          <div class="ot-mini-val">${esc(formatDurationMinutes(person.normalMinutes))}<br>${esc(formatHoursDecimal(person.normalMinutes))}</div>
-        </div>
-        <div class="ot-mini ${person.overtime50Minutes > 0 ? 'is-amber' : ''}">
-          <div class="ot-mini-label">50%</div>
-          <div class="ot-mini-val">${esc(formatDurationMinutes(person.overtime50Minutes))}<br>${esc(formatHoursDecimal(person.overtime50Minutes))}</div>
-        </div>
-        <div class="ot-mini ${person.overtime100Minutes > 0 ? 'is-purple' : ''}">
-          <div class="ot-mini-label">100%</div>
-          <div class="ot-mini-val">${esc(formatDurationMinutes(person.overtime100Minutes))}<br>${esc(formatHoursDecimal(person.overtime100Minutes))}</div>
-        </div>
-        <div class="ot-mini ${person.standbyMinutes > 0 ? 'is-standby' : ''}">
-          <div class="ot-mini-label">Standby</div>
-          <div class="ot-mini-val">${esc(formatDurationMinutes(person.standbyMinutes))}<br>${esc(formatHoursDecimal(person.standbyMinutes))}</div>
-        </div>
+      <div class="att-month-bar" style="margin-bottom:8px;">
+        <button type="button" class="att-month-nav-btn" data-action="general-cal-prev" aria-label="Mes anterior">◀</button>
+        <div class="att-month-title" style="font-size:15px;">${esc(formatMonthTitleEs(genMonthKey))}</div>
+        <button type="button" class="att-month-nav-btn" data-action="general-cal-next" aria-label="Mes siguiente">▶</button>
       </div>
 
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:8px;flex-wrap:wrap;">
-        <div style="display:flex;gap:4px;flex-wrap:wrap;flex:1;min-width:0;">
-          ${(person.projectNames || [])
-            .map((pn) => `<span class="badge" style="background:var(--surface-variant);color:var(--text);">${esc(pn)}</span>`)
-            .join('')}
-        </div>
-        <button class="btn btn-tonal btn-sm" data-action="open-person-ficha" data-email="${esc(person.email)}">📅 Ver ficha y calendario</button>
+      <div class="chips-row" style="margin-bottom:8px;font-size:11px;">
+        <span class="badge badge-green">● Marcando</span>
+        <span class="badge badge-standby">● Solicitud</span>
+        <span class="badge badge-red">● Sin marcar</span>
       </div>
 
+      <div class="gen-cal-grid" style="margin-bottom:10px;">
+        ${['L', 'M', 'X', 'J', 'V', 'S', 'D'].map((d) => `<div class="cal-head">${d}</div>`).join('')}
+        ${cells
+          .map((cell) => {
+            if (!cell) return `<div class="gen-cal-day" style="opacity:0;pointer-events:none;"></div>`;
+            const isToday = cell.dateKey === todayKey;
+            const isSel = cell.dateKey === genSelectedDateKey;
+            const isFuture = cell.dateKey > todayKey;
+            const dots = [];
+            if (cell.markingCount > 0) dots.push('<span class="gen-cal-dot is-marked"></span>');
+            if (cell.pendingCount > 0) dots.push('<span class="gen-cal-dot is-pending"></span>');
+            if (!isFuture && cell.unmarkedCount > 0) dots.push('<span class="gen-cal-dot is-unmarked"></span>');
+            return `<button type="button" class="gen-cal-day${isToday ? ' is-today' : ''}${isSel ? ' is-selected' : ''}" data-action="select-general-cal-day" data-cal-date="${esc(cell.dateKey)}">
+              <span>${cell.day}</span>
+              <span class="gen-cal-dots">${dots.join('')}</span>
+            </button>`;
+          })
+          .join('')}
+      </div>
+
+      <div class="row-between" style="gap:8px;margin-bottom:10px;padding-top:8px;border-top:1px solid var(--outline-variant);">
+        <div style="font-weight:800;font-size:13.5px;">Día ${esc(overview.displayDate)}${genSelectedDateKey === todayKey ? ' (Hoy)' : ''}</div>
+        ${
+          canRegisterSelected
+            ? `<button type="button" class="btn btn-tonal btn-sm" data-action="general-register-hours" data-cal-date="${esc(genSelectedDateKey)}">Registrar horas</button>`
+            : ''
+        }
+      </div>
+
+      <div style="margin-bottom:10px;">
+        <div style="font-size:12.5px;font-weight:800;color:var(--primary);margin-bottom:6px;">
+          Marcando asistencia (${overview.markingMembers.length})
+        </div>
+        ${
+          overview.markingMembers.length === 0
+            ? `<div class="muted" style="font-size:12px;">Ningún colaborador marcó ni tiene solicitud en esta fecha.</div>`
+            : `<div class="gen-cal-avatars">
+                ${overview.markingMembers
+                  .map((m) => {
+                    const dotClass = m.hasPendingRequest && !m.hasRealRecord ? 'is-pending' : 'is-marked';
+                    return `<button type="button" class="gen-cal-avatar-btn" data-action="open-person-ficha" data-email="${esc(m.email)}" title="${esc(`${m.displayName} · ${m.statusLabel}`)}">
+                      <span class="gen-cal-avatar-wrap">
+                        <span class="gen-cal-avatar-img">${renderAvatar(m.photoUrl, m.displayName, false)}</span>
+                        <span class="gen-cal-status-dot ${dotClass}"></span>
+                      </span>
+                      <span class="gen-cal-avatar-name">${esc(m.displayName)}</span>
+                      <span class="gen-cal-avatar-sub">${esc(m.statusLabel)}</span>
+                    </button>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>
+
+      <div>
+        <div style="font-size:12.5px;font-weight:800;color:var(--error);margin-bottom:6px;">
+          Sin marcar (${overview.unmarkedMembers.length})
+        </div>
+        ${
+          overview.unmarkedMembers.length === 0
+            ? `<div class="muted" style="font-size:12px;">Todo el personal activo ha marcado o tiene solicitud este día.</div>`
+            : `<div class="gen-cal-avatars">
+                ${overview.unmarkedMembers
+                  .map(
+                    (m) => `<button type="button" class="gen-cal-avatar-btn" data-action="open-unmarked-past-date" data-email="${esc(m.email)}" data-cal-date="${esc(genSelectedDateKey)}" title="${esc(`Registrar horas para ${m.displayName}`)}">
+                      <span class="gen-cal-avatar-wrap">
+                        <span class="gen-cal-avatar-img">${renderAvatar(m.photoUrl, m.displayName, false)}</span>
+                        <span class="gen-cal-status-dot is-unmarked"></span>
+                      </span>
+                      <span class="gen-cal-avatar-name">${esc(m.displayName)}</span>
+                      <span class="gen-cal-avatar-sub">${canRegisterSelected ? 'Marcar' : 'Pendiente'}</span>
+                    </button>`
+                  )
+                  .join('')}
+              </div>`
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderGroupedAttendanceRow(group, state, expandedGroupRecords = {}) {
+  const cat = normalizeCodeCatalog(state.workspaceCodeCatalog);
+  const wt = group.workType || 'PROYECTO';
+  const mod = clampModalityForWorkType(wt, group.modality);
+  const badgeCls =
+    wt === 'OFICINA' || wt === 'CUSTOM' ? 'badge-oficina' :
+    wt === 'BODEGA' ? 'badge-bodega' :
+    wt === 'VIAJE' ? 'badge-viaje' :
+    wt === 'CURSO' ? 'badge-curso' :
+    wt === 'CONGRESO' ? 'badge-congreso' :
+    wt === 'CASA' ? 'badge-casa' :
+    mod === 'STANDBY' ? 'badge-standby' : 'badge-green';
+  const label = wt === 'PROYECTO'
+    ? (mod === 'STANDBY' ? 'Standby' : group.projectName)
+    : (wt === 'CUSTOM' && group.projectName ? group.projectName : labelForWorkType(cat, wt, group.customActivityId));
+  const anyPendingWrite = group.records.some((r) => r._hasPendingWrites);
+  const isExpanded = !!expandedGroupRecords[group.groupKey];
+
+  return `
+    <div class="att-record-card ${mod === 'STANDBY' && wt !== 'CASA' ? 'is-standby' : ''}">
+      <div class="row-between" style="gap:6px;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;flex:1;">
+          <span class="badge ${badgeCls}">${esc(label)}</span>
+          <span class="badge badge-viaje">Grupo (${group.records.length})</span>
+          ${anyPendingWrite ? `<span class="badge badge-standby">Auto-sync</span>` : ''}
+        </div>
+        ${wt === 'CASA' ? `<span class="badge badge-casa">Casa</span>` : mod === 'STANDBY' ? `<span class="badge badge-standby">Standby</span>` : ''}
+      </div>
+      <div class="muted" style="font-size:12px;">
+        ${esc(group.displayDate || group.dateKey)}
+        ${wt !== 'CASA' ? ` · Ing ${esc(group.entryTime || '--:--')}${group.lunchTime ? ` · Alm ${esc(formatLunchWindow(group.lunchTime))}` : ''} · Sal ${esc(group.exitTime || '--:--')}` : ' · Código 001 · En casa'}
+      </div>
+      <div class="group-members-pills">
+        ${group.records
+          .map((rec) => {
+            const personName = resolveProfileDisplayName(rec.userEmail, rec.userName, state.workerProfiles, state.projects);
+            const isOwn = recordBelongsToUser(rec, state.userUid, state.userEmail, '', state.workerProfiles);
+            const isBodOverride = wt === 'PROYECTO' && String(rec.workType || '').toUpperCase() === 'BODEGA';
+            return `<span class="badge ${isOwn ? 'badge-green' : ''}" style="${isOwn ? '' : 'background:var(--surface-variant);color:var(--text);'}">${esc(personName)}${isOwn ? ' (Tú)' : ''}${isBodOverride ? ' · Bodega' : ''}</span>`;
+          })
+          .join('')}
+      </div>
+      <div style="margin-top:4px;">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-group-record-expand" data-group-key="${esc(group.groupKey)}">
+          ${isExpanded ? 'Ocultar detalle por integrante ▲' : `Editar / gestionar por integrante (${group.records.length}) ▼`}
+        </button>
+      </div>
       ${
-        isExpanded && person.records.length > 0
-          ? `<div class="list-stack" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--outline-variant);">
-              ${person.records
-                .map((rec) => {
-                  const wt = rec.workType || 'PROYECTO';
-                  const cat = normalizeCodeCatalog(state.workspaceCodeCatalog);
-                  const placeText = wt === 'PROYECTO' ? rec.projectName : (wt === 'CUSTOM' && rec.projectName ? rec.projectName : labelForWorkType(cat, wt, rec.customActivityId));
-                  const bd = overtimeMapRecordSafe(state, rec);
-                  return `<div class="card-subtle" style="padding:8px 10px;">
-                    <div class="row-between" style="gap:6px;">
-                      <strong style="font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(rec.displayDate || rec.dateKey)} · ${esc(placeText)}</strong>
-                      <span style="font-weight:700;font-size:12px;color:var(--primary);white-space:nowrap;">${wt === 'CASA' ? '0.00 h' : rec.entryTime && !rec.exitTime ? 'Sin salida' : `${esc(formatDurationMinutes(recordDurationMinutes(rec)))} (${esc(formatHoursDecimal(recordDurationMinutes(rec)))})`}</span>
-                    </div>
-                    ${
-                      wt !== 'CASA'
-                        ? `<div class="row-between" style="margin-top:2px;">
-                            <div class="muted" style="font-size:11px;">Ing: ${esc(rec.entryTime || '—')}${rec.lunchTime ? ` · Alm: ${esc(rec.lunchTime)} (1h)` : ''} · Sal: ${esc(rec.exitTime || '—')}</div>
-                            ${rec.holiday ? `<span class="badge badge-amber">Feriado</span>` : bd?.overtime50Minutes ? `<span class="badge badge-amber">50%: ${esc(formatDurationMinutes(bd.overtime50Minutes))}</span>` : ''}
-                          </div>`
-                        : `<div class="muted" style="font-size:11px;">Código 001 · En casa</div>`
-                    }
-                  </div>`;
-                })
-                .join('')}
+        isExpanded
+          ? `<div class="list-stack" style="margin-top:6px;padding-top:6px;border-top:1px solid var(--outline-variant);">
+              ${group.records.map((rec) => renderAttendanceRow(rec, null, state)).join('')}
             </div>`
           : ''
       }
     </div>
   `;
-}
-
-function overtimeMapRecordSafe(state, rec) {
-  const activeProjects = (state.projects || []).filter((p) => !p.deleted);
-  const policyByProject = buildPolicyByProjectMap(activeProjects, state.workspaceSchedules);
-  const map = computeRecordOvertimeMap([rec], defaultOvertimePolicy(), policyByProject);
-  return map[`${rec.projectId}_${rec.id}`] || null;
 }
 
 function renderResolutionBanner(req, count) {
@@ -812,9 +872,8 @@ function renderAttendanceRow(rec, bd, state) {
   const label = wt === 'PROYECTO'
     ? (mod === 'STANDBY' ? 'Standby' : rec.projectName)
     : (wt === 'CUSTOM' && rec.projectName ? rec.projectName : labelForWorkType(cat, wt, rec.customActivityId));
-  const mins = recordDurationMinutes(rec);
-  const loc = formatRecordLocationSummary(rec);
   const personName = resolveProfileDisplayName(rec.userEmail, rec.userName, state.workerProfiles, state.projects);
+  const loc = formatRecordLocationSummary(rec);
   const isOwn = recordBelongsToUser(rec, state.userUid, state.userEmail, '', state.workerProfiles);
   const isMarkedByOtherByMe =
     !isOwn &&
@@ -831,14 +890,11 @@ function renderAttendanceRow(rec, bd, state) {
           ${isOwn ? `<span class="badge badge-green">Tú</span>` : ''}
           ${isMarkedByOtherByMe ? `<span class="badge badge-viaje">Marcado por ti</span>` : ''}
         </div>
-        <span style="font-weight:800;font-size:13px;color:var(--primary);white-space:nowrap;">${wt === 'CASA' ? 'Casa' : esc(formatDurationMinutes(mins))}</span>
+        ${wt === 'CASA' ? `<span class="badge badge-casa">Casa</span>` : mod === 'STANDBY' ? `<span class="badge badge-standby">Standby</span>` : ''}
       </div>
       <div class="muted" style="font-size:12px;">
         ${esc(rec.displayDate || rec.dateKey)}
-        ${wt !== 'CASA' ? ` · Ing ${esc(rec.entryTime || '--:--')}${rec.lunchTime ? ` · Alm ${esc(formatLunchWindow(rec.lunchTime))}` : ''} · Sal ${esc(rec.exitTime || '--:--')}` : ''}
-        ${bd?.overtime50Minutes ? ` · 50%: ${formatHoursDecimal(bd.overtime50Minutes)}` : ''}
-        ${bd?.overtime100Minutes ? ` · 100%: ${formatHoursDecimal(bd.overtime100Minutes)}` : ''}
-        ${rec.holiday ? ` · Feriado` : ''}
+        ${wt !== 'CASA' ? ` · Ing ${esc(rec.entryTime || '--:--')}${rec.lunchTime ? ` · Alm ${esc(formatLunchWindow(rec.lunchTime))}` : ''} · Sal ${esc(rec.exitTime || '--:--')}` : ' · Código 001 · En casa'}
       </div>
       ${state.capabilities?.canApproveAllAttendanceRequests && loc ? `<div class="muted" style="font-size:11.5px;">📍 ${esc(loc)}</div>` : ''}
       <div style="display:flex;gap:6px;margin-top:4px;">
@@ -895,22 +951,32 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
       setState({ attRecordsCollapsed: !state.attRecordsCollapsed });
       return;
     }
-    if (action === 'toggle-details-section') {
-      setState({ attDetailsCollapsed: !state.attDetailsCollapsed });
+    if (action === 'toggle-group-record-expand') {
+      const gk = btn.dataset.groupKey;
+      if (!gk) return;
+      const cur = state.attExpandedGroupRecords || {};
+      setState({ attExpandedGroupRecords: { ...cur, [gk]: !cur[gk] } });
       return;
     }
-    if (action === 'toggle-detail-group') {
-      const gid = btn.dataset.groupId;
-      if (!gid) return;
-      const cur = state.attCollapsedDetailGroups || {};
-      setState({ attCollapsedDetailGroups: { ...cur, [gid]: !cur[gid] } });
+    if (action === 'general-cal-prev') {
+      const nextMonth = shiftMonthKey(state.attGeneralMonthKey || currentTodayDateKey().slice(0, 7), -1);
+      setState({ attGeneralMonthKey: nextMonth });
       return;
     }
-    if (action === 'toggle-person-shifts') {
-      const pk = btn.dataset.personKey;
-      if (!pk) return;
-      const cur = state.attExpandedDetailPersons || {};
-      setState({ attExpandedDetailPersons: { ...cur, [pk]: !cur[pk] } });
+    if (action === 'general-cal-next') {
+      const nextMonth = shiftMonthKey(state.attGeneralMonthKey || currentTodayDateKey().slice(0, 7), 1);
+      setState({ attGeneralMonthKey: nextMonth });
+      return;
+    }
+    if (action === 'general-cal-today') {
+      const tk = currentTodayDateKey();
+      setState({ attGeneralMonthKey: tk.slice(0, 7), attGeneralSelectedDateKey: tk });
+      return;
+    }
+    if (action === 'select-general-cal-day') {
+      const dk = btn.dataset.calDate;
+      if (!dk) return;
+      setState({ attGeneralSelectedDateKey: dk, attGeneralMonthKey: dk.slice(0, 7) });
       return;
     }
     if (action === 'export-excel') {
@@ -932,8 +998,15 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
       }
       return;
     }
-    if (action === 'config-schedule') {
-      openScheduleModal(selectedRealProject, activeProjects, state.workspaceSchedules || {}, codeCatalog);
+    if (action === 'open-general-settings' || action === 'config-schedule') {
+      openGeneralAttendanceSettingsModal({
+        initialProject: selectedRealProject,
+        allProjects: activeProjects,
+        workspaceSchedules: state.workspaceSchedules || {},
+        workspaceAttendanceSettings: state.workspaceAttendanceSettings,
+        codeCatalog,
+        canEdit: !!state.capabilities?.canApproveAllAttendanceRequests,
+      });
       return;
     }
     if (action === 'edit-attendance-row' || action === 'delete-attendance-row') {
@@ -996,7 +1069,8 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
 
     if (!project) return;
 
-    const allowedWorkTypes = selectableWorkTypesFor(isCorporateSolo, isBodegueroSolo, !!selectedRealProject);
+    const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
+    const allowedWorkTypes = selectableWorkTypesFor(isCorporateSolo, isBodegueroSolo, !!selectedRealProject, markingSettings);
     const fallbackWt = isCorporateSolo ? 'OFICINA' : isBodegueroSolo ? 'BODEGA' : 'PROYECTO';
     const customActivities = codeCatalog.customActivities || [];
     const customActivityId =
@@ -1059,8 +1133,6 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
     } else if (action === 'select-att-modality') {
       if (isSoloRestricted) return;
       setState({ attModality: clampModalityForWorkType(workType, btn.dataset.mod) });
-    } else if (action === 'toggle-att-holiday') {
-      setState({ attHoliday: !state.attHoliday });
     } else if (action === 'mark-entry' || action === 'mark-exit') {
       if (!isActorEligible) {
         showToast('Tu ficha de personal debe tener correo y código asignado para registrar asistencia');
@@ -1106,6 +1178,30 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         return;
       }
       openPastDateModal(project, selectedCrewMembers, roster, state, isApprover, myRole);
+    } else if (action === 'general-register-hours' || action === 'open-unmarked-past-date') {
+      const targetDate = btn.dataset.calDate || currentTodayDateKey();
+      const targetEmail = normalizeEmail(btn.dataset.email || '');
+      if (targetDate > currentTodayDateKey()) {
+        showToast('No puedes registrar horas en fechas futuras');
+        return;
+      }
+      const targetProf = targetEmail
+        ? resolveWorkerProfileForIdentity(state.workerProfiles, targetEmail)
+        : null;
+      const targetMember = targetEmail
+        ? [{
+            email: targetEmail,
+            displayName: targetProf?.displayName || targetEmail.split('@')[0],
+            userCode: targetProf?.userCode || '',
+          }]
+        : selectedCrewMembers;
+      const targetProj = (selectedRealProject || project);
+      const targetApprover = effectiveIsApproverAdmin(targetProj, state.capabilities, state.userEmail, state.userUid);
+      const targetRole = effectiveRoleForProject(targetProj, state.capabilities, state.userEmail, state.userUid);
+      openPastDateModal(targetProj, targetMember, roster, state, targetApprover, targetRole, {
+        initialDateKey: targetDate,
+        initialMemberEmails: targetEmail ? [targetEmail] : null,
+      });
     }
     } catch (err) {
       console.error('[Attendance] action error:', err);
@@ -1148,16 +1244,27 @@ function openCrewConfirmModal({
   const soloLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
   const pendingEntryReqsToday = Object.values(state.approvalsByProject || {})
     .flat()
-    .filter(
-      (r) =>
-        r.projectId === project.id &&
-        r.dateKey === todayKey &&
-        r.status === 'PENDING' &&
-        (r.requestType === 'ENTRY' || r.requestType === 'MANUAL_ENTRY') &&
-        (r.workType || 'PROYECTO') === workType &&
-        (workType !== 'CUSTOM' || r.customActivityId === customActivityId) &&
-        !!String(r.entryTime || '').trim()
-    );
+    .filter((r) => {
+      if (
+        r.projectId !== project.id ||
+        r.dateKey !== todayKey ||
+        r.status !== 'PENDING' ||
+        (r.requestType !== 'ENTRY' && r.requestType !== 'MANUAL_ENTRY') ||
+        !String(r.entryTime || '').trim()
+      ) {
+        return false;
+      }
+      const reqWt = (r.workType || 'PROYECTO').toUpperCase();
+      if (reqWt === workType) {
+        return workType !== 'CUSTOM' || r.customActivityId === customActivityId;
+      }
+      return (
+        !isSoloRestricted &&
+        workType === 'PROYECTO' &&
+        reqWt === 'BODEGA' &&
+        isOfficialBodegueroMember(project, r.targetUserEmail || r.requesterEmail, state.workerProfiles)
+      );
+    });
   const findMemberRecordPre = (m) => {
     const uid = m.email === state.userEmail ? state.userUid : '';
     const matches = existingForDate.filter((r) =>
@@ -1189,6 +1296,14 @@ function openCrewConfirmModal({
   if (!isEntry && workType !== 'CASA') {
     for (const r of existingForDate) {
       if (!String(r.entryTime || '').trim()) continue;
+      const rWt = String(r.workType || 'PROYECTO').toUpperCase();
+      const matchesScope =
+        (rWt === workType && (workType !== 'CUSTOM' || r.customActivityId === customActivityId)) ||
+        (!isSoloRestricted &&
+          workType === 'PROYECTO' &&
+          rWt === 'BODEGA' &&
+          isOfficialBodegueroMember(project, r.userEmail, state.workerProfiles));
+      if (!matchesScope) continue;
       const wp = resolveWorkerProfileForIdentity(state.workerProfiles, r.userEmail, r.userCode);
       const em = normalizeEmail(wp?.email || r.userEmail);
       if (!em || (state.workerProfilesLoaded && !hasValidAttendanceFicha(wp))) continue;
@@ -1253,12 +1368,10 @@ function openCrewConfirmModal({
     workType === 'PROYECTO'
       ? `${project.code ? `${project.code} · ` : ''}${project.name} · ${modality === 'STANDBY' ? 'Standby' : 'Normal'}`
       : pillLabelForWorkType(codeCatalog, workType, customActivityId);
-  const holidaySuffix = state.attHoliday && workType !== 'CASA' ? ' · Feriado 100%' : '';
-
   openModal(
     modalTitle,
     `<div class="list-stack" id="cc-modal-wrap">
-      <div style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-6px;">${esc(placeSubtitle)}${esc(holidaySuffix)}</div>
+      <div style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-6px;">${esc(placeSubtitle)}</div>
       <div id="cc-missing-warning"></div>
       ${
         soloLocked
@@ -1439,7 +1552,11 @@ function openCrewConfirmModal({
         const chipsHtml = [...memberMap.values()]
           .map((m) => {
             const isSel = chosen.has(m.email);
-            return `<button type="button" class="chip ${isSel ? 'selected' : ''}" data-cc-m="${esc(m.email)}">${isSel ? '✓ ' : ''}${esc(m.displayName)}</button>`;
+            const isBodOverride =
+              !soloLocked &&
+              workType === 'PROYECTO' &&
+              isOfficialBodegueroMember(project, m.email, state.workerProfiles);
+            return `<button type="button" class="chip ${isSel ? 'selected' : ''}" data-cc-m="${esc(m.email)}">${isSel ? '✓ ' : ''}${esc(m.displayName)}${isBodOverride ? ' · Bodega' : ''}</button>`;
           })
           .join('');
         chipsEl.innerHTML = `${chipsHtml}<button type="button" class="chip" id="cc-add-ficha-btn">+ Añadir</button>`;
@@ -1727,7 +1844,7 @@ function openCrewConfirmModal({
               modality,
               latitude: coords.latitude,
               longitude: coords.longitude,
-              holiday: !!state.attHoliday,
+              holiday: false,
               manualTime: isManualTime,
               note: noteToSave || null,
               existingRecordsForDate: existingForDate,
@@ -1753,7 +1870,7 @@ function openCrewConfirmModal({
                 modality,
                 latitude: coords.latitude,
                 longitude: coords.longitude,
-                holiday: !!state.attHoliday,
+                holiday: false,
                 manualTime: isManualTime,
                 note: noteToSave || null,
                 existingRecordsForDate: existingForDate,
@@ -1777,7 +1894,7 @@ function openCrewConfirmModal({
                 modality,
                 latitude: coords.latitude,
                 longitude: coords.longitude,
-                holiday: !!state.attHoliday,
+                holiday: false,
                 manualTime: isManualTime,
                 note: noteToSave || null,
                 existingRecordsForDate: existingForDate,
@@ -1905,8 +2022,8 @@ function openTodayLunchModal({
       <div class="muted" style="font-size:13px;">
         ${
           soloLunchLocked
-            ? 'Registra la hora de colación en tu marcación de hoy (informativa; no resta horas del día).'
-            : `Registra la hora de colación para la cuadrilla (${selectedCrewMembers.length} ${selectedCrewMembers.length === 1 ? 'integrante' : 'integrantes'}) · solo informativa, no resta horas del día.`
+            ? 'Registra la hora de colación en tu marcación de hoy.'
+            : `Registra la hora de colación para la cuadrilla (${selectedCrewMembers.length} ${selectedCrewMembers.length === 1 ? 'integrante' : 'integrantes'}).`
         }
       </div>
       ${
@@ -1948,10 +2065,20 @@ function parseWtChoice(rawVal) {
   return { workType: val, customActivityId: '' };
 }
 
-function openPastDateModal(project, initialMembers, roster, state, isApprover, myRole) {
+export function openPastDateModal(project, initialMembers, roster, state, isApprover, myRole, opts = {}) {
   const isSoloRestricted = !!state.capabilities?.isSoloRestrictedAttendance;
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
-  const workType = state.attWorkType || (isSoloRestricted ? (state.capabilities?.isBodegueroSolo ? 'BODEGA' : 'OFICINA') : 'PROYECTO');
+  const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
+  const allowedPast = pastSelectableTypesFor(markingSettings);
+  const requestedWt = opts.initialWorkType || state.attWorkType || (isSoloRestricted ? (state.capabilities?.isBodegueroSolo ? 'BODEGA' : 'OFICINA') : 'PROYECTO');
+  const workType =
+    requestedWt === 'CUSTOM'
+      ? 'CUSTOM'
+      : allowedPast.includes(requestedWt)
+      ? requestedWt
+      : isSoloRestricted
+      ? (state.capabilities?.isBodegueroSolo ? 'BODEGA' : 'OFICINA')
+      : 'PROYECTO';
   const customActivityId = workType === 'CUSTOM' ? (state.attCustomActivityId || '') : '';
   const modality = isSoloRestricted ? 'NORMAL' : clampModalityForWorkType(workType, state.attModality || 'NORMAL');
   const placeLabel =
@@ -1960,15 +2087,38 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
       : pillLabelForWorkType(codeCatalog, workType, customActivityId);
 
   const memberMap = new Map();
-  roster.forEach((m) => {
-    if (m?.email) memberMap.set(m.email, m);
+  (roster || []).forEach((m) => {
+    if (m?.email) memberMap.set(normalizeEmail(m.email), { ...m, email: normalizeEmail(m.email) });
   });
-  initialMembers.forEach((m) => {
-    if (m?.email && !memberMap.has(m.email)) memberMap.set(m.email, m);
+  (initialMembers || []).forEach((m) => {
+    const clean = normalizeEmail(m?.email);
+    if (clean && !memberMap.has(clean)) memberMap.set(clean, { ...m, email: clean });
+  });
+  const forcedEmails = Array.isArray(opts.initialMemberEmails)
+    ? opts.initialMemberEmails.map(normalizeEmail).filter(Boolean)
+    : [];
+  forcedEmails.forEach((em) => {
+    if (!memberMap.has(em)) {
+      const prof = resolveWorkerProfileForIdentity(state.workerProfiles, em);
+      memberMap.set(em, {
+        email: em,
+        displayName: prof?.displayName || em.split('@')[0],
+        userCode: prof?.userCode || '',
+      });
+    }
   });
   const soloLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
-  const chosen = new Set(soloLocked ? [state.userEmail] : initialMembers.map((m) => m.email));
-  let isHoliday = false;
+  const initialChosenList = soloLocked
+    ? [state.userEmail]
+    : forcedEmails.length > 0
+    ? forcedEmails
+    : (initialMembers || []).map((m) => normalizeEmail(m.email)).filter(Boolean);
+  const chosen = new Set(initialChosenList);
+  const todayKeyNow = currentTodayDateKey();
+  const initialDateVal =
+    opts.initialDateKey && opts.initialDateKey <= todayKeyNow
+      ? opts.initialDateKey
+      : todayKeyNow;
   let isSubmitting = false;
   const cachedGps = getCachedGpsCoordinates();
   const gpsState = {
@@ -1982,10 +2132,13 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
   const renderMemberChips = (container) => {
     if (!container) return;
     const membersHtml = [...memberMap.values()]
-      .map(
-        (m) =>
-          `<button type="button" class="chip ${chosen.has(m.email) ? 'selected' : ''}" data-pd-m="${esc(m.email)}">${esc(m.displayName)}</button>`
-      )
+      .map((m) => {
+        const isBodOverride =
+          !soloLocked &&
+          workType === 'PROYECTO' &&
+          isOfficialBodegueroMember(project, m.email, state.workerProfiles);
+        return `<button type="button" class="chip ${chosen.has(m.email) ? 'selected' : ''}" data-pd-m="${esc(m.email)}">${esc(m.displayName)}${isBodOverride ? ' · Bodega' : ''}</button>`;
+      })
       .join('');
     container.innerHTML = `${membersHtml}<button type="button" class="chip" id="pd-add-ficha-btn">+ Añadir</button>`;
     container.querySelectorAll('[data-pd-m]').forEach((el) => {
@@ -2079,14 +2232,7 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
             </div>`
           : ''
       }
-      <div class="field"><label>Abrir calendario y marcar fecha *</label><input class="input" type="date" id="pd-date" value="${currentTodayDateKey()}" max="${currentTodayDateKey()}" required /></div>
-      ${
-        workType !== 'CASA'
-          ? `<div class="field">
-              <button type="button" class="btn btn-secondary btn-block" id="pd-holiday-btn">Marcar como feriado (100%)</button>
-            </div>`
-          : ''
-      }
+      <div class="field"><label>Abrir calendario y marcar fecha *</label><input class="input" type="date" id="pd-date" value="${esc(initialDateVal)}" max="${esc(todayKeyNow)}" required /></div>
       <button type="submit" class="btn btn-primary btn-block" id="pd-submit-btn">${isApprover ? 'Confirmar' : 'Enviar solicitud'}</button>
     </form>`,
     (body, close, registerOnClose) => {
@@ -2095,7 +2241,6 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
       }
       const submitBtn = body.querySelector('#pd-submit-btn');
       const defaultSubmitLabel = isApprover ? 'Confirmar' : 'Enviar solicitud';
-      const holidayBtn = body.querySelector('#pd-holiday-btn');
       const syncSubmitAndLocation = () => {
         if (submitBtn) {
           submitBtn.disabled = isSubmitting;
@@ -2123,12 +2268,6 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
         closeOverlayAlert();
       });
 
-      const syncHolidayBtn = () => {
-        if (!holidayBtn) return;
-        holidayBtn.className = `btn ${isHoliday ? 'btn-primary' : 'btn-secondary'} btn-block`;
-        holidayBtn.textContent = isHoliday ? '✓ Feriado marcado (100%)' : 'Marcar como feriado (100%)';
-      };
-      syncHolidayBtn();
       syncSubmitAndLocation();
       if (!gpsState.coords) {
         canAutoWarmGpsOnModalOpen().then((allowWarm) => {
@@ -2136,13 +2275,6 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
             triggerPdGps(false);
           }
         });
-      }
-
-      if (holidayBtn) {
-        holidayBtn.onclick = () => {
-          isHoliday = !isHoliday;
-          syncHolidayBtn();
-        };
       }
       const submitPastAttendance = async (coords) => {
         const dk = body.querySelector('#pd-date').value;
@@ -2172,7 +2304,7 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
               entryTime: entryVal,
               lunchTime: '',
               exitTime: exitVal,
-              holiday: workType === 'CASA' ? false : isHoliday,
+              holiday: false,
               workType,
               customActivityId,
               codeCatalog,
@@ -2198,7 +2330,7 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
               entryTime: entryVal,
               lunchTime: '',
               exitTime: exitVal,
-              holiday: workType === 'CASA' ? false : isHoliday,
+              holiday: false,
               latitude: coords.latitude,
               longitude: coords.longitude,
               manualTime: false,
@@ -2272,7 +2404,8 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
   const isBodSolo = isBodStandalone || !!state.capabilities?.isBodegueroSolo;
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
   const customActivities = codeCatalog.customActivities || [];
-  const allowedTypes = selectableWorkTypesFor(isCorpSolo, isBodSolo, !isStandalone);
+  const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
+  const allowedTypes = selectableWorkTypesFor(isCorpSolo, isBodSolo, !isStandalone, markingSettings);
   const rawWt = rec.workType || 'PROYECTO';
   const initialChoice =
     rawWt === 'CUSTOM' && customActivities.some((a) => a.id === rec.customActivityId)
@@ -2385,7 +2518,14 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
   );
 }
 
-function openScheduleModal(initialProject, allProjects = [], workspaceSchedules = {}, codeCatalog = null) {
+function openGeneralAttendanceSettingsModal({
+  initialProject,
+  allProjects = [],
+  workspaceSchedules = {},
+  workspaceAttendanceSettings = defaultAttendanceMarkingSettings(),
+  codeCatalog = null,
+  canEdit = false,
+}) {
   const targets = [
     ...(allProjects || []),
     {
@@ -2403,58 +2543,112 @@ function openScheduleModal(initialProject, allProjects = [], workspaceSchedules 
   ];
   let currentProj = targets.find((t) => t.id === initialProject?.id) || targets[0];
   const buildPolicyState = (p) => normalizePolicy(p?.overtimePolicy || defaultOvertimePolicy());
-
-  const computeNetSummary = (ljWin, friWin) => {
-    const parseGross = (w, def) => {
-      const pts = String(w || '').trim().split('-');
-      const s = parseTimeToMinutes(pts[0]);
-      const e = parseTimeToMinutes(pts[1]);
-      return s != null && e != null && e > s ? e - s : def;
-    };
-    const ljNet = netMinutesFromGrossSpan(parseGross(ljWin, 600));
-    const friNet = netMinutesFromGrossSpan(parseGross(friWin, 300));
-    return { ljNet, friNet, weeklyNet: ljNet * 4 + friNet };
-  };
-
   const initPol = buildPolicyState(currentProj);
-  const initSummary = computeNetSummary(initPol.monWindow || '08:00-18:00', initPol.friWindow || '08:00-13:00');
+  const initSettings = normalizeAttendanceMarkingSettings(workspaceAttendanceSettings);
+  let activeTab = 'marking';
 
   openModal(
-    'Configuración de jornada laboral',
-    `<form id="sched-form">
-      <div class="field"><label>Aplicar horario a</label>
-        <select class="select" id="sc-project">
-          ${targets.map((p) => `<option value="${esc(p.id)}" ${p.id === currentProj.id ? 'selected' : ''}>${p.code ? `${esc(p.code)} · ` : ''}${esc(p.name)}</option>`).join('')}
-        </select>
+    'Ajustes generales asistencias',
+    `<div>
+      <div class="tab-row">
+        <button type="button" class="tab-pill is-active" data-gs-tab="marking">Ajustes de marcado</button>
+        <button type="button" class="tab-pill" data-gs-tab="schedule">Horario laboral</button>
       </div>
-      <div class="grid-2">
-        <div class="field"><label>Lunes a Jueves (ej. 08:00-18:00)</label><input class="input" id="sc-mon" value="${esc(initPol.monWindow || '08:00-18:00')}" /></div>
-        <div class="field"><label>Viernes (ej. 08:00-15:00)</label><input class="input" id="sc-fri" value="${esc(initPol.friWindow || '08:00-13:00')}" /></div>
-      </div>
-      <div class="card-subtle" id="sc-colacion-info" style="font-size:12.5px;margin-bottom:10px;">
-        <strong>Total semanal base: ${esc(formatDurationMinutes(initSummary.weeklyNet))}</strong> (la hora de colación se registra en Excel pero no resta horas del día).
-      </div>
-      <div class="field"><label>Tope semanal (h) si no aplica horario diario</label><input class="input" type="number" id="sc-wk" value="${initPol.weeklyStandardHours || 45}" min="1" max="80" /></div>
-      <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;"><input type="checkbox" id="sc-use-daily" ${initPol.useDailySchedule ? 'checked' : ''} /> Calcular horas extra fuera del horario diario</label>
-      <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;"><input type="checkbox" id="sc-sat50" ${initPol.saturday50 ? 'checked' : ''} /> Sábados al 50%</label>
-      <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;"><input type="checkbox" id="sc-sun50" ${initPol.sunday50 ? 'checked' : ''} /> Domingos al 50%</label>
-      <label style="display:flex;align-items:center;gap:8px;margin-bottom:12px;"><input type="checkbox" id="sc-hol100" ${initPol.holiday100 ? 'checked' : ''} /> Feriados al 100%</label>
-      <button class="btn btn-primary btn-block" type="submit">Guardar configuración</button>
-    </form>`,
+
+      <form id="gs-marking-form" class="list-stack">
+        <div class="muted" style="font-size:12.5px;">Activa o desactiva qué actividades opcionales aparecen disponibles para marcar en asistencia diaria y fechas anteriores.</div>
+        <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
+          <div>
+            <strong style="font-size:13.5px;">${esc(pillLabelForWorkType(codeCatalog, 'VIAJE'))}</strong>
+            <div class="muted">Permitir marcar días en viaje</div>
+          </div>
+          <input type="checkbox" id="gs-show-viaje" ${initSettings.showViaje ? 'checked' : ''} ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
+        </label>
+        <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
+          <div>
+            <strong style="font-size:13.5px;">${esc(pillLabelForWorkType(codeCatalog, 'CONGRESO'))}</strong>
+            <div class="muted">Permitir marcar asistencia en congreso</div>
+          </div>
+          <input type="checkbox" id="gs-show-congreso" ${initSettings.showCongreso ? 'checked' : ''} ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
+        </label>
+        <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
+          <div>
+            <strong style="font-size:13.5px;">${esc(pillLabelForWorkType(codeCatalog, 'CURSO'))}</strong>
+            <div class="muted">Permitir marcar asistencia en curso</div>
+          </div>
+          <input type="checkbox" id="gs-show-curso" ${initSettings.showCurso ? 'checked' : ''} ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
+        </label>
+        ${canEdit ? `<button class="btn btn-primary btn-block" type="submit" id="gs-marking-save">Guardar ajustes de marcado</button>` : `<div class="muted">Solo Administrativo Gold o Platinum puede modificar estos ajustes.</div>`}
+      </form>
+
+      <form id="sched-form" style="display:none;">
+        <div class="field"><label>Aplicar horario a</label>
+          <select class="select" id="sc-project">
+            ${targets.map((p) => `<option value="${esc(p.id)}" ${p.id === currentProj.id ? 'selected' : ''}>${p.code ? `${esc(p.code)} · ` : ''}${esc(p.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="grid-2">
+          <div class="field"><label>Lunes a Jueves (ej. 08:00-18:00)</label><input class="input" id="sc-mon" value="${esc(initPol.monWindow || '08:00-18:00')}" /></div>
+          <div class="field"><label>Viernes (ej. 08:00-13:00)</label><input class="input" id="sc-fri" value="${esc(initPol.friWindow || '08:00-13:00')}" /></div>
+        </div>
+        <div class="grid-2">
+          <div class="field"><label>Sábado (opcional, ej. 08:00-13:00)</label><input class="input" id="sc-sat" value="${esc(!initPol.saturday50 && !initPol.saturday100 ? (initPol.satWindow || '') : '')}" placeholder="Sin horario" /></div>
+          <div class="field"><label>Domingo (opcional, ej. 08:00-13:00)</label><input class="input" id="sc-sun" value="${esc(!initPol.sunday50 && !initPol.sunday100 ? (initPol.sunWindow || '') : '')}" placeholder="Sin horario" /></div>
+        </div>
+        <button class="btn btn-primary btn-block" type="submit">Guardar horario</button>
+      </form>
+    </div>`,
     (body, close) => {
+      const markingForm = body.querySelector('#gs-marking-form');
+      const schedForm = body.querySelector('#sched-form');
+      const tabBtns = body.querySelectorAll('[data-gs-tab]');
+      const syncTabs = () => {
+        tabBtns.forEach((b) => b.classList.toggle('is-active', b.dataset.gsTab === activeTab));
+        if (markingForm) markingForm.style.display = activeTab === 'marking' ? 'flex' : 'none';
+        if (schedForm) schedForm.style.display = activeTab === 'schedule' ? 'block' : 'none';
+      };
+      tabBtns.forEach((b) => {
+        b.onclick = () => {
+          activeTab = b.dataset.gsTab || 'marking';
+          syncTabs();
+        };
+      });
+
+      if (markingForm) {
+        markingForm.onsubmit = async (ev) => {
+          ev.preventDefault();
+          if (!canEdit) return;
+          const btn = body.querySelector('#gs-marking-save');
+          if (btn) {
+            btn.disabled = true;
+            btn.textContent = 'Guardando…';
+          }
+          try {
+            await updateWorkspaceAttendanceSettings(
+              {
+                showViaje: !!body.querySelector('#gs-show-viaje')?.checked,
+                showCongreso: !!body.querySelector('#gs-show-congreso')?.checked,
+                showCurso: !!body.querySelector('#gs-show-curso')?.checked,
+              },
+              allProjects
+            );
+            close();
+            showToast('Ajustes de marcado guardados');
+          } catch (err) {
+            showToast(err.message || 'No se pudieron guardar los ajustes');
+            if (btn) {
+              btn.disabled = false;
+              btn.textContent = 'Guardar ajustes de marcado';
+            }
+          }
+        };
+      }
+
       const projSelect = body.querySelector('#sc-project');
       const monInput = body.querySelector('#sc-mon');
       const friInput = body.querySelector('#sc-fri');
-      const wkInput = body.querySelector('#sc-wk');
-      const infoBox = body.querySelector('#sc-colacion-info');
-      const refreshSummary = () => {
-        const s = computeNetSummary(monInput.value, friInput.value);
-        if (infoBox) {
-          infoBox.innerHTML = `<strong>Total semanal base: ${esc(formatDurationMinutes(s.weeklyNet))}</strong> (la hora de colación se registra en Excel pero no resta horas del día).`;
-        }
-      };
-      monInput.addEventListener('input', refreshSummary);
-      friInput.addEventListener('input', refreshSummary);
+      const satInput = body.querySelector('#sc-sat');
+      const sunInput = body.querySelector('#sc-sun');
 
       if (projSelect) {
         projSelect.onchange = () => {
@@ -2462,52 +2656,64 @@ function openScheduleModal(initialProject, allProjects = [], workspaceSchedules 
           const p = buildPolicyState(currentProj);
           monInput.value = p.monWindow || '08:00-18:00';
           friInput.value = p.friWindow || '08:00-13:00';
-          wkInput.value = p.weeklyStandardHours || 45;
-          body.querySelector('#sc-use-daily').checked = !!p.useDailySchedule;
-          body.querySelector('#sc-sat50').checked = !!p.saturday50;
-          body.querySelector('#sc-sun50').checked = !!p.sunday50;
-          body.querySelector('#sc-hol100').checked = !!p.holiday100;
-          refreshSummary();
+          if (satInput) satInput.value = !p.saturday50 && !p.saturday100 ? (p.satWindow || '') : '';
+          if (sunInput) sunInput.value = !p.sunday50 && !p.sunday100 ? (p.sunWindow || '') : '';
         };
       }
-      body.querySelector('#sched-form').onsubmit = async (ev) => {
-        ev.preventDefault();
-        const pol = buildPolicyState(currentProj);
-        const ljWin = monInput.value.trim();
-        const friWin = friInput.value.trim();
-        const s = computeNetSummary(ljWin, friWin);
-        const nextPolicy = {
-          ...pol,
-          useDailySchedule: body.querySelector('#sc-use-daily').checked,
-          weeklyStandardHours: Math.max(1, Math.min(80, Math.round(Number(wkInput.value) || 42))),
-          monWindow: ljWin,
-          tueWindow: ljWin,
-          wedWindow: ljWin,
-          thuWindow: ljWin,
-          friWindow: friWin,
-          monMinutes: s.ljNet,
-          tueMinutes: s.ljNet,
-          wedMinutes: s.ljNet,
-          thuMinutes: s.ljNet,
-          friMinutes: s.friNet,
-          saturday50: body.querySelector('#sc-sat50').checked,
-          sunday50: body.querySelector('#sc-sun50').checked,
-          saturday100: false,
-          sunday100: false,
-          holiday100: body.querySelector('#sc-hol100').checked,
-        };
-        try {
-          if (isStandaloneAttendanceProjectId(currentProj.id)) {
-            await updateWorkspaceSchedulePolicy(currentProj.id, nextPolicy, allProjects);
-          } else {
-            await updateProjectOvertimePolicy(currentProj.id, nextPolicy);
+      if (schedForm) {
+        schedForm.onsubmit = async (ev) => {
+          ev.preventDefault();
+          const pol = buildPolicyState(currentProj);
+          const ljWin = monInput.value.trim();
+          const friWin = friInput.value.trim();
+          const satWin = String(satInput?.value || '').trim();
+          const sunWin = String(sunInput?.value || '').trim();
+          const spanMinutes = (w, def) => {
+            const pts = String(w || '').trim().split('-');
+            const s = parseTimeToMinutes(pts[0]);
+            const e = parseTimeToMinutes(pts[1]);
+            return s != null && e != null && e > s ? e - s : def;
+          };
+          const ljMins = spanMinutes(ljWin, 600);
+          const friMins = spanMinutes(friWin, 300);
+          const satMins = satWin ? spanMinutes(satWin, 300) : 0;
+          const sunMins = sunWin ? spanMinutes(sunWin, 300) : 0;
+          const nextPolicy = {
+            ...pol,
+            useDailySchedule: true,
+            monWindow: ljWin,
+            tueWindow: ljWin,
+            wedWindow: ljWin,
+            thuWindow: ljWin,
+            friWindow: friWin,
+            satWindow: satWin,
+            sunWindow: sunWin,
+            monMinutes: ljMins,
+            tueMinutes: ljMins,
+            wedMinutes: ljMins,
+            thuMinutes: ljMins,
+            friMinutes: friMins,
+            satMinutes: satMins,
+            sunMinutes: sunMins,
+            saturday50: !satWin,
+            sunday50: !sunWin,
+            saturday100: false,
+            sunday100: false,
+            holiday100: false,
+          };
+          try {
+            if (isStandaloneAttendanceProjectId(currentProj.id)) {
+              await updateWorkspaceSchedulePolicy(currentProj.id, nextPolicy, allProjects);
+            } else {
+              await updateProjectOvertimePolicy(currentProj.id, nextPolicy);
+            }
+            close();
+            showToast(`Horario guardado (${currentProj.name})`);
+          } catch (err) {
+            showToast(err.message);
           }
-          close();
-          showToast(`Jornada guardada (${currentProj.name})`);
-        } catch (err) {
-          showToast(err.message);
-        }
-      };
+        };
+      }
     }
   );
 }

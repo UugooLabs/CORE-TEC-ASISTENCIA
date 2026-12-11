@@ -2838,7 +2838,7 @@ test('Excel exporters emit Desktop OOXML metadata, non-zero DOS ZIP headers, sty
   assert.deepEqual(parsedBundle.projects[0].attendanceExemptEmails, ['plat@acme.com']);
 
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(sw.includes("avance-wtg-pwa-v39"));
+  assert.ok(sw.includes("avance-wtg-pwa-v41"));
 });
 
 test('Repair Excel emits 1 row per date, enforces monotonic per-date calibrated percents, omits Generado timestamp, and keeps Desktop OOXML', async () => {
@@ -3212,6 +3212,301 @@ test('Attendance exemptions keep remaining group members markable and iOS PWA cl
     globalThis.window = prevWindow;
   }
 });
+
+test('Attendance cleanup removes Feriado toggle, worked hours/overtime calculations from Excel/UI, and uses clickable category calendar in Ficha', async () => {
+  const {
+    buildAttendanceWhatsAppMessage,
+    buildAttendanceTelegramHtmlMessage,
+    computeUserMonthlyProfileStats,
+  } = await import('./public/js/models.js');
+  const { buildWorkbookUint8Array } = await import('./public/js/xlsx-exporter.js');
+
+  const wa = buildAttendanceWhatsAppMessage({
+    isEntry: true,
+    projectName: 'Parque Sur',
+    displayDate: '05/12/2026',
+    timeHhMm: '08:00',
+    members: [{ email: 'ana@acme.com', displayName: 'Ana' }],
+    isHoliday: true,
+  });
+  assert.equal(wa.includes('Día: Feriado'), false);
+
+  const tg = buildAttendanceTelegramHtmlMessage({
+    isEntry: true,
+    projectName: 'Parque Sur',
+    displayDate: '05/12/2026',
+    timeHhMm: '08:00',
+    members: [{ email: 'ana@acme.com', displayName: 'Ana' }],
+    isHoliday: true,
+  });
+  assert.equal(tg.includes('Feriado'), false);
+
+  const stats = computeUserMonthlyProfileStats({
+    allRecords: [
+      {
+        id: 'r1',
+        userEmail: 'ana@acme.com',
+        userName: 'Ana',
+        projectId: 'p1',
+        projectName: 'Parque Sur',
+        workType: 'PROYECTO',
+        dateKey: '2026-12-05', // Saturday
+        displayDate: '05/12/2026',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        lunchTime: '13:00',
+        exitTime: '17:00',
+        holiday: true,
+      },
+    ],
+    monthKey: '2026-12',
+    targetUserEmail: 'ana@acme.com',
+    targetDisplayName: 'Ana',
+    asOfDateKey: '2026-12-05',
+  });
+  assert.equal(stats.extra100DaysCount, 0);
+  const satDay = stats.calendarDays.find((d) => d.dayOfMonth === 5);
+  assert.equal(satDay.category, 'PROJECT');
+
+  const xlsxBytes = buildWorkbookUint8Array({
+    records: [
+      {
+        id: 'r1',
+        projectId: 'p1',
+        projectName: 'Parque Sur',
+        projectCode: 'PS-1',
+        userEmail: 'ana@acme.com',
+        userName: 'Ana',
+        workType: 'PROYECTO',
+        modality: 'NORMAL',
+        dateKey: '2026-12-05',
+        displayDate: '05/12/2026',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        lunchTime: '13:00',
+        exitTime: '17:00',
+        holiday: true,
+      },
+    ],
+    projects: [{ id: 'p1', name: 'Parque Sur', code: 'PS-1' }],
+    asOfDateKey: '2026-12-05',
+  });
+  const xmlText = Buffer.from(xlsxBytes).toString('utf8');
+  assert.ok(xmlText.includes('Resumen de asistencia por integrante (días)'));
+  assert.ok(xmlText.includes('Días Proyecto'));
+  assert.ok(xmlText.includes('08:00-17:00'));
+  assert.equal(xmlText.includes('Horas totales (h)'), false);
+  assert.equal(xmlText.includes('Extra 50% (h)'), false);
+  assert.equal(xmlText.includes('Extra 100% (h)'), false);
+  assert.equal(xmlText.includes('Horas por semana'), false);
+  assert.equal(xmlText.includes('100% Extra'), false);
+  assert.equal(xmlText.includes('0.00 h'), false);
+
+  const fs = (await import('node:fs')).default;
+  const path = (await import('node:path')).default;
+  const attSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-attendance.js'), 'utf8');
+  assert.equal(attSrc.includes('toggle-att-holiday'), false);
+  assert.equal(attSrc.includes('para confirmar y enviar a Telegram'), false);
+  assert.equal(attSrc.includes('pd-holiday-btn'), false);
+
+  const profSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
+  assert.ok(profSrc.includes('select-self-cal-day'));
+  assert.equal(profSrc.includes('Horas por semana'), false);
+  assert.equal(profSrc.includes('100% Extra'), false);
+});
+
+test('General calendar, marking settings toggles, PROJECT_CASA_SPLIT, official bodeguero PROYECTO override, grouped records, inbox filters, and pending reminder suppression', async () => {
+  const {
+    buildGeneralAttendanceDayOverview,
+    buildGeneralCalendarMonthMap,
+    computeUserMonthlyProfileStats,
+    defaultAttendanceMarkingSettings,
+    groupAttendanceRecordsForHistory,
+    isOfficialBodegueroMember,
+    pastSelectableTypesFor,
+    selectableWorkTypesFor,
+  } = await import('./public/js/models.js');
+  const fs = (await import('node:fs')).default;
+  const path = (await import('node:path')).default;
+
+  // 1. Marking settings toggles control VIAJE, CONGRESO, CURSO visibility
+  const defSettings = defaultAttendanceMarkingSettings();
+  assert.deepEqual(defSettings, { showViaje: true, showCongreso: true, showCurso: true });
+  const hiddenSettings = { showViaje: false, showCongreso: false, showCurso: false };
+  assert.deepEqual(
+    selectableWorkTypesFor(false, false, true, hiddenSettings),
+    ['PROYECTO', 'OFICINA', 'BODEGA']
+  );
+  assert.deepEqual(
+    pastSelectableTypesFor(hiddenSettings),
+    ['PROYECTO', 'OFICINA', 'BODEGA']
+  );
+  assert.equal(
+    selectableWorkTypesFor(false, false, true, { showViaje: true, showCongreso: false, showCurso: true }).includes('CONGRESO'),
+    false
+  );
+
+  // 2. PROJECT_CASA_SPLIT for displaced project days with no entered hours
+  const dispProj = { id: 'p_disp', name: 'Parque Norte', code: 'PN-1', displaced: true };
+  const splitStats = computeUserMonthlyProfileStats({
+    allRecords: [
+      {
+        id: 'r1',
+        projectId: 'p_disp',
+        projectName: 'Parque Norte',
+        userEmail: 'ana@acme.com',
+        userName: 'Ana',
+        workType: 'PROYECTO',
+        dateKey: '2026-12-01',
+        displayDate: '01/12/2026',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        exitTime: '18:00',
+      },
+    ],
+    monthKey: '2026-12',
+    targetUserEmail: 'ana@acme.com',
+    targetDisplayName: 'Ana',
+    projects: [dispProj],
+    asOfDateKey: '2026-12-03',
+  });
+  const day2 = splitStats.calendarDays.find((d) => d.dayOfMonth === 2);
+  assert.equal(day2.category, 'PROJECT_CASA_SPLIT');
+  assert.equal(splitStats.projectDaysCount, 3);
+
+  // 3. Official bodeguero detection distinguishes official BODEGUERO from temporary warehouse keeper or admin
+  const projBod = {
+    id: 'p_b1',
+    name: 'Parque Sur',
+    ownerEmail: 'admin@acme.com',
+    adminEmails: ['admin@acme.com'],
+    supervisorEmails: ['sup@acme.com'],
+    bodegueroEmails: ['bod@acme.com', 'tempbod@acme.com'],
+    memberEmails: ['admin@acme.com', 'sup@acme.com', 'bod@acme.com', 'tempbod@acme.com', 'tec@acme.com'],
+  };
+  const profiles = [
+    { email: 'admin@acme.com', displayName: 'Admin', userCode: 'ADM-1', role: 'ADMIN', adminTier: 'PLATINUM' },
+    { email: 'sup@acme.com', displayName: 'Sup', userCode: 'SUP-1', role: 'SUPERVISOR' },
+    { email: 'bod@acme.com', displayName: 'Bod Oficial', userCode: 'BOD-1', role: 'BODEGUERO' },
+    { email: 'tempbod@acme.com', displayName: 'Bod Temp', userCode: 'TEC-2', role: 'EDITOR', temporaryWarehouseKeeper: true },
+    { email: 'tec@acme.com', displayName: 'Tecnico', userCode: 'TEC-1', role: 'EDITOR' },
+  ];
+  assert.equal(isOfficialBodegueroMember(projBod, 'bod@acme.com', profiles), true);
+  assert.equal(isOfficialBodegueroMember(projBod, 'tempbod@acme.com', profiles), false);
+  assert.equal(isOfficialBodegueroMember(projBod, 'admin@acme.com', profiles), false);
+  assert.equal(isOfficialBodegueroMember(projBod, 'tec@acme.com', profiles), false);
+
+  // 4. Grouped crew records merge joint entry including official bodeguero stored as BODEGA
+  const crewRecords = [
+    {
+      id: 'rec_tec',
+      projectId: 'p_b1',
+      projectName: 'Parque Sur',
+      projectCode: 'PS-1',
+      userEmail: 'tec@acme.com',
+      userName: 'Tecnico',
+      workType: 'PROYECTO',
+      modality: 'NORMAL',
+      dateKey: '2026-12-03',
+      displayDate: '03/12/2026',
+      monthKey: '2026-12',
+      entryTime: '08:00',
+      lunchTime: '13:00',
+      exitTime: '18:00',
+      markedByEmail: 'sup@acme.com',
+      markedAtMillis: 1000,
+    },
+    {
+      id: 'rec_bod',
+      projectId: 'p_b1',
+      projectName: 'Parque Sur',
+      projectCode: 'PS-1',
+      userEmail: 'bod@acme.com',
+      userName: 'Bod Oficial',
+      workType: 'BODEGA',
+      modality: 'NORMAL',
+      dateKey: '2026-12-03',
+      displayDate: '03/12/2026',
+      monthKey: '2026-12',
+      entryTime: '08:00',
+      lunchTime: '13:00',
+      exitTime: '18:00',
+      markedByEmail: 'sup@acme.com',
+      markedAtMillis: 1001,
+    },
+  ];
+  const grouped = groupAttendanceRecordsForHistory(crewRecords);
+  assert.equal(grouped.length, 1);
+  assert.equal(grouped[0].isGroup, true);
+  assert.equal(grouped[0].records.length, 2);
+
+  // 5. General calendar overview includes pending requests in markingMembers and omits globally exempt users from unmarkedMembers
+  const projWithExempt = {
+    ...projBod,
+    attendanceExemptEmails: ['admin@acme.com'],
+  };
+  const pendingReqs = [
+    {
+      id: 'req_1',
+      status: 'PENDING',
+      requestType: 'ENTRY',
+      projectId: 'p_b1',
+      projectName: 'Parque Sur',
+      dateKey: '2026-12-03',
+      targetUserEmail: 'tempbod@acme.com',
+      requesterEmail: 'sup@acme.com',
+      workType: 'PROYECTO',
+      entryTime: '08:15',
+    },
+  ];
+  const overview = buildGeneralAttendanceDayOverview({
+    dateKey: '2026-12-03',
+    workerProfiles: profiles,
+    projects: [projWithExempt],
+    allRecords: crewRecords,
+    allApprovalRequests: pendingReqs,
+  });
+  assert.deepEqual(
+    overview.markingMembers.map((m) => m.email).sort(),
+    ['bod@acme.com', 'tec@acme.com', 'tempbod@acme.com']
+  );
+  assert.equal(overview.markingMembers.find((m) => m.email === 'tempbod@acme.com')?.hasPendingRequest, true);
+  assert.deepEqual(
+    overview.unmarkedMembers.map((m) => m.email),
+    ['sup@acme.com']
+  );
+
+  const monthMap = buildGeneralCalendarMonthMap({
+    monthKey: '2026-12',
+    workerProfiles: profiles,
+    projects: [projWithExempt],
+    allRecords: crewRecords,
+    allApprovalRequests: pendingReqs,
+  });
+  assert.equal(monthMap.get('2026-12-03').markingCount, 3);
+  assert.equal(monthMap.get('2026-12-03').pendingCount, 1);
+  assert.equal(monthMap.get('2026-12-03').unmarkedCount, 1);
+
+  // 6. Verify PWA views & app logic have required UI/behavior updates
+  const attSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-attendance.js'), 'utf8');
+  assert.equal(attSrc.includes('Detalle por integrante'), false);
+  assert.ok(attSrc.includes('Ajustes generales asistencias'));
+  assert.ok(attSrc.includes('Calendario general de asistencia'));
+  assert.ok(attSrc.includes('open-general-settings'));
+  assert.ok(attSrc.includes('toggle-group-record-expand'));
+
+  const profSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
+  assert.equal(profSrc.includes('kpi-grid'), false);
+  assert.ok(profSrc.includes('set-inbox-filter'));
+  assert.ok(profSrc.includes('cal-register-hours'));
+  assert.ok(profSrc.includes('PROJECT_CASA_SPLIT'));
+
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
+  assert.ok(appSrc.includes('hasPendingEntryApprovalForDate'));
+  assert.ok(appSrc.includes('observeWorkspaceAttendanceSettings'));
+});
+
+
 
 
 

@@ -56,6 +56,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -81,6 +83,7 @@ import com.example.model.ApprovalRequestType
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceCrew
+import com.example.model.AttendanceMarkingSettings
 import com.example.model.AttendanceModality
 import com.example.model.AttendanceOvertimeBreakdown
 import com.example.model.AttendanceRecord
@@ -93,15 +96,13 @@ import com.example.model.PersonMonthlyAttendance
 import com.example.model.Project
 import com.example.model.WorkerProfile
 import com.example.model.WorkspaceCodeCatalog
-import com.example.model.dayRateLabelForRecord
 import com.example.model.formatCoordinatesLabel
-import com.example.model.formatDurationMinutes
-import com.example.model.formatHoursDecimal
 import com.example.model.formatLunchWindow
 import com.example.model.formatRecordLocationSummary
 import com.example.model.formatScheduleWindow
-import com.example.model.formatShortHoursMinutes
 import com.example.model.isAttendanceLateOver10Min
+import com.example.model.isOfficialBodegueroMember
+import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.normalizeUserCode
 import com.example.model.parseScheduleWindow
 import com.example.model.policyProjectKeyForRecord
@@ -179,12 +180,12 @@ fun TodayClockCard(
   selectedModality: AttendanceModality,
   todayRecordsForProject: List<AttendanceRecord>,
   todayPendingRequestsForSelected: List<AttendanceApprovalRequest> = emptyList(),
-  isTodayHoliday: Boolean,
   isMutating: Boolean,
   pendingUploadCountToday: Int = 0,
   isCorporateSolo: Boolean = false,
   isBodegueroSolo: Boolean = false,
   isAttendanceExempt: Boolean = false,
+  markingSettings: AttendanceMarkingSettings = AttendanceMarkingSettings(),
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
   onSelectProject: (Project) -> Unit,
   onSelectFixedWorkType: (AttendanceWorkType) -> Unit,
@@ -195,16 +196,16 @@ fun TodayClockCard(
   onTapLunch: () -> Unit,
   onTapExit: () -> Unit,
   onLongPressExit: () -> Unit,
-  onToggleTodayHoliday: () -> Unit,
   onOpenPastDialog: () -> Unit,
 ) {
   val isDark = LocalIsDarkTheme.current
   val isSoloRestricted = isCorporateSolo || isBodegueroSolo
-  val selectableTypes = remember(isCorporateSolo, isBodegueroSolo) {
+  val selectableTypes = remember(isCorporateSolo, isBodegueroSolo, markingSettings) {
     AttendanceWorkType.selectableTypesFor(
       isCorporateSolo = isCorporateSolo,
       isBodegueroSolo = isBodegueroSolo,
       includeProyecto = false,
+      markingSettings = markingSettings,
     )
   }
   val completeColor = if (isDark) CompleteGreenDark else CompleteGreenLight
@@ -487,64 +488,37 @@ fun TodayClockCard(
             )
           }
 
-          // 1-Hour Lunch Break button + Holiday toggle button
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          // 1-Hour Lunch Break button
+          val lunchActive = markedLunches.isNotEmpty()
+          val lunchText = if (lunchActive) {
+            "Almuerzo: ${markedLunches.last().lunchTime} (1h)"
+          } else {
+            "Hora de almuerzo (1h)"
+          }
+          OutlinedButton(
+            onClick = onTapLunch,
+            enabled = !isMutating,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(
+              width = if (lunchActive) 1.5.dp else 1.dp,
+              color = if (lunchActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+            ),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("mark_today_lunch_button"),
           ) {
-            val lunchActive = markedLunches.isNotEmpty()
-            val lunchText = if (lunchActive) {
-              "Almuerzo: ${markedLunches.last().lunchTime} (1h)"
-            } else {
-              "Hora de almuerzo (1h)"
-            }
-            OutlinedButton(
-              onClick = onTapLunch,
-              enabled = !isMutating,
-              shape = RoundedCornerShape(12.dp),
-              border = BorderStroke(
-                width = if (lunchActive) 1.5.dp else 1.dp,
-                color = if (lunchActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-              ),
-              modifier = Modifier
-                .weight(1f)
-                .height(48.dp)
-                .testTag("mark_today_lunch_button"),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.FreeBreakfast,
-                contentDescription = "Marcar hora de almuerzo",
-                modifier = Modifier.size(16.dp),
-              )
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(
-                text = lunchText,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-
-            FilterChip(
-              selected = isTodayHoliday,
-              onClick = onToggleTodayHoliday,
-              enabled = !isMutating,
-              leadingIcon = {
-                Icon(
-                  imageVector = Icons.Rounded.EventAvailable,
-                  contentDescription = null,
-                  modifier = Modifier.size(16.dp),
-                )
-              },
-              label = {
-                Text(
-                  text = if (isTodayHoliday) "Feriado 100%" else "Feriado",
-                  maxLines = 1,
-                )
-              },
-              modifier = Modifier
-                .height(48.dp)
-                .testTag("toggle_today_holiday_button"),
+            Icon(
+              imageVector = Icons.Rounded.FreeBreakfast,
+              contentDescription = "Marcar hora de almuerzo",
+              modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = lunchText,
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
             )
           }
 
@@ -560,12 +534,6 @@ fun TodayClockCard(
               color = MaterialTheme.colorScheme.primary,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
-            )
-          } else {
-            Text(
-              text = "Toca Ingreso o Salida para confirmar y enviar a Telegram · El almuerzo queda registrado sin descontar horas · Mantén presionado para hora manual",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
 
@@ -673,9 +641,14 @@ fun CrewConfirmAndShareDialog(
             resolveWorkerProfileForIdentity(workerProfiles, reqEffectiveTarget, reqTargetCode)?.let { wp ->
               wp.normalizedEmail == em || (code.isNotBlank() && wp.normalizedUserCode == code)
             } == true)
+      val isOfficialBodUnderProyecto = workType == AttendanceWorkType.PROYECTO &&
+        !isStandaloneAttendanceProjectId(project.id) &&
+        isOfficialBodegueroMember(project, em, workerProfiles)
+      val workTypeMatches = req.resolvedWorkType == workType ||
+        (isOfficialBodUnderProyecto && req.resolvedWorkType == AttendanceWorkType.BODEGA)
       req.resolvedStatus == ApprovalStatus.PENDING &&
         (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
-        req.resolvedWorkType == workType &&
+        workTypeMatches &&
         (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId) &&
         req.entryTime.isNotBlank() &&
         reqMatchesIdentity
@@ -835,6 +808,10 @@ fun CrewConfirmAndShareDialog(
           ) {
             predefinedMembers.forEach { member ->
               val selected = member.normalizedEmail in activeEmails
+              val isBodMember = workType == AttendanceWorkType.PROYECTO &&
+                !isStandaloneAttendanceProjectId(project.id) &&
+                isOfficialBodegueroMember(project, member.normalizedEmail, workerProfiles)
+              val chipLabel = if (isBodMember) "${member.bestLabel()} · Bodega" else member.bestLabel()
               FilterChip(
                 selected = selected,
                 onClick = { onToggleMember(member) },
@@ -845,7 +822,7 @@ fun CrewConfirmAndShareDialog(
                 } else null,
                 label = {
                   Text(
-                    text = member.bestLabel(),
+                    text = chipLabel,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                   )
@@ -1194,68 +1171,10 @@ fun PersonAttendanceDetailsCard(
           )
         }
 
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-          Surface(
-            color = accentColor.copy(alpha = 0.14f),
-            shape = RoundedCornerShape(10.dp),
-          ) {
-            Column(
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-              horizontalAlignment = Alignment.End,
-            ) {
-              Text(
-                text = formatDurationMinutes(person.totalMinutes),
-                style = MonoMetricStyle.copy(fontSize = 13.sp, color = accentColor),
-              )
-              Text(
-                text = formatHoursDecimal(person.totalMinutes),
-                style = MonoMetricStyle.copy(fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant),
-              )
-            }
-          }
-          Icon(
-            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-            contentDescription = if (expanded) "Contraer fechas" else "Ver fechas",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-      }
-
-      // Overtime + Standby breakdown strip per person (explicitly shown in HOURS)
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-      ) {
-        OvertimeMiniChip(
-          label = "Normales",
-          value = "${formatDurationMinutes(person.normalMinutes)}\n${formatHoursDecimal(person.normalMinutes)}",
-          accent = MaterialTheme.colorScheme.onSurface,
-          container = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-          modifier = Modifier.weight(1f),
-        )
-        OvertimeMiniChip(
-          label = "50%",
-          value = "${formatDurationMinutes(person.overtime50Minutes)}\n${formatHoursDecimal(person.overtime50Minutes)}",
-          accent = if (person.overtime50Minutes > 0) extra50Color else MaterialTheme.colorScheme.onSurfaceVariant,
-          container = if (person.overtime50Minutes > 0) extra50Color.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-          modifier = Modifier.weight(1f),
-        )
-        OvertimeMiniChip(
-          label = "100%",
-          value = "${formatDurationMinutes(person.overtime100Minutes)}\n${formatHoursDecimal(person.overtime100Minutes)}",
-          accent = if (person.overtime100Minutes > 0) extra100Color else MaterialTheme.colorScheme.onSurfaceVariant,
-          container = if (person.overtime100Minutes > 0) extra100Color.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-          modifier = Modifier.weight(1f),
-        )
-        OvertimeMiniChip(
-          label = "Standby",
-          value = "${formatDurationMinutes(person.standbyMinutes)}\n${formatHoursDecimal(person.standbyMinutes)}",
-          accent = if (person.standbyMinutes > 0) standbyAccent else MaterialTheme.colorScheme.onSurfaceVariant,
-          container = if (person.standbyMinutes > 0) standbyBg.copy(alpha = 0.7f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-          modifier = Modifier.weight(1f),
+        Icon(
+          imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+          contentDescription = if (expanded) "Contraer fechas" else "Ver fechas",
+          tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
 
@@ -1306,26 +1225,14 @@ fun PersonAttendanceDetailsCard(
             val isStandby = modality == AttendanceModality.STANDBY && workType != AttendanceWorkType.CASA
             val (wtBg, wtFg) = workTypeVisualColors(workType, isDark)
             val markerLabel = resolveMarkerLabel(rec, proj, workerProfiles)
-            val recBreakdown = overtimeByRecordKey[rec.uniqueRecordKey]
-            val recPolicy = policyByProject[policyProjectKeyForRecord(rec)] ?: policyByProject[rec.projectId] ?: defaultPolicy
-            val specialDayLabel = dayRateLabelForRecord(rec, recPolicy)
             val rateBadgeText = when {
               workType == AttendanceWorkType.CASA -> "001 · Casa"
               isStandby -> "Standby"
-              recBreakdown != null && recBreakdown.overtime100Minutes > 0 ->
-                specialDayLabel ?: "100%: ${formatDurationMinutes(recBreakdown.overtime100Minutes)}"
-              recBreakdown != null && recBreakdown.overtime50Minutes > 0 ->
-                "Extra 50%: ${formatDurationMinutes(recBreakdown.overtime50Minutes)}"
-              specialDayLabel != null -> specialDayLabel
-              rec.durationMinutes > 0 -> "Normal"
-              else -> null
+              else -> "Normal"
             }
             val rateBadgeColor = when {
               workType == AttendanceWorkType.CASA -> casaColor
               isStandby -> standbyAccent
-              recBreakdown != null && recBreakdown.overtime100Minutes > 0 -> extra100Color
-              recBreakdown != null && recBreakdown.overtime50Minutes > 0 -> extra50Color
-              specialDayLabel != null -> extra100Color
               else -> accentColor
             }
             val auditTime = rec.resolvedMarkedAtMillis
@@ -1351,35 +1258,12 @@ fun PersonAttendanceDetailsCard(
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
               ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                  Text(
-                    text = "${rec.displayDate} · $titlePrefix$placeTitle",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                  )
-                  Text(
-                    text = when {
-                      workType == AttendanceWorkType.CASA -> "0.00 h"
-                      rec.durationMinutes > 0 -> "${formatDurationMinutes(rec.durationMinutes)} (${formatHoursDecimal(rec.durationMinutes)})"
-                      else -> "Sin salida"
-                    },
-                    style = MonoMetricStyle.copy(
-                      fontSize = 12.sp,
-                      color = when {
-                        workType == AttendanceWorkType.CASA -> casaColor
-                        isStandby -> standbyAccent
-                        rec.durationMinutes > 0 -> accentColor
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                      },
-                    ),
-                  )
-                }
+                Text(
+                  text = "${rec.displayDate} · $titlePrefix$placeTitle",
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
                 Row(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.SpaceBetween,
@@ -1398,38 +1282,16 @@ fun PersonAttendanceDetailsCard(
                     ),
                     modifier = Modifier.weight(1f),
                   )
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  Surface(
+                    color = rateBadgeColor.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(6.dp),
                   ) {
-                    if (rateBadgeText != null) {
-                      Surface(
-                        color = rateBadgeColor.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(6.dp),
-                      ) {
-                        Text(
-                          text = rateBadgeText,
-                          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                          color = rateBadgeColor,
-                          modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                      }
-                    }
-                    if (onToggleRecordHoliday != null && workType != AttendanceWorkType.CASA) {
-                      Surface(
-                        color = if (rec.holiday) extra100Color.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surface,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, if (rec.holiday) extra100Color else MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.clickable { onToggleRecordHoliday(rec) },
-                      ) {
-                        Text(
-                          text = if (rec.holiday) "Feriado ✓" else "Feriado",
-                          style = MaterialTheme.typography.labelSmall,
-                          color = if (rec.holiday) extra100Color else MaterialTheme.colorScheme.onSurfaceVariant,
-                          modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                      }
-                    }
+                    Text(
+                      text = rateBadgeText,
+                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                      color = rateBadgeColor,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
                   }
                 }
                 if (markerLabel != null || auditTime != null) {
@@ -1457,38 +1319,6 @@ fun PersonAttendanceDetailsCard(
           }
         }
       }
-    }
-  }
-}
-
-@Composable
-private fun OvertimeMiniChip(
-  label: String,
-  value: String,
-  accent: Color,
-  container: Color,
-  modifier: Modifier = Modifier,
-) {
-  Surface(
-    modifier = modifier,
-    color = container,
-    shape = RoundedCornerShape(10.dp),
-  ) {
-    Column(
-      modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-      verticalArrangement = Arrangement.spacedBy(1.dp),
-    ) {
-      Text(
-        text = label,
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 1,
-      )
-      Text(
-        text = value,
-        style = MonoMetricStyle.copy(fontSize = 11.sp, color = accent),
-        maxLines = 2,
-      )
     }
   }
 }
@@ -1522,6 +1352,8 @@ fun AddPastAttendanceDialog(
   workerProfiles: List<WorkerProfile> = emptyList(),
   defaultSelf: CrewMember,
   isSoloRestricted: Boolean = false,
+  initialDateKey: String? = null,
+  initialSelectedMembers: List<CrewMember>? = null,
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
   approvalNoticeForProject: (Project, Boolean) -> String? = { _, _ -> null },
   hasLocationPermission: Boolean = true,
@@ -1568,15 +1400,40 @@ fun AddPastAttendanceDialog(
   }
 
   val effectivePastSolo = isSoloRestricted || !workType.allowsCrewSelection
-  var selectedUtcMillis by remember { mutableLongStateOf(todayUtcMillis()) }
+  val resolvedInitialUtcMillis = remember(initialDateKey) {
+    val clean = initialDateKey?.trim().orEmpty()
+    val parts = clean.split("-")
+    if (parts.size == 3) {
+      val y = parts[0].toIntOrNull()
+      val m = parts[1].toIntOrNull()
+      val d = parts[2].toIntOrNull()
+      if (y != null && m != null && d != null && m in 1..12 && d in 1..31) {
+        Calendar.getInstance(utc).apply {
+          clear()
+          set(Calendar.YEAR, y)
+          set(Calendar.MONTH, m - 1)
+          set(Calendar.DAY_OF_MONTH, d)
+        }.timeInMillis
+      } else {
+        todayUtcMillis()
+      }
+    } else {
+      todayUtcMillis()
+    }
+  }
+  var selectedUtcMillis by remember(resolvedInitialUtcMillis) { mutableLongStateOf(resolvedInitialUtcMillis) }
+  var appliedInitialMembers by remember(initialDateKey, initialSelectedMembers) { mutableStateOf(false) }
   var entryTime by remember { mutableStateOf("08:00") }
   var exitTime by remember { mutableStateOf("18:00") }
-  var isHoliday by remember { mutableStateOf(false) }
   var preservedLunchTime by remember { mutableStateOf("") }
   var localExtraMembers by remember { mutableStateOf<List<CrewMember>>(emptyList()) }
   var selectedMembers by remember {
     mutableStateOf(
-      if (effectivePastSolo) listOf(defaultSelf) else predefinedMembers.ifEmpty { listOf(defaultSelf) }
+      when {
+        effectivePastSolo -> listOf(defaultSelf)
+        !initialSelectedMembers.isNullOrEmpty() -> initialSelectedMembers
+        else -> predefinedMembers.ifEmpty { listOf(defaultSelf) }
+      }
     )
   }
   var showAddMemberDialog by remember { mutableStateOf(false) }
@@ -1592,28 +1449,27 @@ fun AddPastAttendanceDialog(
       .toSet()
   }
 
-  val holidayDateKeys = remember(allRecords, project.id) {
-    allRecords
-      .filter { it.projectId == project.id && it.holiday }
-      .map { it.dateKey }
-      .toSet()
-  }
-
   val existingForDate = remember(allRecords, project.id, selectedDateKey) {
     allRecords.filter { it.projectId == project.id && it.dateKey == selectedDateKey }
   }
 
-  // Load saved entry/exit/holiday/members when selecting a registered date while preserving main page selection
+  // Load saved entry/exit/members when selecting a registered date while preserving initial preselection if provided
   LaunchedEffect(project.id, selectedDateKey, effectivePastSolo) {
+    val preserveInitial = !appliedInitialMembers &&
+      !effectivePastSolo &&
+      !initialSelectedMembers.isNullOrEmpty() &&
+      (initialDateKey.isNullOrBlank() || selectedDateKey == initialDateKey)
+    if (preserveInitial) {
+      appliedInitialMembers = true
+    }
     if (existingForDate.isNotEmpty()) {
       entryTime = existingForDate.firstOrNull { it.entryTime.isNotBlank() }?.entryTime ?: "08:00"
       exitTime = existingForDate.firstOrNull { it.exitTime.isNotBlank() }?.exitTime.orEmpty()
       preservedLunchTime = existingForDate.firstOrNull { it.lunchTime.isNotBlank() }?.lunchTime.orEmpty()
-      isHoliday = existingForDate.any { it.holiday }
-      selectedMembers = if (effectivePastSolo) {
-        listOf(defaultSelf)
-      } else {
-        existingForDate
+      selectedMembers = when {
+        effectivePastSolo -> listOf(defaultSelf)
+        preserveInitial -> initialSelectedMembers.orEmpty()
+        else -> existingForDate
           .distinctBy { it.normalizedEmail.ifBlank { it.userId } }
           .map { rec ->
             CrewMember(
@@ -1626,18 +1482,16 @@ fun AddPastAttendanceDialog(
       entryTime = "08:00"
       exitTime = "18:00"
       preservedLunchTime = ""
-      isHoliday = false
-      selectedMembers = if (effectivePastSolo) {
-        listOf(defaultSelf)
-      } else {
-        predefinedMembers.ifEmpty { listOf(defaultSelf) }
+      selectedMembers = when {
+        effectivePastSolo -> listOf(defaultSelf)
+        preserveInitial -> initialSelectedMembers.orEmpty()
+        else -> predefinedMembers.ifEmpty { listOf(defaultSelf) }
       }
     }
   }
 
   val existingEntrySnapshot = existingForDate.firstOrNull { it.entryTime.isNotBlank() }?.entryTime.orEmpty()
   val existingExitSnapshot = existingForDate.firstOrNull { it.exitTime.isNotBlank() }?.exitTime.orEmpty()
-  val existingHolidaySnapshot = existingForDate.any { it.holiday }
   val existingWorkTypeSnapshot = existingForDate.firstOrNull()?.resolvedWorkType ?: AttendanceWorkType.PROYECTO
   val existingCustomIdSnapshot = existingForDate.firstOrNull()?.customActivityId.orEmpty()
   val existingModalitySnapshot = existingForDate.firstOrNull()?.resolvedModality ?: AttendanceModality.NORMAL
@@ -1650,7 +1504,6 @@ fun AddPastAttendanceDialog(
     modality == existingModalitySnapshot &&
     (workType == AttendanceWorkType.CASA ||
       (entryTime.trim() == existingEntrySnapshot && exitTime.trim() == existingExitSnapshot)) &&
-    isHoliday == existingHolidaySnapshot &&
     selectedMemberEmails == existingMemberEmails
 
   val chipMembers = remember(predefinedMembers, localExtraMembers, selectedMembers, defaultSelf) {
@@ -1784,6 +1637,10 @@ fun AddPastAttendanceDialog(
           ) {
             chipMembers.forEach { member ->
               val isSelected = selectedMembers.any { it.normalizedEmail == member.normalizedEmail }
+              val isBodMember = workType == AttendanceWorkType.PROYECTO &&
+                !isStandaloneAttendanceProjectId(project.id) &&
+                isOfficialBodegueroMember(project, member.normalizedEmail, workerProfiles)
+              val chipLabel = if (isBodMember) "${member.bestLabel()} · Bodega" else member.bestLabel()
               FilterChip(
                 selected = isSelected,
                 onClick = {
@@ -1796,7 +1653,7 @@ fun AddPastAttendanceDialog(
                 leadingIcon = if (isSelected) {
                   { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 } else null,
-                label = { Text(member.bestLabel(), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                label = { Text(chipLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 modifier = Modifier.testTag("past_crew_member_${member.normalizedEmail}"),
               )
             }
@@ -1864,35 +1721,6 @@ fun AddPastAttendanceDialog(
           Text("Fecha: $displayDate")
         }
 
-        // 4. Debajo del calendario: Botón para marcar si era feriado en esa fecha
-        if (workType != AttendanceWorkType.CASA) {
-          FilledTonalButton(
-            onClick = { isHoliday = !isHoliday },
-            colors = if (isHoliday) {
-              ButtonDefaults.filledTonalButtonColors(
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-              )
-            } else {
-              ButtonDefaults.filledTonalButtonColors(
-                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            },
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(48.dp)
-              .testTag("past_holiday_toggle_button"),
-          ) {
-            Icon(
-              imageVector = if (isHoliday) Icons.Rounded.Check else Icons.Rounded.EventAvailable,
-              contentDescription = null,
-              modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(if (isHoliday) "Feriado marcado (100%)" else "Marcar como feriado (100%)")
-          }
-        }
       }
     },
     confirmButton = {
@@ -1906,7 +1734,7 @@ fun AddPastAttendanceDialog(
               entryTime,
               exitTime,
               if (workType == AttendanceWorkType.CASA) "" else preservedLunchTime,
-              isHoliday,
+              false,
               "",
               workType,
               customActivityId,
@@ -1956,7 +1784,7 @@ fun AddPastAttendanceDialog(
         entryTime,
         exitTime,
         if (workType == AttendanceWorkType.CASA) "" else preservedLunchTime,
-        isHoliday,
+        false,
         "",
         workType,
         customActivityId,
@@ -2009,7 +1837,6 @@ fun AddPastAttendanceDialog(
       title = "Fecha de asistencia",
       initialUtcMillis = selectedUtcMillis,
       registeredDateKeys = registeredDateKeys,
-      holidayDateKeys = holidayDateKeys,
       onDismiss = { showDatePicker = false },
       onConfirmUtcMillis = { millis ->
         selectedUtcMillis = millis
@@ -2371,14 +2198,21 @@ private fun windowDurationOrFallback(window: String, fallbackMinutes: Int): Int 
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun OvertimeConfigDialog(
+fun GeneralAttendanceSettingsDialog(
   projects: List<Project>,
   initialProject: Project?,
   policiesByProject: Map<String, OvertimePolicy>,
   fallbackPolicy: OvertimePolicy,
+  initialMarkingSettings: AttendanceMarkingSettings,
   onDismiss: () -> Unit,
+  onSaveMarkingSettings: (AttendanceMarkingSettings) -> Unit,
   onSaveForProject: (Project, OvertimePolicy) -> Unit,
 ) {
+  var selectedTab by remember { mutableIntStateOf(0) }
+  var draftShowViaje by remember(initialMarkingSettings) { mutableStateOf(initialMarkingSettings.showViaje) }
+  var draftShowCongreso by remember(initialMarkingSettings) { mutableStateOf(initialMarkingSettings.showCongreso) }
+  var draftShowCurso by remember(initialMarkingSettings) { mutableStateOf(initialMarkingSettings.showCurso) }
+
   var editingProjectId by remember(initialProject?.id, projects) {
     mutableStateOf(initialProject?.id ?: projects.firstOrNull()?.id.orEmpty())
   }
@@ -2389,9 +2223,6 @@ fun OvertimeConfigDialog(
     val id = editingProject?.id
     if (id.isNullOrBlank()) fallbackPolicy else policiesByProject[id] ?: fallbackPolicy
   }
-
-  var useDailySchedule by remember(editingProject?.id, currentPolicy) { mutableStateOf(currentPolicy.useDailySchedule) }
-  var weeklyHours by remember(editingProject?.id, currentPolicy) { mutableIntStateOf(currentPolicy.weeklyStandardHours) }
 
   var monWindow by remember(editingProject?.id, currentPolicy) {
     mutableStateOf(resolveInitialScheduleWindow(currentPolicy.monWindow, currentPolicy.monMinutes).ifBlank { "08:00-18:00" })
@@ -2408,18 +2239,24 @@ fun OvertimeConfigDialog(
   var friWindow by remember(editingProject?.id, currentPolicy) {
     mutableStateOf(resolveInitialScheduleWindow(currentPolicy.friWindow, currentPolicy.friMinutes).ifBlank { "08:00-13:00" })
   }
+  var satEnabled by remember(editingProject?.id, currentPolicy) {
+    mutableStateOf(
+      resolveInitialScheduleWindow(currentPolicy.satWindow, currentPolicy.satMinutes).isNotBlank() &&
+        !currentPolicy.saturday50 && !currentPolicy.saturday100
+    )
+  }
+  var sunEnabled by remember(editingProject?.id, currentPolicy) {
+    mutableStateOf(
+      resolveInitialScheduleWindow(currentPolicy.sunWindow, currentPolicy.sunMinutes).isNotBlank() &&
+        !currentPolicy.sunday50 && !currentPolicy.sunday100
+    )
+  }
   var satWindow by remember(editingProject?.id, currentPolicy) {
-    mutableStateOf(resolveInitialScheduleWindow(currentPolicy.satWindow, currentPolicy.satMinutes))
+    mutableStateOf(resolveInitialScheduleWindow(currentPolicy.satWindow, currentPolicy.satMinutes).ifBlank { "08:00-13:00" })
   }
   var sunWindow by remember(editingProject?.id, currentPolicy) {
-    mutableStateOf(resolveInitialScheduleWindow(currentPolicy.sunWindow, currentPolicy.sunMinutes))
+    mutableStateOf(resolveInitialScheduleWindow(currentPolicy.sunWindow, currentPolicy.sunMinutes).ifBlank { "08:00-13:00" })
   }
-
-  var saturday50 by remember(editingProject?.id, currentPolicy) { mutableStateOf(currentPolicy.saturday50) }
-  var sunday50 by remember(editingProject?.id, currentPolicy) { mutableStateOf(currentPolicy.sunday50) }
-  var saturday100 by remember(editingProject?.id, currentPolicy) { mutableStateOf(currentPolicy.saturday100) }
-  var sunday100 by remember(editingProject?.id, currentPolicy) { mutableStateOf(currentPolicy.sunday100) }
-  var holiday100 by remember(editingProject?.id, currentPolicy) { mutableStateOf(currentPolicy.holiday100) }
 
   var customizeMonToThu by remember(editingProject?.id, currentPolicy) {
     mutableStateOf(
@@ -2433,47 +2270,49 @@ fun OvertimeConfigDialog(
   val wedMinutes = windowDurationOrFallback(wedWindow, currentPolicy.wedMinutes)
   val thuMinutes = windowDurationOrFallback(thuWindow, currentPolicy.thuMinutes)
   val friMinutes = windowDurationOrFallback(friWindow, currentPolicy.friMinutes)
-  val satMinutes = if (saturday50 || saturday100) 0 else windowDurationOrFallback(satWindow, currentPolicy.satMinutes)
-  val sunMinutes = if (sunday50 || sunday100) 0 else windowDurationOrFallback(sunWindow, currentPolicy.sunMinutes)
+  val effectiveSatWindow = if (satEnabled) satWindow else ""
+  val effectiveSunWindow = if (sunEnabled) sunWindow else ""
 
   val draftPolicy = OvertimePolicy(
-    useDailySchedule = useDailySchedule,
-    weeklyStandardHours = weeklyHours,
+    useDailySchedule = true,
+    weeklyStandardHours = currentPolicy.weeklyStandardHours,
     monMinutes = monMinutes,
     tueMinutes = tueMinutes,
     wedMinutes = wedMinutes,
     thuMinutes = thuMinutes,
     friMinutes = friMinutes,
-    satMinutes = satMinutes,
-    sunMinutes = sunMinutes,
+    satMinutes = if (satEnabled) windowDurationOrFallback(effectiveSatWindow, 300) else 0,
+    sunMinutes = if (sunEnabled) windowDurationOrFallback(effectiveSunWindow, 300) else 0,
     monWindow = monWindow,
     tueWindow = tueWindow,
     wedWindow = wedWindow,
     thuWindow = thuWindow,
     friWindow = friWindow,
-    satWindow = if (saturday50 || saturday100) "" else satWindow,
-    sunWindow = if (sunday50 || sunday100) "" else sunWindow,
-    saturday50 = saturday50,
-    sunday50 = sunday50,
-    saturday100 = saturday100,
-    sunday100 = sunday100,
-    holiday100 = holiday100,
+    satWindow = effectiveSatWindow,
+    sunWindow = effectiveSunWindow,
+    saturday50 = !satEnabled,
+    sunday50 = !sunEnabled,
+    saturday100 = false,
+    sunday100 = false,
+    holiday100 = false,
   )
 
   AlertDialog(
     onDismissRequest = onDismiss,
     title = {
       Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text("Horario laboral y horas extra")
-        if (editingProject != null) {
-          Text(
-            text = "Configuración independiente: ${editingProject.name}",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
+        Text("Ajustes generales asistencias")
+        Text(
+          text = if (selectedTab == 0) {
+            "Actividades visibles al marcar asistencia"
+          } else {
+            editingProject?.let { "Horario independiente: ${it.name}" } ?: "Horario laboral"
+          },
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.primary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
       }
     },
     text = {
@@ -2483,42 +2322,67 @@ fun OvertimeConfigDialog(
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        if (projects.size > 1) {
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            projects.forEach { proj ->
-              FilterChip(
-                selected = proj.id == editingProject?.id,
-                onClick = { editingProjectId = proj.id },
-                label = { Text(proj.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                modifier = Modifier.testTag("overtime_project_chip_${proj.id}"),
-              )
-            }
-          }
-        }
-        FlowRow(
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-          verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-          FilterChip(
-            selected = useDailySchedule,
-            onClick = { useDailySchedule = true },
-            label = { Text("Por horario (Lun–Vie)") },
-            modifier = Modifier.testTag("overtime_mode_daily_chip"),
+        TabRow(selectedTabIndex = selectedTab) {
+          Tab(
+            selected = selectedTab == 0,
+            onClick = { selectedTab = 0 },
+            text = { Text("Ajustes de marcado", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            modifier = Modifier.testTag("settings_tab_marking"),
           )
-          FilterChip(
-            selected = !useDailySchedule,
-            onClick = { useDailySchedule = false },
-            label = { Text("Total semanal") },
-            modifier = Modifier.testTag("overtime_mode_weekly_chip"),
+          Tab(
+            selected = selectedTab == 1,
+            onClick = { selectedTab = 1 },
+            text = { Text("Horario laboral", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            modifier = Modifier.testTag("settings_tab_schedule"),
           )
         }
 
-        if (useDailySchedule) {
+        if (selectedTab == 0) {
+          Text(
+            text = "Activa o desactiva si a los usuarios les aparece la opción de marcar estas actividades en asistencia:",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          MarkingSettingSwitchRow(
+            title = "Viaje (Cód. 003)",
+            subtitle = "Permite seleccionar Viaje al registrar asistencia",
+            checked = draftShowViaje,
+            onCheckedChange = { draftShowViaje = it },
+            testTag = "toggle_marking_viaje",
+          )
+          MarkingSettingSwitchRow(
+            title = "Congreso (Cód. 006)",
+            subtitle = "Permite seleccionar Congreso al registrar asistencia",
+            checked = draftShowCongreso,
+            onCheckedChange = { draftShowCongreso = it },
+            testTag = "toggle_marking_congreso",
+          )
+          MarkingSettingSwitchRow(
+            title = "Curso (Cód. 004)",
+            subtitle = "Permite seleccionar Curso al registrar asistencia",
+            checked = draftShowCurso,
+            onCheckedChange = { draftShowCurso = it },
+            testTag = "toggle_marking_curso",
+          )
+        } else {
+          if (projects.size > 1) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              projects.forEach { proj ->
+                FilterChip(
+                  selected = proj.id == editingProject?.id,
+                  onClick = { editingProjectId = proj.id },
+                  label = { Text(proj.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                  modifier = Modifier.testTag("overtime_project_chip_${proj.id}"),
+                )
+              }
+            }
+          }
+
           Row(
             modifier = Modifier
               .fillMaxWidth()
@@ -2556,7 +2420,6 @@ fun OvertimeConfigDialog(
             DayScheduleWindowRow(
               label = "Lunes a Jueves",
               window = monWindow,
-              durationMinutes = monMinutes,
               onPickStart = {
                 timeTarget = ScheduleTimeTarget("mon_thu", "Lunes a Jueves", true, monWindow)
               },
@@ -2569,7 +2432,6 @@ fun OvertimeConfigDialog(
             DayScheduleWindowRow(
               label = "Lunes",
               window = monWindow,
-              durationMinutes = monMinutes,
               onPickStart = { timeTarget = ScheduleTimeTarget("mon", "Lunes", true, monWindow) },
               onPickEnd = { timeTarget = ScheduleTimeTarget("mon", "Lunes", false, monWindow) },
               testTagPrefix = "mon",
@@ -2577,7 +2439,6 @@ fun OvertimeConfigDialog(
             DayScheduleWindowRow(
               label = "Martes",
               window = tueWindow,
-              durationMinutes = tueMinutes,
               onPickStart = { timeTarget = ScheduleTimeTarget("tue", "Martes", true, tueWindow) },
               onPickEnd = { timeTarget = ScheduleTimeTarget("tue", "Martes", false, tueWindow) },
               testTagPrefix = "tue",
@@ -2585,7 +2446,6 @@ fun OvertimeConfigDialog(
             DayScheduleWindowRow(
               label = "Miércoles",
               window = wedWindow,
-              durationMinutes = wedMinutes,
               onPickStart = { timeTarget = ScheduleTimeTarget("wed", "Miércoles", true, wedWindow) },
               onPickEnd = { timeTarget = ScheduleTimeTarget("wed", "Miércoles", false, wedWindow) },
               testTagPrefix = "wed",
@@ -2593,7 +2453,6 @@ fun OvertimeConfigDialog(
             DayScheduleWindowRow(
               label = "Jueves",
               window = thuWindow,
-              durationMinutes = thuMinutes,
               onPickStart = { timeTarget = ScheduleTimeTarget("thu", "Jueves", true, thuWindow) },
               onPickEnd = { timeTarget = ScheduleTimeTarget("thu", "Jueves", false, thuWindow) },
               testTagPrefix = "thu",
@@ -2603,170 +2462,83 @@ fun OvertimeConfigDialog(
           DayScheduleWindowRow(
             label = "Viernes",
             window = friWindow,
-            durationMinutes = friMinutes,
             onPickStart = { timeTarget = ScheduleTimeTarget("fri", "Viernes", true, friWindow) },
             onPickEnd = { timeTarget = ScheduleTimeTarget("fri", "Viernes", false, friWindow) },
             testTagPrefix = "fri",
           )
 
-          if (!saturday50 && !saturday100) {
-            DayScheduleWindowRow(
-              label = "Sábado",
-              window = satWindow.ifBlank { "08:00-13:00" },
-              durationMinutes = windowDurationOrFallback(satWindow.ifBlank { "08:00-13:00" }, 300),
-              onPickStart = { timeTarget = ScheduleTimeTarget("sat", "Sábado", true, satWindow.ifBlank { "08:00-13:00" }) },
-              onPickEnd = { timeTarget = ScheduleTimeTarget("sat", "Sábado", false, satWindow.ifBlank { "08:00-13:00" }) },
-              testTagPrefix = "sat",
-            )
-          }
-          if (!sunday50 && !sunday100) {
-            DayScheduleWindowRow(
-              label = "Domingo",
-              window = sunWindow.ifBlank { "08:00-13:00" },
-              durationMinutes = windowDurationOrFallback(sunWindow.ifBlank { "08:00-13:00" }, 300),
-              onPickStart = { timeTarget = ScheduleTimeTarget("sun", "Domingo", true, sunWindow.ifBlank { "08:00-13:00" }) },
-              onPickEnd = { timeTarget = ScheduleTimeTarget("sun", "Domingo", false, sunWindow.ifBlank { "08:00-13:00" }) },
-              testTagPrefix = "sun",
-            )
-          }
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-          Surface(
-            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Text(
-              text = "Total horario semanal: ${formatDurationMinutes(draftPolicy.configuredWeeklyScheduleMinutes)}",
-              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-              color = MaterialTheme.colorScheme.primary,
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            )
-          }
-        } else {
-          Text(
-            text = "Jornada ordinaria semanal",
-            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-          )
           Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { satEnabled = !satEnabled },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
           ) {
-            IconButton(
-              onClick = { if (weeklyHours > 20) weeklyHours-- },
-              modifier = Modifier
-                .size(48.dp)
-                .testTag("decrease_weekly_hours_button"),
-            ) {
-              Icon(Icons.Rounded.Remove, contentDescription = "Restar hora semanal")
-            }
-            Text(
-              text = "$weeklyHours h / semana",
-              style = MonoMetricStyle.copy(
-                fontSize = 18.sp,
-                color = MaterialTheme.colorScheme.primary,
-              ),
-            )
-            IconButton(
-              onClick = { if (weeklyHours < 60) weeklyHours++ },
-              modifier = Modifier
-                .size(48.dp)
-                .testTag("increase_weekly_hours_button"),
-            ) {
-              Icon(Icons.Rounded.Add, contentDescription = "Sumar hora semanal")
-            }
+            Text("Incluir Sábado", style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = satEnabled, onCheckedChange = { satEnabled = it })
           }
-        }
+          if (satEnabled) {
+            DayScheduleWindowRow(
+              label = "Sábado",
+              window = satWindow,
+              onPickStart = { timeTarget = ScheduleTimeTarget("sat", "Sábado", true, satWindow) },
+              onPickEnd = { timeTarget = ScheduleTimeTarget("sat", "Sábado", false, satWindow) },
+              testTagPrefix = "sat",
+            )
+          }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-        Text(
-          text = "Reglas de recargo (50% y 100%)",
-          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-        )
-
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clickable {
-              val next = !saturday50
-              saturday50 = next
-              if (next) saturday100 = false
-            },
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-          Text("Sábados al 50% (extra)", style = MaterialTheme.typography.bodyMedium)
-          Switch(
-            checked = saturday50,
-            onCheckedChange = {
-              saturday50 = it
-              if (it) saturday100 = false
-            },
-          )
-        }
-
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clickable {
-              val next = !sunday50
-              sunday50 = next
-              if (next) sunday100 = false
-            },
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-          Text("Domingos al 50% (extra)", style = MaterialTheme.typography.bodyMedium)
-          Switch(
-            checked = sunday50,
-            onCheckedChange = {
-              sunday50 = it
-              if (it) sunday100 = false
-            },
-          )
-        }
-
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clickable { holiday100 = !holiday100 },
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-          Text("Feriados al 100% (doble)", style = MaterialTheme.typography.bodyMedium)
-          Switch(checked = holiday100, onCheckedChange = { holiday100 = it })
-        }
-
-        Surface(
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-          shape = RoundedCornerShape(10.dp),
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Text(
-            text = if (useDailySchedule) {
-              "Cualquier hora trabajada fuera del horario configurado pasa a Extra 50%. Sábados y domingos cuentan al 50%; solo los feriados van directo a Extra 100%."
-            } else {
-              "Las horas en días hábiles que excedan ${weeklyHours}h en la semana pasan a Extra 50%. Sábados y domingos al 50%; feriados al 100%."
-            },
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(10.dp),
-          )
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { sunEnabled = !sunEnabled },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text("Incluir Domingo", style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = sunEnabled, onCheckedChange = { sunEnabled = it })
+          }
+          if (sunEnabled) {
+            DayScheduleWindowRow(
+              label = "Domingo",
+              window = sunWindow,
+              onPickStart = { timeTarget = ScheduleTimeTarget("sun", "Domingo", true, sunWindow) },
+              onPickEnd = { timeTarget = ScheduleTimeTarget("sun", "Domingo", false, sunWindow) },
+              testTagPrefix = "sun",
+            )
+          }
         }
       }
     },
     confirmButton = {
-      Button(
-        onClick = {
-          if (editingProject != null) {
-            onSaveForProject(editingProject, draftPolicy)
-          }
-        },
-        enabled = editingProject != null,
-        modifier = Modifier.testTag("save_overtime_policy_button"),
-      ) {
-        Text("Guardar")
+      if (selectedTab == 0) {
+        Button(
+          onClick = {
+            onSaveMarkingSettings(
+              AttendanceMarkingSettings(
+                showViaje = draftShowViaje,
+                showCongreso = draftShowCongreso,
+                showCurso = draftShowCurso,
+              )
+            )
+          },
+          modifier = Modifier.testTag("save_marking_settings_button"),
+        ) {
+          Text("Guardar ajustes")
+        }
+      } else {
+        Button(
+          onClick = {
+            if (editingProject != null) {
+              onSaveForProject(editingProject, draftPolicy)
+            }
+          },
+          enabled = editingProject != null,
+          modifier = Modifier.testTag("save_overtime_policy_button"),
+        ) {
+          Text("Guardar horario")
+        }
       }
     },
     dismissButton = {
@@ -2816,10 +2588,57 @@ fun OvertimeConfigDialog(
 }
 
 @Composable
+private fun MarkingSettingSwitchRow(
+  title: String,
+  subtitle: String,
+  checked: Boolean,
+  onCheckedChange: (Boolean) -> Unit,
+  testTag: String,
+) {
+  Surface(
+    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+    shape = RoundedCornerShape(12.dp),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier
+      .fillMaxWidth()
+      .clickable { onCheckedChange(!checked) }
+      .testTag(testTag),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Column(
+        modifier = Modifier
+          .weight(1f)
+          .padding(end = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        Text(
+          text = title,
+          style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+        )
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+      )
+    }
+  }
+}
+
+@Composable
 private fun DayScheduleWindowRow(
   label: String,
   window: String,
-  durationMinutes: Int,
   onPickStart: () -> Unit,
   onPickEnd: () -> Unit,
   testTagPrefix: String,
@@ -2832,25 +2651,19 @@ private fun DayScheduleWindowRow(
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(6.dp),
   ) {
-    Column(modifier = Modifier.weight(1f)) {
-      Text(
-        text = label,
-        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-      Text(
-        text = formatShortHoursMinutes(durationMinutes),
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-    }
+    Text(
+      text = label,
+      style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f),
+    )
     Surface(
       color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
       shape = RoundedCornerShape(10.dp),
       border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
       modifier = Modifier
-        .height(44.dp)
+        .height(48.dp)
         .clickable(onClick = onPickStart)
         .testTag("${testTagPrefix}_start_button"),
     ) {
@@ -2870,7 +2683,7 @@ private fun DayScheduleWindowRow(
       shape = RoundedCornerShape(10.dp),
       border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
       modifier = Modifier
-        .height(44.dp)
+        .height(48.dp)
         .clickable(onClick = onPickEnd)
         .testTag("${testTagPrefix}_end_button"),
     ) {

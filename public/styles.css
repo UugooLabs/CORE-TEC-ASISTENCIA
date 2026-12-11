@@ -687,11 +687,18 @@ button {
   text-align: center;
   font-size: 10.5px;
   border: 1px solid var(--outline-variant);
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.cal-cell.is-selected {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
 }
 
 .cal-day { font-weight: 800; font-size: 12px; }
 .cal-PROJECT { background: var(--primary-container); color: var(--on-primary-container); }
-.cal-WORK_100 { background: var(--tertiary-container); color: var(--on-tertiary-container); }
+.cal-WORK_100 { background: var(--primary-container); color: var(--on-primary-container); }
 .cal-STANDBY { background: var(--standby-bg); color: var(--standby); }
 .cal-OFICINA { background: var(--oficina-bg); color: var(--oficina); }
 .cal-BODEGA { background: var(--bodega-bg); color: var(--bodega); }
@@ -700,6 +707,7 @@ button {
 .cal-CONGRESO { background: var(--congreso-bg); color: var(--congreso); }
 .cal-CUSTOM { background: var(--oficina-bg); color: var(--oficina); }
 .cal-CASA { background: var(--casa-bg); color: var(--casa); }
+.cal-PROJECT_CASA_SPLIT { background: linear-gradient(135deg, var(--primary-container) 50%, var(--casa-bg) 50%); color: var(--on-primary-container); }
 .cal-FUTURE { background: var(--surface-variant); color: var(--text-muted); opacity: 0.6; }
 
 /* Modals & Bottom Sheets */
@@ -2454,5 +2462,166 @@ button {
 .repair-cal-dot.has-note {
   width: 6px;
   height: 6px;
+}
+
+/* Modal tabs (Ajustes generales asistencias) */
+.tab-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  background: var(--surface-variant);
+  padding: 4px;
+  border-radius: 12px;
+  margin-bottom: 12px;
+}
+
+.tab-pill {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 9px;
+  padding: 8px 10px;
+  min-height: 44px;
+  font-size: 13px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.tab-pill.is-active {
+  background: var(--surface);
+  color: var(--primary);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+/* Calendario general de asistencia (Administrativo Gold & Platinum) */
+.gen-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 5px;
+}
+
+.gen-cal-day {
+  min-height: 48px;
+  border-radius: 10px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 2px;
+  cursor: pointer;
+}
+
+.gen-cal-day.is-today {
+  border-color: var(--primary);
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.gen-cal-day.is-selected {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.gen-cal-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 6px;
+}
+
+.gen-cal-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.gen-cal-dot.is-marked { background: var(--primary); }
+.gen-cal-dot.is-pending { background: var(--tertiary); }
+.gen-cal-dot.is-unmarked { background: var(--error); }
+
+.gen-cal-avatars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gen-cal-avatar-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 66px;
+  max-width: 78px;
+  min-height: 58px;
+  padding: 6px 4px;
+  border-radius: 12px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-variant);
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.gen-cal-avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gen-cal-avatar-img .avatar {
+  width: 38px;
+  height: 38px;
+  font-size: 13px;
+}
+
+.gen-cal-status-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--surface);
+}
+
+.gen-cal-status-dot.is-marked { background: var(--primary); }
+.gen-cal-status-dot.is-pending { background: var(--tertiary); }
+.gen-cal-status-dot.is-unmarked { background: var(--error); }
+
+.gen-cal-avatar-name {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.15;
+  text-align: center;
+  max-width: 70px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gen-cal-avatar-sub {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  max-width: 70px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-members-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
 }
 

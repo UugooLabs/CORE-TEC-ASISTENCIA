@@ -142,8 +142,8 @@ import com.example.model.WorkspaceCodeCatalog
 import com.example.model.approvalNotificationKey
 import com.example.model.computeUserMonthlyProfileStats
 import com.example.model.formatCoordinatesLabel
-import com.example.model.formatDurationMinutes
 import com.example.model.formatIsoDateShortDisplay
+import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.resolveConciseCargoLabel
 import com.example.notifications.AttendanceNotificationHelper
 import com.example.telegram.TelegramBotClient
@@ -383,7 +383,6 @@ fun ProfileScreen(
         viewModel.effectiveIsSupervisor(proj, capabilities.activePreview)
       managesInbox && !req.isPending
     }.sortedByDescending { it.resolvedAtMillis.coerceAtLeast(it.requestedAtMillis) }
-      .take(25)
   }
 
   val mySubmittedRequests = remember(allApprovalRequests, cleanUserEmail) {
@@ -2164,7 +2163,7 @@ private fun SelfProfileFichaCard(
               overflow = TextOverflow.Ellipsis,
             )
             Text(
-              text = "${formatDurationMinutes(monthlyStats.totalMinutes)} · Proy ${monthlyStats.projectDaysCount}d · Bod ${monthlyStats.bodegaDaysCount}d · Casa ${monthlyStats.casaDaysCount}d",
+              text = "Proy ${monthlyStats.projectDaysCount}d · Bod ${monthlyStats.bodegaDaysCount}d · Casa ${monthlyStats.casaDaysCount}d",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,
@@ -2496,6 +2495,7 @@ private fun RoleRotationCard(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ApprovalInboxCard(
   pendingRequests: List<AttendanceApprovalRequest>,
@@ -2512,6 +2512,26 @@ private fun ApprovalInboxCard(
   onApprove: (AttendanceApprovalRequest) -> Unit,
   onReject: (AttendanceApprovalRequest) -> Unit,
 ) {
+  var historyScopeFilter by remember { mutableStateOf("ALL") }
+  val filteredHistoryRequests = remember(historyRequests, historyScopeFilter) {
+    val base = when (historyScopeFilter) {
+      "PROYECTO" -> historyRequests.filter { req ->
+        !isStandaloneAttendanceProjectId(req.projectId) &&
+          req.resolvedWorkType != AttendanceWorkType.OFICINA &&
+          req.resolvedWorkType != AttendanceWorkType.BODEGA
+      }
+      "OFICINA" -> historyRequests.filter { req ->
+        req.projectId == com.example.model.STANDALONE_OFICINA_PROJECT_ID ||
+          req.resolvedWorkType == AttendanceWorkType.OFICINA
+      }
+      "BODEGA" -> historyRequests.filter { req ->
+        req.projectId == com.example.model.STANDALONE_BODEGA_PROJECT_ID ||
+          req.resolvedWorkType == AttendanceWorkType.BODEGA
+      }
+      else -> historyRequests
+    }
+    base.take(25)
+  }
   Card(
     modifier = Modifier
       .fillMaxWidth()
@@ -2634,7 +2654,7 @@ private fun ApprovalInboxCard(
             horizontalArrangement = Arrangement.SpaceBetween,
           ) {
             Text(
-              text = "Historial reciente (${historyRequests.size})",
+              text = "Historial reciente (${filteredHistoryRequests.size})",
               style = MaterialTheme.typography.labelLarge,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2646,8 +2666,36 @@ private fun ApprovalInboxCard(
           }
           AnimatedVisibility(visible = historyExpanded) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-              historyRequests.forEach { req ->
-                ApprovalRequestStatusRow(request = req)
+              FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                listOf(
+                  "ALL" to "Todos",
+                  "PROYECTO" to "Proyecto",
+                  "OFICINA" to "Oficina",
+                  "BODEGA" to "Bodega",
+                ).forEach { (key, label) ->
+                  FilterChip(
+                    selected = historyScopeFilter == key,
+                    onClick = { historyScopeFilter = key },
+                    label = { Text(label) },
+                    modifier = Modifier.testTag("inbox_history_filter_${key.lowercase()}"),
+                  )
+                }
+              }
+              if (filteredHistoryRequests.isEmpty()) {
+                Text(
+                  text = "Sin solicitudes resueltas en este filtro.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.padding(vertical = 4.dp),
+                )
+              } else {
+                filteredHistoryRequests.forEach { req ->
+                  ApprovalRequestStatusRow(request = req)
+                }
               }
             }
           }
@@ -2709,7 +2757,6 @@ private fun ApprovalRequestRow(
       if (request.lunchTime.isNotBlank()) append(" · Alm: ${request.lunchTime}")
       if (request.exitTime.isNotBlank()) append(" · Sal: ${request.exitTime}")
       if (request.resolvedModality == AttendanceModality.STANDBY) append(" · Standby")
-      if (request.holiday) append(" · Feriado 100%")
     }
   }
   val gpsLabel = formatCoordinatesLabel(request.latitude, request.longitude)

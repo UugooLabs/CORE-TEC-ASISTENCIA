@@ -16,6 +16,7 @@ import com.example.model.ApprovalRequestType
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceCrew
+import com.example.model.AttendanceMarkingSettings
 import com.example.model.AttendanceModality
 import com.example.model.AttendanceRecord
 import com.example.model.AttendanceReminderConfig
@@ -58,6 +59,7 @@ import com.example.model.deduplicateCrewMembersByEmailAndName
 import com.example.model.eligibleConsumableProjectsForUser
 import com.example.model.formatLunchWindow
 import com.example.model.isAttendanceEligibleIdentity
+import com.example.model.isOfficialBodegueroMember
 import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.normalizeUserCode
 import com.example.model.predefinedProjectCrewMembers
@@ -663,6 +665,19 @@ class ProjectsViewModel(
         initialValue = WorkspaceCodeCatalog(),
       )
 
+  val attendanceMarkingSettings: StateFlow<AttendanceMarkingSettings> =
+    combine(
+      repository.observeWorkspaceAttendanceSettings(),
+      preferencesStore.attendanceMarkingSettings,
+    ) { remoteSettings, localSettings ->
+      remoteSettings ?: localSettings
+    }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = AttendanceMarkingSettings(),
+      )
+
   val attendanceReminderConfig: StateFlow<AttendanceReminderConfig> =
     preferencesStore.attendanceReminderConfig
       .stateIn(
@@ -762,6 +777,15 @@ class ProjectsViewModel(
           if (fichas.isNotEmpty()) {
             repository.syncAdminFichasAccess(activeProjects, fichas)
           }
+        }
+      }
+    }
+    viewModelScope.launch {
+      combine(allAttendanceState, allApprovalRequestsState) { records, requests ->
+        records.size to requests.count { it.resolvedStatus == ApprovalStatus.PENDING }
+      }.distinctUntilChanged().collect {
+        appContextRef?.get()?.let { ctx ->
+          syncAttendanceReminders(ctx)
         }
       }
     }
@@ -1737,6 +1761,25 @@ class ProjectsViewModel(
     }
   }
 
+  fun saveAttendanceMarkingSettings(settings: AttendanceMarkingSettings) {
+    if (!effectiveCapabilities.value.canApproveAllAttendanceRequests) {
+      _feedbackMessage.value = "Solo Administrativo Platinum o Gold puede modificar ajustes de marcado"
+      return
+    }
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    viewModelScope.launch {
+      _isMutating.value = true
+      preferencesStore.saveAttendanceMarkingSettings(settings)
+      val result = repository.updateWorkspaceAttendanceSettings(settings, activeProjects)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Ajustes de marcado guardados" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Ajustes de marcado guardados localmente"
+        }
+    }
+  }
+
   fun saveAttendanceReminderConfig(context: Context, config: AttendanceReminderConfig) {
     val clean = config.normalized()
     viewModelScope.launch {
@@ -1791,17 +1834,46 @@ class ProjectsViewModel(
         ((currentUserId.isNotBlank() && rec.userId == currentUserId) ||
           (cleanEmail.isNotBlank() && rec.normalizedEmail == cleanEmail))
     }
+    val myFichaCode = normalizeUserCode(
+      resolveWorkerProfileForIdentity(workerProfilesState.value, cleanEmail)?.userCode.orEmpty()
+    )
+    val myPendingToday = allApprovalRequestsState.value.filter { req ->
+      val reqType = req.resolvedType
+      req.dateKey == todayKey &&
+        req.resolvedStatus == ApprovalStatus.PENDING &&
+        (reqType == ApprovalRequestType.ENTRY ||
+          reqType == ApprovalRequestType.MANUAL_ENTRY ||
+          reqType == ApprovalRequestType.PAST_DATE) &&
+        run {
+          val targetEmail = req.targetUserEmail.trim().lowercase(Locale.ROOT)
+            .ifBlank { req.requesterEmail.trim().lowercase(Locale.ROOT) }
+          val targetCode = normalizeUserCode(req.userCode)
+          (cleanEmail.isNotBlank() && targetEmail == cleanEmail) ||
+            (myFichaCode.isNotBlank() && targetCode.isNotBlank() && targetCode == myFichaCode)
+        }
+    }
 
-    val isHomeToday = myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.CASA }
-    val hasEntry = isHomeToday || myTodayRecords.any { it.entryTime.isNotBlank() }
-    val hasExit = isHomeToday || myTodayRecords.any { it.exitTime.isNotBlank() }
+    val isHomeToday = myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.CASA } ||
+      myPendingToday.any { it.resolvedWorkType == AttendanceWorkType.CASA }
+    val hasEntry = isHomeToday ||
+      myTodayRecords.any { it.entryTime.isNotBlank() } ||
+      myPendingToday.any { it.entryTime.isNotBlank() }
+    val hasExit = isHomeToday ||
+      myTodayRecords.any { it.exitTime.isNotBlank() } ||
+      myPendingToday.any { it.exitTime.isNotBlank() }
 
     val effectivePolicyId = when {
-      caps.isCorporateSolo || myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.OFICINA } ->
+      caps.isCorporateSolo ||
+        myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.OFICINA } ||
+        myPendingToday.any { it.resolvedWorkType == AttendanceWorkType.OFICINA } ->
         STANDALONE_OFICINA_PROJECT_ID
-      caps.isBodegueroSolo || myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.BODEGA } ->
+      caps.isBodegueroSolo ||
+        myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.BODEGA } ||
+        myPendingToday.any { it.resolvedWorkType == AttendanceWorkType.BODEGA } ->
         STANDALONE_BODEGA_PROJECT_ID
-      else -> myTodayRecords.firstOrNull { it.projectId.isNotBlank() }?.projectId ?: targetProjId
+      else -> myTodayRecords.firstOrNull { it.projectId.isNotBlank() }?.projectId
+        ?: myPendingToday.firstOrNull { it.projectId.isNotBlank() }?.projectId
+        ?: targetProjId
     }
     val matchedProj = activeProjects.firstOrNull { it.id == effectivePolicyId }
     val isSuppressed = effectivePolicyId.isBlank() ||
@@ -2144,13 +2216,17 @@ class ProjectsViewModel(
     val todayRecords = allAttendanceState.value.filter { it.projectId == project.id && it.dateKey == dateKey }
     val todayPending = allApprovalRequestsState.value.filter { req ->
       val reqType = req.resolvedType
+      val targetEm = req.targetUserEmail.trim().lowercase(Locale.ROOT)
+        .ifBlank { req.requesterEmail.trim().lowercase(Locale.ROOT) }
+      val allowBodMatch = workType == AttendanceWorkType.PROYECTO &&
+        req.resolvedWorkType == AttendanceWorkType.BODEGA &&
+        isOfficialBodegueroMember(project, targetEm, profiles)
       req.projectId == project.id &&
         req.dateKey == dateKey &&
         req.resolvedStatus == ApprovalStatus.PENDING &&
         (reqType == ApprovalRequestType.ENTRY || reqType == ApprovalRequestType.MANUAL_ENTRY) &&
         req.entryTime.isNotBlank() &&
-        req.resolvedWorkType == workType &&
-        (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId)
+        ((req.resolvedWorkType == workType && (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId)) || allowBodMatch)
     }
     val enteredFromRecords = todayRecords
       .filter { it.entryTime.isNotBlank() }
@@ -2389,16 +2465,22 @@ class ProjectsViewModel(
         resolveWorkerProfileForIdentity(workerProfilesState.value, cleanEmail)?.userCode.orEmpty()
       }
     )
+    val project = resolveProjectForRecordOrRequest(projectId)
+    val isOfficialBodOnProyecto = workType == AttendanceWorkType.PROYECTO &&
+      !isStandaloneAttendanceProjectId(projectId) &&
+      project != null &&
+      isOfficialBodegueroMember(project, cleanEmail, workerProfilesState.value)
     return allApprovalRequestsState.value
       .filter { req ->
         val reqType = req.resolvedType
+        val matchesWt = (req.resolvedWorkType == workType && (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId)) ||
+          (isOfficialBodOnProyecto && req.resolvedWorkType == AttendanceWorkType.BODEGA)
         req.projectId == projectId &&
           req.dateKey == dateKey &&
           req.resolvedStatus == ApprovalStatus.PENDING &&
           (reqType == ApprovalRequestType.ENTRY || reqType == ApprovalRequestType.MANUAL_ENTRY) &&
           req.entryTime.isNotBlank() &&
-          req.resolvedWorkType == workType &&
-          (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId)
+          matchesWt
       }
       .firstOrNull { req ->
         val reqTargetEmail = req.targetUserEmail.trim().lowercase(Locale.ROOT)
@@ -2570,7 +2652,7 @@ class ProjectsViewModel(
                 displayDate = request.displayDate,
                 timeHhMm = primaryTime,
                 members = listOf(CrewMember(email = targetEmail, displayName = resolvedName)),
-                isHoliday = request.holiday,
+                isHoliday = false,
                 exitTimeHhMm = if (hasEntryAndExit) request.exitTime else null,
                 workType = wt,
                 latitude = request.latitude,
@@ -2802,11 +2884,7 @@ class ProjectsViewModel(
     } else {
       manualTime ?: SimpleDateFormat("HH:mm", Locale.US).format(now)
     }
-    val effectiveHoliday = if (workType == AttendanceWorkType.CASA) {
-      false
-    } else {
-      isHoliday ?: _todayHolidayOverrideByProject.value[project.id]
-    }
+    val effectiveHoliday = false
     val resolvedModality = clampModalityForWorkType(workType, modality)
     val cleanNote = note.trim().take(150)
     val isAdmin = effectiveIsApproverAdmin(project)
@@ -2959,11 +3037,7 @@ class ProjectsViewModel(
     } else {
       manualTime ?: SimpleDateFormat("HH:mm", Locale.US).format(now)
     }
-    val effectiveHoliday = if (workType == AttendanceWorkType.CASA) {
-      false
-    } else {
-      isHoliday ?: _todayHolidayOverrideByProject.value[project.id]
-    }
+    val effectiveHoliday = false
     val pendingEntryByEmail = effectiveMembers.associate { m ->
       m.normalizedEmail to findPendingEntryApprovalForMember(project.id, dateKey, m, workType, customActivityId)
     }
@@ -3395,7 +3469,7 @@ class ProjectsViewModel(
         else -> rep.exitTime
       },
       members = members,
-      isHoliday = if (wt == AttendanceWorkType.CASA) false else group.any { it.holiday },
+      isHoliday = false,
       exitTimeHhMm = if (isCombined && wt != AttendanceWorkType.CASA) rep.exitTime.takeIf { it.isNotBlank() } else null,
       workType = wt,
       latitude = if (isEntry) rep.entryLat else (rep.exitLat ?: rep.entryLat),
@@ -3608,26 +3682,48 @@ class ProjectsViewModel(
             val resolvedIsEntry = entryTime != null || workType == AttendanceWorkType.CASA
             val hasCombinedExit = entryTime != null && !exitTime.isNullOrBlank()
             val primaryTime = if (resolvedIsEntry) entryTime.orEmpty() else exitTime.orEmpty()
-            val anyManual = manualTime || savedRecords.any { it.manualTime }
-            launchAttendanceTelegramDispatch(
-              isEntry = resolvedIsEntry,
-              project = project,
-              displayDate = displayDate,
-              timeHhMm = primaryTime,
-              members = members,
-              isHoliday = holiday ?: (_todayHolidayOverrideByProject.value[project.id] ?: false),
-              exitTimeHhMm = if (hasCombinedExit) exitTime else null,
-              workType = workType,
-              latitude = latitude,
-              longitude = longitude,
-              lunchTimeHhMm = lunchTime.orEmpty(),
-              modality = modality ?: AttendanceModality.NORMAL,
-              customActivityId = customActivityId,
-              note = note.orEmpty(),
-              isManualTime = anyManual,
-              projectIdForMessageId = project.id,
-              recordIdsForMessageId = savedRecords.map { it.id },
-            )
+            val memberByEmail = members.associateBy { it.normalizedEmail }
+            val recordGroups = if (!isStandaloneAttendanceProjectId(project.id) && workType == AttendanceWorkType.PROYECTO && savedRecords.isNotEmpty()) {
+              savedRecords.groupBy { rec ->
+                Triple(rec.resolvedWorkType, rec.customActivityId, rec.resolvedModality)
+              }
+            } else {
+              mapOf(Triple(workType, customActivityId, modality ?: AttendanceModality.NORMAL) to savedRecords)
+            }
+            recordGroups.forEach { (groupKey, groupRecords) ->
+              val (groupWt, groupCustomId, groupModality) = groupKey
+              val groupMembers = if (groupRecords.isNotEmpty() && recordGroups.size > 1) {
+                groupRecords.map { rec ->
+                  memberByEmail[rec.normalizedEmail] ?: CrewMember(
+                    email = rec.normalizedEmail,
+                    displayName = rec.userName,
+                    userCode = rec.userCode,
+                  )
+                }
+              } else {
+                members
+              }
+              val anyManual = manualTime || groupRecords.any { it.manualTime }
+              launchAttendanceTelegramDispatch(
+                isEntry = resolvedIsEntry,
+                project = project,
+                displayDate = displayDate,
+                timeHhMm = primaryTime,
+                members = groupMembers,
+                isHoliday = false,
+                exitTimeHhMm = if (hasCombinedExit) exitTime else null,
+                workType = groupWt,
+                latitude = latitude,
+                longitude = longitude,
+                lunchTimeHhMm = lunchTime.orEmpty(),
+                modality = groupModality,
+                customActivityId = groupCustomId,
+                note = note.orEmpty(),
+                isManualTime = anyManual,
+                projectIdForMessageId = project.id,
+                recordIdsForMessageId = groupRecords.map { it.id },
+              )
+            }
           } else if (!notifyTelegram && existingOverride != null) {
             syncTelegramMessagesForUpdatedRecords(
               project = project,
@@ -3683,7 +3779,7 @@ class ProjectsViewModel(
     val cleanExit = if (workType == AttendanceWorkType.CASA) "" else exitTime.trim()
     val cleanLunch = if (workType == AttendanceWorkType.CASA) "" else lunchTime.trim()
     val resolvedModality = clampModalityForWorkType(workType, modality)
-    val resolvedHoliday = if (workType == AttendanceWorkType.CASA) false else holiday
+    val resolvedHoliday = false
 
     val isAdmin = effectiveIsApproverAdmin(project)
     val isSupervisor = effectiveIsSupervisor(project)

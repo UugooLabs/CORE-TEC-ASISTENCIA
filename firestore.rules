@@ -1302,6 +1302,15 @@ service cloud.firestore {
              (!('publishedByEmail' in data) || (data.publishedByEmail is string && data.publishedByEmail.size() <= 120));
     }
 
+    function isValidWorkspaceAttendanceSettings(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.sourceProjectId is string && isValidId(data.sourceProjectId) &&
+             (!('showViaje' in data) || data.showViaje is bool) &&
+             (!('showCongreso' in data) || data.showCongreso is bool) &&
+             (!('showCurso' in data) || data.showCurso is bool) &&
+             (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120));
+    }
+
     // Shared Workspace Config (Schedules, Activity Codes, Daily Telegram Dispatch, App Release & Approver Admins)
     match /workspaceConfig/{configId} {
       allow get: if hasVerifiedEmail() && isValidId(configId);
@@ -1344,6 +1353,12 @@ service cloud.firestore {
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
                            incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidAppRelease(incoming())
+                         ) ||
+                         (
+                           configId == 'attendanceSettings' &&
+                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceAttendanceSettings(incoming())
                          )
                        );
 
@@ -1382,6 +1397,11 @@ service cloud.firestore {
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
                            incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidAppRelease(incoming())
+                         ) ||
+                         (
+                           configId == 'attendanceSettings' &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceAttendanceSettings(incoming())
                          )
                        );
     }

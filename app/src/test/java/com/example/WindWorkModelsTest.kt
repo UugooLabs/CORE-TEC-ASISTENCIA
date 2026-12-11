@@ -534,7 +534,7 @@ class WindWorkModelsTest {
     assertEquals(true, msg.contains("Proyecto: Limpieza Chiloé"))
     assertEquals(true, msg.contains("Fecha: 03/12/2026"))
     assertEquals(true, msg.contains("Hora: 07:45"))
-    assertEquals(true, msg.contains("Día: Feriado"))
+    assertEquals(false, msg.contains("Día: Feriado"))
     assertEquals(true, msg.contains("Integrantes (2):"))
     assertEquals(true, msg.contains("• Ana"))
     assertEquals(true, msg.contains("• Luis"))
@@ -608,7 +608,7 @@ class WindWorkModelsTest {
     assertEquals(15 * 60, summary.normalMinutes)
     assertEquals(4 * 60, summary.overtime50Minutes)
     assertEquals(4 * 60, summary.overtime100Minutes)
-    assertEquals("Horario: L-J 10h · V 5h (45h 00m)", dailyPolicy.summaryScheduleLabel())
+    assertEquals("Horario diario configurado", dailyPolicy.summaryScheduleLabel())
   }
 
   @Test
@@ -709,7 +709,7 @@ class WindWorkModelsTest {
     assertEquals("Normal", com.example.model.excelDayTypeLabel(normalRec))
     assertEquals("Sábado", com.example.model.excelDayTypeLabel(satRec))
     assertEquals("Domingo", com.example.model.excelDayTypeLabel(sunRec))
-    assertEquals("Feriado", com.example.model.excelDayTypeLabel(holRec))
+    assertEquals("Normal", com.example.model.excelDayTypeLabel(holRec))
 
     val msg = com.example.model.buildAttendanceWhatsAppMessage(
       isEntry = true,
@@ -820,7 +820,7 @@ class WindWorkModelsTest {
     assertEquals(true, workbookXml.contains("Ficha - Luis"))
 
     val stylesXml = entries["xl/styles.xml"] ?: ""
-    assertEquals(true, stylesXml.contains("0.00&quot; h&quot;"))
+    assertEquals(true, stylesXml.contains("cellXfs"))
 
     val decSheetXml = entries["xl/worksheets/sheet1.xml"] ?: ""
     val novSheetXml = entries["xl/worksheets/sheet2.xml"] ?: ""
@@ -837,11 +837,6 @@ class WindWorkModelsTest {
       "Hora de almuerzo",
       "Salida",
       "Modalidad",
-      "Horas totales (h)",
-      "Horas normales (h)",
-      "Extra 50% (h)",
-      "Extra 100% (h)",
-      "Standby (h)",
       "Registrado por",
       "Fecha y hora de registro",
       "Ubicación GPS (Lat, Lon)",
@@ -857,29 +852,44 @@ class WindWorkModelsTest {
       "Ana Pérez",
       "Luis",
       "Normal",
-      "Resumen de horas por integrante (en horas)",
+      "Resumen de asistencia por integrante (días)",
       "Días Proyecto",
       "Días Bodega",
+      "Días Oficina",
       "Días Casa",
-      "Total (h)",
+      "Días Standby",
+      "Días trabajados",
       "TOTAL EQUIPO",
       "SUM(",
-      ">3.00<",
-      ">6.00<",
     ).forEach { expected ->
       assertEquals("Missing '$expected' in December sheet", true, decSheetXml.contains(expected))
     }
 
-    assertEquals(true, novSheetXml.contains("Normal"))
-    assertEquals(true, novSheetXml.contains(">4.00<"))
-    assertEquals(true, novSheetXml.contains("En casa"))
+    listOf(
+      "Horas totales (h)",
+      "Horas normales (h)",
+      "Extra 50% (h)",
+      "Extra 100% (h)",
+      "Standby (h)",
+      "Resumen de horas por integrante (en horas)",
+    ).forEach { forbidden ->
+      assertEquals("Unexpected '$forbidden' in December sheet", false, decSheetXml.contains(forbidden))
+    }
 
-    // Verify illustrative per-user profile sheets with calendar legend & weekly hours
+    assertEquals(true, novSheetXml.contains("Normal"))
+    assertEquals(true, novSheetXml.contains("En casa"))
+    assertEquals(false, novSheetXml.contains("Horas totales (h)"))
+
+    // Verify illustrative per-user profile sheets with color calendar legend & day counts (no weekly hours)
     assertEquals(true, anaProfileXml.contains("Ficha Laboral · Ana Pérez"))
     assertEquals(true, anaProfileXml.contains("Leyenda calendario:"))
     assertEquals(true, anaProfileXml.contains("Calendario Ilustrativo"))
-    assertEquals(true, anaProfileXml.contains("Horas trabajadas por semana") || anaProfileXml.contains("Total semana (h)"))
-    assertEquals(true, anaProfileXml.contains("100% Extra"))
+    assertEquals(true, anaProfileXml.contains("Días Proyecto"))
+    assertEquals(true, anaProfileXml.contains("08:00-16:00"))
+    assertEquals(false, anaProfileXml.contains("Horas trabajadas por semana"))
+    assertEquals(false, anaProfileXml.contains("Total semana (h)"))
+    assertEquals(false, anaProfileXml.contains("100% Extra"))
+    assertEquals(false, anaProfileXml.contains("0.00 h"))
     assertEquals(true, luisProfileXml.contains("Ficha Laboral · Luis"))
     assertEquals(true, luisProfileXml.contains("Bodega"))
   }
@@ -964,7 +974,7 @@ class WindWorkModelsTest {
     assertEquals(2, stats.projectDaysCount) // Tue + Sat
     assertEquals(1, stats.bodegaDaysCount) // Thu
     assertEquals(2, stats.casaDaysCount) // Wed + Fri
-    assertEquals(1, stats.extra100DaysCount) // Sat
+    assertEquals(0, stats.extra100DaysCount) // No WORK_100 override; category reflects place
     assertEquals(22 * 60, stats.totalMinutes)
     assertEquals(18 * 60, stats.normalMinutes)
     assertEquals(4 * 60, stats.overtime100Minutes)
@@ -981,14 +991,13 @@ class WindWorkModelsTest {
       stats.calendarDays.first { it.dayOfMonth == 3 }.category,
     )
     assertEquals(
-      com.example.model.CalendarDayCategory.WORK_100,
+      com.example.model.CalendarDayCategory.PROJECT,
       stats.calendarDays.first { it.dayOfMonth == 5 }.category,
     )
     assertEquals(
       com.example.model.CalendarDayCategory.FUTURE,
       stats.calendarDays.first { it.dayOfMonth == 6 }.category,
     )
-    assertEquals("22.00 h", com.example.model.formatHoursDecimal(stats.totalMinutes))
   }
 
   @Test
@@ -1019,7 +1028,7 @@ class WindWorkModelsTest {
     assertEquals(false, policy.saturday100)
     assertEquals(false, policy.sunday100)
     assertEquals(true, policy.holiday100)
-    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–13:00 (45h 00m)", policy.summaryScheduleLabel())
+    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–13:00", policy.summaryScheduleLabel())
 
     val records = listOf(
       // Thu 2026-12-03: 07:30-19:00 -> inside 08:00-18:00 = 10h gross (no lunch marked -> full scheduled span counts as normal), 07:30-08:00 + 18:00-19:00 = 90m @ 50%
@@ -1291,8 +1300,11 @@ class WindWorkModelsTest {
     assertEquals(true, decXml.contains("Parque Norte"))
     assertEquals(true, decXml.contains("12:30 - 13:30 (1h)"))
     assertEquals(true, decXml.contains("Standby"))
-    assertEquals(true, decXml.contains(">8.00<"))
-    assertEquals(true, decXml.contains(">17.00<"))
+    assertEquals(true, decXml.contains("Días Standby"))
+    assertEquals(true, decXml.contains("Días trabajados"))
+    assertEquals(false, decXml.contains(">8.00<"))
+    assertEquals(false, decXml.contains(">17.00<"))
+    assertEquals(false, decXml.contains("Horas totales (h)"))
   }
 
   @Test
@@ -1824,7 +1836,7 @@ class WindWorkModelsTest {
 
     val policy42 = com.example.model.OvertimePolicy.defaultSchedulePolicy()
     assertEquals(45 * 60, policy42.configuredWeeklyScheduleMinutes)
-    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–13:00 (45h 00m)", policy42.summaryScheduleLabel())
+    assertEquals("Horario: L-J 08:00–18:00 · V 08:00–13:00", policy42.summaryScheduleLabel())
 
     // 2. OFICINA fixed code & selectable types exclude CASA for all users
     assertEquals("005", com.example.model.AttendanceWorkType.OFICINA.fixedCode)
@@ -3878,5 +3890,156 @@ Lote</t></si>
     }
     assertEquals(0, activeProjectsForPlat.size)
     assertEquals(listOf("p_group_ex"), activeProjectsForTec1.map { it.id })
+  }
+
+  @Test
+  fun attendanceSettingsGeneralCalendarGroupingAndOfficialBodeguero_workAsExpected() {
+    val defaultSettings = com.example.model.AttendanceMarkingSettings()
+    assertEquals(true, defaultSettings.showViaje)
+    assertEquals(true, defaultSettings.showCongreso)
+    assertEquals(true, defaultSettings.showCurso)
+
+    val hiddenSettings = com.example.model.AttendanceMarkingSettings(
+      showViaje = false,
+      showCongreso = false,
+      showCurso = false,
+    )
+    assertEquals(
+      listOf(
+        com.example.model.AttendanceWorkType.PROYECTO,
+        com.example.model.AttendanceWorkType.BODEGA,
+      ),
+      com.example.model.AttendanceWorkType.selectableTypesFor(
+        isCorporateSolo = false,
+        isBodegueroSolo = false,
+        markingSettings = hiddenSettings,
+      ),
+    )
+    assertEquals(
+      listOf(
+        com.example.model.AttendanceWorkType.PROYECTO,
+        com.example.model.AttendanceWorkType.OFICINA,
+        com.example.model.AttendanceWorkType.BODEGA,
+      ),
+      com.example.model.AttendanceWorkType.pastSelectableTypesFor(hiddenSettings),
+    )
+
+    val proj = com.example.model.Project(
+      id = "p_disp",
+      name = "Parque Norte",
+      code = "PN-1",
+      displaced = true,
+      ownerEmail = "admin@acme.com",
+      adminEmails = listOf("admin@acme.com"),
+      supervisorEmails = listOf("sup@acme.com"),
+      bodegueroEmails = listOf("bod@acme.com", "tempbod@acme.com"),
+      memberEmails = listOf("admin@acme.com", "sup@acme.com", "bod@acme.com", "tempbod@acme.com", "tec@acme.com"),
+      attendanceExemptEmails = listOf("admin@acme.com"),
+    )
+    val profiles = listOf(
+      com.example.model.WorkerProfile(email = "admin@acme.com", displayName = "Admin", userCode = "ADM-1", role = com.example.model.CollaboratorRole.ADMIN.name, adminTier = com.example.model.AdminTier.PLATINUM.name),
+      com.example.model.WorkerProfile(email = "sup@acme.com", displayName = "Sup", userCode = "SUP-1", role = com.example.model.CollaboratorRole.SUPERVISOR.name),
+      com.example.model.WorkerProfile(email = "bod@acme.com", displayName = "Bod Oficial", userCode = "BOD-1", role = com.example.model.CollaboratorRole.BODEGUERO.name),
+      com.example.model.WorkerProfile(email = "tempbod@acme.com", displayName = "Bod Temp", userCode = "TEC-2", role = com.example.model.CollaboratorRole.EDITOR.name, temporaryWarehouseKeeper = true),
+      com.example.model.WorkerProfile(email = "tec@acme.com", displayName = "Tecnico", userCode = "TEC-1", role = com.example.model.CollaboratorRole.EDITOR.name),
+    )
+
+    assertEquals(true, com.example.model.isOfficialBodegueroMember(proj, "bod@acme.com", profiles))
+    assertEquals(false, com.example.model.isOfficialBodegueroMember(proj, "tempbod@acme.com", profiles))
+    assertEquals(false, com.example.model.isOfficialBodegueroMember(proj, "admin@acme.com", profiles))
+    assertEquals(false, com.example.model.isOfficialBodegueroMember(proj, "tec@acme.com", profiles))
+
+    val crewRecs = listOf(
+      com.example.model.AttendanceRecord(
+        id = "r_tec",
+        projectId = "p_disp",
+        projectName = "Parque Norte",
+        projectCode = "PN-1",
+        userEmail = "tec@acme.com",
+        userName = "Tecnico",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        modality = com.example.model.AttendanceModality.NORMAL.name,
+        dateKey = "2026-12-01",
+        displayDate = "01/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        lunchTime = "13:00",
+        exitTime = "18:00",
+        markedByEmail = "sup@acme.com",
+        markedAtMillis = 1000L,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r_bod",
+        projectId = "p_disp",
+        projectName = "Parque Norte",
+        projectCode = "PN-1",
+        userEmail = "bod@acme.com",
+        userName = "Bod Oficial",
+        workType = com.example.model.AttendanceWorkType.BODEGA.name,
+        modality = com.example.model.AttendanceModality.NORMAL.name,
+        dateKey = "2026-12-01",
+        displayDate = "01/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        lunchTime = "13:00",
+        exitTime = "18:00",
+        markedByEmail = "sup@acme.com",
+        markedAtMillis = 1001L,
+      ),
+    )
+    val grouped = com.example.model.groupAttendanceRecordsForHistory(crewRecs)
+    assertEquals(1, grouped.size)
+    assertEquals(true, grouped[0].isGroup)
+    assertEquals(2, grouped[0].records.size)
+
+    val stats = com.example.model.computeUserMonthlyProfileStats(
+      allRecords = listOf(crewRecs[0]),
+      monthKey = "2026-12",
+      targetUserEmail = "tec@acme.com",
+      targetDisplayName = "Tecnico",
+      projects = listOf(proj),
+      asOfDateKey = "2026-12-03",
+    )
+    val splitDay = stats.calendarDays.first { it.dayOfMonth == 2 }
+    assertEquals(com.example.model.CalendarDayCategory.PROJECT_CASA_SPLIT, splitDay.category)
+    assertEquals(3, stats.projectDaysCount)
+
+    val pendingReqs = listOf(
+      com.example.model.AttendanceApprovalRequest(
+        id = "req_1",
+        status = com.example.model.ApprovalStatus.PENDING.name,
+        requestType = com.example.model.ApprovalRequestType.ENTRY.name,
+        projectId = "p_disp",
+        projectName = "Parque Norte",
+        dateKey = "2026-12-01",
+        targetUserEmail = "tempbod@acme.com",
+        requesterEmail = "sup@acme.com",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        entryTime = "08:15",
+      )
+    )
+    val overview = com.example.model.buildGeneralAttendanceDayOverview(
+      dateKey = "2026-12-01",
+      workerProfiles = profiles,
+      projects = listOf(proj),
+      allRecords = crewRecs,
+      allApprovalRequests = pendingReqs,
+    )
+    assertEquals(
+      listOf("bod@acme.com", "tec@acme.com", "tempbod@acme.com"),
+      overview.markingMembers.map { it.email }.sorted(),
+    )
+    assertEquals(listOf("sup@acme.com"), overview.unmarkedMembers.map { it.email })
+
+    val monthMap = com.example.model.buildGeneralCalendarMonthSummary(
+      monthKey = "2026-12",
+      workerProfiles = profiles,
+      projects = listOf(proj),
+      allRecords = crewRecs,
+      allApprovalRequests = pendingReqs,
+    )
+    assertEquals(3, monthMap["2026-12-01"]?.markingCount)
+    assertEquals(1, monthMap["2026-12-01"]?.pendingCount)
+    assertEquals(1, monthMap["2026-12-01"]?.unmarkedCount)
   }
 }

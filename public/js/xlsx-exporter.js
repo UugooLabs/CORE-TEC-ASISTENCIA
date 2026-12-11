@@ -4,7 +4,6 @@ import {
   WORK_TYPES,
   buildMonthRecordsWithAutoCasa,
   clampModalityForWorkType,
-  computeRecordOvertimeMap,
   computeUserMonthlyProfileStats,
   currentTodayDateKey,
   defaultOvertimePolicy,
@@ -15,7 +14,6 @@ import {
   normalizeEmail,
   normalizeUserCode,
   recordBelongsToUser,
-  recordDurationMinutes,
   resolveCanonicalPersonKey,
   resolveDominantDisplacedProject,
   resolveProfileDisplayName,
@@ -149,13 +147,13 @@ function bestMemberCode(recOrKey, workerProfiles) {
   return normalizeUserCode(w?.userCode || '');
 }
 
-function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, projects, codeCatalog = null, seededMembers = []) {
+function buildMonthlyWorksheetXml(title, records, workerProfiles, projects, codeCatalog = null, seededMembers = []) {
   const projectsById = new Map((projects || []).map((p) => [p.id, p]));
   const parts = [];
   parts.push('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>');
   parts.push('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">');
   parts.push('<cols>');
-  [12, 26, 14, 16, 24, 13, 18, 13, 14, 17, 18, 16, 16, 15, 24, 20, 40].forEach((w, idx) => {
+  [12, 26, 14, 16, 24, 13, 18, 13, 14, 24, 20, 40].forEach((w, idx) => {
     parts.push(`<col min="${idx + 1}" max="${idx + 1}" width="${w}" customWidth="1"/>`);
   });
   parts.push('</cols><sheetData>');
@@ -166,9 +164,7 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
 
   const headers = [
     'Código', 'Proyecto', 'Fecha', 'Código Usuario', 'Técnico', 'Entrada', 'Hora de almuerzo',
-    'Salida', 'Modalidad', 'Horas totales (h)', 'Horas normales (h)',
-    'Extra 50% (h)', 'Extra 100% (h)', 'Standby (h)', 'Registrado por',
-    'Fecha y hora de registro', 'Ubicación GPS (Lat, Lon)',
+    'Salida', 'Modalidad', 'Registrado por', 'Fecha y hora de registro', 'Ubicación GPS (Lat, Lon)',
   ];
   parts.push(`<row r="${rowIndex}">${headers.map((h, i) => inlineStrCell(i + 1, rowIndex, h, 2)).join('')}</row>`);
   rowIndex++;
@@ -195,13 +191,6 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
         resolveProfileDisplayName(rec.userEmail, rec.userName, workerProfiles, projects);
       const memberName = resolveProfileDisplayName(normalizeEmail(rec.userEmail) || rec.userId, rec.userName, workerProfiles, projects) || 'Integrante';
       const memberCode = bestMemberCode(rec, workerProfiles);
-      const mins = hasWorkedTime ? recordDurationMinutes(rec) : 0;
-      const bd = !hasWorkedTime
-        ? { normalMinutes: 0, overtime50Minutes: 0, overtime100Minutes: 0, standbyMinutes: 0 }
-        : overtimeMap[`${rec.projectId}_${rec.id}`] ||
-          (isStandby
-            ? { normalMinutes: 0, overtime50Minutes: 0, overtime100Minutes: 0, standbyMinutes: mins }
-            : { normalMinutes: mins, overtime50Minutes: 0, overtime100Minutes: 0, standbyMinutes: 0 });
 
       if (!rollups.has(memberKey)) {
         rollups.set(memberKey, {
@@ -209,13 +198,9 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
           projectDates: new Set(),
           bodegaDates: new Set(),
           oficinaDates: new Set(),
+          standbyDates: new Set(),
           workedDates: new Set(),
           casaDates: new Set(),
-          totalMinutes: 0,
-          normalMinutes: 0,
-          overtime50Minutes: 0,
-          overtime100Minutes: 0,
-          standbyMinutes: 0,
         });
       }
       const ro = rollups.get(memberKey);
@@ -224,17 +209,11 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
         else if (isAutoDisplaced) ro.projectDates.add(rec.dateKey);
         else {
           ro.workedDates.add(rec.dateKey);
+          if (isStandby) ro.standbyDates.add(rec.dateKey);
           if (wt === 'PROYECTO') ro.projectDates.add(rec.dateKey);
           if (wt === 'BODEGA') ro.bodegaDates.add(rec.dateKey);
           if (wt === 'OFICINA') ro.oficinaDates.add(rec.dateKey);
         }
-      }
-      if (hasWorkedTime) {
-        ro.totalMinutes += mins;
-        ro.normalMinutes += bd.normalMinutes;
-        ro.overtime50Minutes += bd.overtime50Minutes;
-        ro.overtime100Minutes += bd.overtime100Minutes;
-        ro.standbyMinutes += bd.standbyMinutes;
       }
 
       const codeLabel = resolvedCodeForRecord(rec, projectsById, codeCatalog) || '—';
@@ -254,15 +233,14 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
       const locLabel = formatRecordLocationSummary(rec) || '—';
 
       let ts = 0;
-      let ns = 3;
-      if (isCasa) { ts = 9; ns = 21; }
-      else if (isAutoDisplaced) { ts = 0; ns = 3; }
-      else if (isStandby) { ts = 19; ns = 20; }
-      else if (wt === 'OFICINA') { ts = 29; ns = 30; }
-      else if (wt === 'BODEGA') { ts = 11; ns = 12; }
-      else if (wt === 'VIAJE') { ts = 13; ns = 14; }
-      else if (wt === 'CURSO') { ts = 15; ns = 16; }
-      else if (wt === 'CONGRESO') { ts = 17; ns = 18; }
+      if (isCasa) ts = 9;
+      else if (isAutoDisplaced) ts = 0;
+      else if (isStandby) ts = 19;
+      else if (wt === 'OFICINA') ts = 29;
+      else if (wt === 'BODEGA') ts = 11;
+      else if (wt === 'VIAJE') ts = 13;
+      else if (wt === 'CURSO') ts = 15;
+      else if (wt === 'CONGRESO') ts = 17;
 
       parts.push(
         `<row r="${r}">` +
@@ -275,14 +253,9 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
           inlineStrCell(7, r, lunchLabel, ts) +
           inlineStrCell(8, r, exitLabel, ts) +
           inlineStrCell(9, r, modalityLabel, ts) +
-          numberCell(10, r, hasWorkedTime ? mins / 60 : 0, ns) +
-          numberCell(11, r, hasWorkedTime ? bd.normalMinutes / 60 : 0, ns) +
-          numberCell(12, r, hasWorkedTime ? bd.overtime50Minutes / 60 : 0, ns) +
-          numberCell(13, r, hasWorkedTime ? bd.overtime100Minutes / 60 : 0, ns) +
-          numberCell(14, r, hasWorkedTime ? bd.standbyMinutes / 60 : 0, ns) +
-          inlineStrCell(15, r, regBy, ts) +
-          inlineStrCell(16, r, regAt, ts) +
-          inlineStrCell(17, r, locLabel, ts) +
+          inlineStrCell(10, r, regBy, ts) +
+          inlineStrCell(11, r, regAt, ts) +
+          inlineStrCell(12, r, locLabel, ts) +
           '</row>'
       );
     }
@@ -295,30 +268,25 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
         projectDates: new Set(),
         bodegaDates: new Set(),
         oficinaDates: new Set(),
+        standbyDates: new Set(),
         workedDates: new Set(),
         casaDates: new Set(),
-        totalMinutes: 0,
-        normalMinutes: 0,
-        overtime50Minutes: 0,
-        overtime100Minutes: 0,
-        standbyMinutes: 0,
       });
     }
   }
 
   rowIndex++; // blank row
-  parts.push(`<row r="${rowIndex}">${inlineStrCell(1, rowIndex, 'Resumen de horas por integrante (en horas)', 1)}</row>`);
+  parts.push(`<row r="${rowIndex}">${inlineStrCell(1, rowIndex, 'Resumen de asistencia por integrante (días)', 1)}</row>`);
   rowIndex++;
 
   const sumHeaders = [
-    'Integrante', 'Días Proyecto', 'Días Bodega', 'Días Oficina', 'Días Casa', 'Días trabajados',
-    'Total (h)', 'Normales (h)', 'Extra 50% (h)', 'Extra 100% (h)', 'Standby (h)',
+    'Integrante', 'Días Proyecto', 'Días Bodega', 'Días Oficina', 'Días Casa', 'Días Standby', 'Días trabajados',
   ];
   parts.push(`<row r="${rowIndex}">${sumHeaders.map((h, i) => inlineStrCell(i + 1, rowIndex, h, 2)).join('')}</row>`);
   rowIndex++;
 
   const sortedRollups = [...rollups.values()].sort(
-    (a, b) => b.totalMinutes - a.totalMinutes || a.displayName.localeCompare(b.displayName)
+    (a, b) => b.workedDates.size - a.workedDates.size || a.displayName.localeCompare(b.displayName)
   );
   const sumStart = rowIndex;
   for (const p of sortedRollups) {
@@ -330,12 +298,8 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
         integerCell(3, r, p.bodegaDates.size, 0) +
         integerCell(4, r, p.oficinaDates.size, 0) +
         integerCell(5, r, p.casaDates.size, 0) +
-        integerCell(6, r, p.workedDates.size, 0) +
-        numberCell(7, r, p.totalMinutes / 60, 3) +
-        numberCell(8, r, p.normalMinutes / 60, 3) +
-        numberCell(9, r, p.overtime50Minutes / 60, 3) +
-        numberCell(10, r, p.overtime100Minutes / 60, 3) +
-        numberCell(11, r, p.standbyMinutes / 60, 3) +
+        integerCell(6, r, p.standbyDates.size, 0) +
+        integerCell(7, r, p.workedDates.size, 0) +
         '</row>'
     );
   }
@@ -350,12 +314,8 @@ function buildMonthlyWorksheetXml(title, records, overtimeMap, workerProfiles, p
         formulaIntCell(3, totRow, `SUM(C${sumStart}:C${sumEnd})`, sortedRollups.reduce((s, p) => s + p.bodegaDates.size, 0), 5) +
         formulaIntCell(4, totRow, `SUM(D${sumStart}:D${sumEnd})`, sortedRollups.reduce((s, p) => s + p.oficinaDates.size, 0), 5) +
         formulaIntCell(5, totRow, `SUM(E${sumStart}:E${sumEnd})`, sortedRollups.reduce((s, p) => s + p.casaDates.size, 0), 5) +
-        formulaIntCell(6, totRow, `SUM(F${sumStart}:F${sumEnd})`, sortedRollups.reduce((s, p) => s + p.workedDates.size, 0), 5) +
-        formulaNumCell(7, totRow, `SUM(G${sumStart}:G${sumEnd})`, sortedRollups.reduce((s, p) => s + p.totalMinutes / 60, 0), 4) +
-        formulaNumCell(8, totRow, `SUM(H${sumStart}:H${sumEnd})`, sortedRollups.reduce((s, p) => s + p.normalMinutes / 60, 0), 4) +
-        formulaNumCell(9, totRow, `SUM(I${sumStart}:I${sumEnd})`, sortedRollups.reduce((s, p) => s + p.overtime50Minutes / 60, 0), 4) +
-        formulaNumCell(10, totRow, `SUM(J${sumStart}:J${sumEnd})`, sortedRollups.reduce((s, p) => s + p.overtime100Minutes / 60, 0), 4) +
-        formulaNumCell(11, totRow, `SUM(K${sumStart}:K${sumEnd})`, sortedRollups.reduce((s, p) => s + p.standbyMinutes / 60, 0), 4) +
+        formulaIntCell(6, totRow, `SUM(F${sumStart}:F${sumEnd})`, sortedRollups.reduce((s, p) => s + p.standbyDates.size, 0), 5) +
+        formulaIntCell(7, totRow, `SUM(G${sumStart}:G${sumEnd})`, sortedRollups.reduce((s, p) => s + p.workedDates.size, 0), 5) +
         '</row>'
     );
   }
@@ -369,7 +329,7 @@ function buildUserProfileWorksheetXml(member, statsPerMonth) {
   parts.push('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>');
   parts.push('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">');
   parts.push('<cols>');
-  [18, 16, 16, 16, 16, 16, 16, 16].forEach((w, i) => {
+  [18, 16, 16, 16, 16, 16, 16].forEach((w, i) => {
     parts.push(`<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`);
   });
   parts.push('</cols><sheetData>');
@@ -387,52 +347,34 @@ function buildUserProfileWorksheetXml(member, statsPerMonth) {
       inlineStrCell(2, rowIndex, 'Proyecto', 6) +
       inlineStrCell(3, rowIndex, 'Oficina', 28) +
       inlineStrCell(4, rowIndex, 'Bodega', 7) +
-      inlineStrCell(5, rowIndex, '100% Extra', 8) +
-      inlineStrCell(6, rowIndex, 'Standby', 25) +
-      inlineStrCell(7, rowIndex, 'Casa', 9) +
-      inlineStrCell(8, rowIndex, 'Pendiente', 10) +
+      inlineStrCell(5, rowIndex, 'Standby', 25) +
+      inlineStrCell(6, rowIndex, 'Casa', 9) +
+      inlineStrCell(7, rowIndex, 'Pendiente', 10) +
       '</row>'
   );
   rowIndex++;
 
   for (const stats of statsPerMonth) {
     rowIndex++;
-    parts.push(`<row r="${rowIndex}">${inlineStrCell(1, rowIndex, formatSpanishMonthTitle(stats.monthKey), 1)}</row>`);
+    const monthTitle = formatSpanishMonthTitle(stats.monthKey);
+    parts.push(`<row r="${rowIndex}">${inlineStrCell(1, rowIndex, monthTitle, 1)}</row>`);
     rowIndex++;
-    const kpiHeaders = ['Total mes (h)', 'Extra 50% (h)', 'Extra 100% (h)', 'Standby (h)', 'Días Proyecto', 'Días Bodega', 'Días Oficina', 'Días Casa'];
+    const kpiHeaders = ['Mes', 'Días Proyecto', 'Días Bodega', 'Días Oficina', 'Días Casa', 'Días Standby', 'Días trabajados'];
     parts.push(`<row r="${rowIndex}">${kpiHeaders.map((h, i) => inlineStrCell(i + 1, rowIndex, h, 2)).join('')}</row>`);
     rowIndex++;
+    const workedDaysCount = (stats.calendarDays || []).filter((d) => d.category !== 'CASA' && d.category !== 'FUTURE').length;
     parts.push(
       `<row r="${rowIndex}">` +
-        numberCell(1, rowIndex, stats.totalMinutes / 60, 4) +
-        numberCell(2, rowIndex, stats.overtime50Minutes / 60, 4) +
-        numberCell(3, rowIndex, stats.overtime100Minutes / 60, 4) +
-        numberCell(4, rowIndex, stats.standbyMinutes / 60, 4) +
-        integerCell(5, rowIndex, stats.projectDaysCount, 5) +
-        integerCell(6, rowIndex, stats.bodegaDaysCount, 5) +
-        integerCell(7, rowIndex, stats.oficinaDaysCount || 0, 5) +
-        integerCell(8, rowIndex, stats.casaDaysCount, 5) +
+        inlineStrCell(1, rowIndex, monthTitle, 5) +
+        integerCell(2, rowIndex, stats.projectDaysCount, 5) +
+        integerCell(3, rowIndex, stats.bodegaDaysCount, 5) +
+        integerCell(4, rowIndex, stats.oficinaDaysCount || 0, 5) +
+        integerCell(5, rowIndex, stats.casaDaysCount, 5) +
+        integerCell(6, rowIndex, stats.standbyDaysCount || 0, 5) +
+        integerCell(7, rowIndex, workedDaysCount, 5) +
         '</row>'
     );
     rowIndex++;
-
-    const wHeaders = ['Semana', 'Total (h)', 'Normales (h)', 'Extra 50% (h)', 'Extra 100% (h)', 'Standby (h)', 'Días Trab/Casa'];
-    parts.push(`<row r="${rowIndex}">${wHeaders.map((h, i) => inlineStrCell(i + 1, rowIndex, h, 2)).join('')}</row>`);
-    rowIndex++;
-    for (const w of stats.weeklyBreakdown) {
-      parts.push(
-        `<row r="${rowIndex}">` +
-          inlineStrCell(1, rowIndex, w.weekLabel, 0) +
-          numberCell(2, rowIndex, w.totalMinutes / 60, 3) +
-          numberCell(3, rowIndex, w.normalMinutes / 60, 3) +
-          numberCell(4, rowIndex, w.overtime50Minutes / 60, 3) +
-          numberCell(5, rowIndex, w.overtime100Minutes / 60, 3) +
-          numberCell(6, rowIndex, w.standbyMinutes / 60, 3) +
-          inlineStrCell(7, rowIndex, `${w.projectDays + w.bodegaDays}T / ${w.casaDays}C`, 0) +
-          '</row>'
-      );
-      rowIndex++;
-    }
 
     const daysHeader = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
     parts.push(`<row r="${rowIndex}">${daysHeader.map((h, i) => inlineStrCell(i + 1, rowIndex, h, 2)).join('')}</row>`);
@@ -449,23 +391,25 @@ function buildUserProfileWorksheetXml(member, statsPerMonth) {
         const col = colIdx + 1;
         if (!dayEntry) return inlineStrCell(col, r, '', 10);
         const styleMap = {
-          PROJECT: 6, OFICINA: 28, BODEGA: 7, VIAJE: 22, CURSO: 23, CONGRESO: 24,
-          CUSTOM: 28, STANDBY: 25, WORK_100: 8, CASA: 9, FUTURE: 10,
+          PROJECT: 6, PROJECT_CASA_SPLIT: 6, WORK_100: 6, OFICINA: 28, BODEGA: 7, VIAJE: 22, CURSO: 23, CONGRESO: 24,
+          CUSTOM: 28, STANDBY: 25, CASA: 9, FUTURE: 10,
         };
         const dd = String(dayEntry.dayOfMonth).padStart(2, '0');
         let label = `${dd}\nPendiente`;
-        if (dayEntry.category === 'CASA') label = `${dd}\nCasa\n0.00 h`;
+        if (dayEntry.category === 'CASA') label = `${dd}\nCasa`;
+        else if (dayEntry.category === 'PROJECT_CASA_SPLIT') label = `${dd}\nProyecto (s/hrs)`;
         else if (dayEntry.category !== 'FUTURE') {
-          const hStr = `${(dayEntry.totalMinutes / 60).toFixed(2)} h`;
           const tagMap = {
-            WORK_100: '100% Extra', STANDBY: 'Standby', OFICINA: 'Oficina', BODEGA: 'Bodega',
+            STANDBY: 'Standby', OFICINA: 'Oficina', BODEGA: 'Bodega',
             VIAJE: 'Viaje', CURSO: 'Curso', CONGRESO: 'Congreso',
           };
           const tag = tagMap[dayEntry.category] ||
             dayEntry.records.find((x) => x.workType === 'CUSTOM')?.projectName?.slice(0, 14) ||
             dayEntry.records.find((x) => (x.workType || 'PROYECTO') === 'PROYECTO')?.projectName?.slice(0, 14) ||
             'Proyecto';
-          label = `${dd}\n${tag}\n${hStr}`;
+          const timesRec = dayEntry.records.find((x) => x.workType !== 'CASA' && (x.entryTime || x.exitTime));
+          const timeSpan = timesRec ? `\n${timesRec.entryTime || '—'}-${timesRec.exitTime || '—'}` : '';
+          label = `${dd}\n${tag}${timeSpan}`;
         }
         return inlineStrCell(col, r, label, styleMap[dayEntry.category] ?? 10);
       });
@@ -535,7 +479,7 @@ function buildSupervisorApprovalsWorksheetXml(approvalRequests, projects, worker
       const sched =
         wt === 'CASA'
           ? '001 · En casa'
-          : `Ing ${req.entryTime || '—'}${req.lunchTime ? ` · Alm ${formatLunchWindow(req.lunchTime)}` : ''}${req.exitTime ? ` · Sal ${req.exitTime}` : ''}${req.holiday ? ' · Feriado' : ''}`;
+          : `Ing ${req.entryTime || '—'}${req.lunchTime ? ` · Alm ${formatLunchWindow(req.lunchTime)}` : ''}${req.exitTime ? ` · Sal ${req.exitTime}` : ''}`;
       const modLabel = wt === 'PROYECTO' && clampModalityForWorkType(wt, req.modality) === 'STANDBY'
         ? MODALITIES.STANDBY.label
         : MODALITIES.NORMAL.label;
@@ -865,8 +809,6 @@ export function buildWorkbookUint8Array({
   }
   const seededRoleMemberKeys = new Set(seededRoleMembers.map((s) => s.key));
 
-  const overtimeMap = computeRecordOvertimeMap(activeRecords, defaultPolicy, policyByProject, workerProfiles);
-
   const fallbackMonthKey = String(asOfDateKey || currentTodayDateKey()).slice(0, 7);
   const byMonth = new Map();
   for (const r of activeRecords) {
@@ -884,7 +826,7 @@ export function buildWorkbookUint8Array({
   if (monthKeysDesc.length === 0 || activeMembersWithMarks.size === 0) {
     sheets.push({
       sheetName: uniqueSheetName('Sin registros', usedNames),
-      xml: buildMonthlyWorksheetXml('Reporte de Asistencia · Sin registros', [], overtimeMap, workerProfiles, projects, codeCatalog),
+      xml: buildMonthlyWorksheetXml('Reporte de Asistencia · Sin registros', [], workerProfiles, projects, codeCatalog),
     });
   } else {
     for (const mKey of monthKeysDesc) {
@@ -925,7 +867,7 @@ export function buildWorkbookUint8Array({
       );
       sheets.push({
         sheetName: uniqueSheetName(titleMonth, usedNames),
-        xml: buildMonthlyWorksheetXml(`Reporte de Asistencia · ${titleMonth}`, filled, overtimeMap, workerProfiles, projects, codeCatalog, seededRoleMembers),
+        xml: buildMonthlyWorksheetXml(`Reporte de Asistencia · ${titleMonth}`, filled, workerProfiles, projects, codeCatalog, seededRoleMembers),
       });
     }
 

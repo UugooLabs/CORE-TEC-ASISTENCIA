@@ -11,6 +11,7 @@ import com.example.model.ApprovalRequestType
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceCrew
+import com.example.model.AttendanceMarkingSettings
 import com.example.model.AttendanceModality
 import com.example.model.AttendanceRecord
 import com.example.model.AttendanceWorkType
@@ -61,6 +62,7 @@ import com.example.model.calculateHoistPercent
 import com.example.model.calculateStagesProgress
 import com.example.model.computeProjectSummary
 import com.example.model.formatInventoryQuantity
+import com.example.model.isOfficialBodegueroMember
 import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.normalizePersonNameForDedup
 import com.example.model.normalizeTaskStagesForSave
@@ -4587,6 +4589,85 @@ class TurbineWorkRepository(
     }
   }
 
+  fun observeWorkspaceAttendanceSettings(): Flow<AttendanceMarkingSettings?> = flow {
+    val uid = auth.currentUser?.uid
+    if (uid == null) {
+      emit(null)
+      return@flow
+    }
+    val path = "workspaceConfig/attendanceSettings"
+    emitAll(
+      workspaceConfigCollection()
+        .document("attendanceSettings")
+        .snapshots()
+        .map { snapshot ->
+          if (!snapshot.exists()) {
+            null
+          } else {
+            AttendanceMarkingSettings(
+              showViaje = snapshot.getBoolean("showViaje") ?: true,
+              showCongreso = snapshot.getBoolean("showCongreso") ?: true,
+              showCurso = snapshot.getBoolean("showCurso") ?: true,
+            )
+          }
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.GET, path, uid)
+          emit(null)
+        }
+    )
+  }
+
+  suspend fun updateWorkspaceAttendanceSettings(
+    settings: AttendanceMarkingSettings,
+    adminProjects: List<Project>,
+  ): Result<Unit> {
+    val path = "workspaceConfig/attendanceSettings"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val sourceProject = adminProjects.firstOrNull { proj ->
+        !proj.deleted &&
+          proj.isAdmin(actorEmail, uid) &&
+          proj.adminTierForEmail(actorEmail) != AdminTier.CORPORATE
+      } ?: return Result.failure(
+        IllegalStateException("Necesitas al menos un proyecto administrado por Platinum/Gold para guardar ajustes de marcado.")
+      )
+
+      val docRef = workspaceConfigCollection().document("attendanceSettings")
+      val existing = getDocumentCacheFirstOrNull(docRef)
+      if (existing?.exists() != true) {
+        val payload = buildMap<String, Any> {
+          put("ownerId", uid)
+          put("sourceProjectId", sourceProject.id)
+          put("showViaje", settings.showViaje)
+          put("showCongreso", settings.showCongreso)
+          put("showCurso", settings.showCurso)
+          put("updatedByEmail", actorEmail)
+          put("createdAt", FieldValue.serverTimestamp())
+          put("updatedAt", FieldValue.serverTimestamp())
+        }
+        docRef.set(payload).awaitQueued()
+      } else {
+        val updates = buildMap<String, Any> {
+          put("sourceProjectId", sourceProject.id)
+          put("showViaje", settings.showViaje)
+          put("showCongreso", settings.showCongreso)
+          put("showCurso", settings.showCurso)
+          put("updatedByEmail", actorEmail)
+          put("updatedAt", FieldValue.serverTimestamp())
+        }
+        docRef.update(updates).awaitQueued()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
   suspend fun getTelegramDailyLastSentDateKey(): String {
     if (auth.currentUser?.uid == null) return ""
     return runCatching {
@@ -7742,14 +7823,31 @@ class TurbineWorkRepository(
             ?: attendanceMemberKeyId(targetEmail)
         }
 
+        val isOfficialBodOverride = !isStandaloneAtt &&
+          workType == AttendanceWorkType.PROYECTO &&
+          isOfficialBodegueroMember(project, targetEmail, knownWorkerProfiles)
+        val memberWorkType = if (isOfficialBodOverride) AttendanceWorkType.BODEGA else workType
+        val memberCustomId = if (isOfficialBodOverride) "" else cleanCustomId
+        val memberResolvedCode = if (isOfficialBodOverride) {
+          codeCatalog.codeFor(AttendanceWorkType.BODEGA).take(30)
+        } else {
+          resolvedCode
+        }
+        val memberPlaceName = if (isOfficialBodOverride) {
+          codeCatalog.labelFor(AttendanceWorkType.BODEGA).take(80)
+        } else {
+          resolvedPlaceName
+        }
+        val memberModality = if (isOfficialBodOverride) AttendanceModality.NORMAL else resolvedModality
+
         if (!docExists) {
-          val resultingManualTime = if (workType == AttendanceWorkType.CASA) false else manualTime
-          val resultingHoliday = if (workType == AttendanceWorkType.CASA) false else (holiday ?: false)
+          val resultingManualTime = if (memberWorkType == AttendanceWorkType.CASA) false else manualTime
+          val resultingHoliday = if (memberWorkType == AttendanceWorkType.CASA) false else (holiday ?: false)
           val resultingNote = note?.trim()?.take(150).orEmpty()
-          val resEntryLat = if ((entryTime != null || workType == AttendanceWorkType.CASA) && validLat != null && validLon != null) validLat else null
-          val resEntryLon = if ((entryTime != null || workType == AttendanceWorkType.CASA) && validLat != null && validLon != null) validLon else null
-          val resExitLat = if (exitTime != null && workType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLat else null
-          val resExitLon = if (exitTime != null && workType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLon else null
+          val resEntryLat = if ((entryTime != null || memberWorkType == AttendanceWorkType.CASA) && validLat != null && validLon != null) validLat else null
+          val resEntryLon = if ((entryTime != null || memberWorkType == AttendanceWorkType.CASA) && validLat != null && validLon != null) validLon else null
+          val resExitLat = if (exitTime != null && memberWorkType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLat else null
+          val resExitLon = if (exitTime != null && memberWorkType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLon else null
           val payload = buildMap<String, Any> {
             put("ownerId", if (isStandaloneAtt) uid else project.ownerId.ifBlank { uid })
             put("userId", targetUserId)
@@ -7762,13 +7860,13 @@ class TurbineWorkRepository(
             put("markedByName", actorName)
             put("markedAtMillis", markedAtMillis)
             put("projectId", project.id)
-            put("projectCode", resolvedCode)
-            put("projectName", resolvedPlaceName)
-            put("workType", workType.name)
-            if (cleanCustomId.isNotBlank()) {
-              put("customActivityId", cleanCustomId)
+            put("projectCode", memberResolvedCode)
+            put("projectName", memberPlaceName)
+            put("workType", memberWorkType.name)
+            if (memberCustomId.isNotBlank()) {
+              put("customActivityId", memberCustomId)
             }
-            put("modality", resolvedModality.name)
+            put("modality", memberModality.name)
             put("memberEmails", effectiveMembers)
             put("editorEmails", effectiveEditors)
             if (project.bodegueroEmails.isNotEmpty()) {
@@ -7810,11 +7908,11 @@ class TurbineWorkRepository(
             markedByName = actorName,
             markedAtMillis = markedAtMillis,
             projectId = project.id,
-            projectCode = resolvedCode,
-            projectName = resolvedPlaceName,
-            customActivityId = cleanCustomId,
-            workType = workType.name,
-            modality = resolvedModality.name,
+            projectCode = memberResolvedCode,
+            projectName = memberPlaceName,
+            customActivityId = memberCustomId,
+            workType = memberWorkType.name,
+            modality = memberModality.name,
             memberEmails = effectiveMembers,
             editorEmails = effectiveEditors,
             bodegueroEmails = project.bodegueroEmails,
@@ -7849,8 +7947,8 @@ class TurbineWorkRepository(
             "markedByEmail" to actorEmail,
             "markedByName" to actorName,
             "markedAtMillis" to markedAtMillis,
-            "projectCode" to resolvedCode,
-            "projectName" to resolvedPlaceName,
+            "projectCode" to memberResolvedCode,
+            "projectName" to memberPlaceName,
             "displayDate" to displayDate.take(20),
             "monthKey" to monthKey,
             "updatedAt" to FieldValue.serverTimestamp(),
@@ -7859,8 +7957,8 @@ class TurbineWorkRepository(
             updates["userCode"] = resolvedMemberUserCode
           }
           if (!isOpenShiftUpdateOnly) {
-            updates["workType"] = workType.name
-            updates["customActivityId"] = cleanCustomId
+            updates["workType"] = memberWorkType.name
+            updates["customActivityId"] = memberCustomId
             updates["dateKey"] = dateKey
           }
           var resEntry = existingEntry
@@ -7873,10 +7971,10 @@ class TurbineWorkRepository(
           var resEntryLon = existingEntryLon
           var resExitLat = existingExitLat
           var resExitLon = existingExitLon
-          val resultingWorkTypeName = if (!isOpenShiftUpdateOnly) workType.name else (snap?.getString("workType") ?: existingRec?.workType ?: workType.name)
-          val resultingCustomId = if (!isOpenShiftUpdateOnly) cleanCustomId else (snap?.getString("customActivityId") ?: existingRec?.customActivityId.orEmpty())
+          val resultingWorkTypeName = if (!isOpenShiftUpdateOnly) memberWorkType.name else (snap?.getString("workType") ?: existingRec?.workType ?: memberWorkType.name)
+          val resultingCustomId = if (!isOpenShiftUpdateOnly) memberCustomId else (snap?.getString("customActivityId") ?: existingRec?.customActivityId.orEmpty())
 
-          if (workType == AttendanceWorkType.CASA && !isOpenShiftUpdateOnly) {
+          if (memberWorkType == AttendanceWorkType.CASA && !isOpenShiftUpdateOnly) {
             resEntry = ""
             resLunch = ""
             resExit = ""
@@ -7920,7 +8018,7 @@ class TurbineWorkRepository(
                 updates["exitLon"] = validLon
               }
             }
-            if (workType != AttendanceWorkType.PROYECTO) {
+            if (memberWorkType != AttendanceWorkType.PROYECTO) {
               resModality = AttendanceModality.NORMAL
               updates["modality"] = AttendanceModality.NORMAL.name
             } else if (modality != null) {
@@ -7953,8 +8051,8 @@ class TurbineWorkRepository(
             markedByName = actorName,
             markedAtMillis = markedAtMillis,
             projectId = project.id,
-            projectCode = resolvedCode,
-            projectName = resolvedPlaceName,
+            projectCode = memberResolvedCode,
+            projectName = memberPlaceName,
             customActivityId = resultingCustomId,
             workType = resultingWorkTypeName,
             modality = resModality.name,
@@ -8694,8 +8792,10 @@ class TurbineWorkRepository(
           ).mapNotNull { doc: DocumentSnapshot ->
             doc.toObject(AttendanceApprovalRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
           }.filter { req: AttendanceApprovalRequest ->
+            val matchesActivity = req.resolvedWorkType == workType ||
+              (!isStandalone && workType == AttendanceWorkType.PROYECTO && req.resolvedWorkType == AttendanceWorkType.BODEGA)
             (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
-              req.resolvedWorkType == workType &&
+              matchesActivity &&
               (workType != AttendanceWorkType.CUSTOM || req.customActivityId == cleanCustomId)
           }
         }.getOrDefault(emptyList())
@@ -8762,13 +8862,29 @@ class TurbineWorkRepository(
           .take(100)
         val resolvedTargetCode = targetCode.ifBlank { matchedFicha?.userCode?.trim().orEmpty() }.take(30)
 
+        val isOfficialBodOverride = !isStandalone &&
+          workType == AttendanceWorkType.PROYECTO &&
+          isOfficialBodegueroMember(project, targetEmail, knownWorkerProfiles)
+        val memberWorkType = if (isOfficialBodOverride) AttendanceWorkType.BODEGA else workType
+        val memberCustomId = if (isOfficialBodOverride) "" else cleanCustomId
+        val memberCode = if (isOfficialBodOverride) {
+          codeCatalog.codeFor(AttendanceWorkType.BODEGA).take(30)
+        } else {
+          resolvedCode
+        }
+        val memberPlaceName = if (isOfficialBodOverride) {
+          codeCatalog.labelFor(AttendanceWorkType.BODEGA).take(80)
+        } else {
+          resolvedPlaceName
+        }
+
         val docRef = approvalsCollection(project.id).document()
         val payload = buildMap<String, Any> {
           put("ownerId", if (isStandalone) uid else project.ownerId.ifBlank { uid })
           put("projectId", project.id)
-          put("projectName", resolvedPlaceName)
-          put("projectCode", resolvedCode)
-          val effectiveModality = if (workType == AttendanceWorkType.PROYECTO && !isStandalone) modality else AttendanceModality.NORMAL
+          put("projectName", memberPlaceName)
+          put("projectCode", memberCode)
+          val effectiveModality = if (memberWorkType == AttendanceWorkType.PROYECTO && !isStandalone) modality else AttendanceModality.NORMAL
           put("memberEmails", effectiveMembers)
           put("editorEmails", effectiveEditors)
           if (project.bodegueroEmails.isNotEmpty()) {
@@ -8794,9 +8910,9 @@ class TurbineWorkRepository(
             put("targetUserCode", resolvedTargetCode)
           }
           put("targetUserName", resolvedTargetName)
-          put("workType", workType.name)
-          if (cleanCustomId.isNotBlank()) {
-            put("customActivityId", cleanCustomId)
+          put("workType", memberWorkType.name)
+          if (memberCustomId.isNotBlank()) {
+            put("customActivityId", memberCustomId)
           }
           put("modality", effectiveModality.name)
           put("dateKey", dateKey.take(20))

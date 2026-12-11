@@ -5,7 +5,6 @@ import com.example.model.AdminTier
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceModality
-import com.example.model.AttendanceOvertimeBreakdown
 import com.example.model.AttendanceRecord
 import com.example.model.AttendanceWorkType
 import com.example.model.CalendarDayCategory
@@ -16,7 +15,6 @@ import com.example.model.UserMonthlyProfileStats
 import com.example.model.WorkerProfile
 import com.example.model.WorkspaceCodeCatalog
 import com.example.model.buildMonthRecordsWithAutoCasa
-import com.example.model.computeRecordOvertimeMap
 import com.example.model.computeUserMonthlyProfileStats
 import com.example.model.currentTodayDateKey
 import com.example.model.formatExcelDateDash
@@ -64,13 +62,9 @@ object AttendanceExcelExporter {
     val projectDates: MutableSet<String> = linkedSetOf(),
     val bodegaDates: MutableSet<String> = linkedSetOf(),
     val oficinaDates: MutableSet<String> = linkedSetOf(),
+    val standbyDates: MutableSet<String> = linkedSetOf(),
     val workedDates: MutableSet<String> = linkedSetOf(),
     val casaDates: MutableSet<String> = linkedSetOf(),
-    var totalMinutes: Int = 0,
-    var normalMinutes: Int = 0,
-    var overtime50Minutes: Int = 0,
-    var overtime100Minutes: Int = 0,
-    var standbyMinutes: Int = 0,
   ) {
     val workedDaysCount: Int
       get() = workedDates.size
@@ -219,13 +213,6 @@ object AttendanceExcelExporter {
       }
     }
 
-    val overtimeMap = computeRecordOvertimeMap(
-      allRecords = activeRecords,
-      policy = defaultPolicy,
-      policyByProject = policyByProject,
-      workerProfiles = workerProfiles,
-    )
-
     val fallbackMonthKey = asOfDateKey.take(7).ifBlank { currentTodayDateKey().take(7) }
     val byMonth = activeRecords
       .groupBy { it.monthKey }
@@ -247,7 +234,6 @@ object AttendanceExcelExporter {
           xmlContent = buildMonthlyWorksheetXml(
             title = "Reporte de Asistencia · Sin registros",
             records = emptyList(),
-            overtimeMap = overtimeMap,
           ),
         )
       )
@@ -315,7 +301,6 @@ object AttendanceExcelExporter {
             xmlContent = buildMonthlyWorksheetXml(
               title = "Reporte de Asistencia · $titleMonth",
               records = ordered,
-              overtimeMap = overtimeMap,
               workerProfiles = workerProfiles,
               projects = projects,
               codeCatalog = codeCatalog,
@@ -413,7 +398,6 @@ object AttendanceExcelExporter {
   private fun buildMonthlyWorksheetXml(
     title: String,
     records: List<AttendanceRecord>,
-    overtimeMap: Map<String, AttendanceOvertimeBreakdown>,
     workerProfiles: List<WorkerProfile> = emptyList(),
     projects: List<Project> = emptyList(),
     codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
@@ -433,14 +417,9 @@ object AttendanceExcelExporter {
     sb.append("""<col min="7" max="7" width="18" customWidth="1"/>""") // Hora de almuerzo
     sb.append("""<col min="8" max="8" width="13" customWidth="1"/>""") // Salida
     sb.append("""<col min="9" max="9" width="14" customWidth="1"/>""") // Modalidad
-    sb.append("""<col min="10" max="10" width="17" customWidth="1"/>""") // Horas totales (h)
-    sb.append("""<col min="11" max="11" width="18" customWidth="1"/>""") // Horas normales (h)
-    sb.append("""<col min="12" max="12" width="16" customWidth="1"/>""") // Extra 50% (h)
-    sb.append("""<col min="13" max="13" width="16" customWidth="1"/>""") // Extra 100% (h)
-    sb.append("""<col min="14" max="14" width="15" customWidth="1"/>""") // Standby (h)
-    sb.append("""<col min="15" max="15" width="24" customWidth="1"/>""") // Registrado por
-    sb.append("""<col min="16" max="16" width="20" customWidth="1"/>""") // Fecha y hora de registro
-    sb.append("""<col min="17" max="17" width="40" customWidth="1"/>""") // Ubicación GPS (Lat, Lon)
+    sb.append("""<col min="10" max="10" width="24" customWidth="1"/>""") // Registrado por
+    sb.append("""<col min="11" max="11" width="20" customWidth="1"/>""") // Fecha y hora de registro
+    sb.append("""<col min="12" max="12" width="40" customWidth="1"/>""") // Ubicación GPS (Lat, Lon)
     sb.append("</cols>")
     sb.append("<sheetData>")
 
@@ -454,7 +433,7 @@ object AttendanceExcelExporter {
     // Row 2: Blank spacer
     rowIndex++
 
-    // Row 3: Detail Table Headers (exact requested column order)
+    // Row 3: Detail Table Headers (without worked hours / overtime)
     val detailHeaderRow = rowIndex++
     val detailHeaders = listOf(
       "Código",
@@ -466,11 +445,6 @@ object AttendanceExcelExporter {
       "Hora de almuerzo",
       "Salida",
       "Modalidad",
-      "Horas totales (h)",
-      "Horas normales (h)",
-      "Extra 50% (h)",
-      "Extra 100% (h)",
-      "Standby (h)",
       "Registrado por",
       "Fecha y hora de registro",
       "Ubicación GPS (Lat, Lon)",
@@ -505,21 +479,6 @@ object AttendanceExcelExporter {
           rec.markedByEmail == "sistema"
         val isStandby = !isCasa && !isAutoDisplaced && workType == AttendanceWorkType.PROYECTO && modality == AttendanceModality.STANDBY
         val hasWorkedTime = !isCasa && !isAutoDisplaced
-        val breakdown = if (!hasWorkedTime) {
-          AttendanceOvertimeBreakdown(0, 0, 0, 0)
-        } else {
-          overtimeMap[rec.uniqueRecordKey] ?: if (isStandby) {
-            AttendanceOvertimeBreakdown(standbyMinutes = rec.durationMinutes)
-          } else {
-            AttendanceOvertimeBreakdown(normalMinutes = rec.durationMinutes)
-          }
-        }
-
-        val totalHours = if (!hasWorkedTime) 0.0 else rec.durationMinutes / 60.0
-        val normalHours = if (!hasWorkedTime) 0.0 else breakdown.normalMinutes / 60.0
-        val extra50Hours = if (!hasWorkedTime) 0.0 else breakdown.overtime50Minutes / 60.0
-        val extra100Hours = if (!hasWorkedTime) 0.0 else breakdown.overtime100Minutes / 60.0
-        val standbyHours = if (!hasWorkedTime) 0.0 else breakdown.standbyMinutes / 60.0
 
         val rollup = rollups.getOrPut(memberKey) { PersonRollup(displayName = memberName) }
         if (rec.dateKey.isNotBlank()) {
@@ -528,6 +487,7 @@ object AttendanceExcelExporter {
             isAutoDisplaced -> rollup.projectDates.add(rec.dateKey)
             else -> {
               rollup.workedDates.add(rec.dateKey)
+              if (isStandby) rollup.standbyDates.add(rec.dateKey)
               when (workType) {
                 AttendanceWorkType.PROYECTO -> rollup.projectDates.add(rec.dateKey)
                 AttendanceWorkType.BODEGA -> rollup.bodegaDates.add(rec.dateKey)
@@ -536,13 +496,6 @@ object AttendanceExcelExporter {
               }
             }
           }
-        }
-        if (hasWorkedTime) {
-          rollup.totalMinutes += rec.durationMinutes
-          rollup.normalMinutes += breakdown.normalMinutes
-          rollup.overtime50Minutes += breakdown.overtime50Minutes
-          rollup.overtime100Minutes += breakdown.overtime100Minutes
-          rollup.standbyMinutes += breakdown.standbyMinutes
         }
 
         val codeLabel = rec.resolvedCode(projectsById, codeCatalog).ifBlank { "—" }
@@ -572,17 +525,16 @@ object AttendanceExcelExporter {
 
         val memberUserCode = bestMemberCode(rec, workerProfiles, projects).ifBlank { "—" }
 
-        // Distinct row color styles for Standby and fixed activity codes (Oficina, Bodega, Viaje, Curso, Congreso, Casa)
-        val (rowTextStyle, rowNumStyle) = when {
-          isCasa -> 9 to 21
-          isAutoDisplaced -> 0 to 3
-          isStandby -> 19 to 20
-          workType == AttendanceWorkType.OFICINA -> 29 to 30
-          workType == AttendanceWorkType.BODEGA -> 11 to 12
-          workType == AttendanceWorkType.VIAJE -> 13 to 14
-          workType == AttendanceWorkType.CURSO -> 15 to 16
-          workType == AttendanceWorkType.CONGRESO -> 17 to 18
-          else -> 0 to 3
+        val rowTextStyle = when {
+          isCasa -> 9
+          isAutoDisplaced -> 0
+          isStandby -> 19
+          workType == AttendanceWorkType.OFICINA -> 29
+          workType == AttendanceWorkType.BODEGA -> 11
+          workType == AttendanceWorkType.VIAJE -> 13
+          workType == AttendanceWorkType.CURSO -> 15
+          workType == AttendanceWorkType.CONGRESO -> 17
+          else -> 0
         }
 
         sb.append(rowXml(r) {
@@ -596,14 +548,9 @@ object AttendanceExcelExporter {
             append(inlineStrCell(col = 7, row = r, value = lunchLabel, style = rowTextStyle))
             append(inlineStrCell(col = 8, row = r, value = exitLabel, style = rowTextStyle))
             append(inlineStrCell(col = 9, row = r, value = modalityLabel, style = rowTextStyle))
-            append(numberCell(col = 10, row = r, value = totalHours, style = rowNumStyle))
-            append(numberCell(col = 11, row = r, value = normalHours, style = rowNumStyle))
-            append(numberCell(col = 12, row = r, value = extra50Hours, style = rowNumStyle))
-            append(numberCell(col = 13, row = r, value = extra100Hours, style = rowNumStyle))
-            append(numberCell(col = 14, row = r, value = standbyHours, style = rowNumStyle))
-            append(inlineStrCell(col = 15, row = r, value = registeredByLabel, style = rowTextStyle))
-            append(inlineStrCell(col = 16, row = r, value = registeredAtLabel, style = rowTextStyle))
-            append(inlineStrCell(col = 17, row = r, value = locationLabel, style = rowTextStyle))
+            append(inlineStrCell(col = 10, row = r, value = registeredByLabel, style = rowTextStyle))
+            append(inlineStrCell(col = 11, row = r, value = registeredAtLabel, style = rowTextStyle))
+            append(inlineStrCell(col = 12, row = r, value = locationLabel, style = rowTextStyle))
           }
         })
       }
@@ -623,12 +570,12 @@ object AttendanceExcelExporter {
       inlineStrCell(
         col = 1,
         row = summaryTitleRow,
-        value = "Resumen de horas por integrante (en horas)",
+        value = "Resumen de asistencia por integrante (días)",
         style = 1,
       )
     })
 
-    // Bottom Summary Table Headers (includes Días Oficina & Standby)
+    // Bottom Summary Table Headers (days only)
     val summaryHeaderRow = rowIndex++
     val summaryHeaders = listOf(
       "Integrante",
@@ -636,12 +583,8 @@ object AttendanceExcelExporter {
       "Días Bodega",
       "Días Oficina",
       "Días Casa",
+      "Días Standby",
       "Días trabajados",
-      "Total (h)",
-      "Normales (h)",
-      "Extra 50% (h)",
-      "Extra 100% (h)",
-      "Standby (h)",
     )
     sb.append(rowXml(summaryHeaderRow) {
       buildString {
@@ -652,7 +595,7 @@ object AttendanceExcelExporter {
     })
 
     val sortedRollups = rollups.values.sortedWith(
-      compareByDescending<PersonRollup> { it.totalMinutes }.thenBy { it.displayName.lowercase(Locale.ROOT) }
+      compareByDescending<PersonRollup> { it.workedDaysCount }.thenBy { it.displayName.lowercase(Locale.ROOT) }
     )
     val summaryStartRow = rowIndex
     sortedRollups.forEach { p ->
@@ -664,12 +607,8 @@ object AttendanceExcelExporter {
           append(integerCell(col = 3, row = r, value = p.bodegaDates.size, style = 0))
           append(integerCell(col = 4, row = r, value = p.oficinaDates.size, style = 0))
           append(integerCell(col = 5, row = r, value = p.casaDates.size, style = 0))
-          append(integerCell(col = 6, row = r, value = p.workedDaysCount, style = 0))
-          append(numberCell(col = 7, row = r, value = p.totalMinutes / 60.0, style = 3))
-          append(numberCell(col = 8, row = r, value = p.normalMinutes / 60.0, style = 3))
-          append(numberCell(col = 9, row = r, value = p.overtime50Minutes / 60.0, style = 3))
-          append(numberCell(col = 10, row = r, value = p.overtime100Minutes / 60.0, style = 3))
-          append(numberCell(col = 11, row = r, value = p.standbyMinutes / 60.0, style = 3))
+          append(integerCell(col = 6, row = r, value = p.standbyDates.size, style = 0))
+          append(integerCell(col = 7, row = r, value = p.workedDaysCount, style = 0))
         }
       })
     }
@@ -681,12 +620,8 @@ object AttendanceExcelExporter {
     val sumBodDays = sortedRollups.sumOf { it.bodegaDates.size }
     val sumOficinaDays = sortedRollups.sumOf { it.oficinaDates.size }
     val sumCasaDays = sortedRollups.sumOf { it.casaDates.size }
+    val sumStandbyDays = sortedRollups.sumOf { it.standbyDates.size }
     val sumWorkedDays = sortedRollups.sumOf { it.workedDaysCount }
-    val sumTotalHours = sortedRollups.sumOf { it.totalMinutes } / 60.0
-    val sumNormalHours = sortedRollups.sumOf { it.normalMinutes } / 60.0
-    val sumExtra50Hours = sortedRollups.sumOf { it.overtime50Minutes } / 60.0
-    val sumExtra100Hours = sortedRollups.sumOf { it.overtime100Minutes } / 60.0
-    val sumStandbyHours = sortedRollups.sumOf { it.standbyMinutes } / 60.0
 
     sb.append(rowXml(totalRow) {
       if (summaryEndRow >= summaryStartRow) {
@@ -696,12 +631,8 @@ object AttendanceExcelExporter {
           append(formulaIntegerCell(col = 3, row = totalRow, formula = "SUM(C$summaryStartRow:C$summaryEndRow)", cached = sumBodDays, style = 5))
           append(formulaIntegerCell(col = 4, row = totalRow, formula = "SUM(D$summaryStartRow:D$summaryEndRow)", cached = sumOficinaDays, style = 5))
           append(formulaIntegerCell(col = 5, row = totalRow, formula = "SUM(E$summaryStartRow:E$summaryEndRow)", cached = sumCasaDays, style = 5))
-          append(formulaIntegerCell(col = 6, row = totalRow, formula = "SUM(F$summaryStartRow:F$summaryEndRow)", cached = sumWorkedDays, style = 5))
-          append(formulaNumberCell(col = 7, row = totalRow, formula = "SUM(G$summaryStartRow:G$summaryEndRow)", cached = sumTotalHours, style = 4))
-          append(formulaNumberCell(col = 8, row = totalRow, formula = "SUM(H$summaryStartRow:H$summaryEndRow)", cached = sumNormalHours, style = 4))
-          append(formulaNumberCell(col = 9, row = totalRow, formula = "SUM(I$summaryStartRow:I$summaryEndRow)", cached = sumExtra50Hours, style = 4))
-          append(formulaNumberCell(col = 10, row = totalRow, formula = "SUM(J$summaryStartRow:J$summaryEndRow)", cached = sumExtra100Hours, style = 4))
-          append(formulaNumberCell(col = 11, row = totalRow, formula = "SUM(K$summaryStartRow:K$summaryEndRow)", cached = sumStandbyHours, style = 4))
+          append(formulaIntegerCell(col = 6, row = totalRow, formula = "SUM(F$summaryStartRow:F$summaryEndRow)", cached = sumStandbyDays, style = 5))
+          append(formulaIntegerCell(col = 7, row = totalRow, formula = "SUM(G$summaryStartRow:G$summaryEndRow)", cached = sumWorkedDays, style = 5))
         }
       } else {
         buildString {
@@ -711,11 +642,7 @@ object AttendanceExcelExporter {
           append(integerCell(col = 4, row = totalRow, value = 0, style = 5))
           append(integerCell(col = 5, row = totalRow, value = 0, style = 5))
           append(integerCell(col = 6, row = totalRow, value = 0, style = 5))
-          append(numberCell(col = 7, row = totalRow, value = 0.0, style = 4))
-          append(numberCell(col = 8, row = totalRow, value = 0.0, style = 4))
-          append(numberCell(col = 9, row = totalRow, value = 0.0, style = 4))
-          append(numberCell(col = 10, row = totalRow, value = 0.0, style = 4))
-          append(numberCell(col = 11, row = totalRow, value = 0.0, style = 4))
+          append(integerCell(col = 7, row = totalRow, value = 0, style = 5))
         }
       }
     })
@@ -732,8 +659,7 @@ object AttendanceExcelExporter {
     sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
     sb.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
     sb.append("<cols>")
-    // Columns 1..7 serve nicely for the 7-day Mon..Sun calendar AND columns 1..11 for KPI / Legend
-    for (col in 1..11) {
+    for (col in 1..10) {
       val width = when (col) {
         1 -> 20
         in 2..7 -> 17
@@ -764,9 +690,8 @@ object AttendanceExcelExporter {
         append(inlineStrCell(col = 6, row = legendRow, value = "Curso", style = 23))
         append(inlineStrCell(col = 7, row = legendRow, value = "Congreso", style = 24))
         append(inlineStrCell(col = 8, row = legendRow, value = "Standby", style = 25))
-        append(inlineStrCell(col = 9, row = legendRow, value = "100% Extra", style = 8))
-        append(inlineStrCell(col = 10, row = legendRow, value = "Casa", style = 9))
-        append(inlineStrCell(col = 11, row = legendRow, value = "Pendiente", style = 10))
+        append(inlineStrCell(col = 9, row = legendRow, value = "Casa", style = 9))
+        append(inlineStrCell(col = 10, row = legendRow, value = "Pendiente", style = 10))
       }
     })
 
@@ -778,20 +703,16 @@ object AttendanceExcelExporter {
         inlineStrCell(col = 1, row = mTitleRow, value = "Resumen Mensual · $monthTitle", style = 1)
       })
 
-      // Monthly KPI headers & values
+      // Monthly day-count KPI headers & values
       val kpiHeaderRow = rowIndex++
       val kpiHeaders = listOf(
         "Mes",
-        "Total mes (h)",
-        "Normales (h)",
-        "Extra 50% (h)",
-        "Extra 100% (h)",
-        "Standby (h)",
         "Días Proyecto",
         "Días Bodega",
         "Días Oficina",
         "Días Casa",
-        "Días 100%",
+        "Días Standby",
+        "Días trabajados",
       )
       sb.append(rowXml(kpiHeaderRow) {
         buildString {
@@ -801,61 +722,21 @@ object AttendanceExcelExporter {
         }
       })
 
+      val workedDaysCount = stats.calendarDays.count {
+        it.category != CalendarDayCategory.CASA && it.category != CalendarDayCategory.FUTURE
+      }
       val kpiValRow = rowIndex++
       sb.append(rowXml(kpiValRow) {
         buildString {
           append(inlineStrCell(col = 1, row = kpiValRow, value = monthTitle, style = 5))
-          append(numberCell(col = 2, row = kpiValRow, value = stats.totalMinutes / 60.0, style = 4))
-          append(numberCell(col = 3, row = kpiValRow, value = stats.normalMinutes / 60.0, style = 4))
-          append(numberCell(col = 4, row = kpiValRow, value = stats.overtime50Minutes / 60.0, style = 4))
-          append(numberCell(col = 5, row = kpiValRow, value = stats.overtime100Minutes / 60.0, style = 4))
-          append(numberCell(col = 6, row = kpiValRow, value = stats.standbyMinutes / 60.0, style = 4))
-          append(integerCell(col = 7, row = kpiValRow, value = stats.projectDaysCount, style = 5))
-          append(integerCell(col = 8, row = kpiValRow, value = stats.bodegaDaysCount, style = 5))
-          append(integerCell(col = 9, row = kpiValRow, value = stats.oficinaDaysCount, style = 5))
-          append(integerCell(col = 10, row = kpiValRow, value = stats.casaDaysCount, style = 5))
-          append(integerCell(col = 11, row = kpiValRow, value = stats.extra100DaysCount, style = 5))
+          append(integerCell(col = 2, row = kpiValRow, value = stats.projectDaysCount, style = 5))
+          append(integerCell(col = 3, row = kpiValRow, value = stats.bodegaDaysCount, style = 5))
+          append(integerCell(col = 4, row = kpiValRow, value = stats.oficinaDaysCount, style = 5))
+          append(integerCell(col = 5, row = kpiValRow, value = stats.casaDaysCount, style = 5))
+          append(integerCell(col = 6, row = kpiValRow, value = stats.standbyDaysCount, style = 5))
+          append(integerCell(col = 7, row = kpiValRow, value = workedDaysCount, style = 5))
         }
       })
-
-      // Weekly Breakdown table
-      rowIndex++
-      val wkHeaderRow = rowIndex++
-      val wkHeaders = listOf(
-        "Semana",
-        "Días Proyecto",
-        "Días Bodega",
-        "Días Casa",
-        "Total semana (h)",
-        "Normales (h)",
-        "Extra 50% (h)",
-        "Extra 100% (h)",
-        "Standby (h)",
-      )
-      sb.append(rowXml(wkHeaderRow) {
-        buildString {
-          wkHeaders.forEachIndexed { i, h ->
-            append(inlineStrCell(col = i + 1, row = wkHeaderRow, value = h, style = 2))
-          }
-        }
-      })
-
-      stats.weeklyBreakdown.forEach { wk ->
-        val r = rowIndex++
-        sb.append(rowXml(r) {
-          buildString {
-            append(inlineStrCell(col = 1, row = r, value = wk.weekLabel, style = 0))
-            append(integerCell(col = 2, row = r, value = wk.projectDays, style = 0))
-            append(integerCell(col = 3, row = r, value = wk.bodegaDays, style = 0))
-            append(integerCell(col = 4, row = r, value = wk.casaDays, style = 0))
-            append(numberCell(col = 5, row = r, value = wk.totalMinutes / 60.0, style = 3))
-            append(numberCell(col = 6, row = r, value = wk.normalMinutes / 60.0, style = 3))
-            append(numberCell(col = 7, row = r, value = wk.overtime50Minutes / 60.0, style = 3))
-            append(numberCell(col = 8, row = r, value = wk.overtime100Minutes / 60.0, style = 3))
-            append(numberCell(col = 9, row = r, value = wk.standbyMinutes / 60.0, style = 3))
-          }
-        })
-      }
 
       // Color-coded Monthly Calendar Grid (Lun .. Dom)
       rowIndex++
@@ -889,25 +770,23 @@ object AttendanceExcelExporter {
             sb.append(inlineStrCell(col = col, row = r, value = "", style = 10))
           } else {
             val styleIdx = when (dayEntry.category) {
-              CalendarDayCategory.PROJECT -> 6
+              CalendarDayCategory.PROJECT, CalendarDayCategory.WORK_100, CalendarDayCategory.PROJECT_CASA_SPLIT -> 6
               CalendarDayCategory.OFICINA -> 28
               CalendarDayCategory.BODEGA -> 7
               CalendarDayCategory.VIAJE -> 22
               CalendarDayCategory.CURSO -> 23
               CalendarDayCategory.CONGRESO -> 24
               CalendarDayCategory.STANDBY -> 25
-              CalendarDayCategory.WORK_100 -> 8
               CalendarDayCategory.CASA -> 9
               CalendarDayCategory.FUTURE -> 10
             }
             val dayNum = dayEntry.dayOfMonth.toString().padStart(2, '0')
             val cellLabel = when (dayEntry.category) {
               CalendarDayCategory.FUTURE -> "$dayNum\nPendiente"
-              CalendarDayCategory.CASA -> "$dayNum\nCasa\n0.00 h"
+              CalendarDayCategory.CASA -> "$dayNum\nCasa"
+              CalendarDayCategory.PROJECT_CASA_SPLIT -> "$dayNum\nProy. / Casa"
               else -> {
-                val hoursStr = String.format(Locale.US, "%.2f h", dayEntry.totalMinutes / 60.0)
                 val projTag = when (dayEntry.category) {
-                  CalendarDayCategory.WORK_100 -> "100% Extra"
                   CalendarDayCategory.STANDBY -> "Standby"
                   CalendarDayCategory.OFICINA -> "Oficina"
                   CalendarDayCategory.BODEGA -> "Bodega"
@@ -918,7 +797,18 @@ object AttendanceExcelExporter {
                     it.resolvedWorkType == AttendanceWorkType.PROYECTO
                   }?.projectName?.take(14) ?: "Proyecto"
                 }
-                "$dayNum\n$projTag\n$hoursStr"
+                val firstTimesRec = dayEntry.records.firstOrNull {
+                  it.resolvedWorkType != AttendanceWorkType.CASA &&
+                    (it.entryTime.isNotBlank() || it.exitTime.isNotBlank())
+                }
+                val timeSpan = if (firstTimesRec != null) {
+                  val e = firstTimesRec.entryTime.ifBlank { "—" }
+                  val s = firstTimesRec.exitTime.ifBlank { "—" }
+                  "\n$e-$s"
+                } else {
+                  ""
+                }
+                "$dayNum\n$projTag$timeSpan"
               }
             }
             sb.append(inlineStrCell(col = col, row = r, value = cellLabel, style = styleIdx))
@@ -1045,7 +935,6 @@ object AttendanceExcelExporter {
             append("Ing ${formatExcelTimeNoLeadingZero(req.entryTime)}")
             if (req.lunchTime.isNotBlank()) append(" · Alm ${formatLunchWindow(req.lunchTime)}")
             if (req.exitTime.isNotBlank()) append(" · Sal ${formatExcelTimeNoLeadingZero(req.exitTime)}")
-            if (req.holiday) append(" · Feriado")
           }
         }
         val modalityLabel = if (

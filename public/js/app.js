@@ -16,12 +16,15 @@ import {
   computeEffectiveCapabilities,
   countPendingSyncWrites,
   currentTodayDateKey,
+  defaultAttendanceMarkingSettings,
   defaultOvertimePolicy,
   defaultReminderConfig,
   evaluateAttendanceRemindersForDay,
+  hasPendingEntryApprovalForDate,
   isProjectAdmin,
   isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
+  normalizeAttendanceMarkingSettings,
   normalizeEmail,
   normalizeReminderConfig,
   recordBelongsToUser,
@@ -43,6 +46,7 @@ import {
   observeWorkerProfiles,
   observeWorkspaceAdmins,
   observeWorkspaceAppRelease,
+  observeWorkspaceAttendanceSettings,
   observeWorkspaceCodeCatalog,
   observeWorkspaceSchedules,
   restoreBackupBundle,
@@ -66,6 +70,24 @@ const THEME_KEY = 'avance_wtg_theme';
 const REMINDER_CFG_KEY = 'avance_wtg_reminder_config';
 const REMINDER_FIRED_KEY = 'avance_wtg_reminder_fired';
 const INVENTORY_CART_KEY = 'avance_wtg_inventory_cart';
+const ATTENDANCE_SETTINGS_KEY = 'avance_wtg_att_settings';
+
+function readStoredAttendanceSettings() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ATTENDANCE_SETTINGS_KEY) || 'null');
+    return normalizeAttendanceMarkingSettings(raw || defaultAttendanceMarkingSettings());
+  } catch {
+    return defaultAttendanceMarkingSettings();
+  }
+}
+
+function writeStoredAttendanceSettings(settings) {
+  try {
+    localStorage.setItem(ATTENDANCE_SETTINGS_KEY, JSON.stringify(normalizeAttendanceMarkingSettings(settings)));
+  } catch {}
+}
+
+let lastKnownTodayDateKey = currentTodayDateKey();
 
 function readStoredCart() {
   try {
@@ -150,6 +172,9 @@ const state = {
   attModality: 'NORMAL',
   attHoliday: false,
   attSelectedMonth: currentTodayDateKey().slice(0, 7),
+  attGeneralMonthKey: currentTodayDateKey().slice(0, 7),
+  attGeneralSelectedDateKey: currentTodayDateKey(),
+  inboxHistoryFilter: 'ALL',
   attSelectedMembers: [],
   attExtraMembersByProject: {},
   activePreviewId: null,
@@ -165,6 +190,7 @@ const state = {
   projectInventoryByProject: {},
   workspaceSchedules: {},
   workspaceCodeCatalog: null,
+  workspaceAttendanceSettings: readStoredAttendanceSettings(),
   workspaceAdmins: { approverEmails: [], platinumEmails: [], bodegueroEmails: [] },
   appRelease: null,
   inventoryItems: [],
@@ -217,6 +243,7 @@ let unsubWorkers = () => {};
 let unsubBackups = () => {};
 let unsubSchedules = () => {};
 let unsubCodes = () => {};
+let unsubAttendanceSettings = () => {};
 let unsubWorkspaceAdmins = () => {};
 let unsubAppRelease = () => {};
 let unsubInventory = () => {};
@@ -322,16 +349,48 @@ function dispatchShiftReminderNotifications() {
   const myToday = allAtt.filter(
     (r) => r.dateKey === todayKey && recordBelongsToUser(r, state.userUid, state.userEmail, '', state.workerProfiles)
   );
-  const isHome = myToday.some((r) => (r.workType || '') === 'CASA');
-  const hasEntry = isHome || myToday.some((r) => !!String(r.entryTime || '').trim());
-  const hasExit = isHome || myToday.some((r) => !!String(r.exitTime || '').trim());
+  const allApps = Object.values(state.approvalsByProject || {}).flat();
+  const selfProfile = (state.workerProfiles || []).find((w) => normalizeEmail(w?.email) === state.userEmail);
+  const selfCode = String(selfProfile?.userCode || '').trim().toUpperCase();
+  const myPendingToday = allApps.filter((req) => {
+    if (!req || req.dateKey !== todayKey || req.status !== 'PENDING') return false;
+    const reqType = String(req.requestType || '').toUpperCase();
+    if (reqType !== 'ENTRY' && reqType !== 'MANUAL_ENTRY' && reqType !== 'PAST_DATE') return false;
+    const targetEmail = normalizeEmail(req.targetUserEmail || req.requesterEmail);
+    const targetCode = String(req.targetUserCode || req.userCode || '').trim().toUpperCase();
+    return (
+      (state.userEmail && targetEmail === state.userEmail) ||
+      (selfCode && targetCode && targetCode === selfCode)
+    );
+  });
+  const hasPendingEntryReq = hasPendingEntryApprovalForDate({
+    approvalRequests: allApps,
+    dateKey: todayKey,
+    userEmail: state.userEmail,
+    userCode: selfCode,
+  });
+  const isHome = myToday.some((r) => (r.workType || '') === 'CASA')
+    || myPendingToday.some((r) => (r.workType || '') === 'CASA');
+  const hasEntry = isHome
+    || hasPendingEntryReq
+    || myToday.some((r) => !!String(r.entryTime || '').trim())
+    || myPendingToday.some((r) => !!String(r.entryTime || '').trim());
+  const hasExit = isHome
+    || myToday.some((r) => !!String(r.exitTime || '').trim())
+    || myPendingToday.some((r) => !!String(r.exitTime || '').trim());
 
   const effectivePolicyId =
-    caps.isCorporateSolo || myToday.some((r) => r.workType === 'OFICINA')
+    caps.isCorporateSolo ||
+    myToday.some((r) => r.workType === 'OFICINA') ||
+    myPendingToday.some((r) => r.workType === 'OFICINA')
       ? STANDALONE_OFICINA_PROJECT_ID
-      : caps.isBodegueroSolo || myToday.some((r) => r.workType === 'BODEGA')
+      : caps.isBodegueroSolo ||
+        myToday.some((r) => r.workType === 'BODEGA') ||
+        myPendingToday.some((r) => r.workType === 'BODEGA')
       ? STANDALONE_BODEGA_PROJECT_ID
-      : myToday.find((r) => !!r.projectId)?.projectId || targetProjId;
+      : myToday.find((r) => !!r.projectId)?.projectId ||
+        myPendingToday.find((r) => !!r.projectId)?.projectId ||
+        targetProjId;
 
   const matchedProj = activeProjects.find((p) => p.id === effectivePolicyId);
   const isSuppressed = !effectivePolicyId
@@ -666,6 +725,7 @@ function clearSubscriptions() {
   unsubBackups();
   unsubSchedules();
   unsubCodes();
+  unsubAttendanceSettings();
   unsubWorkspaceAdmins();
   unsubAppRelease();
   unsubInventory();
@@ -1118,10 +1178,22 @@ if (typeof window !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-      const curMonth = currentTodayDateKey().slice(0, 7);
-      if (onlineNow !== state.isOnline) {
+      const curToday = currentTodayDateKey();
+      const curMonth = curToday.slice(0, 7);
+      if (curToday !== lastKnownTodayDateKey) {
+        const prevToday = lastKnownTodayDateKey;
+        const prevMonth = prevToday.slice(0, 7);
+        lastKnownTodayDateKey = curToday;
+        const nextGenDate = state.attGeneralSelectedDateKey === prevToday ? curToday : state.attGeneralSelectedDateKey;
+        const nextGenMonth = state.attGeneralMonthKey === prevMonth ? curMonth : state.attGeneralMonthKey;
+        setState({
+          isOnline: onlineNow,
+          attGeneralSelectedDateKey: nextGenDate,
+          attGeneralMonthKey: nextGenMonth,
+        });
+      } else if (onlineNow !== state.isOnline) {
         setState({ isOnline: onlineNow });
-      } else if (state.userEmail && state.activeTab === 'attendance' && state.attSelectedMonth === curMonth) {
+      } else if (state.userEmail && state.activeTab === 'attendance' && (state.attSelectedMonth === curMonth || state.attGeneralMonthKey === curMonth)) {
         render();
       }
       if (onlineNow) {
@@ -1132,6 +1204,18 @@ if (typeof window !== 'undefined') {
   });
 }
 setInterval(() => {
+  const curToday = currentTodayDateKey();
+  if (curToday !== lastKnownTodayDateKey) {
+    const prevToday = lastKnownTodayDateKey;
+    const prevMonth = prevToday.slice(0, 7);
+    lastKnownTodayDateKey = curToday;
+    const nextGenDate = state.attGeneralSelectedDateKey === prevToday ? curToday : state.attGeneralSelectedDateKey;
+    const nextGenMonth = state.attGeneralMonthKey === prevMonth ? curToday.slice(0, 7) : state.attGeneralMonthKey;
+    setState({
+      attGeneralSelectedDateKey: nextGenDate,
+      attGeneralMonthKey: nextGenMonth,
+    });
+  }
   dispatchShiftReminderNotifications();
 }, 60_000);
 
@@ -1188,6 +1272,17 @@ function startUserSubscriptions(user, email) {
     (catalog) => {
       state.workspaceCodeCatalog = catalog || null;
       render();
+    },
+    () => {}
+  );
+
+  unsubAttendanceSettings = observeWorkspaceAttendanceSettings(
+    (settings) => {
+      if (settings) {
+        writeStoredAttendanceSettings(settings);
+        state.workspaceAttendanceSettings = settings;
+        render();
+      }
     },
     () => {}
   );

@@ -388,12 +388,10 @@ fun AttendanceCalendarPickerDialog(
                   }.timeInMillis
                   val isSelected = cellKey == selectedDateKey
                   val isRegistered = cellKey in registeredDateKeys
-                  val isHoliday = cellKey in holidayDateKeys
 
                   val bgColor = when {
                     isSelected -> MaterialTheme.colorScheme.primary
                     isRegistered -> MaterialTheme.colorScheme.primaryContainer
-                    isHoliday -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
                     else -> androidx.compose.ui.graphics.Color.Transparent
                   }
                   val contentColor = when {
@@ -406,10 +404,6 @@ fun AttendanceCalendarPickerDialog(
                     isRegistered -> androidx.compose.foundation.BorderStroke(
                       1.5.dp,
                       MaterialTheme.colorScheme.primary,
-                    )
-                    isHoliday -> androidx.compose.foundation.BorderStroke(
-                      1.dp,
-                      MaterialTheme.colorScheme.tertiary,
                     )
                     else -> null
                   }

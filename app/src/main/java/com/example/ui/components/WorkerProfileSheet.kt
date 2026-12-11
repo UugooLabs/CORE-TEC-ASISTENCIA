@@ -8,7 +8,6 @@ import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,8 +48,6 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Schedule
@@ -109,8 +106,6 @@ import com.example.model.Project
 import com.example.model.WorkerProfile
 import com.example.model.WorkerProjectAssignment
 import com.example.model.computeUserMonthlyProfileStats
-import com.example.model.formatDurationMinutes
-import com.example.model.formatHoursDecimal
 import com.example.model.formatIsoDateShortDisplay
 import com.example.model.parseDdMmYyyyToComparableKey
 import com.example.model.sanitizeIsoDateKey
@@ -638,6 +633,7 @@ fun WorkerProfileDetailDialog(
   onEditSelfCertifications: (() -> Unit)? = null,
   onDelete: () -> Unit,
   onDismiss: () -> Unit,
+  onRegisterHoursForDate: ((String) -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val isDark = LocalIsDarkTheme.current
@@ -697,7 +693,6 @@ fun WorkerProfileDetailDialog(
   }
 
   var showDeleteConfirm by remember { mutableStateOf(false) }
-  var showCalendarSection by remember { mutableStateOf(false) }
 
   val projColor = if (isDark) CompleteGreenDark else CompleteGreenLight
   val projBg = if (isDark) RepairBgDark else RepairBgLight
@@ -705,10 +700,6 @@ fun WorkerProfileDetailDialog(
   val bodBg = if (isDark) BodegaBgDark else BodegaBgLight
   val extraColor = if (isDark) HoistAccentDark else HoistAccentLight
   val extraBg = if (isDark) HoistBgDark else HoistBgLight
-  val standbyColor = if (isDark) StandbyAccentDark else StandbyAccentLight
-  val standbyBg = if (isDark) StandbyBgDark else StandbyBgLight
-  val casaColor = if (isDark) CasaAccentDark else CasaAccentLight
-  val casaBg = if (isDark) CasaBgDark else CasaBgLight
 
   Dialog(
     onDismissRequest = onDismiss,
@@ -1172,106 +1163,16 @@ fun WorkerProfileDetailDialog(
               }
             }
 
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              FichaMetricCard(
-                icon = Icons.Rounded.WorkOutline,
-                label = "Horas en Proyecto",
-                value = formatDurationMinutes(stats.projectMinutes),
-                sub = "${stats.projectDaysCount} días (${formatHoursDecimal(stats.projectMinutes)})",
-                accent = projColor,
-                container = projBg.copy(alpha = 0.55f),
-                modifier = Modifier.weight(1f),
-              )
-              FichaMetricCard(
-                icon = Icons.Rounded.Warehouse,
-                label = "Horas en Bodega",
-                value = formatDurationMinutes(stats.bodegaMinutes),
-                sub = "${stats.bodegaDaysCount} días (${formatHoursDecimal(stats.bodegaMinutes)})",
-                accent = bodColor,
-                container = bodBg.copy(alpha = 0.55f),
-                modifier = Modifier.weight(1f),
-              )
-            }
-
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              FichaMetricCard(
-                icon = Icons.Rounded.Home,
-                label = "Días en casa",
-                value = "${stats.casaDaysCount} d",
-                sub = "Cód. 001 · Sin ingreso",
-                accent = casaColor,
-                container = casaBg.copy(alpha = 0.7f),
-                modifier = Modifier.weight(1f),
-              )
-              FichaMetricCard(
-                icon = Icons.Rounded.Schedule,
-                label = "Horas Standby",
-                value = formatDurationMinutes(stats.standbyMinutes),
-                sub = formatHoursDecimal(stats.standbyMinutes),
-                accent = standbyColor,
-                container = standbyBg.copy(alpha = 0.7f),
-                modifier = Modifier.weight(1f),
-              )
-            }
-
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              FichaMetricCard(
-                icon = Icons.Rounded.CalendarMonth,
-                label = "Extra 50%",
-                value = formatDurationMinutes(stats.overtime50Minutes),
-                sub = formatHoursDecimal(stats.overtime50Minutes),
-                accent = extraColor,
-                container = extraBg.copy(alpha = 0.55f),
-                modifier = Modifier.weight(1f),
-              )
-              FichaMetricCard(
-                icon = Icons.Rounded.CalendarMonth,
-                label = "Extra 100%",
-                value = formatDurationMinutes(stats.overtime100Minutes),
-                sub = formatHoursDecimal(stats.overtime100Minutes),
-                accent = MaterialTheme.colorScheme.tertiary,
-                container = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
-                modifier = Modifier.weight(1f),
-              )
-            }
-
-            OutlinedButton(
-              onClick = { showCalendarSection = !showCalendarSection },
-              modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp),
-              shape = RoundedCornerShape(14.dp),
-            ) {
-              Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(if (showCalendarSection) "Ocultar calendario y semanas" else "Ver calendario ilustrativo y semanas")
-              Spacer(modifier = Modifier.width(4.dp))
-              Icon(
-                imageVector = if (showCalendarSection) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                contentDescription = null,
-              )
-            }
-
-              AnimatedVisibility(visible = showCalendarSection) {
-                UserMonthlyProfileContent(
-                  stats = stats,
-                  monthTitle = monthTitle,
-                  onPrevMonth = onPrevMonth,
-                  onNextMonth = onNextMonth,
-                  showMonthHeader = false,
-                  workerProfiles = allWorkerProfiles,
-                  projects = allProjects,
-                )
-              }
+            UserMonthlyProfileContent(
+              stats = stats,
+              monthTitle = monthTitle,
+              onPrevMonth = onPrevMonth,
+              onNextMonth = onNextMonth,
+              showMonthHeader = false,
+              workerProfiles = allWorkerProfiles,
+              projects = allProjects,
+              onRegisterHoursForDate = onRegisterHoursForDate,
+            )
             }
           }
           }
@@ -2565,55 +2466,6 @@ private fun CertificationStatusRow(
           )
         }
       }
-    }
-  }
-}
-
-@Composable
-private fun FichaMetricCard(
-  icon: ImageVector,
-  label: String,
-  value: String,
-  sub: String,
-  accent: Color,
-  container: Color,
-  modifier: Modifier = Modifier,
-) {
-  Surface(
-    modifier = modifier,
-    color = container,
-    shape = RoundedCornerShape(14.dp),
-    border = BorderStroke(1.dp, accent.copy(alpha = 0.25f)),
-  ) {
-    Column(
-      modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-      verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-      ) {
-        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(14.dp))
-        Text(
-          text = label,
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
-      Text(
-        text = value,
-        style = MonoMetricStyle.copy(fontSize = 15.sp, color = accent),
-        maxLines = 1,
-      )
-      Text(
-        text = sub,
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
     }
   }
 }

@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.ActivityCodeOverride
+import com.example.model.AttendanceMarkingSettings
 import com.example.model.AttendanceReminderConfig
 import com.example.model.CustomAttendanceActivity
 import com.example.model.HoistReportDefaults
@@ -135,6 +136,14 @@ class AppPreferencesStore(context: Context) {
 
   val workspaceCodeCatalog: Flow<WorkspaceCodeCatalog> = dataStore.data.map { prefs ->
     parseWorkspaceCodeCatalogJson(prefs[KEY_WORKSPACE_CODES_JSON])
+  }
+
+  val attendanceMarkingSettings: Flow<AttendanceMarkingSettings> = dataStore.data.map { prefs ->
+    AttendanceMarkingSettings(
+      showViaje = prefs[KEY_ATT_SHOW_VIAJE] ?: true,
+      showCongreso = prefs[KEY_ATT_SHOW_CONGRESO] ?: true,
+      showCurso = prefs[KEY_ATT_SHOW_CURSO] ?: true,
+    )
   }
 
   val lastTelegramDailyDateKey: Flow<String> = dataStore.data.map { prefs ->
@@ -346,6 +355,14 @@ class AppPreferencesStore(context: Context) {
   suspend fun saveWorkspaceCodeCatalog(catalog: WorkspaceCodeCatalog) {
     dataStore.edit { prefs ->
       prefs[KEY_WORKSPACE_CODES_JSON] = encodeWorkspaceCodeCatalogJson(catalog)
+    }
+  }
+
+  suspend fun saveAttendanceMarkingSettings(settings: AttendanceMarkingSettings) {
+    dataStore.edit { prefs ->
+      prefs[KEY_ATT_SHOW_VIAJE] = settings.showViaje
+      prefs[KEY_ATT_SHOW_CONGRESO] = settings.showCongreso
+      prefs[KEY_ATT_SHOW_CURSO] = settings.showCurso
     }
   }
 
@@ -736,6 +753,9 @@ class AppPreferencesStore(context: Context) {
     val KEY_HOIST_REPORT_DEFAULTS_JSON = stringPreferencesKey("hoist_report_defaults_by_project_json")
     val KEY_REPORT_PROCEDURES_JSON = stringPreferencesKey("report_saved_procedures_json")
     val KEY_WORKSPACE_CODES_JSON = stringPreferencesKey("workspace_codes_catalog_json")
+    val KEY_ATT_SHOW_VIAJE = booleanPreferencesKey("attendance_show_viaje")
+    val KEY_ATT_SHOW_CONGRESO = booleanPreferencesKey("attendance_show_congreso")
+    val KEY_ATT_SHOW_CURSO = booleanPreferencesKey("attendance_show_curso")
     val KEY_LAST_TELEGRAM_DAILY_DATE_KEY = stringPreferencesKey("last_telegram_daily_date_key")
     val KEY_PENDING_TELEGRAM_QUEUE_JSON = stringPreferencesKey("pending_telegram_queue_json")
     val KEY_REMINDER_ENABLED = booleanPreferencesKey("attendance_reminder_enabled")
