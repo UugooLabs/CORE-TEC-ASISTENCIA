@@ -82,6 +82,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import java.text.SimpleDateFormat
@@ -169,6 +170,19 @@ class TurbineWorkRepository(
     }.getOrNull()
   }
 
+  private suspend fun getDocumentsCacheFirst(
+    query: Query,
+    serverTimeoutMs: Long = 2500L,
+  ): List<DocumentSnapshot> {
+    if (isDeviceOnline()) {
+      val live = runCatching {
+        withTimeoutOrNull(serverTimeoutMs) { query.get(Source.DEFAULT).await().documents }
+      }.getOrNull()
+      if (live != null) return live
+    }
+    return runCatching { query.get(Source.CACHE).await().documents }.getOrDefault(emptyList())
+  }
+
   private suspend fun <T> Task<T>.awaitQueued(timeoutMs: Long = 2500L) {
     if (!isDeviceOnline()) {
       try {
@@ -216,10 +230,14 @@ class TurbineWorkRepository(
     tasksCollection(projectId).document(taskId).collection("voiceNotes")
   private fun standaloneAttendanceCollection() = db.collection("standaloneAttendance")
   private fun standaloneApprovalsCollection() = db.collection("standaloneApprovals")
+  private fun standaloneAttendanceEventsCollection() = db.collection("standaloneAttendanceEvents")
   private fun workspaceConfigCollection() = db.collection("workspaceConfig")
   private fun attendanceCollection(projectId: String) =
     if (isStandaloneAttendanceProjectId(projectId)) standaloneAttendanceCollection()
     else projectsCollection().document(projectId).collection("attendance")
+  private fun attendanceEventsCollection(projectId: String) =
+    if (isStandaloneAttendanceProjectId(projectId)) standaloneAttendanceEventsCollection()
+    else projectsCollection().document(projectId).collection("attendanceEvents")
   private fun crewsCollection(projectId: String) = projectsCollection().document(projectId).collection("crews")
   private fun approvalsCollection(projectId: String) =
     if (isStandaloneAttendanceProjectId(projectId)) standaloneApprovalsCollection()
@@ -2149,6 +2167,7 @@ class TurbineWorkRepository(
         "supervisorEmails" to emptyList<String>(),
         "adminEmails" to listOf(emailLower),
         "adminTiers" to mapOf(emailLower to AdminTier.PLATINUM.name),
+        "attendanceExemptEmails" to emptyList<String>(),
         "memberProfiles" to listOf(ownerProfile.toMap()),
         "deleted" to false,
         "deletedAtMillis" to 0L,
@@ -2536,6 +2555,7 @@ class TurbineWorkRepository(
       val newSupervisors = project.supervisorEmails.filterNot { it.equals(cleanEmail, ignoreCase = true) }
       val newAdmins = project.resolvedAdminEmails().filterNot { it.equals(cleanEmail, ignoreCase = true) }
       val newAdminTiers = project.adminTiers.filterKeys { !it.equals(cleanEmail, ignoreCase = true) }
+      val newExempt = project.attendanceExemptEmails.filterNot { it.equals(cleanEmail, ignoreCase = true) }
       val newProfiles = project.memberProfiles.filterNot { it.email.equals(cleanEmail, ignoreCase = true) }
       val newCrewRoster = project.crewRoster.filterNot { it.normalizedEmail == cleanEmail }
 
@@ -2547,9 +2567,46 @@ class TurbineWorkRepository(
         supervisorEmails = newSupervisors,
         adminEmails = newAdmins,
         adminTiers = newAdminTiers,
+        attendanceExemptEmails = newExempt,
         memberProfiles = newProfiles,
         crewRoster = newCrewRoster,
       )
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun setCollaboratorAttendanceExempt(
+    project: Project,
+    targetEmail: String,
+    exempt: Boolean,
+  ): Result<Unit> {
+    val docPath = "projects/${project.id}"
+    return try {
+      val uid = requireUserId()
+      val currentEmail = requireUserEmail()
+      require(project.isAdmin(currentEmail, uid)) { "Solo un Administrativo puede configurar exenciones de asistencia." }
+      val cleanEmail = targetEmail.trim().lowercase(Locale.ROOT)
+      require(cleanEmail.contains("@") && cleanEmail.length in 5..120) { "Correo inválido." }
+      val isMember = cleanEmail.equals(project.ownerEmail, ignoreCase = true) ||
+        project.memberEmails.any { it.equals(cleanEmail, ignoreCase = true) }
+      require(isMember) { "El usuario no pertenece a este proyecto." }
+
+      val base = project.attendanceExemptEmails
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .filter { it.isNotBlank() && it != cleanEmail }
+        .distinct()
+      val updated = if (exempt) (base + cleanEmail).distinct().take(30) else base.take(30)
+      projectsCollection().document(project.id).update(
+        mapOf(
+          "attendanceExemptEmails" to updated,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -2568,6 +2625,7 @@ class TurbineWorkRepository(
     adminEmails: List<String>,
     adminTiers: Map<String, String>,
     memberProfiles: List<MemberProfile>,
+    attendanceExemptEmails: List<String>? = null,
     crewRoster: List<CrewMember>? = null,
     changedMemberEmail: String? = null,
     changedMemberRole: CollaboratorRole? = null,
@@ -2637,6 +2695,12 @@ class TurbineWorkRepository(
       put("adminEmails", adminEmails)
       put("adminTiers", adminTiers)
       put("memberProfiles", memberProfiles.map { it.toMap() })
+      if (attendanceExemptEmails != null) {
+        put(
+          "attendanceExemptEmails",
+          attendanceExemptEmails.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.distinct().take(30)
+        )
+      }
       if (crewRoster != null) {
         put("crewRoster", crewRoster.take(60).map { it.toMap() })
       }
@@ -3327,6 +3391,7 @@ class TurbineWorkRepository(
             reportManagerName = project.reportManagerName,
             reportRecipientEmail = project.reportRecipientEmail,
             reportCcEmails = project.reportCcEmails,
+            attendanceExemptEmails = project.attendanceExemptEmails,
             crewRoster = project.crewRoster,
             tasks = tasks,
             attendance = attendance,
@@ -3838,6 +3903,14 @@ class TurbineWorkRepository(
             put("supervisorEmails", supervisors)
             put("adminEmails", admins)
             put("adminTiers", mapOf(ownerEmail.trim().lowercase(Locale.ROOT) to AdminTier.PLATINUM.name))
+            val filteredExempt = entry.attendanceExemptEmails
+              .map { it.trim().lowercase(Locale.ROOT) }
+              .filter { e -> members.any { it.equals(e, ignoreCase = true) } }
+              .distinct()
+              .take(30)
+            if (filteredExempt.isNotEmpty()) {
+              put("attendanceExemptEmails", filteredExempt)
+            }
             put("memberProfiles", listOf(ownerProfile.toMap()))
             put("reportManagerName", entry.reportManagerName.trim().take(80))
             put("reportRecipientEmail", entry.reportRecipientEmail.trim().take(300))
@@ -3868,6 +3941,9 @@ class TurbineWorkRepository(
             put("reportManagerName", entry.reportManagerName.trim().take(80))
             put("reportRecipientEmail", entry.reportRecipientEmail.trim().take(300))
             put("reportCcEmails", entry.reportCcEmails.trim().take(500))
+            if (entry.attendanceExemptEmails.isNotEmpty()) {
+              put("attendanceExemptEmails", entry.attendanceExemptEmails.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.distinct().take(30))
+            }
             if (entry.crewRoster.isNotEmpty()) {
               put("crewRoster", entry.crewRoster.take(60).map { it.toMap() })
             }
@@ -4115,22 +4191,38 @@ class TurbineWorkRepository(
     val uid = requireUserId()
     val emailLower = userEmail.trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() } ?: requireUserEmail()
     val path = "projects/$projectId/attendance"
+    val memberFlow = attendanceCollection(projectId)
+      .whereArrayContains("memberEmails", emailLower)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snapshot ->
+        snapshot.documents.mapNotNull { doc ->
+          doc.toObject(AttendanceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+        }
+      }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
+    val selfFlow = attendanceCollection(projectId)
+      .whereEqualTo("userEmail", emailLower)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snapshot ->
+        snapshot.documents.mapNotNull { doc ->
+          doc.toObject(AttendanceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+        }
+      }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
     emitAll(
-      attendanceCollection(projectId)
-        .whereArrayContains("memberEmails", emailLower)
-        .snapshots(MetadataChanges.INCLUDE)
-        .map { snapshot ->
-          snapshot.documents
-            .mapNotNull { doc ->
-              doc.toObject(AttendanceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
-            }
-            .sortedByDescending { it.dateKey }
-        }
-        .catch { error ->
-          logFlowError(error, OperationType.LIST, path, uid)
-          emit(emptyList())
-        }
+      combine(memberFlow, selfFlow) { memberDocs, selfDocs ->
+        (memberDocs + selfDocs)
+          .distinctBy { it.id.ifBlank { it.uniqueRecordKey } }
+          .sortedByDescending { it.dateKey }
+      }
     )
   }
 
@@ -7106,6 +7198,7 @@ class TurbineWorkRepository(
     project: Project,
     name: String,
     members: List<CrewMember>,
+    knownWorkerProfiles: List<WorkerProfile> = emptyList(),
   ): Result<Unit> {
     val uid = auth.currentUser?.uid
       ?: return Result.failure(IllegalStateException("Debes iniciar sesión con Google para continuar."))
@@ -7114,16 +7207,28 @@ class TurbineWorkRepository(
       val actorEmail = requireUserEmail()
       val cleanName = name.trim().take(60)
       require(cleanName.isNotEmpty()) { "Ingresa un nombre para el equipo." }
+      val enforceFicha = knownWorkerProfiles.isNotEmpty()
       val cleanMembers = members
-        .map { member ->
-          val cleanEmail = member.normalizedEmail.ifBlank { member.displayName.trim().lowercase(Locale.ROOT) }.take(120)
-          val cleanLabel = member.displayName.trim().ifBlank { cleanEmail.substringBefore("@") }.take(100)
-          CrewMember(email = cleanEmail, displayName = cleanLabel, userCode = member.userCode.trim().take(30))
+        .mapNotNull { member ->
+          val rawEmail = member.normalizedEmail.ifBlank { member.displayName.trim().lowercase(Locale.ROOT) }.take(120)
+          val rawCode = member.userCode.trim().take(30)
+          val matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, rawEmail, rawCode)
+          if (enforceFicha && (matchedWp == null || !matchedWp.hasValidAttendanceFicha)) {
+            return@mapNotNull null
+          }
+          val cleanEmail = (matchedWp?.normalizedEmail?.ifBlank { rawEmail } ?: rawEmail).take(120)
+          val cleanLabel = (matchedWp?.bestDisplayName()
+            ?: member.displayName.trim().ifBlank { cleanEmail.substringBefore("@") }).take(100)
+          val cleanCode = (matchedWp?.normalizedUserCode?.ifBlank { rawCode } ?: rawCode).take(30)
+          CrewMember(email = cleanEmail, displayName = cleanLabel, userCode = cleanCode)
         }
         .filter { it.email.isNotBlank() }
         .distinctBy { it.email }
         .take(30)
-      require(cleanMembers.isNotEmpty()) { "Selecciona al menos un integrante para guardar el equipo." }
+      require(cleanMembers.isNotEmpty()) {
+        if (enforceFicha) "Solo puedes guardar integrantes que tengan ficha con correo y código."
+        else "Selecciona al menos un integrante para guardar el equipo."
+      }
 
       val payload = buildMap<String, Any> {
         put("ownerId", project.ownerId)
@@ -7158,24 +7263,27 @@ class TurbineWorkRepository(
   suspend fun addCrewMembersToProjectRoster(
     project: Project,
     newMembers: List<CrewMember>,
+    knownWorkerProfiles: List<WorkerProfile> = emptyList(),
   ): Result<Unit> {
     val path = "projects/${project.id}"
     return try {
       requireUserId()
+      val enforceFicha = knownWorkerProfiles.isNotEmpty()
       val merged = LinkedHashMap<String, CrewMember>()
-      project.crewRoster.forEach { m ->
-        val key = m.normalizedEmail.ifBlank { m.displayName.trim().lowercase(Locale.ROOT) }.take(120)
-        if (key.isNotBlank()) {
-          merged[key] = CrewMember(email = key, displayName = m.displayName.trim().take(100), userCode = m.userCode.trim().take(30))
-        }
-      }
-      newMembers.forEach { m ->
-        val key = m.normalizedEmail.ifBlank { m.displayName.trim().lowercase(Locale.ROOT) }.take(120)
-        val label = m.displayName.trim().ifBlank { key.substringBefore("@") }.take(100)
+      fun putEligible(m: CrewMember) {
+        val rawEmail = m.normalizedEmail.ifBlank { m.displayName.trim().lowercase(Locale.ROOT) }.take(120)
+        val rawCode = m.userCode.trim().take(30)
+        val matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, rawEmail, rawCode)
+        if (enforceFicha && (matchedWp == null || !matchedWp.hasValidAttendanceFicha)) return
+        val key = (matchedWp?.normalizedEmail?.ifBlank { rawEmail } ?: rawEmail).take(120)
+        val label = (matchedWp?.bestDisplayName() ?: m.displayName.trim().ifBlank { key.substringBefore("@") }).take(100)
+        val code = (matchedWp?.normalizedUserCode?.ifBlank { rawCode } ?: rawCode).take(30)
         if (key.isNotBlank() && !merged.containsKey(key)) {
-          merged[key] = CrewMember(email = key, displayName = label, userCode = m.userCode.trim().take(30))
+          merged[key] = CrewMember(email = key, displayName = label, userCode = code)
         }
       }
+      project.crewRoster.forEach(::putEligible)
+      newMembers.forEach(::putEligible)
       val finalList = merged.values.take(60)
       if (finalList == project.crewRoster) return Result.success(Unit)
       projectsCollection().document(project.id).update(
@@ -7276,6 +7384,107 @@ class TurbineWorkRepository(
       .take(100)
   }
 
+  private fun isOfflineFirestoreException(err: Throwable): Boolean {
+    val firestoreErr = generateSequence(err) { it.cause }
+      .filterIsInstance<FirebaseFirestoreException>()
+      .firstOrNull()
+    if (firestoreErr != null && (
+        firestoreErr.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+        firestoreErr.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+      )
+    ) {
+      return true
+    }
+    val msg = err.message.orEmpty().lowercase(Locale.ROOT)
+    return msg.contains("offline") || msg.contains("unavailable") || msg.contains("failed to get document")
+  }
+
+  private suspend fun writeAttendanceEventsBestEffort(
+    project: Project,
+    records: List<AttendanceRecord>,
+    action: String,
+    source: String,
+    actorEmail: String,
+    actorName: String,
+    actorUid: String,
+    latitude: Double?,
+    longitude: Double?,
+    note: String?,
+  ) {
+    if (records.isEmpty()) return
+    val isStandalone = isStandaloneAttendanceProjectId(project.id)
+    val eventsCol = attendanceEventsCollection(project.id)
+    val validLat = latitude?.takeIf { it.isFinite() && it in -90.0..90.0 }
+    val validLon = longitude?.takeIf { it.isFinite() && it in -180.0..180.0 }
+    val effectiveAdmins = project.adminEmails
+      .map { it.trim().lowercase(Locale.ROOT) }
+      .filter { it.isNotBlank() }
+      .distinct()
+      .take(30)
+    records.forEach { rec ->
+      runCatching {
+        val timeHhMm = when (action) {
+          "ENTRY" -> rec.entryTime
+          "EXIT" -> rec.exitTime
+          "LUNCH" -> rec.lunchTime
+          "CASA" -> ""
+          else -> rec.entryTime.ifBlank { rec.exitTime }
+        }
+        val eventMembers = if (isStandalone) {
+          (listOf(actorEmail, rec.normalizedEmail) + effectiveAdmins)
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(30)
+        } else {
+          (project.memberEmails.map { it.trim().lowercase(Locale.ROOT) } + actorEmail + rec.normalizedEmail)
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(30)
+        }
+        val payload = buildMap<String, Any> {
+          put("ownerId", if (isStandalone) actorUid else project.ownerId.ifBlank { actorUid })
+          put("projectId", project.id)
+          put("recordId", rec.id.ifBlank { attendanceDocId(rec.normalizedEmail, rec.dateKey) }.take(160))
+          put("actorEmail", actorEmail.take(120))
+          put("actorName", actorName.take(100))
+          put("targetUserEmail", rec.normalizedEmail.ifBlank { actorEmail }.take(120))
+          if (rec.userCode.isNotBlank()) {
+            put("targetUserCode", rec.userCode.trim().take(30))
+          }
+          put("targetUserName", rec.userName.take(100))
+          put("action", action)
+          put("timeHhMm", normalizeTimeHhMm(timeHhMm))
+          if (rec.lunchTime.isNotBlank()) {
+            put("lunchTime", normalizeTimeHhMm(rec.lunchTime))
+          }
+          put("dateKey", rec.dateKey)
+          put("displayDate", rec.displayDate.ifBlank { rec.dateKey }.take(20))
+          put("monthKey", rec.monthKey)
+          put("workType", rec.resolvedWorkType.name)
+          put("source", source)
+          put("holiday", rec.holiday)
+          put("manualTime", rec.manualTime)
+          if (validLat != null && validLon != null) {
+            put("latitude", validLat)
+            put("longitude", validLon)
+          }
+          note?.trim()?.takeIf { it.isNotBlank() }?.let { put("note", it.take(200)) }
+          put("memberEmails", eventMembers)
+          if (effectiveAdmins.isNotEmpty()) {
+            put("adminEmails", effectiveAdmins)
+          }
+          put("createdAtMillis", System.currentTimeMillis())
+        }
+        eventsCol.document().set(payload).awaitQueued()
+      }
+    }
+  }
+
+  private sealed class AttendanceMemberMutation {
+    data class Create(val payload: Map<String, Any>, val record: AttendanceRecord) : AttendanceMemberMutation()
+    data class Update(val updates: Map<String, Any>, val record: AttendanceRecord) : AttendanceMemberMutation()
+  }
+
   suspend fun upsertAttendanceBatch(
     project: Project,
     members: List<CrewMember>,
@@ -7318,12 +7527,16 @@ class TurbineWorkRepository(
         workType.isFixedActivity -> codeCatalog.labelFor(workType).take(80)
         else -> project.name.ifBlank { "Proyecto" }.take(80)
       }
+      val enforceFicha = knownWorkerProfiles.isNotEmpty()
       val cleanMembers = members
-        .map { member ->
+        .mapNotNull { member ->
           val targetEmail = member.normalizedEmail
             .ifBlank { member.displayName.trim().lowercase(Locale.ROOT) }
             .take(120)
           val matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, member.userCode)
+          if (enforceFicha && (matchedWp == null || !matchedWp.hasValidAttendanceFicha)) {
+            return@mapNotNull null
+          }
           CrewMember(
             email = matchedWp?.normalizedEmail?.ifBlank { targetEmail } ?: targetEmail,
             displayName = member.displayName.trim().take(100),
@@ -7333,14 +7546,44 @@ class TurbineWorkRepository(
         .filter { it.email.isNotBlank() }
         .distinctBy { it.email }
         .take(30)
-        .ifEmpty {
-          val selfWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, actorEmail)
-          listOf(CrewMember(email = actorEmail, displayName = actorName, userCode = selfWp?.userCode?.trim().orEmpty().take(30)))
+        .let { list ->
+          if (list.isNotEmpty()) {
+            list
+          } else if (members.isNotEmpty() && enforceFicha) {
+            throw IllegalStateException("Los integrantes deben tener ficha con correo y código válido.")
+          } else {
+            val selfWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, actorEmail)
+            if (enforceFicha && (selfWp == null || !selfWp.hasValidAttendanceFicha)) {
+              throw IllegalStateException("Tu ficha de personal debe tener correo y código asignado.")
+            }
+            listOf(CrewMember(email = actorEmail, displayName = actorName, userCode = selfWp?.userCode?.trim().orEmpty().take(30)))
+          }
         }
 
-      val batch = db.batch()
-      val resultingRecords = ArrayList<AttendanceRecord>(cleanMembers.size)
-      cleanMembers.forEach { member ->
+      val isStandaloneAtt = isStandaloneAttendanceProjectId(project.id)
+      val effectiveAdmins = project.adminEmails
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .take(30)
+      val isApproverAdmin = project.isAdmin(actorEmail, uid) &&
+        project.adminTierForEmail(actorEmail) != AdminTier.CORPORATE
+      val cleanEntry = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(entryTime.orEmpty())
+      val cleanExit = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(exitTime.orEmpty())
+      val cleanLunch = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(lunchTime.orEmpty())
+      val resolvedModality = if (workType == AttendanceWorkType.PROYECTO) {
+        modality ?: AttendanceModality.NORMAL
+      } else {
+        AttendanceModality.NORMAL
+      }
+
+      fun buildMutationForMember(
+        member: CrewMember,
+        docId: String,
+        snap: DocumentSnapshot?,
+        existingRec: AttendanceRecord?,
+        trustSnapExistsOnly: Boolean,
+      ): AttendanceMemberMutation {
         val targetEmail = member.email
         val targetCode = member.userCode.trim().take(30)
         val matchedFicha = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, targetCode)
@@ -7363,53 +7606,32 @@ class TurbineWorkRepository(
           .ifBlank { matchedFicha?.userCode?.trim().orEmpty() }
           .take(30)
 
-        val uidForMember = if (targetEmail == actorEmail) uid else ""
-        val existingRec = existingRecordsForDate
-          .filter { rec ->
-            rec.projectId == project.id &&
-              rec.dateKey == dateKey &&
-              rec.belongsToUser(uidForMember, targetEmail, resolvedMemberUserCode, knownWorkerProfiles)
-          }
-          .sortedByDescending { it.entryTime.isNotBlank() && it.exitTime.isBlank() }
-          .firstOrNull()
-        val docId = existingRec?.id?.takeIf { it.isNotBlank() } ?: attendanceDocId(targetEmail, dateKey)
-        val docRef = attendanceCollection(project.id).document(docId)
-        val snap = getDocumentCacheFirstOrNull(docRef)
-        val docExists = (snap?.exists() == true) || existingRec != null
-
-        val cleanEntry = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(entryTime.orEmpty())
-        val cleanExit = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(exitTime.orEmpty())
-        val cleanLunch = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(lunchTime.orEmpty())
+        val docExists = if (trustSnapExistsOnly) (snap?.exists() == true) else ((snap?.exists() == true) || existingRec != null)
         val existingEntry = (snap?.getString("entryTime")?.trim().orEmpty())
-          .ifBlank { existingRec?.entryTime?.trim().orEmpty() }
+          .ifBlank { if (!trustSnapExistsOnly) existingRec?.entryTime?.trim().orEmpty() else "" }
         val existingLunch = (snap?.getString("lunchTime")?.trim().orEmpty())
-          .ifBlank { existingRec?.lunchTime?.trim().orEmpty() }
+          .ifBlank { if (!trustSnapExistsOnly) existingRec?.lunchTime?.trim().orEmpty() else "" }
         val existingExit = (snap?.getString("exitTime")?.trim().orEmpty())
-          .ifBlank { existingRec?.exitTime?.trim().orEmpty() }
-        val existingManualTime = (snap?.getBoolean("manualTime") == true) || (existingRec?.manualTime == true)
+          .ifBlank { if (!trustSnapExistsOnly) existingRec?.exitTime?.trim().orEmpty() else "" }
+        val existingManualTime = (snap?.getBoolean("manualTime") == true) || (!trustSnapExistsOnly && existingRec?.manualTime == true)
         val existingTelegramEntryId = snap?.getLong("telegramEntryMessageId") ?: existingRec?.telegramEntryMessageId ?: 0L
         val existingTelegramExitId = snap?.getLong("telegramExitMessageId") ?: existingRec?.telegramExitMessageId ?: 0L
-        val existingHoliday = (snap?.getBoolean("holiday") ?: existingRec?.holiday ?: false)
-        val existingNote = (snap?.getString("note") ?: existingRec?.note.orEmpty())
+        val existingHoliday = snap?.getBoolean("holiday") ?: (if (!trustSnapExistsOnly) existingRec?.holiday else null) ?: false
+        val existingNote = snap?.getString("note") ?: (if (!trustSnapExistsOnly) existingRec?.note else null).orEmpty()
         val existingEntryLat = snap?.getDouble("entryLat") ?: existingRec?.entryLat
         val existingEntryLon = snap?.getDouble("entryLon") ?: existingRec?.entryLon
         val existingExitLat = snap?.getDouble("exitLat") ?: existingRec?.exitLat
         val existingExitLon = snap?.getDouble("exitLon") ?: existingRec?.exitLon
-        val effectiveEntry = if (entryTime != null) cleanEntry else existingEntry
-        if (workType != AttendanceWorkType.CASA && cleanExit.isNotEmpty() && effectiveEntry.isBlank()) {
-          throw IllegalStateException("Debes registrar primero el ingreso antes de marcar salida.")
-        }
-        val resolvedModality = if (workType == AttendanceWorkType.PROYECTO) {
-          modality ?: AttendanceModality.NORMAL
+
+        val effectiveEntry = if (entryTime != null && (!docExists || isApproverAdmin || existingEntry.isBlank())) {
+          cleanEntry
         } else {
-          AttendanceModality.NORMAL
+          existingEntry.ifBlank { cleanEntry }
         }
-        val isStandaloneAtt = isStandaloneAttendanceProjectId(project.id)
-        val effectiveAdmins = project.adminEmails
-          .map { it.trim().lowercase(Locale.ROOT) }
-          .filter { it.isNotBlank() }
-          .distinct()
-          .take(30)
+        if (workType != AttendanceWorkType.CASA && cleanExit.isNotEmpty() && effectiveEntry.isBlank()) {
+          throw IllegalStateException("Debes registrar primero el ingreso antes de marcar salida ($resolvedName).")
+        }
+
         val effectiveMembers = if (isStandaloneAtt) {
           (listOf(actorEmail, targetEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
         } else {
@@ -7423,8 +7645,8 @@ class TurbineWorkRepository(
         val targetUserId = if (targetEmail == actorEmail) {
           uid
         } else {
-          existingRec?.userId?.takeIf { it.isNotBlank() }
-            ?: snap?.getString("userId")?.takeIf { it.isNotBlank() }
+          snap?.getString("userId")?.takeIf { it.isNotBlank() }
+            ?: existingRec?.userId?.takeIf { it.isNotBlank() }
             ?: attendanceMemberKeyId(targetEmail)
         }
 
@@ -7485,8 +7707,7 @@ class TurbineWorkRepository(
             put("createdAt", FieldValue.serverTimestamp())
             put("updatedAt", FieldValue.serverTimestamp())
           }
-          batch.set(docRef, payload)
-          resultingRecords += AttendanceRecord(
+          val rec = AttendanceRecord(
             id = docId,
             ownerId = project.ownerId.ifBlank { uid },
             userId = targetUserId,
@@ -7523,10 +7744,12 @@ class TurbineWorkRepository(
             telegramExitMessageId = 0L,
             note = resultingNote,
           )
+          return AttendanceMemberMutation.Create(payload, rec)
         } else {
+          if (!isApproverAdmin && existingExit.isNotEmpty()) {
+            throw IllegalStateException("La jornada de $resolvedName ($displayDate) ya está cerrada; envía una solicitud de edición.")
+          }
           val existingName = snap?.getString("userName") ?: existingRec?.userName.orEmpty()
-          val isApproverAdmin = project.isAdmin(actorEmail, uid) &&
-            project.adminTierForEmail(actorEmail) != AdminTier.CORPORATE
           val isOpenShiftUpdateOnly = !isApproverAdmin && existingExit.isEmpty()
           val nameToStore = (fichaName ?: profileName ?: existingName.takeIf { it.isNotBlank() && !it.contains("@") } ?: resolvedName).trim().take(100)
           val updates = mutableMapOf<String, Any>(
@@ -7627,8 +7850,7 @@ class TurbineWorkRepository(
           }
           val resNote = if (note != null) note.trim().take(150) else existingNote
           if (note != null) updates["note"] = resNote
-          batch.update(docRef, updates)
-          resultingRecords += AttendanceRecord(
+          val rec = AttendanceRecord(
             id = docId,
             ownerId = project.ownerId.ifBlank { uid },
             userId = targetUserId,
@@ -7665,16 +7887,117 @@ class TurbineWorkRepository(
             telegramExitMessageId = existingTelegramExitId,
             note = resNote,
           )
+          return AttendanceMemberMutation.Update(updates, rec)
         }
       }
-      batch.commit().awaitQueued()
+
+      val resultingRecords = ArrayList<AttendanceRecord>(cleanMembers.size)
+      var firstMemberError: Exception? = null
+      var usedOfflineFallback = !isDeviceOnline()
+
+      for (member in cleanMembers) {
+        val targetEmail = member.email
+        val targetCode = member.userCode.trim().take(30)
+        val matchedFicha = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, targetCode)
+        val resolvedMemberUserCode = targetCode.ifBlank { matchedFicha?.userCode?.trim().orEmpty() }.take(30)
+        val uidForMember = if (targetEmail == actorEmail) uid else ""
+        val existingRec = existingRecordsForDate
+          .filter { rec ->
+            rec.projectId == project.id &&
+              rec.dateKey == dateKey &&
+              rec.belongsToUser(uidForMember, targetEmail, resolvedMemberUserCode, knownWorkerProfiles)
+          }
+          .sortedByDescending { it.entryTime.isNotBlank() && it.exitTime.isBlank() }
+          .firstOrNull()
+        val docId = existingRec?.id?.takeIf { it.isNotBlank() } ?: attendanceDocId(targetEmail, dateKey)
+        val docRef = attendanceCollection(project.id).document(docId)
+
+        var handledViaTx = false
+        if (isDeviceOnline()) {
+          try {
+            val savedRec = db.runTransaction { tx ->
+              val serverSnap = tx.get(docRef)
+              when (val mutation = buildMutationForMember(member, docId, serverSnap, existingRec, trustSnapExistsOnly = true)) {
+                is AttendanceMemberMutation.Create -> {
+                  tx.set(docRef, mutation.payload)
+                  mutation.record
+                }
+                is AttendanceMemberMutation.Update -> {
+                  tx.update(docRef, mutation.updates)
+                  mutation.record
+                }
+              }
+            }.await()
+            resultingRecords += savedRec
+            handledViaTx = true
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            if (isOfflineFirestoreException(e)) {
+              usedOfflineFallback = true
+            } else {
+              if (firstMemberError == null) firstMemberError = e
+              handledViaTx = true // Business/permission rejection: don't mask with offline fallback
+            }
+          }
+        }
+
+        if (!handledViaTx) {
+          try {
+            val cachedSnap = getDocumentCacheFirstOrNull(docRef)
+            val mutation = buildMutationForMember(member, docId, cachedSnap, existingRec, trustSnapExistsOnly = false)
+            when (mutation) {
+              is AttendanceMemberMutation.Create -> {
+                docRef.set(mutation.payload).awaitQueued()
+                resultingRecords += mutation.record
+              }
+              is AttendanceMemberMutation.Update -> {
+                docRef.update(mutation.updates).awaitQueued()
+                resultingRecords += mutation.record
+              }
+            }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            if (firstMemberError == null) firstMemberError = e
+          }
+        }
+      }
+
+      if (resultingRecords.isEmpty()) {
+        val err = firstMemberError ?: IllegalStateException("No se pudo registrar la asistencia.")
+        handleFirestoreError(err, OperationType.WRITE, basePath)
+        return Result.failure(err)
+      }
+
+      val eventAction = when {
+        workType == AttendanceWorkType.CASA -> "CASA"
+        entryTime != null && exitTime != null -> "EDIT"
+        entryTime != null -> "ENTRY"
+        exitTime != null -> "EXIT"
+        else -> "LUNCH"
+      }
+      val eventSource = if (usedOfflineFallback) "OFFLINE_QUEUE" else "DIRECT"
+      writeAttendanceEventsBestEffort(
+        project = project,
+        records = resultingRecords,
+        action = eventAction,
+        source = eventSource,
+        actorEmail = actorEmail,
+        actorName = actorName,
+        actorUid = uid,
+        latitude = validLat,
+        longitude = validLon,
+        note = note,
+      )
+
       // Best-effort sync of any newly used members into shared project crewRoster
       if (!isStandaloneAttendanceProjectId(project.id)) {
         val knownKeys = (project.memberEmails.map { it.trim().lowercase(Locale.ROOT) } +
           project.crewRoster.map { it.normalizedEmail }).toSet()
         val newRosterMembers = cleanMembers.filter { it.email !in knownKeys }
         if (newRosterMembers.isNotEmpty()) {
-          runCatching { addCrewMembersToProjectRoster(project, newRosterMembers) }
+          runCatching { addCrewMembersToProjectRoster(project, newRosterMembers, knownWorkerProfiles) }
         }
       }
       Result.success(resultingRecords.toList())
@@ -8048,22 +8371,51 @@ class TurbineWorkRepository(
     val uid = requireUserId()
     val emailLower = userEmail.trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() } ?: requireUserEmail()
     val path = "projects/$projectId/approvalRequests"
+    val memberFlow = approvalsCollection(projectId)
+      .whereArrayContains("memberEmails", emailLower)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snapshot ->
+        snapshot.documents.mapNotNull { doc ->
+          doc.toObject(AttendanceApprovalRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+        }
+      }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
+    val targetFlow = approvalsCollection(projectId)
+      .whereEqualTo("targetUserEmail", emailLower)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snapshot ->
+        snapshot.documents.mapNotNull { doc ->
+          doc.toObject(AttendanceApprovalRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+        }
+      }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
+    val requesterFlow = approvalsCollection(projectId)
+      .whereEqualTo("requesterEmail", emailLower)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snapshot ->
+        snapshot.documents.mapNotNull { doc ->
+          doc.toObject(AttendanceApprovalRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+        }
+      }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
     emitAll(
-      approvalsCollection(projectId)
-        .whereArrayContains("memberEmails", emailLower)
-        .snapshots(MetadataChanges.INCLUDE)
-        .map { snapshot ->
-          snapshot.documents
-            .mapNotNull { doc ->
-              doc.toObject(AttendanceApprovalRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
-            }
-            .sortedByDescending { it.requestedAtMillis }
-        }
-        .catch { error ->
-          logFlowError(error, OperationType.LIST, path, uid)
-          emit(emptyList())
-        }
+      combine(memberFlow, targetFlow, requesterFlow) { mDocs, tDocs, rDocs ->
+        (mDocs + tDocs + rDocs)
+          .distinctBy { it.id }
+          .sortedByDescending { it.requestedAtMillis }
+      }
     )
   }
 
@@ -8203,12 +8555,16 @@ class TurbineWorkRepository(
         else -> project.name.ifBlank { "Proyecto" }.take(80)
       }
 
+      val enforceFicha = knownWorkerProfiles.isNotEmpty()
       val cleanMembers = members
-        .map { member ->
+        .mapNotNull { member ->
           val targetEmail = member.normalizedEmail
             .ifBlank { member.displayName.trim().lowercase(Locale.ROOT) }
             .take(120)
           val matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, member.userCode)
+          if (enforceFicha && (matchedWp == null || !matchedWp.hasValidAttendanceFicha)) {
+            return@mapNotNull null
+          }
           CrewMember(
             email = matchedWp?.normalizedEmail?.ifBlank { targetEmail } ?: targetEmail,
             displayName = member.displayName.trim().take(100),
@@ -8218,14 +8574,64 @@ class TurbineWorkRepository(
         .filter { it.email.isNotBlank() }
         .distinctBy { it.email }
         .take(30)
-        .ifEmpty {
-          val selfWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, actorEmail)
-          listOf(CrewMember(email = actorEmail, displayName = actorName, userCode = selfWp?.userCode?.trim().orEmpty().take(30)))
+        .let { list ->
+          if (list.isNotEmpty()) {
+            list
+          } else if (members.isNotEmpty() && enforceFicha) {
+            throw IllegalStateException("Los integrantes deben tener ficha con correo y código válido.")
+          } else {
+            val selfWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, actorEmail)
+            if (enforceFicha && (selfWp == null || !selfWp.hasValidAttendanceFicha)) {
+              throw IllegalStateException("Tu ficha de personal debe tener correo y código asignado.")
+            }
+            listOf(CrewMember(email = actorEmail, displayName = actorName, userCode = selfWp?.userCode?.trim().orEmpty().take(30)))
+          }
         }
 
       val normalizedEntry = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(entryTime)
       val normalizedLunch = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(lunchTime)
       val normalizedExit = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(exitTime)
+
+      // Deduplicate concurrent PENDING ENTRY / MANUAL_ENTRY requests for the same target on the same date & activity
+      val existingPendingSameDate = if (requestType == ApprovalRequestType.ENTRY || requestType == ApprovalRequestType.MANUAL_ENTRY) {
+        runCatching {
+          getDocumentsCacheFirst(
+            approvalsCollection(project.id)
+              .whereEqualTo("dateKey", dateKey.take(20))
+              .whereEqualTo("status", ApprovalStatus.PENDING.name)
+          ).mapNotNull { doc: DocumentSnapshot ->
+            doc.toObject(AttendanceApprovalRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          }.filter { req: AttendanceApprovalRequest ->
+            (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
+              req.resolvedWorkType == workType &&
+              (workType != AttendanceWorkType.CUSTOM || req.customActivityId == cleanCustomId)
+          }
+        }.getOrDefault(emptyList())
+      } else {
+        emptyList()
+      }
+
+      val membersToSubmit = if (existingPendingSameDate.isEmpty()) {
+        cleanMembers
+      } else {
+        cleanMembers.filterNot { member ->
+          val targetEmail = member.email
+          val targetCode = normalizeUserCode(member.userCode)
+          existingPendingSameDate.any { req ->
+            val reqTarget = req.targetUserEmail.trim().lowercase(Locale.ROOT)
+            val reqCode = normalizeUserCode(req.userCode)
+            (targetEmail.isNotBlank() && reqTarget == targetEmail) ||
+              (targetCode.isNotBlank() && reqCode.isNotBlank() && reqCode == targetCode) ||
+              resolveWorkerProfileForIdentity(knownWorkerProfiles, reqTarget, reqCode)?.let { wp ->
+                wp.normalizedEmail == targetEmail || (targetCode.isNotBlank() && wp.normalizedUserCode == targetCode)
+              } == true
+          }
+        }
+      }
+      if (membersToSubmit.isEmpty()) {
+        return Result.success(0)
+      }
+
       val effectiveAdmins = project.adminEmails
         .map { it.trim().lowercase(Locale.ROOT) }
         .filter { it.isNotBlank() }
@@ -8243,7 +8649,7 @@ class TurbineWorkRepository(
       }
 
       val batch = db.batch()
-      cleanMembers.forEach { member ->
+      membersToSubmit.forEach { member ->
         val targetEmail = member.email
         val targetCode = member.userCode.trim().take(30)
         val matchedFicha = resolveWorkerProfileForIdentity(knownWorkerProfiles, targetEmail, targetCode)
@@ -8327,7 +8733,7 @@ class TurbineWorkRepository(
         batch.set(docRef, payload)
       }
       batch.commit().awaitQueued()
-      Result.success(cleanMembers.size)
+      Result.success(membersToSubmit.size)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {

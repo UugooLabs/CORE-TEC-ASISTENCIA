@@ -1604,19 +1604,38 @@ export function deduplicateCrewMembersByEmailAndName(members = []) {
   });
 }
 
+export function hasValidAttendanceFicha(profile) {
+  if (!profile) return false;
+  const email = normalizeEmail(profile.email);
+  const code = normalizeUserCode(profile.userCode);
+  return email.includes('@') && code.length > 0;
+}
+
+export function isAttendanceEligibleIdentity(workerProfiles = [], email = '', userCode = '') {
+  const matched = resolveWorkerProfileForIdentity(workerProfiles, normalizeEmail(email), userCode);
+  return hasValidAttendanceFicha(matched);
+}
+
+export function isProjectAttendanceExempt(project, emailLower = '') {
+  const clean = normalizeEmail(emailLower);
+  if (!clean) return false;
+  return (project?.attendanceExemptEmails || []).some((e) => normalizeEmail(e) === clean);
+}
+
 export function predefinedProjectCrewMembers(
   project,
   extraMembers = [],
   workerProfiles = [],
   currentUserEmail = '',
   currentUserName = '',
+  requireValidFichaCode = false,
 ) {
   const byEmail = new Map();
   const findFicha = (email, codeRaw = '') =>
     resolveWorkerProfileForIdentity(workerProfiles, normalizeEmail(email), codeRaw);
-  const enrichLabel = (email, rawLabel, codeRaw = '') => {
+  const enrichLabel = (email, rawLabel, resolvedFicha = null) => {
     const clean = normalizeEmail(email);
-    const ficha = findFicha(clean, codeRaw);
+    const ficha = resolvedFicha || findFicha(clean);
     if (ficha?.displayName?.trim()) return ficha.displayName.trim();
     const profName = (project?.memberProfiles || [])
       .find((mp) => normalizeEmail(mp.email) === clean)
@@ -1630,11 +1649,16 @@ export function predefinedProjectCrewMembers(
   };
   const put = (emailRaw, labelRaw = '', codeRaw = '') => {
     const clean = normalizeEmail(emailRaw);
-    const ficha = findFicha(clean, codeRaw);
+    if (isProjectAttendanceExempt(project, clean)) return;
+    const cleanCode = normalizeUserCode(codeRaw);
+    const ficha = findFicha(clean, cleanCode);
+    if (requireValidFichaCode && !hasValidAttendanceFicha(ficha)) {
+      return;
+    }
     const resolvedEmail = normalizeEmail(ficha?.email) || clean;
-    if (!resolvedEmail) return;
-    const label = enrichLabel(resolvedEmail, labelRaw, codeRaw);
-    const resolvedCode = normalizeUserCode(ficha?.userCode || codeRaw);
+    if (!resolvedEmail || isProjectAttendanceExempt(project, resolvedEmail)) return;
+    const label = enrichLabel(resolvedEmail, labelRaw, ficha);
+    const resolvedCode = normalizeUserCode(ficha?.userCode || cleanCode);
     const existing = byEmail.get(resolvedEmail);
     if (!existing) {
       byEmail.set(resolvedEmail, { email: resolvedEmail, displayName: label, userCode: resolvedCode });
@@ -2099,13 +2123,54 @@ export function buildAttendanceMemberDetailGroups({
   return { groups, overtimeMap };
 }
 
+export const ATTENDANCE_REMINDER_PRESETS = [
+  {
+    id: 'suave',
+    label: 'Suave 30m',
+    entryBeforeMinutes: 10,
+    entryAfterMinutes: 15,
+    entryAfterRepeatMinutes: 30,
+    exitBeforeMinutes: 10,
+    exitAfterRepeatMinutes: 30,
+  },
+  {
+    id: 'estandar',
+    label: 'Estándar 20m',
+    entryBeforeMinutes: 10,
+    entryAfterMinutes: 5,
+    entryAfterRepeatMinutes: 0,
+    exitBeforeMinutes: 10,
+    exitAfterRepeatMinutes: 20,
+  },
+  {
+    id: 'frecuente',
+    label: 'Frecuente 10m',
+    entryBeforeMinutes: 15,
+    entryAfterMinutes: 5,
+    entryAfterRepeatMinutes: 10,
+    exitBeforeMinutes: 15,
+    exitAfterRepeatMinutes: 10,
+  },
+  {
+    id: 'intensiva',
+    label: 'Intensiva 5m',
+    entryBeforeMinutes: 15,
+    entryAfterMinutes: 5,
+    entryAfterRepeatMinutes: 5,
+    exitBeforeMinutes: 15,
+    exitAfterRepeatMinutes: 5,
+  },
+];
+
 export function defaultReminderConfig() {
   return {
     enabled: true,
     entryBeforeMinutes: 10,
     entryAfterMinutes: 5,
+    entryAfterRepeatMinutes: 0,
     exitBeforeMinutes: 10,
     exitAfterRepeatMinutes: 20,
+    mutedProjectIds: [],
   };
 }
 
@@ -2116,12 +2181,17 @@ export function normalizeReminderConfig(raw = {}) {
     if (!Number.isFinite(n)) return fallback;
     return Math.max(0, Math.min(max, Math.round(n)));
   };
+  const mutedList = Array.isArray(raw?.mutedProjectIds)
+    ? [...new Set(raw.mutedProjectIds.map((id) => String(id || '').trim()).filter(Boolean))]
+    : [];
   return {
     enabled: raw?.enabled !== undefined ? !!raw.enabled : def.enabled,
     entryBeforeMinutes: clamp(raw?.entryBeforeMinutes, def.entryBeforeMinutes, 120),
     entryAfterMinutes: clamp(raw?.entryAfterMinutes, def.entryAfterMinutes, 120),
+    entryAfterRepeatMinutes: clamp(raw?.entryAfterRepeatMinutes, def.entryAfterRepeatMinutes, 180),
     exitBeforeMinutes: clamp(raw?.exitBeforeMinutes, def.exitBeforeMinutes, 120),
     exitAfterRepeatMinutes: clamp(raw?.exitAfterRepeatMinutes, def.exitAfterRepeatMinutes, 180),
+    mutedProjectIds: mutedList,
   };
 }
 
@@ -2202,6 +2272,38 @@ export function evaluateAttendanceRemindersForDay({
           futureCandidates.push(trigger);
         }
       }
+    }
+    if (cfg.entryAfterRepeatMinutes > 0) {
+      const anchor = cfg.entryAfterMinutes > 0 ? startMin + cfg.entryAfterMinutes : startMin;
+      let step = 1;
+      let latestDueTrigger = -1;
+      let latestDueKey = '';
+      let latestDueElapsed = 0;
+      let nextFutureTrigger = null;
+      while (true) {
+        const t = anchor + step * cfg.entryAfterRepeatMinutes;
+        if (t >= endMin || t > 23 * 60 + 30) break;
+        const key = `${dateKey}_entry_after_repeat_${step}`;
+        if (t <= safeNow) {
+          latestDueTrigger = t;
+          latestDueKey = key;
+          latestDueElapsed = t - startMin;
+        } else {
+          nextFutureTrigger = t;
+          break;
+        }
+        step++;
+      }
+      if (latestDueTrigger >= 0 && latestDueKey && !firedSet.has(latestDueKey)) {
+        dueNotifications.push({
+          occurrenceKey: latestDueKey,
+          kind: 'ENTRY_AFTER_REPEAT',
+          title: `Ingreso pendiente · ${place}`,
+          body: `Han pasado ${latestDueElapsed} min desde tu ingreso programado (${startStr}) y aún no has marcado.`,
+          triggerMinuteOfDay: latestDueTrigger,
+        });
+      }
+      if (nextFutureTrigger != null) futureCandidates.push(nextFutureTrigger);
     }
   }
 

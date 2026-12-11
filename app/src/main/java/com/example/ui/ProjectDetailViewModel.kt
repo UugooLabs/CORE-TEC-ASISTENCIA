@@ -688,6 +688,25 @@ class ProjectDetailViewModel(
     }
   }
 
+  fun setCollaboratorAttendanceExempt(
+    project: Project,
+    targetEmail: String,
+    exempt: Boolean,
+  ) {
+    viewModelScope.launch {
+      val result = repository.setCollaboratorAttendanceExempt(project, targetEmail, exempt)
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (exempt) {
+            "Integrante exento de asistencia en este proyecto"
+          } else {
+            "Asistencia reactivada para este integrante"
+          }
+        }
+        .onFailure { error -> _feedbackMessage.value = error.localizedMessage ?: "Error al actualizar exención" }
+    }
+  }
+
   fun syncSummaryIfNeeded(project: Project, tasks: List<ProjectTask>) {
     if (project.deleted || !project.canEdit(currentUserEmail, currentUserId)) return
     viewModelScope.launch {

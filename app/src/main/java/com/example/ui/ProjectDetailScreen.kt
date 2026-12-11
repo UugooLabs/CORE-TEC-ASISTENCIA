@@ -802,6 +802,9 @@ fun ProjectDetailScreen(
       onRemoveMember = { email ->
         viewModel.removeCollaborator(project, email)
       },
+      onToggleAttendanceExempt = { email, exempt ->
+        viewModel.setCollaboratorAttendanceExempt(project, email, exempt)
+      },
     )
   }
 

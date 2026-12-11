@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avance-wtg-pwa-v32';
+const CACHE_NAME = 'avance-wtg-pwa-v33';
 const APP_SHELL = [
   '/',
   '/index.html',

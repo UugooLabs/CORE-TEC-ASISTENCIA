@@ -582,6 +582,7 @@ fun AttendanceScreen(
               pendingUploadCountToday = pendingUploadCountToday,
               isCorporateSolo = isCorporateSolo,
               isBodegueroSolo = isBodegueroSolo,
+              isAttendanceExempt = !isSoloRestricted && effectiveClockProject.isAttendanceExempt(currentUserEmail),
               codeCatalog = workspaceCodeCatalog,
               onSelectProject = { proj ->
                 if (!isSoloRestricted) {
@@ -608,18 +609,50 @@ fun AttendanceScreen(
                 }
               },
               onTapEntry = {
-                requestOrRefreshLocation()
-                val nowStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
-                crewConfirmRequest = CrewConfirmRequest(isEntry = true, initialTimeHhMm = nowStr)
+                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                  Toast.makeText(
+                    context,
+                    "Tu ficha de personal debe tener correo y código asignado para registrar asistencia",
+                    Toast.LENGTH_LONG,
+                  ).show()
+                } else {
+                  requestOrRefreshLocation()
+                  val nowStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
+                  crewConfirmRequest = CrewConfirmRequest(isEntry = true, initialTimeHhMm = nowStr)
+                }
               },
               onLongPressEntry = {
-                requestOrRefreshLocation()
-                todayManualTarget = TodayClockTarget.ENTRY
+                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                  Toast.makeText(
+                    context,
+                    "Tu ficha de personal debe tener correo y código asignado para registrar asistencia",
+                    Toast.LENGTH_LONG,
+                  ).show()
+                } else {
+                  requestOrRefreshLocation()
+                  todayManualTarget = TodayClockTarget.ENTRY
+                }
               },
               onTapLunch = {
-                showTodayLunchDialog = true
+                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                  Toast.makeText(
+                    context,
+                    "Tu ficha de personal debe tener correo y código asignado para registrar almuerzo",
+                    Toast.LENGTH_LONG,
+                  ).show()
+                } else {
+                  showTodayLunchDialog = true
+                }
               },
               onTapExit = {
+                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                  Toast.makeText(
+                    context,
+                    "Tu ficha de personal debe tener correo y código asignado para marcar salida",
+                    Toast.LENGTH_LONG,
+                  ).show()
+                  return@TodayClockCard
+                }
                 val hasEntryToday = selectedTodayWorkType == AttendanceWorkType.CASA ||
                   todayRecordsForSelected.any {
                     it.resolvedWorkType == selectedTodayWorkType &&
@@ -639,12 +672,26 @@ fun AttendanceScreen(
                     Toast.LENGTH_SHORT,
                   ).show()
                 } else {
+                  viewModel.prepareCrewSelectionForExit(
+                    project = effectiveClockProject,
+                    dateKey = todayKey,
+                    workType = selectedTodayWorkType,
+                    customActivityId = selectedTodayCustomActivityId,
+                  )
                   requestOrRefreshLocation()
                   val nowStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
                   crewConfirmRequest = CrewConfirmRequest(isEntry = false, initialTimeHhMm = nowStr)
                 }
               },
               onLongPressExit = {
+                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                  Toast.makeText(
+                    context,
+                    "Tu ficha de personal debe tener correo y código asignado para marcar salida",
+                    Toast.LENGTH_LONG,
+                  ).show()
+                  return@TodayClockCard
+                }
                 val hasEntryToday = selectedTodayWorkType == AttendanceWorkType.CASA ||
                   todayRecordsForSelected.any {
                     it.resolvedWorkType == selectedTodayWorkType &&
@@ -664,6 +711,12 @@ fun AttendanceScreen(
                     Toast.LENGTH_SHORT,
                   ).show()
                 } else {
+                  viewModel.prepareCrewSelectionForExit(
+                    project = effectiveClockProject,
+                    dateKey = todayKey,
+                    workType = selectedTodayWorkType,
+                    customActivityId = selectedTodayCustomActivityId,
+                  )
                   requestOrRefreshLocation()
                   todayManualTarget = TodayClockTarget.EXIT
                 }
@@ -676,8 +729,16 @@ fun AttendanceScreen(
                 )
               },
               onOpenPastDialog = {
-                requestOrRefreshLocation()
-                showPastAttendanceDialog = true
+                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                  Toast.makeText(
+                    context,
+                    "Tu ficha de personal debe tener correo y código asignado para registrar fechas",
+                    Toast.LENGTH_LONG,
+                  ).show()
+                } else {
+                  requestOrRefreshLocation()
+                  showPastAttendanceDialog = true
+                }
               },
             )
           }
@@ -1488,6 +1549,19 @@ fun AttendanceScreen(
         onRequestOrRefreshLocation = requestOrRefreshLocation,
         onToggleMember = { if (!effectiveSoloForSelection) viewModel.toggleTodayCrewMember(proj, it) },
         onOpenAddFichaMemberDialog = { showAddFichaMemberDialog = true },
+        workerProfiles = workerProfiles,
+        defaultSelfMember = viewModel.defaultSelfCrewMember(),
+        onSelectOnlyEnteredForExit = {
+          viewModel.prepareCrewSelectionForExit(
+            project = proj,
+            dateKey = todayKey,
+            workType = selectedTodayWorkType,
+            customActivityId = selectedTodayCustomActivityId,
+          )
+        },
+        onSelectSoloSelfForExit = {
+          viewModel.setTodayCrewSelection(proj, listOf(viewModel.defaultSelfCrewMember()))
+        },
         onDismiss = { crewConfirmRequest = null },
         onConfirm = { finalTime, workType, customActivityId, modality, isManualPicked, comment ->
           selectedTodayWorkType = workType

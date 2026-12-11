@@ -23,6 +23,7 @@
         "supervisorEmails": { "type": "array" },
         "adminEmails": { "type": "array" },
         "adminTiers": { "type": "object", "description": "Mapa emailLower -> PLATINUM | CORPORATE | NORMAL; CORPORATE no aprueba solicitudes." },
+        "attendanceExemptEmails": { "type": "array", "description": "Correos exentos de marcar asistencia y de recordatorios en este proyecto." },
         "memberProfiles": { "type": "array" },
         "crewRoster": { "type": "array" },
         "overtimePolicy": { "type": "object" },
@@ -155,6 +156,56 @@
         "note",
         "createdAt",
         "updatedAt"
+      ]
+    },
+    "AttendanceEvent": {
+      "title": "AttendanceEvent",
+      "description": "Registro inmutable (append-only) de auditoría para ingresos, salidas, colación y ediciones de asistencia.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "projectId": { "type": "string" },
+        "recordId": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "actorName": { "type": "string" },
+        "targetUserEmail": { "type": "string" },
+        "targetUserCode": { "type": "string" },
+        "targetUserName": { "type": "string" },
+        "action": { "type": "string", "enum": ["ENTRY", "EXIT", "LUNCH", "CASA", "EDIT", "PAST_DATE"] },
+        "timeHhMm": { "type": "string" },
+        "lunchTime": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "displayDate": { "type": "string" },
+        "monthKey": { "type": "string" },
+        "workType": { "type": "string" },
+        "source": { "type": "string", "enum": ["DIRECT", "OFFLINE_QUEUE", "APPROVAL"] },
+        "holiday": { "type": "boolean" },
+        "manualTime": { "type": "boolean" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "note": { "type": "string" },
+        "memberEmails": { "type": "array" },
+        "adminEmails": { "type": "array" },
+        "createdAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "recordId",
+        "actorEmail",
+        "actorName",
+        "targetUserEmail",
+        "targetUserName",
+        "action",
+        "dateKey",
+        "displayDate",
+        "monthKey",
+        "workType",
+        "source",
+        "memberEmails",
+        "createdAtMillis",
+        "createdAt"
       ]
     },
     "AttendanceCrew": {
@@ -657,6 +708,10 @@
       "schema": { "$ref": "#/entities/AttendanceRecord" },
       "description": "Registros de ingreso y salida de parque por proyecto y fecha."
     },
+    "/projects/{projectId}/attendanceEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/AttendanceEvent" },
+      "description": "Bitácora inmutable de auditoría de marcaciones de asistencia por proyecto."
+    },
     "/projects/{projectId}/crews/{crewId}": {
       "schema": { "$ref": "#/entities/AttendanceCrew" },
       "description": "Equipos predeterminados (cuadrillas) guardados para marcación grupal."
@@ -699,6 +754,10 @@
     "/standaloneAttendance/{attendanceId}": {
       "schema": { "$ref": "#/entities/AttendanceRecord" },
       "description": "Registros de asistencia individuales para Corporativo (Oficina) y Bodeguero (Bodega) sin proyecto asignado."
+    },
+    "/standaloneAttendanceEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/AttendanceEvent" },
+      "description": "Bitácora inmutable de auditoría para asistencia individual de Oficina/Bodega."
     },
     "/standaloneApprovals/{requestId}": {
       "schema": { "$ref": "#/entities/AttendanceApprovalRequest" },

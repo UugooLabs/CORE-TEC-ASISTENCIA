@@ -56,6 +56,7 @@ data class ProjectBackupEntry(
   val reportManagerName: String = "",
   val reportRecipientEmail: String = "",
   val reportCcEmails: String = "",
+  val attendanceExemptEmails: List<String> = emptyList(),
   val crewRoster: List<CrewMember> = emptyList(),
   val tasks: List<ProjectTask> = emptyList(),
   val attendance: List<AttendanceRecord> = emptyList(),
@@ -139,6 +140,12 @@ object BackupCodec {
       pObj.put("reportManagerName", entry.reportManagerName.trim().take(80))
       pObj.put("reportRecipientEmail", entry.reportRecipientEmail.trim().take(300))
       pObj.put("reportCcEmails", entry.reportCcEmails.trim().take(500))
+      if (entry.attendanceExemptEmails.isNotEmpty()) {
+        pObj.put(
+          "attendanceExemptEmails",
+          JSONArray(entry.attendanceExemptEmails.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.distinct().take(30))
+        )
+      }
       entry.overtimePolicy?.let { pObj.put("overtimePolicy", mapToJsonObject(it.toMap())) }
 
       val rosterArr = JSONArray()
@@ -436,6 +443,15 @@ object BackupCodec {
           reportManagerName = pObj.optString("reportManagerName", "").trim().take(80),
           reportRecipientEmail = pObj.optString("reportRecipientEmail", "").trim().take(300),
           reportCcEmails = pObj.optString("reportCcEmails", "").trim().take(500),
+          attendanceExemptEmails = buildList {
+            val arr = pObj.optJSONArray("attendanceExemptEmails")
+            if (arr != null) {
+              for (k in 0 until arr.length()) {
+                val em = arr.optString(k, "").trim().lowercase(Locale.ROOT)
+                if (EMAIL_REGEX.matches(em)) add(em)
+              }
+            }
+          }.distinct().take(30),
           crewRoster = roster,
           tasks = parsedTasks.take(500),
           attendance = parsedAtt,

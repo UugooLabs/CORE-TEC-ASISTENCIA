@@ -11,6 +11,7 @@ import {
   effectiveRoleForProject,
   filterProjectTasksForUi,
   formatIsoDateShortDisplay,
+  isProjectAttendanceExempt,
   normalizeDdMmYyyyOrEmpty,
   normalizeEmail,
   normalizeStageWorkDays,
@@ -50,6 +51,7 @@ import {
   removeCollaborator,
   restoreProjectFromTrash,
   restoreTaskFromTrash,
+  setCollaboratorAttendanceExempt,
   setCollaboratorRole,
   updateHoistTask,
   updateProjectDetails,
@@ -1506,6 +1508,7 @@ function openTeamModal(project, state) {
       photoUrl: ficha?.photoUrl || prof?.photoUrl || '',
       role: r,
       tier,
+      exempt: isProjectAttendanceExempt(project, clean),
     };
   });
 
@@ -1537,26 +1540,37 @@ function openTeamModal(project, state) {
       }
       ${members
         .map(
-          (m) => `<div class="card-subtle row-between">
-            <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-              ${renderAvatar(m.photoUrl, m.name)}
-              <div style="min-width:0;">
-                <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(m.name)}</div>
-                <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(m.email)}</div>
-                <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">
-                  <span class="badge badge-green">${esc(COLLABORATOR_ROLES[m.role]?.shortLabel || m.role)}</span>
-                  ${m.tier ? `<span class="badge badge-amber">${esc(ADMIN_TIERS[m.tier]?.shortLabel || m.tier)}</span>` : ''}
+          (m) => `<div class="card-subtle" style="display:flex;flex-direction:column;gap:8px;">
+            <div class="row-between">
+              <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                ${renderAvatar(m.photoUrl, m.name)}
+                <div style="min-width:0;">
+                  <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(m.name)}</div>
+                  <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(m.email)}</div>
+                  <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">
+                    <span class="badge badge-green">${esc(COLLABORATOR_ROLES[m.role]?.shortLabel || m.role)}</span>
+                    ${m.tier ? `<span class="badge badge-amber">${esc(ADMIN_TIERS[m.tier]?.shortLabel || m.tier)}</span>` : ''}
+                    ${m.exempt ? `<span class="badge badge-standby">No marca asist.</span>` : ''}
+                  </div>
                 </div>
               </div>
+              ${
+                isAdmin && m.role !== 'OWNER'
+                  ? `<div style="display:flex;gap:4px;flex-direction:column;">
+                      <select class="select" style="min-height:34px;font-size:12px;padding:4px 8px;" data-change-role="${esc(m.email)}">
+                        ${ASSIGNABLE_ROLES.map((r) => `<option value="${r}" ${m.role === r ? 'selected' : ''}>${COLLABORATOR_ROLES[r].shortLabel}</option>`).join('')}
+                      </select>
+                      <button class="btn btn-danger btn-sm" data-remove-member="${esc(m.email)}">Quitar</button>
+                    </div>`
+                  : ''
+              }
             </div>
             ${
-              isAdmin && m.role !== 'OWNER'
-                ? `<div style="display:flex;gap:4px;flex-direction:column;">
-                    <select class="select" style="min-height:34px;font-size:12px;padding:4px 8px;" data-change-role="${esc(m.email)}">
-                      ${ASSIGNABLE_ROLES.map((r) => `<option value="${r}" ${m.role === r ? 'selected' : ''}>${COLLABORATOR_ROLES[r].shortLabel}</option>`).join('')}
-                    </select>
-                    <button class="btn btn-danger btn-sm" data-remove-member="${esc(m.email)}">Quitar</button>
-                  </div>`
+              isAdmin
+                ? `<label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;padding-top:2px;">
+                    <input type="checkbox" data-toggle-exempt="${esc(m.email)}" ${m.exempt ? 'checked' : ''} />
+                    <span>No marca asistencia en este proyecto</span>
+                  </label>`
                 : ''
             }
           </div>`
@@ -1604,6 +1618,29 @@ function openTeamModal(project, state) {
             close();
             showToast('Colaborador removido');
           } catch (err) {
+            showToast(err.message);
+          }
+        };
+      });
+      body.querySelectorAll('[data-toggle-exempt]').forEach((cb) => {
+        cb.onchange = async () => {
+          cb.disabled = true;
+          try {
+            const updated = await setCollaboratorAttendanceExempt(
+              project,
+              cb.dataset.toggleExempt,
+              cb.checked
+            );
+            project.attendanceExemptEmails = updated;
+            close();
+            showToast(
+              cb.checked
+                ? 'Integrante exento de asistencia en este proyecto'
+                : 'Asistencia reactivada para este integrante'
+            );
+          } catch (err) {
+            cb.checked = !cb.checked;
+            cb.disabled = false;
             showToast(err.message);
           }
         };

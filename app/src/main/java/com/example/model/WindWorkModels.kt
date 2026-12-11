@@ -277,6 +277,10 @@ data class WorkerProfile(
   val resolvedAdminTier: AdminTier
     get() = AdminTier.fromRaw(adminTier)
 
+  @get:Exclude
+  val hasValidAttendanceFicha: Boolean
+    get() = normalizedEmail.contains("@") && normalizedUserCode.isNotBlank()
+
   fun assignmentForProject(projectId: String): WorkerProjectAssignment? {
     val cleanId = projectId.trim()
     if (cleanId.isBlank()) return null
@@ -289,6 +293,19 @@ data class WorkerProfile(
 
 fun normalizeUserCode(raw: String): String =
   raw.trim().uppercase(Locale.ROOT).take(30)
+
+fun isAttendanceEligibleIdentity(
+  workerProfiles: List<WorkerProfile>,
+  email: String = "",
+  userCode: String = "",
+  uid: String = "",
+): Boolean =
+  resolveWorkerProfileForIdentity(
+    workerProfiles = workerProfiles,
+    email = email,
+    userCode = userCode,
+    uid = uid,
+  )?.hasValidAttendanceFicha == true
 
 fun resolveWorkerProfileForIdentity(
   workerProfiles: List<WorkerProfile>,
@@ -404,6 +421,7 @@ data class Project(
   val supervisorEmails: List<String> = emptyList(),
   val adminEmails: List<String> = emptyList(),
   val adminTiers: Map<String, String> = emptyMap(),
+  val attendanceExemptEmails: List<String> = emptyList(),
   val memberProfiles: List<MemberProfile> = emptyList(),
   val crewRoster: List<CrewMember> = emptyList(),
   val overtimePolicy: OvertimePolicy? = null,
@@ -418,6 +436,12 @@ data class Project(
 ) {
   val resolvedType: ProjectType
     get() = ProjectType.fromRaw(projectType)
+
+  fun isAttendanceExempt(emailLower: String): Boolean {
+    val clean = emailLower.trim().lowercase(Locale.ROOT)
+    if (clean.isBlank()) return false
+    return attendanceExemptEmails.any { it.trim().equals(clean, ignoreCase = true) }
+  }
 
   fun resolvedAdminEmails(): List<String> {
     val cleanOwner = ownerEmail.trim().lowercase(Locale.ROOT)
@@ -1090,6 +1114,7 @@ fun suggestCrewFromPreviousDay(
       CrewMember(
         email = rec.normalizedEmail.ifBlank { rec.userId },
         displayName = rec.userName.ifBlank { rec.normalizedEmail.substringBefore("@") },
+        userCode = rec.normalizedUserCode,
       )
     }
 }
@@ -2903,14 +2928,15 @@ fun predefinedProjectCrewMembers(
   workerProfiles: List<WorkerProfile> = emptyList(),
   currentUserEmail: String = "",
   currentUserDisplayName: String = "",
+  requireValidFichaCode: Boolean = false,
 ): List<CrewMember> {
   val profilesByEmail = workerProfiles
     .filter { it.normalizedEmail.isNotBlank() }
     .associateBy { it.normalizedEmail }
 
   val byEmail = linkedMapOf<String, CrewMember>()
-  fun enrichLabel(email: String, rawLabel: String): String {
-    val fichaName = profilesByEmail[email]?.bestDisplayName()?.trim()?.takeIf { it.isNotBlank() }
+  fun enrichLabel(email: String, rawLabel: String, resolvedFicha: WorkerProfile?): String {
+    val fichaName = (resolvedFicha ?: profilesByEmail[email])?.bestDisplayName()?.trim()?.takeIf { it.isNotBlank() }
     val projProfName = project.memberProfiles
       .firstOrNull { it.email.equals(email, ignoreCase = true) }
       ?.displayName
@@ -2923,12 +2949,18 @@ fun predefinedProjectCrewMembers(
   }
 
   fun putPredefined(emailRaw: String, labelRaw: String = "", codeRaw: String = "") {
-    val email = emailRaw.trim().lowercase(Locale.ROOT)
-    if (email.isBlank()) return
-    val resolvedLabel = enrichLabel(email, labelRaw)
-    val resolvedCode = normalizeUserCode(codeRaw).ifBlank {
-      profilesByEmail[email]?.normalizedUserCode.orEmpty()
+    val rawEmail = emailRaw.trim().lowercase(Locale.ROOT)
+    if (project.isAttendanceExempt(rawEmail)) return
+    val rawCode = normalizeUserCode(codeRaw)
+    val resolvedFicha = resolveWorkerProfileForIdentity(workerProfiles, rawEmail, rawCode)
+    if (requireValidFichaCode && (resolvedFicha == null || !resolvedFicha.hasValidAttendanceFicha)) {
+      return
     }
+    val email = resolvedFicha?.normalizedEmail?.takeIf { it.isNotBlank() } ?: rawEmail
+    if (email.isBlank() || project.isAttendanceExempt(email)) return
+    val resolvedLabel = enrichLabel(email, labelRaw, resolvedFicha)
+    val resolvedCode = resolvedFicha?.normalizedUserCode?.takeIf { it.isNotBlank() }
+      ?: rawCode.ifBlank { profilesByEmail[email]?.normalizedUserCode.orEmpty() }
     val existing = byEmail[email]
     if (existing == null) {
       byEmail[email] = CrewMember(email = email, displayName = resolvedLabel, userCode = resolvedCode)
@@ -2993,38 +3025,116 @@ fun shouldTriggerDailyTelegramDispatch(
 ): Boolean =
   hourOfDay >= 22 && todayDateKey.isNotBlank() && todayDateKey != lastSentDateKey.trim()
 
+data class AttendanceReminderPreset(
+  val id: String,
+  val label: String,
+  val entryBeforeMinutes: Int,
+  val entryAfterMinutes: Int,
+  val entryAfterRepeatMinutes: Int,
+  val exitBeforeMinutes: Int,
+  val exitAfterRepeatMinutes: Int,
+)
+
+val ATTENDANCE_REMINDER_PRESETS = listOf(
+  AttendanceReminderPreset(
+    id = "suave",
+    label = "Suave 30m",
+    entryBeforeMinutes = 10,
+    entryAfterMinutes = 15,
+    entryAfterRepeatMinutes = 30,
+    exitBeforeMinutes = 10,
+    exitAfterRepeatMinutes = 30,
+  ),
+  AttendanceReminderPreset(
+    id = "estandar",
+    label = "Estándar 20m",
+    entryBeforeMinutes = 10,
+    entryAfterMinutes = 5,
+    entryAfterRepeatMinutes = 0,
+    exitBeforeMinutes = 10,
+    exitAfterRepeatMinutes = 20,
+  ),
+  AttendanceReminderPreset(
+    id = "frecuente",
+    label = "Frecuente 10m",
+    entryBeforeMinutes = 15,
+    entryAfterMinutes = 5,
+    entryAfterRepeatMinutes = 10,
+    exitBeforeMinutes = 15,
+    exitAfterRepeatMinutes = 10,
+  ),
+  AttendanceReminderPreset(
+    id = "intensiva",
+    label = "Intensiva 5m",
+    entryBeforeMinutes = 15,
+    entryAfterMinutes = 5,
+    entryAfterRepeatMinutes = 5,
+    exitBeforeMinutes = 15,
+    exitAfterRepeatMinutes = 5,
+  ),
+)
+
 data class AttendanceReminderConfig(
   val enabled: Boolean = true,
   val entryBeforeMinutes: Int = 10,
   val entryAfterMinutes: Int = 5,
+  val entryAfterRepeatMinutes: Int = 0,
   val exitBeforeMinutes: Int = 10,
   val exitAfterRepeatMinutes: Int = 20,
+  val mutedProjectIds: Set<String> = emptySet(),
 ) {
   fun normalized(): AttendanceReminderConfig = AttendanceReminderConfig(
     enabled = enabled,
     entryBeforeMinutes = entryBeforeMinutes.coerceIn(0, 120),
     entryAfterMinutes = entryAfterMinutes.coerceIn(0, 120),
+    entryAfterRepeatMinutes = entryAfterRepeatMinutes.coerceIn(0, 180),
     exitBeforeMinutes = exitBeforeMinutes.coerceIn(0, 120),
     exitAfterRepeatMinutes = exitAfterRepeatMinutes.coerceIn(0, 180),
+    mutedProjectIds = mutedProjectIds.map { it.trim() }.filter { it.isNotBlank() }.toSet(),
   )
+
+  fun isProjectMuted(projectId: String): Boolean =
+    projectId.trim() in mutedProjectIds
+
+  fun withFrequencyPreset(preset: AttendanceReminderPreset): AttendanceReminderConfig =
+    copy(
+      enabled = true,
+      entryBeforeMinutes = preset.entryBeforeMinutes,
+      entryAfterMinutes = preset.entryAfterMinutes,
+      entryAfterRepeatMinutes = preset.entryAfterRepeatMinutes,
+      exitBeforeMinutes = preset.exitBeforeMinutes,
+      exitAfterRepeatMinutes = preset.exitAfterRepeatMinutes,
+    ).normalized()
+
+  fun matchingPresetId(): String? = ATTENDANCE_REMINDER_PRESETS.firstOrNull { p ->
+    enabled &&
+      entryBeforeMinutes == p.entryBeforeMinutes &&
+      entryAfterMinutes == p.entryAfterMinutes &&
+      entryAfterRepeatMinutes == p.entryAfterRepeatMinutes &&
+      exitBeforeMinutes == p.exitBeforeMinutes &&
+      exitAfterRepeatMinutes == p.exitAfterRepeatMinutes
+  }?.id
 
   fun summaryLabel(): String {
     if (!enabled) return "Recordatorios desactivados"
     val inParts = buildList {
       if (entryBeforeMinutes > 0) add("${entryBeforeMinutes}m antes")
       if (entryAfterMinutes > 0) add("${entryAfterMinutes}m después")
+      if (entryAfterRepeatMinutes > 0) add("cada ${entryAfterRepeatMinutes}m")
     }.joinToString(" / ").ifBlank { "desactivado" }
     val outParts = buildList {
       if (exitBeforeMinutes > 0) add("${exitBeforeMinutes}m antes")
       if (exitAfterRepeatMinutes > 0) add("cada ${exitAfterRepeatMinutes}m")
     }.joinToString(" / ").ifBlank { "desactivado" }
-    return "Ingreso: $inParts · Salida: $outParts"
+    val mutedPart = if (mutedProjectIds.isNotEmpty()) " · ${mutedProjectIds.size} proy. sil." else ""
+    return "Ingreso: $inParts · Salida: $outParts$mutedPart"
   }
 }
 
 enum class AttendanceReminderKind {
   ENTRY_BEFORE,
   ENTRY_AFTER,
+  ENTRY_AFTER_REPEAT,
   EXIT_BEFORE,
   EXIT_AFTER_REPEAT,
 }
@@ -3122,6 +3232,42 @@ fun evaluateAttendanceRemindersForDay(
         } else if (trigger > safeNow) {
           futureCandidates.add(trigger)
         }
+      }
+    }
+    if (cfg.entryAfterRepeatMinutes > 0) {
+      val anchor = if (cfg.entryAfterMinutes > 0) startMin + cfg.entryAfterMinutes else startMin
+      var step = 1
+      var latestDueTrigger = -1
+      var latestDueKey = ""
+      var latestDueElapsed = 0
+      var nextFutureTrigger: Int? = null
+      while (true) {
+        val t = anchor + step * cfg.entryAfterRepeatMinutes
+        if (t >= endMin || t > 23 * 60 + 30) break
+        val key = "${dateKey}_entry_after_repeat_$step"
+        if (t <= safeNow) {
+          latestDueTrigger = t
+          latestDueKey = key
+          latestDueElapsed = t - startMin
+        } else {
+          nextFutureTrigger = t
+          break
+        }
+        step++
+      }
+      if (latestDueTrigger >= 0 && latestDueKey.isNotBlank() && latestDueKey !in firedOccurrenceKeys) {
+        due.add(
+          AttendanceReminderDueNotification(
+            occurrenceKey = latestDueKey,
+            kind = AttendanceReminderKind.ENTRY_AFTER_REPEAT,
+            title = "Ingreso pendiente · $place",
+            body = "Han pasado $latestDueElapsed min desde tu ingreso programado ($startStr) y aún no has marcado.",
+            triggerMinuteOfDay = latestDueTrigger,
+          )
+        )
+      }
+      if (nextFutureTrigger != null) {
+        futureCandidates.add(nextFutureTrigger)
       }
     }
   }

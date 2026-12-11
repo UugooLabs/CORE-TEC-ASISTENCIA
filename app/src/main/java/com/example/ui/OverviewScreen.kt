@@ -386,6 +386,9 @@ fun OverviewScreen(
       onRemoveMember = { email ->
         viewModel.removeCollaborator(project, email)
       },
+      onToggleAttendanceExempt = { email, exempt ->
+        viewModel.setCollaboratorAttendanceExempt(project, email, exempt)
+      },
     )
   }
 

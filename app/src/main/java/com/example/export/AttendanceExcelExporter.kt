@@ -398,6 +398,8 @@ object AttendanceExcelExporter {
     ZipOutputStream(baos).use { zip ->
       writeZipEntry(zip, "[Content_Types].xml", buildContentTypesXml(sheets.size))
       writeZipEntry(zip, "_rels/.rels", buildRootRelsXml())
+      writeZipEntry(zip, "docProps/core.xml", buildCorePropsXml())
+      writeZipEntry(zip, "docProps/app.xml", buildAppPropsXml(sheets))
       writeZipEntry(zip, "xl/workbook.xml", buildWorkbookXml(sheets))
       writeZipEntry(zip, "xl/_rels/workbook.xml.rels", buildWorkbookRelsXml(sheets.size))
       writeZipEntry(zip, "xl/styles.xml", buildStylesXml())
@@ -1144,18 +1146,21 @@ object AttendanceExcelExporter {
     return "$name $year"
   }
 
-  private fun uniqueSheetName(raw: String, used: MutableSet<String>): String {
+  private fun uniqueSheetName(raw: String, usedLower: MutableSet<String>): String {
     val cleaned = raw
       .replace(Regex("""[:\\/?*\[\]]"""), " ")
       .replace(Regex("""\s+"""), " ")
       .trim()
+      .trim('\'')
       .ifBlank { "Hoja" }
       .take(31)
-    var candidate = cleaned
+      .trimEnd('\'')
+      .ifBlank { "Hoja" }
+    var candidate = if (cleaned.equals("History", ignoreCase = true)) "Historial" else cleaned
     var counter = 2
-    while (!used.add(candidate)) {
+    while (!usedLower.add(candidate.lowercase(Locale.ROOT))) {
       val suffix = " ($counter)"
-      candidate = cleaned.take(31 - suffix.length) + suffix
+      candidate = (cleaned.take(31 - suffix.length).trimEnd('\'') + suffix).ifBlank { "Hoja$counter" }
       counter++
     }
     return candidate
@@ -1166,6 +1171,8 @@ object AttendanceExcelExporter {
     append("""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">""")
     append("""<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>""")
     append("""<Default Extension="xml" ContentType="application/xml"/>""")
+    append("""<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>""")
+    append("""<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>""")
     append("""<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>""")
     append("""<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>""")
     for (i in 1..sheetCount) {
@@ -1178,17 +1185,54 @@ object AttendanceExcelExporter {
     """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
       """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""" +
       """<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>""" +
+      """<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>""" +
+      """<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>""" +
       """</Relationships>"""
+
+  private fun buildCorePropsXml(): String {
+    val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+      timeZone = java.util.TimeZone.getTimeZone("UTC")
+    }.format(Date())
+    return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+      """<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">""" +
+      """<dc:creator>Avance WTG</dc:creator>""" +
+      """<cp:lastModifiedBy>Avance WTG</cp:lastModifiedBy>""" +
+      """<dcterms:created xsi:type="dcterms:W3CDTF">$isoNow</dcterms:created>""" +
+      """<dcterms:modified xsi:type="dcterms:W3CDTF">$isoNow</dcterms:modified>""" +
+      """</cp:coreProperties>"""
+  }
+
+  private fun buildAppPropsXml(sheets: List<SheetSpec>): String = buildString {
+    append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+    append("""<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">""")
+    append("""<Application>Microsoft Excel</Application>""")
+    append("""<DocSecurity>0</DocSecurity>""")
+    append("""<ScaleCrop>false</ScaleCrop>""")
+    append("""<HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>Hojas de cálculo</vt:lpstr></vt:variant><vt:variant><vt:i4>${sheets.size}</vt:i4></vt:variant></vt:vector></HeadingPairs>""")
+    append("""<TitlesOfParts><vt:vector size="${sheets.size}" baseType="lpstr">""")
+    sheets.forEach { spec ->
+      append("""<vt:lpstr>${escapeXml(spec.sheetName)}</vt:lpstr>""")
+    }
+    append("""</vt:vector></TitlesOfParts>""")
+    append("""<LinksUpToDate>false</LinksUpToDate>""")
+    append("""<SharedDoc>false</SharedDoc>""")
+    append("""<HyperlinksChanged>false</HyperlinksChanged>""")
+    append("""<AppVersion>16.0300</AppVersion>""")
+    append("""</Properties>""")
+  }
 
   private fun buildWorkbookXml(sheets: List<SheetSpec>): String = buildString {
     append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
     append("""<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""")
+    append("""<bookViews><workbookView xWindow="0" yWindow="0" windowWidth="28800" windowHeight="17400"/></bookViews>""")
     append("<sheets>")
     sheets.forEachIndexed { index, spec ->
       val idx = index + 1
       append("""<sheet name="${escapeXml(spec.sheetName)}" sheetId="$idx" r:id="rId$idx"/>""")
     }
-    append("</sheets></workbook>")
+    append("</sheets>")
+    append("""<calcPr calcId="191029" fullCalcOnLoad="1"/>""")
+    append("</workbook>")
   }
 
   private fun buildWorkbookRelsXml(sheetCount: Int): String = buildString {
@@ -1246,9 +1290,9 @@ object AttendanceExcelExporter {
       """<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>""" +
       """<cellXfs count="31">""" +
       // 0: Normal body
-      """<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/>""" +
+      """<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>""" +
       // 1: Section Title
-      """<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0"/>""" +
+      """<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>""" +
       // 2: Header
       """<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>""" +
       // 3: Body decimal hours (0.00 h)
@@ -1309,6 +1353,8 @@ object AttendanceExcelExporter {
       """<xf numFmtId="164" fontId="12" fillId="13" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>""" +
       """</cellXfs>""" +
       """<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>""" +
+      """<dxfs count="0"/>""" +
+      """<tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>""" +
       """</styleSheet>"""
 
   private inline fun rowXml(rowNumber: Int, content: () -> String): String =
@@ -1325,34 +1371,48 @@ object AttendanceExcelExporter {
     return "${letters.reverse()}$row"
   }
 
-  private fun inlineStrCell(col: Int, row: Int, value: String, style: Int): String =
-    """<c r="${cellRef(col, row)}" s="$style" t="inlineStr"><is><t>${escapeXml(value)}</t></is></c>"""
+  private fun inlineStrCell(col: Int, row: Int, value: String, style: Int): String {
+    val safeVal = escapeXml(value)
+    val spaceAttr = if (safeVal.isNotEmpty()) """ xml:space="preserve"""" else ""
+    return """<c r="${cellRef(col, row)}" s="$style" t="inlineStr"><is><t$spaceAttr>$safeVal</t></is></c>"""
+  }
 
   private fun integerCell(col: Int, row: Int, value: Int, style: Int): String =
     """<c r="${cellRef(col, row)}" s="$style"><v>$value</v></c>"""
 
   private fun numberCell(col: Int, row: Int, value: Double, style: Int): String {
-    val formatted = String.format(Locale.US, "%.2f", value)
+    val safe = if (value.isFinite()) value else 0.0
+    val formatted = String.format(Locale.US, "%.2f", safe)
     return """<c r="${cellRef(col, row)}" s="$style"><v>$formatted</v></c>"""
   }
 
   private fun formulaIntegerCell(col: Int, row: Int, formula: String, cached: Int, style: Int): String =
-    """<c r="${cellRef(col, row)}" s="$style"><f>$formula</f><v>$cached</v></c>"""
+    """<c r="${cellRef(col, row)}" s="$style"><f>${escapeXml(formula)}</f><v>$cached</v></c>"""
 
   private fun formulaNumberCell(col: Int, row: Int, formula: String, cached: Double, style: Int): String {
-    val formatted = String.format(Locale.US, "%.2f", cached)
-    return """<c r="${cellRef(col, row)}" s="$style"><f>$formula</f><v>$formatted</v></c>"""
+    val safe = if (cached.isFinite()) cached else 0.0
+    val formatted = String.format(Locale.US, "%.2f", safe)
+    return """<c r="${cellRef(col, row)}" s="$style"><f>${escapeXml(formula)}</f><v>$formatted</v></c>"""
   }
 
   private fun escapeXml(raw: String): String = buildString(raw.length + 8) {
-    raw.forEach { ch ->
-      when (ch) {
-        '&' -> append("&amp;")
-        '<' -> append("&lt;")
-        '>' -> append("&gt;")
-        '"' -> append("&quot;")
-        '\'' -> append("&apos;")
-        else -> if (ch.code >= 0x20 || ch == '\t' || ch == '\n' || ch == '\r') append(ch)
+    var i = 0
+    while (i < raw.length) {
+      val cp = raw.codePointAt(i)
+      i += Character.charCount(cp)
+      when (cp) {
+        '&'.code -> append("&amp;")
+        '<'.code -> append("&lt;")
+        '>'.code -> append("&gt;")
+        '"'.code -> append("&quot;")
+        '\''.code -> append("&apos;")
+        else -> {
+          val validXmlChar = cp == 0x9 || cp == 0xA || cp == 0xD ||
+            (cp in 0x20..0xD7FF) ||
+            (cp in 0xE000..0xFFFD) ||
+            (cp in 0x10000..0x10FFFF)
+          if (validXmlChar) appendCodePoint(cp)
+        }
       }
     }
   }

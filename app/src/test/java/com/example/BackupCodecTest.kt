@@ -46,6 +46,7 @@ class BackupCodecTest {
           reportManagerName = "Exequiel González",
           reportRecipientEmail = "exequiel@aes.com",
           reportCcEmails = "sup@core-tec.cl",
+          attendanceExemptEmails = listOf("platinum@acme.com"),
           crewRoster = listOf(CrewMember("ana@acme.com", "Ana Pérez")),
           tasks = listOf(
             ProjectTask(
@@ -141,6 +142,7 @@ class BackupCodecTest {
     assertEquals("Exequiel González", p.reportManagerName)
     assertEquals("exequiel@aes.com", p.reportRecipientEmail)
     assertEquals("sup@core-tec.cl", p.reportCcEmails)
+    assertEquals(listOf("platinum@acme.com"), p.attendanceExemptEmails)
     assertEquals(AttendanceModality.NORMAL.name, p.attendance[0].modality)
     assertEquals(true, p.attendance[0].manualTime)
     assertEquals(AttendanceModality.STANDBY.name, p.attendance[1].modality)

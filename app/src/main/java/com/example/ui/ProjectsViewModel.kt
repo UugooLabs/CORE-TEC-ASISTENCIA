@@ -57,6 +57,7 @@ import com.example.model.createStandaloneAttendanceProject
 import com.example.model.deduplicateCrewMembersByEmailAndName
 import com.example.model.eligibleConsumableProjectsForUser
 import com.example.model.formatLunchWindow
+import com.example.model.isAttendanceEligibleIdentity
 import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.normalizeUserCode
 import com.example.model.predefinedProjectCrewMembers
@@ -197,6 +198,15 @@ class ProjectsViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = emptyList(),
+      )
+
+  val workerProfilesLoaded: StateFlow<Boolean> =
+    rawWorkerProfilesState
+      .map { it is UiState.Success }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = false,
       )
 
   val workspaceAdminsConfig: StateFlow<WorkspaceAdminsConfig> =
@@ -1495,6 +1505,34 @@ class ProjectsViewModel(
     }
   }
 
+  fun setCollaboratorAttendanceExempt(
+    project: Project,
+    targetEmail: String,
+    exempt: Boolean,
+  ) {
+    if (!effectiveIsAdmin(project)) {
+      _feedbackMessage.value = "Solo un Administrativo puede configurar exenciones"
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.setCollaboratorAttendanceExempt(project, targetEmail, exempt)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          appContextRef?.get()?.let { syncAttendanceReminders(it) }
+          _feedbackMessage.value = if (exempt) {
+            "Integrante exento de asistencia en este proyecto"
+          } else {
+            "Asistencia reactivada para este integrante"
+          }
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo actualizar exención"
+        }
+    }
+  }
+
   fun createManualBackup() {
     val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
     if (activeProjects.isEmpty()) {
@@ -1721,7 +1759,12 @@ class ProjectsViewModel(
     val caps = effectiveCapabilities.value
     if (!caps.hasWorkspaceAccess || caps.isWorkspaceLoading) return
 
+    val cfg = (explicitConfig ?: attendanceReminderConfig.value).normalized()
+    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
     val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val eligibleProjects = activeProjects.filter { p ->
+      !cfg.isProjectMuted(p.id) && !p.isAttendanceExempt(cleanEmail)
+    }
     val policyMap = overtimePolicyByProject.value
     val fallbackPolicy = overtimePolicy.value
     val targetProjId = when {
@@ -1729,8 +1772,8 @@ class ProjectsViewModel(
       caps.isBodegueroSolo -> STANDALONE_BODEGA_PROJECT_ID
       else -> {
         val chosenId = selectedAttendanceProjectId.value
-        activeProjects.firstOrNull { it.id == chosenId }?.id
-          ?: activeProjects.firstOrNull()?.id
+        eligibleProjects.firstOrNull { it.id == chosenId }?.id
+          ?: eligibleProjects.firstOrNull()?.id
           ?: ""
       }
     }
@@ -1743,7 +1786,6 @@ class ProjectsViewModel(
     val todayKey = todayDateKey()
     val calTomorrow = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
     val tomorrowKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(calTomorrow.time)
-    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
     val myTodayRecords = allAttendanceState.value.filter { rec ->
       rec.dateKey == todayKey &&
         ((currentUserId.isNotBlank() && rec.userId == currentUserId) ||
@@ -1759,15 +1801,21 @@ class ProjectsViewModel(
         STANDALONE_OFICINA_PROJECT_ID
       caps.isBodegueroSolo || myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.BODEGA } ->
         STANDALONE_BODEGA_PROJECT_ID
-      else -> targetProjId
+      else -> myTodayRecords.firstOrNull { it.projectId.isNotBlank() }?.projectId ?: targetProjId
     }
+    val matchedProj = activeProjects.firstOrNull { it.id == effectivePolicyId }
+    val isSuppressed = effectivePolicyId.isBlank() ||
+      cfg.isProjectMuted(effectivePolicyId) ||
+      (matchedProj != null && matchedProj.isAttendanceExempt(cleanEmail)) ||
+      (!isStandaloneAttendanceProjectId(effectivePolicyId) && eligibleProjects.isEmpty())
+
     val activePolicy = policyForProject(effectivePolicyId, policyMap, fallbackPolicy)
-    val scheduledToday = scheduledWindowForPolicyDate(activePolicy, todayKey)
-    val scheduledTomorrow = scheduledWindowForPolicyDate(activePolicy, tomorrowKey)
+    val scheduledToday = if (isSuppressed) null else scheduledWindowForPolicyDate(activePolicy, todayKey)
+    val scheduledTomorrow = if (isSuppressed) null else scheduledWindowForPolicyDate(activePolicy, tomorrowKey)
 
     AttendanceReminderManager.updateSnapshotAndEvaluate(
       context = appCtx,
-      config = explicitConfig ?: attendanceReminderConfig.value,
+      config = cfg,
       dateKey = todayKey,
       projectLabel = projectLabel,
       scheduledWindow = scheduledToday,
@@ -1792,19 +1840,69 @@ class ProjectsViewModel(
 
   fun todayDateKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
+  fun isValidAttendanceActor(workerProfiles: List<WorkerProfile> = workerProfilesState.value): Boolean {
+    if (rawWorkerProfilesState.value !is UiState.Success) return true
+    return isAttendanceEligibleIdentity(
+      workerProfiles = workerProfiles,
+      email = currentUserEmail,
+      uid = currentUserId,
+    )
+  }
+
+  private fun canonicalizeCrewMemberWithFicha(
+    member: CrewMember,
+    workerProfiles: List<WorkerProfile>,
+    requireValidFichaCode: Boolean,
+  ): CrewMember? {
+    val cleanEmail = member.normalizedEmail
+    val cleanCode = member.userCode.trim()
+    val matchedFicha = resolveWorkerProfileForIdentity(workerProfiles, cleanEmail, cleanCode)
+    if (requireValidFichaCode) {
+      if (matchedFicha == null || !matchedFicha.hasValidAttendanceFicha) return null
+      return CrewMember(
+        email = matchedFicha.normalizedEmail,
+        displayName = matchedFicha.bestDisplayName(),
+        userCode = matchedFicha.normalizedUserCode.take(30),
+      )
+    }
+    if (matchedFicha != null) {
+      return CrewMember(
+        email = matchedFicha.normalizedEmail.ifBlank { cleanEmail },
+        displayName = matchedFicha.bestDisplayName().ifBlank { member.displayName },
+        userCode = matchedFicha.normalizedUserCode.ifBlank { cleanCode }.take(30),
+      )
+    }
+    if (cleanEmail.isBlank() || !cleanEmail.contains("@")) return null
+    return member.copy(
+      email = cleanEmail,
+      displayName = member.displayName.trim().ifBlank { cleanEmail.substringBefore("@") }.take(100),
+      userCode = cleanCode.take(30),
+    )
+  }
+
+  private fun filterEligibleCrewMembers(
+    members: List<CrewMember>,
+    workerProfiles: List<WorkerProfile> = workerProfilesState.value,
+  ): List<CrewMember> {
+    val requireFichaCode = rawWorkerProfilesState.value is UiState.Success
+    return deduplicateCrewMembersByEmailAndName(
+      members.mapNotNull { canonicalizeCrewMemberWithFicha(it, workerProfiles, requireFichaCode) }
+    )
+  }
+
   fun defaultSelfCrewMember(): CrewMember {
     val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
-    val selfFicha = resolveWorkerProfileForIdentity(workerProfilesState.value, cleanEmail)
+    val selfFicha = resolveWorkerProfileForIdentity(workerProfilesState.value, cleanEmail, uid = currentUserId)
     val fichaName = selfFicha
       ?.displayName
       ?.trim()
       ?.takeIf { it.isNotBlank() }
     return CrewMember(
-      email = cleanEmail,
+      email = selfFicha?.normalizedEmail?.ifBlank { cleanEmail } ?: cleanEmail,
       displayName = fichaName ?: currentUserDisplayName.trim().ifBlank {
         currentUserEmail.substringBefore("@").ifBlank { "Yo" }
       },
-      userCode = selfFicha?.userCode?.trim().orEmpty().take(30),
+      userCode = selfFicha?.normalizedUserCode.orEmpty().take(30),
     )
   }
 
@@ -1814,7 +1912,7 @@ class ProjectsViewModel(
     workerProfiles: List<WorkerProfile> = workerProfilesState.value,
   ): List<CrewMember> {
     if (isStandaloneAttendanceProjectId(project.id) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
-      return listOf(defaultSelfCrewMember())
+      return if (isValidAttendanceActor(workerProfiles)) listOf(defaultSelfCrewMember()) else emptyList()
     }
     return predefinedProjectCrewMembers(
       project = project,
@@ -1822,16 +1920,20 @@ class ProjectsViewModel(
       workerProfiles = workerProfiles,
       currentUserEmail = currentUserEmail,
       currentUserDisplayName = currentUserDisplayName,
+      requireValidFichaCode = rawWorkerProfilesState.value is UiState.Success,
     )
   }
 
   fun addFichaCrewMember(project: Project, profile: WorkerProfile): CrewMember? {
+    if (!profile.hasValidAttendanceFicha) {
+      _feedbackMessage.value = "Esta ficha debe tener correo y código asignado para usarse en asistencia"
+      return null
+    }
     val cleanEmail = profile.normalizedEmail
-    if (cleanEmail.isBlank()) return null
     val member = CrewMember(
       email = cleanEmail,
       displayName = profile.bestDisplayName(),
-      userCode = profile.userCode.trim().take(30),
+      userCode = profile.normalizedUserCode.take(30),
     )
     val existingExtras = _extraCrewMembersByProject.value[project.id].orEmpty()
     if (existingExtras.none { it.normalizedEmail == cleanEmail }) {
@@ -1855,32 +1957,36 @@ class ProjectsViewModel(
     workerProfiles: List<WorkerProfile> = workerProfilesState.value,
   ): List<CrewMember> {
     if (isStandaloneAttendanceProjectId(project.id) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
-      return listOf(defaultSelfCrewMember())
+      return if (isValidAttendanceActor(workerProfiles)) listOf(defaultSelfCrewMember()) else emptyList()
     }
+    val requireFichaCode = rawWorkerProfilesState.value is UiState.Success
     val byEmail = linkedMapOf<String, CrewMember>()
     fun putIfAbsentOrEnrich(member: CrewMember, preferOverride: Boolean = false) {
-      val email = member.normalizedEmail
+      val canonical = canonicalizeCrewMemberWithFicha(member, workerProfiles, requireFichaCode) ?: return
+      val email = canonical.normalizedEmail
       if (email.isBlank()) return
       val existing = byEmail[email]
       if (existing == null) {
-        byEmail[email] = member
+        byEmail[email] = canonical
       } else if (
-        (preferOverride && member.displayName.isNotBlank()) ||
-        (existing.displayName.isBlank() && member.displayName.isNotBlank())
+        (preferOverride && canonical.displayName.isNotBlank()) ||
+        (existing.displayName.isBlank() && canonical.displayName.isNotBlank())
       ) {
-        byEmail[email] = member
+        byEmail[email] = canonical
       }
     }
 
-    workerProfiles.forEach { ficha ->
-      val email = ficha.normalizedEmail
-      if (email.isNotBlank()) {
-        putIfAbsentOrEnrich(
-          CrewMember(email = email, displayName = ficha.bestDisplayName(), userCode = ficha.userCode.trim().take(30)),
-          preferOverride = true,
-        )
+    workerProfiles
+      .filter { !requireFichaCode || it.hasValidAttendanceFicha }
+      .forEach { ficha ->
+        val email = ficha.normalizedEmail
+        if (email.isNotBlank()) {
+          putIfAbsentOrEnrich(
+            CrewMember(email = email, displayName = ficha.bestDisplayName(), userCode = ficha.normalizedUserCode.take(30)),
+            preferOverride = true,
+          )
+        }
       }
-    }
     project.memberProfiles.forEach { prof ->
       val email = prof.email.trim().lowercase(Locale.ROOT)
       if (email.isNotBlank()) {
@@ -1921,6 +2027,7 @@ class ProjectsViewModel(
             CrewMember(
               email = email,
               displayName = rec.userName.ifBlank { email.substringBefore("@") },
+              userCode = rec.userCode,
             )
           )
         }
@@ -1939,8 +2046,9 @@ class ProjectsViewModel(
     workerProfiles: List<WorkerProfile> = workerProfilesState.value,
   ): Pair<List<CrewMember>, Boolean> {
     if (isStandaloneAttendanceProjectId(project.id) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
-      return listOf(defaultSelfCrewMember()) to false
+      return (if (isValidAttendanceActor(workerProfiles)) listOf(defaultSelfCrewMember()) else emptyList()) to false
     }
+    val requireFichaCode = rawWorkerProfilesState.value is UiState.Success
     val predefined = predefinedMembersForProject(
       project = project,
       extraMembers = _extraCrewMembersByProject.value[project.id].orEmpty(),
@@ -1948,60 +2056,148 @@ class ProjectsViewModel(
     )
     val predefinedByEmail = predefined.associateBy { it.normalizedEmail }
     val predefinedEmails = predefinedByEmail.keys
-    fun enrichName(member: CrewMember): CrewMember {
-      val fichaName = workerProfiles
-        .firstOrNull { it.normalizedEmail == member.normalizedEmail }
+    fun resolveEligible(member: CrewMember): CrewMember? {
+      val canonical = canonicalizeCrewMemberWithFicha(member, workerProfiles, requireFichaCode) ?: return null
+      if (project.isAttendanceExempt(canonical.normalizedEmail)) return null
+      val fichaName = resolveWorkerProfileForIdentity(workerProfiles, canonical.normalizedEmail, canonical.userCode)
         ?.displayName
         ?.trim()
         ?.takeIf { it.isNotBlank() }
       val profileName = project.memberProfiles
-        .firstOrNull { it.email.equals(member.normalizedEmail, ignoreCase = true) }
+        .firstOrNull { it.email.equals(canonical.normalizedEmail, ignoreCase = true) }
         ?.displayName
         ?.trim()
         ?.takeIf { it.isNotBlank() }
       val resolved = fichaName ?: profileName
-      return if (resolved != null) member.copy(displayName = resolved) else member
+      return if (resolved != null) canonical.copy(displayName = resolved) else canonical
     }
 
     val override = manualSelection[project.id]
     if (override != null) {
-      val scoped = if (predefinedEmails.isEmpty()) {
-        override
-      } else {
-        override.filter { it.normalizedEmail in predefinedEmails }
-      }
-      return deduplicateCrewMembersByEmailAndName(scoped.map(::enrichName)) to false
-    }
-
-    val suggested = suggestCrewFromPreviousDay(records, project.id, targetDateKey)
-      .let { list ->
+      val scoped = override.mapNotNull(::resolveEligible).let { list ->
         if (predefinedEmails.isEmpty()) list else list.filter { it.normalizedEmail in predefinedEmails }
       }
-    if (suggested.isNotEmpty()) {
-      return deduplicateCrewMembersByEmailAndName(suggested.map(::enrichName)) to true
+      return deduplicateCrewMembersByEmailAndName(scoped) to false
     }
 
-    val sameDayExisting = records.filter {
-      it.projectId == project.id && it.dateKey == targetDateKey
-    }.distinctBy { it.normalizedEmail.ifBlank { it.userId } }
-      .map { rec ->
-        enrichName(
+    val sameDayExisting = records
+      .filter { it.projectId == project.id && it.dateKey == targetDateKey }
+      .mapNotNull { rec ->
+        resolveEligible(
           CrewMember(
             email = rec.normalizedEmail.ifBlank { rec.userId },
             displayName = rec.userName.ifBlank { rec.normalizedEmail.substringBefore("@") },
+            userCode = rec.userCode,
           )
         )
       }
       .let { list ->
         if (predefinedEmails.isEmpty()) list else list.filter { it.normalizedEmail in predefinedEmails }
       }
-    if (sameDayExisting.isNotEmpty()) return deduplicateCrewMembersByEmailAndName(sameDayExisting) to false
+    if (sameDayExisting.isNotEmpty()) {
+      return deduplicateCrewMembersByEmailAndName(sameDayExisting) to false
+    }
+
+    val suggested = suggestCrewFromPreviousDay(records, project.id, targetDateKey)
+      .mapNotNull(::resolveEligible)
+      .let { list ->
+        if (predefinedEmails.isEmpty()) list else list.filter { it.normalizedEmail in predefinedEmails }
+      }
+    if (suggested.isNotEmpty()) {
+      return deduplicateCrewMembersByEmailAndName(suggested) to true
+    }
 
     val selfDefault = defaultSelfCrewMember()
-    if (predefinedEmails.isEmpty() || selfDefault.normalizedEmail in predefinedEmails) {
-      return listOf(selfDefault) to false
+    if (!requireFichaCode || isValidAttendanceActor(workerProfiles)) {
+      if (predefinedEmails.isEmpty() || selfDefault.normalizedEmail in predefinedEmails) {
+        return listOf(selfDefault) to false
+      }
     }
     return deduplicateCrewMembersByEmailAndName(predefined.take(1)) to false
+  }
+
+  fun setTodayCrewSelection(project: Project, members: List<CrewMember>) {
+    val clean = filterEligibleCrewMembers(members, workerProfilesState.value)
+    _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value + (project.id to clean)
+  }
+
+  fun prepareCrewSelectionForExit(
+    project: Project,
+    dateKey: String,
+    workType: AttendanceWorkType,
+    customActivityId: String = "",
+  ) {
+    if (isStandaloneAttendanceProjectId(project.id) ||
+      effectiveCapabilities.value.isSoloRestrictedAttendance ||
+      !allowsCrewSelection(workType) ||
+      workType == AttendanceWorkType.CASA
+    ) {
+      return
+    }
+    val profiles = workerProfilesState.value
+    val requireFichaCode = rawWorkerProfilesState.value is UiState.Success
+    val current = resolvedCrewForDate(project, dateKey).first
+    val pool = availableProjectCrewMembers(project, workerProfiles = profiles)
+    val todayRecords = allAttendanceState.value.filter { it.projectId == project.id && it.dateKey == dateKey }
+    val todayPending = allApprovalRequestsState.value.filter { req ->
+      val reqType = req.resolvedType
+      req.projectId == project.id &&
+        req.dateKey == dateKey &&
+        req.resolvedStatus == ApprovalStatus.PENDING &&
+        (reqType == ApprovalRequestType.ENTRY || reqType == ApprovalRequestType.MANUAL_ENTRY) &&
+        req.entryTime.isNotBlank() &&
+        req.resolvedWorkType == workType &&
+        (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId)
+    }
+    val enteredFromRecords = todayRecords
+      .filter { it.entryTime.isNotBlank() }
+      .mapNotNull { rec ->
+        canonicalizeCrewMemberWithFicha(
+          CrewMember(
+            email = rec.normalizedEmail.ifBlank { rec.userId },
+            displayName = rec.userName.ifBlank { rec.normalizedEmail.substringBefore("@") },
+            userCode = rec.userCode,
+          ),
+          profiles,
+          requireFichaCode,
+        )
+      }
+    val enteredFromPending = todayPending.mapNotNull { req ->
+      val targetEm = req.targetUserEmail.trim().lowercase(Locale.ROOT).ifBlank { req.requesterEmail.trim().lowercase(Locale.ROOT) }
+      canonicalizeCrewMemberWithFicha(
+        CrewMember(
+          email = targetEm,
+          displayName = req.targetUserName.ifBlank { req.requesterName },
+          userCode = req.userCode,
+        ),
+        profiles,
+        requireFichaCode,
+      )
+    }
+    val enteredAll = deduplicateCrewMembersByEmailAndName(enteredFromRecords + enteredFromPending + pool.filter { member ->
+      val rec = findExistingRecordForMember(project.id, dateKey, member)
+      val pend = findPendingEntryApprovalForMember(project.id, dateKey, member, workType, customActivityId)
+      (rec != null && rec.entryTime.isNotBlank()) || pend != null
+    })
+    val enteredKeys = enteredAll.map { it.normalizedEmail }.toSet()
+    val filteredCurrent = current.filter { it.normalizedEmail in enteredKeys }
+    val self = defaultSelfCrewMember()
+    val nextSelection = when {
+      filteredCurrent.isNotEmpty() -> filteredCurrent
+      self.normalizedEmail in enteredKeys -> listOf(self)
+      enteredAll.isNotEmpty() -> enteredAll
+      else -> return
+    }
+    // Ensure entered members appear in extraCrewMembersByProject so FlowRow chips remain visible
+    val predefinedEmails = predefinedMembersForProject(project).map { it.normalizedEmail }.toSet()
+    val missingInPredefined = nextSelection.filter { it.normalizedEmail !in predefinedEmails }
+    if (missingInPredefined.isNotEmpty()) {
+      val existingExtras = _extraCrewMembersByProject.value[project.id].orEmpty()
+      _extraCrewMembersByProject.value = _extraCrewMembersByProject.value + (
+        project.id to deduplicateCrewMembersByEmailAndName(existingExtras + missingInPredefined)
+        )
+    }
+    _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value + (project.id to nextSelection)
   }
 
   fun toggleTodayCrewMember(project: Project, member: CrewMember) {
@@ -2011,7 +2207,16 @@ class ProjectsViewModel(
     val updated = if (exists) {
       current.filterNot { it.normalizedEmail == targetEmail }
     } else {
-      current + member
+      val eligible = canonicalizeCrewMemberWithFicha(
+        member = member,
+        workerProfiles = workerProfilesState.value,
+        requireValidFichaCode = rawWorkerProfilesState.value is UiState.Success,
+      )
+      if (eligible == null) {
+        _feedbackMessage.value = "El integrante debe tener correo y código válido en su ficha"
+        return
+      }
+      current + eligible
     }
     _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value + (project.id to updated)
   }
@@ -2019,26 +2224,48 @@ class ProjectsViewModel(
   fun addCustomCrewMember(project: Project, rawInput: String): CrewMember? {
     val clean = rawInput.trim().take(100)
     if (clean.isBlank()) return null
-    val isEmail = clean.contains("@")
-    val emailKey = clean.lowercase(Locale.ROOT)
-    val label = if (isEmail) clean.substringBefore("@") else clean
-
-    // Prevent duplicates: reuse existing member if same email/key or matching display name
-    val existingPool = availableProjectCrewMembers(project)
-    val existingMatch = existingPool.firstOrNull { member ->
-      member.normalizedEmail == emailKey ||
-        (!isEmail && member.bestLabel().equals(clean, ignoreCase = true))
+    val cleanLower = clean.lowercase(Locale.ROOT)
+    val requireFichaCode = rawWorkerProfilesState.value is UiState.Success
+    val matchedFicha = workerProfilesState.value.firstOrNull { ficha ->
+      (!requireFichaCode || ficha.hasValidAttendanceFicha) && (
+        ficha.normalizedEmail == cleanLower ||
+          (ficha.normalizedUserCode.isNotBlank() && ficha.normalizedUserCode == normalizeUserCode(clean)) ||
+          ficha.bestDisplayName().equals(clean, ignoreCase = true)
+        )
     }
-    val memberToUse = existingMatch ?: CrewMember(email = emailKey, displayName = label)
-
-    if (existingMatch == null) {
-      val existingExtras = _extraCrewMembersByProject.value[project.id].orEmpty()
-      if (existingExtras.none { it.normalizedEmail == memberToUse.normalizedEmail }) {
-        _extraCrewMembersByProject.value =
-          _extraCrewMembersByProject.value + (project.id to (existingExtras + memberToUse))
+    if (requireFichaCode && matchedFicha == null) {
+      _feedbackMessage.value = "Solo puedes añadir usuarios cuya ficha tenga correo y código asignado."
+      return null
+    }
+    val memberToUse = if (matchedFicha != null) {
+      CrewMember(
+        email = matchedFicha.normalizedEmail,
+        displayName = matchedFicha.bestDisplayName(),
+        userCode = matchedFicha.normalizedUserCode.take(30),
+      )
+    } else {
+      val existingPool = availableProjectCrewMembers(project)
+      existingPool.firstOrNull { member ->
+        member.normalizedEmail == cleanLower || member.bestLabel().equals(clean, ignoreCase = true)
+      } ?: run {
+        if (!clean.contains("@")) {
+          _feedbackMessage.value = "Selecciona una ficha con correo y código válido."
+          return null
+        }
+        CrewMember(email = cleanLower, displayName = cleanLower.substringBefore("@"))
       }
+    }
+
+    val existingExtras = _extraCrewMembersByProject.value[project.id].orEmpty()
+    if (existingExtras.none { it.normalizedEmail == memberToUse.normalizedEmail }) {
+      _extraCrewMembersByProject.value =
+        _extraCrewMembersByProject.value + (project.id to (existingExtras + memberToUse))
       viewModelScope.launch {
-        val result = repository.addCrewMembersToProjectRoster(project, listOf(memberToUse))
+        val result = repository.addCrewMembersToProjectRoster(
+          project = project,
+          newMembers = listOf(memberToUse),
+          knownWorkerProfiles = workerProfilesState.value,
+        )
         result
           .onSuccess {
             _feedbackMessage.value = "${memberToUse.bestLabel()} agregado al equipo del proyecto"
@@ -2060,8 +2287,13 @@ class ProjectsViewModel(
   }
 
   fun applyPresetCrew(project: Project, crew: AttendanceCrew) {
+    val cleanPresetMembers = filterEligibleCrewMembers(crew.members, workerProfilesState.value)
+    if (cleanPresetMembers.isEmpty()) {
+      _feedbackMessage.value = "El equipo no contiene integrantes con correo y código válido en su ficha."
+      return
+    }
     val existingExtras = _extraCrewMembersByProject.value[project.id].orEmpty().toMutableList()
-    crew.members.forEach { member ->
+    cleanPresetMembers.forEach { member ->
       val key = member.normalizedEmail
       if (key.isNotBlank() &&
         project.memberEmails.none { it.equals(key, ignoreCase = true) } &&
@@ -2071,8 +2303,8 @@ class ProjectsViewModel(
       }
     }
     _extraCrewMembersByProject.value = _extraCrewMembersByProject.value + (project.id to existingExtras)
-    _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value + (project.id to crew.members)
-    _feedbackMessage.value = "Equipo \"${crew.name}\" seleccionado (${crew.members.size})"
+    _manualCrewSelectionByProject.value = _manualCrewSelectionByProject.value + (project.id to cleanPresetMembers)
+    _feedbackMessage.value = "Equipo \"${crew.name}\" seleccionado (${cleanPresetMembers.size})"
   }
 
   fun selectAllProjectMembersForCrew(project: Project) {
@@ -2086,9 +2318,19 @@ class ProjectsViewModel(
 
   fun savePresetCrew(project: Project, crewName: String, members: List<CrewMember>) {
     if (_isMutating.value) return
+    val cleanMembers = filterEligibleCrewMembers(members, workerProfilesState.value)
+    if (cleanMembers.isEmpty()) {
+      _feedbackMessage.value = "Solo puedes guardar integrantes que tengan ficha con correo y código."
+      return
+    }
     viewModelScope.launch {
       _isMutating.value = true
-      val result = repository.saveAttendanceCrew(project, crewName, members)
+      val result = repository.saveAttendanceCrew(
+        project = project,
+        name = crewName,
+        members = cleanMembers,
+        knownWorkerProfiles = workerProfilesState.value,
+      )
       _isMutating.value = false
       result
         .onSuccess { _feedbackMessage.value = "Equipo \"$crewName\" guardado" }
@@ -2530,13 +2772,22 @@ class ProjectsViewModel(
     customActivityId: String = "",
     note: String = "",
   ) {
-    val effectiveMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+    if (!isValidAttendanceActor()) {
+      _feedbackMessage.value = "Tu ficha de personal debe tener correo y código asignado para marcar asistencia"
+      return
+    }
+    val rawMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
       listOf(defaultSelfCrewMember())
     } else {
       members
     }
+    val effectiveMembers = filterEligibleCrewMembers(rawMembers)
     if (effectiveMembers.isEmpty()) {
-      _feedbackMessage.value = "Selecciona al menos un integrante"
+      _feedbackMessage.value = if (rawMembers.isEmpty()) {
+        "Selecciona al menos un integrante"
+      } else {
+        "Los integrantes deben tener ficha con correo y código válido"
+      }
       return
     }
     val now = Date()
@@ -2678,13 +2929,22 @@ class ProjectsViewModel(
     customActivityId: String = "",
     note: String = "",
   ) {
-    val effectiveMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+    if (!isValidAttendanceActor()) {
+      _feedbackMessage.value = "Tu ficha de personal debe tener correo y código asignado para marcar salida"
+      return
+    }
+    val rawMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
       listOf(defaultSelfCrewMember())
     } else {
       members
     }
+    val effectiveMembers = filterEligibleCrewMembers(rawMembers)
     if (effectiveMembers.isEmpty()) {
-      _feedbackMessage.value = "Selecciona al menos un integrante"
+      _feedbackMessage.value = if (rawMembers.isEmpty()) {
+        "Selecciona al menos un integrante"
+      } else {
+        "Los integrantes deben tener ficha con correo y código válido"
+      }
       return
     }
     val now = Date()
@@ -2913,13 +3173,22 @@ class ProjectsViewModel(
     modality: AttendanceModality = AttendanceModality.NORMAL,
     customActivityId: String = "",
   ) {
-    val effectiveMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+    if (!isValidAttendanceActor()) {
+      _feedbackMessage.value = "Tu ficha de personal debe tener correo y código asignado para registrar almuerzo"
+      return
+    }
+    val rawMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
       listOf(defaultSelfCrewMember())
     } else {
       members
     }
+    val effectiveMembers = filterEligibleCrewMembers(rawMembers)
     if (effectiveMembers.isEmpty()) {
-      _feedbackMessage.value = "Selecciona al menos un integrante"
+      _feedbackMessage.value = if (rawMembers.isEmpty()) {
+        "Selecciona al menos un integrante"
+      } else {
+        "Los integrantes deben tener ficha con correo y código válido"
+      }
       return
     }
     if (workType == AttendanceWorkType.CASA) return
@@ -3384,13 +3653,22 @@ class ProjectsViewModel(
     longitude: Double? = null,
     customActivityId: String = "",
   ) {
-    val effectiveMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+    if (!isValidAttendanceActor()) {
+      _feedbackMessage.value = "Tu ficha de personal debe tener correo y código asignado para registrar fechas"
+      return
+    }
+    val rawMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
       listOf(defaultSelfCrewMember())
     } else {
       members
     }
+    val effectiveMembers = filterEligibleCrewMembers(rawMembers)
     if (effectiveMembers.isEmpty()) {
-      _feedbackMessage.value = "Selecciona al menos un integrante"
+      _feedbackMessage.value = if (rawMembers.isEmpty()) {
+        "Selecciona al menos un integrante"
+      } else {
+        "Los integrantes deben tener ficha con correo y código válido"
+      }
       return
     }
     val utc = TimeZone.getTimeZone("UTC")

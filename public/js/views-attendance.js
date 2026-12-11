@@ -25,8 +25,11 @@ import {
   formatHoursDecimal,
   formatLunchWindow,
   formatRecordLocationSummary,
+  hasValidAttendanceFicha,
+  isAttendanceEligibleIdentity,
   isAttendanceLateOver10Min,
   isProjectAdmin,
+  isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
   labelForWorkType,
   netMinutesFromGrossSpan,
@@ -34,12 +37,14 @@ import {
   normalizeEmail,
   normalizePolicy,
   normalizeTimeHhMm,
+  normalizeUserCode,
   parseTimeToMinutes,
   pillLabelForWorkType,
   predefinedProjectCrewMembers,
   recordBelongsToUser,
   recordDurationMinutes,
   resolveProfileDisplayName,
+  resolveWorkerProfileForIdentity,
   scheduledStartMinutesForDate,
   selectableWorkTypesFor,
 } from './models.js';
@@ -443,6 +448,11 @@ export function renderAttendanceTab(state) {
                       : 'Requiere autorización de Supervisor o Administrativo'
                   }
                 </div>
+                ${
+                  !isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)
+                    ? `<div style="margin-top:4px;"><span class="badge badge-standby">Exento de asistencia en este proyecto (solo gestión)</span></div>`
+                    : ''
+                }
                 ${
                   pendingTodayCount > 0
                     ? `<div style="margin-top:4px;"><span class="badge badge-standby">${pendingTodayCount} pendiente(s) de carga · Auto-sync</span></div>`
@@ -983,14 +993,23 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
       ? state.attWorkType
       : fallbackWt;
     const isSoloAttendanceLocked = isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
-    const extraForProject = state.attExtraMembersByProject?.[project.id] || [];
+    const isActorEligible =
+      !state.workerProfilesLoaded ||
+      isAttendanceEligibleIdentity(state.workerProfiles, state.userEmail);
     const roster = isSoloAttendanceLocked
-      ? [{ email: state.userEmail, displayName: resolveProfileDisplayName(state.userEmail, state.userDisplayName, state.workerProfiles, activeProjects) }]
-      : predefinedProjectCrewMembers(project, extraForProject, state.workerProfiles, state.userEmail, state.userDisplayName);
+      ? (isActorEligible ? [{ email: state.userEmail, displayName: resolveProfileDisplayName(state.userEmail, state.userDisplayName, state.workerProfiles, activeProjects) }] : [])
+      : predefinedProjectCrewMembers(
+          project,
+          extraForProject,
+          state.workerProfiles,
+          state.userEmail,
+          state.userDisplayName,
+          !!state.workerProfilesLoaded
+        );
     const allowedRosterEmails = new Set(roster.map((m) => m.email));
     const filteredSelected = (state.attSelectedMembers || []).filter((em) => allowedRosterEmails.has(em));
     const selectedEmails = isSoloAttendanceLocked
-      ? [state.userEmail]
+      ? (isActorEligible ? [state.userEmail] : [])
       : filteredSelected.length
       ? filteredSelected
       : roster.map((m) => m.email);
@@ -1026,6 +1045,10 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
     } else if (action === 'toggle-att-holiday') {
       setState({ attHoliday: !state.attHoliday });
     } else if (action === 'mark-entry' || action === 'mark-exit') {
+      if (!isActorEligible) {
+        showToast('Tu ficha de personal debe tener correo y código asignado para registrar asistencia');
+        return;
+      }
       openCrewConfirmModal({
         isEntry: action === 'mark-entry',
         project,
@@ -1045,6 +1068,10 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         setState,
       });
     } else if (action === 'mark-lunch') {
+      if (!isActorEligible) {
+        showToast('Tu ficha de personal debe tener correo y código asignado para registrar almuerzo');
+        return;
+      }
       openTodayLunchModal({
         project,
         selectedCrewMembers,
@@ -1057,6 +1084,10 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         state,
       });
     } else if (action === 'open-past-date') {
+      if (!isActorEligible) {
+        showToast('Tu ficha de personal debe tener correo y código asignado para registrar fechas');
+        return;
+      }
       openPastDateModal(project, selectedCrewMembers, roster, state, isApprover, myRole);
     }
   });
@@ -1094,7 +1125,89 @@ function openCrewConfirmModal({
     if (m?.email && !memberMap.has(m.email)) memberMap.set(m.email, m);
   });
   const soloLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
-  const chosen = new Set(soloLocked ? [state.userEmail] : selectedCrewMembers.map((m) => m.email));
+  const pendingEntryReqsToday = Object.values(state.approvalsByProject || {})
+    .flat()
+    .filter(
+      (r) =>
+        r.projectId === project.id &&
+        r.dateKey === todayKey &&
+        r.status === 'PENDING' &&
+        (r.requestType === 'ENTRY' || r.requestType === 'MANUAL_ENTRY') &&
+        (r.workType || 'PROYECTO') === workType &&
+        (workType !== 'CUSTOM' || r.customActivityId === customActivityId) &&
+        !!String(r.entryTime || '').trim()
+    );
+  const findMemberRecordPre = (m) => {
+    const uid = m.email === state.userEmail ? state.userUid : '';
+    const matches = existingForDate.filter((r) =>
+      recordBelongsToUser(r, uid, m.email, m.userCode || '', state.workerProfiles)
+    );
+    return matches.find((r) => !!r.entryTime && !r.exitTime) || matches[0] || null;
+  };
+  const findMemberPendingEntryRequestPre = (m) => {
+    const cleanEm = normalizeEmail(m.email);
+    const resolvedSelfWp = resolveWorkerProfileForIdentity(state.workerProfiles, cleanEm, m.userCode || '');
+    const cleanCode = normalizeUserCode(m.userCode || resolvedSelfWp?.userCode || '');
+    return (
+      pendingEntryReqsToday.find((r) => {
+        const effTarget = normalizeEmail(r.targetUserEmail) || normalizeEmail(r.requesterEmail);
+        const effCode = normalizeUserCode(r.targetUserCode || r.userCode || '');
+        if (cleanEm && effTarget === cleanEm) return true;
+        if (cleanCode && effCode && effCode === cleanCode) return true;
+        const reqWp = resolveWorkerProfileForIdentity(state.workerProfiles, effTarget, effCode);
+        return !!(reqWp && ((cleanEm && normalizeEmail(reqWp.email) === cleanEm) || (cleanCode && normalizeUserCode(reqWp.userCode) === cleanCode)));
+      }) || null
+    );
+  };
+  const memberHasEntryToday = (m) => {
+    const matched = findMemberRecordPre(m);
+    const pendingReq = findMemberPendingEntryRequestPre(m);
+    return !!(matched && String(matched.entryTime || '').trim()) || !!pendingReq;
+  };
+  // Inject any entered member from today's records/pending requests so they appear as chips on Exit
+  if (!isEntry && workType !== 'CASA') {
+    for (const r of existingForDate) {
+      if (!String(r.entryTime || '').trim()) continue;
+      const wp = resolveWorkerProfileForIdentity(state.workerProfiles, r.userEmail, r.userCode);
+      const em = normalizeEmail(wp?.email || r.userEmail);
+      if (!em || (state.workerProfilesLoaded && !hasValidAttendanceFicha(wp))) continue;
+      if (!memberMap.has(em)) {
+        memberMap.set(em, {
+          email: em,
+          displayName: wp?.displayName || r.userName || em.split('@')[0],
+          userCode: wp?.userCode || r.userCode || '',
+        });
+      }
+    }
+    for (const req of pendingEntryReqsToday) {
+      const rawEm = normalizeEmail(req.targetUserEmail) || normalizeEmail(req.requesterEmail);
+      const rawCode = req.targetUserCode || req.userCode || '';
+      const wp = resolveWorkerProfileForIdentity(state.workerProfiles, rawEm, rawCode);
+      const em = normalizeEmail(wp?.email || rawEm);
+      if (!em || (state.workerProfilesLoaded && !hasValidAttendanceFicha(wp))) continue;
+      if (!memberMap.has(em)) {
+        memberMap.set(em, {
+          email: em,
+          displayName: wp?.displayName || req.targetUserName || req.requesterName || em.split('@')[0],
+          userCode: wp?.userCode || rawCode || '',
+        });
+      }
+    }
+  }
+
+  let initialChosenEmails = soloLocked ? [state.userEmail] : selectedCrewMembers.map((m) => m.email);
+  if (!isEntry && !soloLocked && workType !== 'CASA') {
+    const selectedEntered = selectedCrewMembers.filter(memberHasEntryToday).map((m) => m.email);
+    const allEntered = [...memberMap.values()].filter(memberHasEntryToday).map((m) => m.email);
+    if (selectedEntered.length > 0) {
+      initialChosenEmails = selectedEntered;
+    } else if (allEntered.includes(state.userEmail)) {
+      initialChosenEmails = [state.userEmail];
+    } else if (allEntered.length > 0) {
+      initialChosenEmails = allEntered;
+    }
+  }
+  const chosen = new Set(initialChosenEmails);
 
   let timeHhMm = currentTimeHhMm(now);
   let isManualTime = false;
@@ -1133,6 +1246,7 @@ function openCrewConfirmModal({
           : `<div>
               <div style="font-size:13px;font-weight:700;margin-bottom:6px;" id="cc-members-heading">Integrantes predefinidos (${chosen.size})</div>
               <div class="chips-row" id="cc-members-chips"></div>
+              <div id="cc-quick-exit-actions" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;"></div>
               <div id="cc-ficha-picker-inline" style="display:none;"></div>
             </div>`
       }
@@ -1162,6 +1276,7 @@ function openCrewConfirmModal({
       const warningEl = body.querySelector('#cc-missing-warning');
       const headingEl = body.querySelector('#cc-members-heading');
       const chipsEl = body.querySelector('#cc-members-chips');
+      const quickExitEl = body.querySelector('#cc-quick-exit-actions');
       const pickerWrap = body.querySelector('#cc-ficha-picker-inline');
       const manualToggleBtn = body.querySelector('#cc-manual-toggle-btn');
       const manualTimeWrap = body.querySelector('#cc-manual-time-wrap');
@@ -1175,46 +1290,12 @@ function openCrewConfirmModal({
       const getChosenMembers = () =>
         [...chosen].map((em) => memberMap.get(em) || { email: em, displayName: em.split('@')[0] });
 
-      const findMemberRecord = (m) => {
-        const uid = m.email === state.userEmail ? state.userUid : '';
-        const matches = existingForDate.filter((r) =>
-          recordBelongsToUser(r, uid, m.email, m.userCode || '', state.workerProfiles)
-        );
-        return matches.find((r) => !!r.entryTime && !r.exitTime) || matches[0] || null;
-      };
-
-      const pendingEntryReqsToday = Object.values(state.approvalsByProject || {})
-        .flat()
-        .filter(
-          (r) =>
-            r.projectId === project.id &&
-            r.dateKey === todayKey &&
-            r.status === 'PENDING' &&
-            (r.requestType === 'ENTRY' || r.requestType === 'MANUAL_ENTRY') &&
-            (r.workType || 'PROYECTO') === workType &&
-            (workType !== 'CUSTOM' || r.customActivityId === customActivityId) &&
-            !!String(r.entryTime || '').trim()
-        );
-
-      const findMemberPendingEntryRequest = (m) => {
-        const cleanEm = normalizeEmail(m.email);
-        if (!cleanEm) return null;
-        return (
-          pendingEntryReqsToday.find(
-            (r) =>
-              normalizeEmail(r.targetUserEmail) === cleanEm ||
-              normalizeEmail(r.requesterEmail) === cleanEm
-          ) || null
-        );
-      };
+      const findMemberRecord = findMemberRecordPre;
+      const findMemberPendingEntryRequest = findMemberPendingEntryRequestPre;
 
       const getMembersWithoutEntry = () => {
         if (isEntry || workType === 'CASA') return [];
-        return getChosenMembers().filter((m) => {
-          const matched = findMemberRecord(m);
-          const pendingReq = findMemberPendingEntryRequest(m);
-          return (!matched || !String(matched.entryTime || '').trim()) && !pendingReq;
-        });
+        return getChosenMembers().filter((m) => !memberHasEntryToday(m));
       };
 
       const syncDynamicSections = () => {
@@ -1281,6 +1362,34 @@ function openCrewConfirmModal({
             lateWrap.innerHTML = '';
           }
         }
+        if (quickExitEl && !soloLocked) {
+          const selfEntered = [...memberMap.values()].some(
+            (m) => normalizeEmail(m.email) === normalizeEmail(state.userEmail) && memberHasEntryToday(m)
+          );
+          const enteredMembers = [...memberMap.values()].filter(memberHasEntryToday);
+          const buttons = [];
+          if (!isEntry && workType !== 'CASA' && selfEntered) {
+            buttons.push(`<button type="button" class="chip" id="cc-solo-exit-btn">Solo mi salida</button>`);
+          }
+          if (!isEntry && workType !== 'CASA' && missing.length > 0 && enteredMembers.length > 0) {
+            buttons.push(`<button type="button" class="chip" id="cc-entered-exit-btn">Solo con ingreso hoy (${enteredMembers.length})</button>`);
+          }
+          quickExitEl.innerHTML = buttons.join('');
+          quickExitEl.querySelector('#cc-solo-exit-btn')?.addEventListener('click', () => {
+            chosen.clear();
+            chosen.add(state.userEmail);
+            state.attSelectedMembers = [...chosen];
+            renderCrewChips();
+            syncDynamicSections();
+          });
+          quickExitEl.querySelector('#cc-entered-exit-btn')?.addEventListener('click', () => {
+            chosen.clear();
+            enteredMembers.forEach((m) => chosen.add(m.email));
+            state.attSelectedMembers = [...chosen];
+            renderCrewChips();
+            syncDynamicSections();
+          });
+        }
         if (confirmBtn) {
           confirmBtn.disabled = isSubmitting || chosen.size === 0 || missing.length > 0;
         }
@@ -1329,10 +1438,10 @@ function openCrewConfirmModal({
         if (addBtn && pickerWrap) {
           addBtn.onclick = () => {
             const available = (state.workerProfiles || [])
-              .filter((w) => normalizeEmail(w.email) && !memberMap.has(normalizeEmail(w.email)))
+              .filter((w) => hasValidAttendanceFicha(w) && !memberMap.has(normalizeEmail(w.email)))
               .sort((a, b) => (a.displayName || a.email).localeCompare(b.displayName || b.email));
             if (available.length === 0) {
-              showToast('Todos los usuarios con ficha ya están en la lista.');
+              showToast('No hay más fichas válidas con correo y código asignado.');
               return;
             }
             pickerWrap.style.display = pickerWrap.style.display === 'none' ? 'block' : 'none';
@@ -1861,10 +1970,10 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
     if (addBtn) {
       addBtn.onclick = () => {
         const available = (state.workerProfiles || [])
-          .filter((w) => normalizeEmail(w.email) && !memberMap.has(normalizeEmail(w.email)))
+          .filter((w) => hasValidAttendanceFicha(w) && !memberMap.has(normalizeEmail(w.email)))
           .sort((a, b) => (a.displayName || a.email).localeCompare(b.displayName || b.email));
         if (available.length === 0) {
-          showToast('Todos los usuarios con ficha ya están en la lista.');
+          showToast('No hay más fichas válidas con correo y código asignado.');
           return;
         }
         const pickerWrap = container.parentElement?.querySelector('#pd-ficha-picker-inline');

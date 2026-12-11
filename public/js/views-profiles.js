@@ -3,6 +3,7 @@ import {
   APPROVAL_STATUS,
   APPROVAL_TYPES,
   ASSIGNABLE_ROLES,
+  ATTENDANCE_REMINDER_PRESETS,
   COLLABORATOR_ROLES,
   EDITABLE_BUILT_IN_WORK_TYPES,
   ROLE_PREVIEW_OPTIONS,
@@ -22,6 +23,7 @@ import {
   formatHoursDecimal,
   formatIsoDateShortDisplay,
   formatMonthTitleEs,
+  isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
   labelForWorkType,
   normalizeAppRelease,
@@ -622,9 +624,22 @@ function renderCollaboratorFichaCardHtml(ficha, state, activeProjects) {
 function renderShiftReminderSettingsCard(state) {
   const expanded = !!state.reminderSettingsExpanded;
   const cfg = normalizeReminderConfig(state.reminderConfig);
+  const activeProjects = (state.projects || []).filter((p) => !p.deleted);
+  const mutedSet = new Set(cfg.mutedProjectIds || []);
+  const matchingPreset = ATTENDANCE_REMINDER_PRESETS.find(
+    (p) =>
+      cfg.enabled &&
+      cfg.entryBeforeMinutes === p.entryBeforeMinutes &&
+      cfg.entryAfterMinutes === p.entryAfterMinutes &&
+      cfg.entryAfterRepeatMinutes === p.entryAfterRepeatMinutes &&
+      cfg.exitBeforeMinutes === p.exitBeforeMinutes &&
+      cfg.exitAfterRepeatMinutes === p.exitAfterRepeatMinutes
+  );
+
   const inSummary = [
     cfg.entryBeforeMinutes > 0 ? `${cfg.entryBeforeMinutes}m antes` : '',
     cfg.entryAfterMinutes > 0 ? `${cfg.entryAfterMinutes}m después` : '',
+    cfg.entryAfterRepeatMinutes > 0 ? `cada ${cfg.entryAfterRepeatMinutes}m` : '',
   ]
     .filter(Boolean)
     .join(' / ') || 'desactivado';
@@ -634,8 +649,9 @@ function renderShiftReminderSettingsCard(state) {
   ]
     .filter(Boolean)
     .join(' / ') || 'desactivado';
+  const mutedPart = mutedSet.size > 0 ? ` · ${mutedSet.size} proy. sil.` : '';
   const summary = cfg.enabled
-    ? `Ingreso: ${inSummary} · Salida: ${outSummary}`
+    ? `Ingreso: ${inSummary} · Salida: ${outSummary}${mutedPart}`
     : 'Recordatorios desactivados';
   const needsWebPerm =
     typeof Notification !== 'undefined' && Notification.permission !== 'granted';
@@ -664,19 +680,31 @@ function renderShiftReminderSettingsCard(state) {
                 <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
                   <div>
                     <strong style="font-size:13px;">Recordatorios de ingreso y salida</strong>
-                    <div class="muted">Usa 0 para omitir un aviso puntual</div>
+                    <div class="muted">Elige una frecuencia rápida o ajusta cada minuto (0 = omitir)</div>
                   </div>
                   <input type="checkbox" id="rem-enabled" ${cfg.enabled ? 'checked' : ''} />
                 </label>
+                <div>
+                  <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">Frecuencia rápida</div>
+                  <div class="chips-row">
+                    ${ATTENDANCE_REMINDER_PRESETS.map(
+                      (p) => `<button type="button" class="chip ${matchingPreset?.id === p.id ? 'selected' : ''}" data-action="apply-reminder-preset" data-preset="${esc(p.id)}">${esc(p.label)}</button>`
+                    ).join('')}
+                  </div>
+                </div>
                 <div class="grid-2">
                   <div class="field" style="margin:0;">
                     <label>Antes de ingreso (min)</label>
                     <input class="input" type="number" min="0" max="120" id="rem-entry-before" value="${cfg.entryBeforeMinutes}" />
                   </div>
                   <div class="field" style="margin:0;">
-                    <label>Después si no marca (min)</label>
+                    <label>Tras ingreso si no marca (min)</label>
                     <input class="input" type="number" min="0" max="120" id="rem-entry-after" value="${cfg.entryAfterMinutes}" />
                   </div>
+                </div>
+                <div class="field" style="margin:0;">
+                  <label>Repetir ingreso si no marca (cada N min)</label>
+                  <input class="input" type="number" min="0" max="180" id="rem-entry-repeat" value="${cfg.entryAfterRepeatMinutes}" />
                 </div>
                 <div class="grid-2">
                   <div class="field" style="margin:0;">
@@ -688,6 +716,27 @@ function renderShiftReminderSettingsCard(state) {
                     <input class="input" type="number" min="0" max="180" id="rem-exit-repeat" value="${cfg.exitAfterRepeatMinutes}" />
                   </div>
                 </div>
+                ${
+                  activeProjects.length > 0
+                    ? `<div style="border-top:1px solid var(--outline-variant);padding-top:10px;">
+                        <div style="font-size:12.5px;font-weight:700;margin-bottom:4px;">Silenciar notificaciones por proyecto</div>
+                        <div class="muted" style="font-size:11.5px;margin-bottom:8px;">Útil si solo gestionas ese proyecto y no quieres avisos de marcación.</div>
+                        <div class="chips-row">
+                          ${activeProjects
+                            .map((proj) => {
+                              const muted = mutedSet.has(proj.id);
+                              const exempt = isProjectAttendanceExempt(proj, state.userEmail);
+                              const title = `${proj.code ? `${proj.code} · ` : ''}${proj.name}${exempt ? ' (No marca)' : ''}`;
+                              return `<label class="chip ${muted ? 'selected' : ''}" style="cursor:pointer;">
+                                <input type="checkbox" data-rem-mute-proj="${esc(proj.id)}" ${muted ? 'checked' : ''} style="margin-right:4px;" />
+                                <span>${esc(title)}</span>
+                              </label>`;
+                            })
+                            .join('')}
+                        </div>
+                      </div>`
+                    : ''
+                }
                 <div class="grid-2" style="margin-top:4px;">
                   <button class="btn btn-secondary btn-sm" type="button" data-action="reset-reminder-config">Por defecto</button>
                   <button class="btn btn-primary btn-sm" type="submit">Guardar</button>
@@ -1244,10 +1293,29 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
           showToast('No se pudo solicitar el permiso');
         }
       }
+    } else if (action === 'apply-reminder-preset') {
+      const preset = ATTENDANCE_REMINDER_PRESETS.find((p) => p.id === btn.dataset.preset);
+      if (!preset) return;
+      const form = root.querySelector('#settings-reminder-form');
+      const mutedIds = form
+        ? [...form.querySelectorAll('[data-rem-mute-proj]:checked')].map((el) => el.dataset.remMuteProj).filter(Boolean)
+        : normalizeReminderConfig(state.reminderConfig).mutedProjectIds;
+      const nextCfg = normalizeReminderConfig({
+        enabled: true,
+        entryBeforeMinutes: preset.entryBeforeMinutes,
+        entryAfterMinutes: preset.entryAfterMinutes,
+        entryAfterRepeatMinutes: preset.entryAfterRepeatMinutes,
+        exitBeforeMinutes: preset.exitBeforeMinutes,
+        exitAfterRepeatMinutes: preset.exitAfterRepeatMinutes,
+        mutedProjectIds: mutedIds,
+      });
+      saveReminderConfig?.(nextCfg);
+      showToast(`Frecuencia aplicada: ${preset.label}`);
     } else if (action === 'reset-reminder-config') {
-      const defCfg = defaultReminderConfig();
+      const cur = normalizeReminderConfig(state.reminderConfig);
+      const defCfg = { ...defaultReminderConfig(), mutedProjectIds: cur.mutedProjectIds };
       saveReminderConfig?.(defCfg);
-      showToast('Recordatorios restablecidos (10/5/10/20 min)');
+      showToast('Recordatorios restablecidos (10/5/0/10/20 min)');
     } else if (action === 'toggle-self-labor-ficha') {
       setState?.({ selfLaborFichaExpanded: !state.selfLaborFichaExpanded });
     } else if (action === 'add-custom-activity') {
@@ -1299,12 +1367,17 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
     const remForm = e.target.closest('#settings-reminder-form');
     if (remForm) {
       e.preventDefault();
+      const mutedIds = [...remForm.querySelectorAll('[data-rem-mute-proj]:checked')]
+        .map((el) => el.dataset.remMuteProj)
+        .filter(Boolean);
       const nextCfg = normalizeReminderConfig({
         enabled: !!remForm.querySelector('#rem-enabled')?.checked,
         entryBeforeMinutes: Number(remForm.querySelector('#rem-entry-before')?.value || 0),
         entryAfterMinutes: Number(remForm.querySelector('#rem-entry-after')?.value || 0),
+        entryAfterRepeatMinutes: Number(remForm.querySelector('#rem-entry-repeat')?.value || 0),
         exitBeforeMinutes: Number(remForm.querySelector('#rem-exit-before')?.value || 0),
         exitAfterRepeatMinutes: Number(remForm.querySelector('#rem-exit-repeat')?.value || 0),
+        mutedProjectIds: mutedIds,
       });
       saveReminderConfig?.(nextCfg);
       showToast(nextCfg.enabled ? 'Frecuencia de notificaciones guardada' : 'Recordatorios desactivados');

@@ -102,10 +102,12 @@ import com.example.model.formatRecordLocationSummary
 import com.example.model.formatScheduleWindow
 import com.example.model.formatShortHoursMinutes
 import com.example.model.isAttendanceLateOver10Min
+import com.example.model.normalizeUserCode
 import com.example.model.parseScheduleWindow
 import com.example.model.policyProjectKeyForRecord
 import com.example.model.resolveConciseCargoLabel
 import com.example.model.resolveProfileDisplayName
+import com.example.model.resolveWorkerProfileForIdentity
 import com.example.model.scheduledStartMinutesForDate
 import com.example.model.suggestCrewFromPreviousDay
 import com.example.ui.components.AttendanceCalendarPickerDialog
@@ -182,6 +184,7 @@ fun TodayClockCard(
   pendingUploadCountToday: Int = 0,
   isCorporateSolo: Boolean = false,
   isBodegueroSolo: Boolean = false,
+  isAttendanceExempt: Boolean = false,
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
   onSelectProject: (Project) -> Unit,
   onSelectFixedWorkType: (AttendanceWorkType) -> Unit,
@@ -283,6 +286,22 @@ fun TodayClockCard(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
+        if (isAttendanceExempt && !isSoloRestricted && selectedWorkType == AttendanceWorkType.PROYECTO) {
+          Spacer(modifier = Modifier.height(4.dp))
+          Surface(
+            color = standbyBg,
+            shape = RoundedCornerShape(6.dp),
+          ) {
+            Text(
+              text = "Exento de asistencia en este proyecto (solo gestión)",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+              color = standbyAccent,
+              modifier = Modifier
+                .padding(horizontal = 8.dp, vertical = 2.dp)
+                .testTag("attendance_exempt_notice"),
+            )
+          }
+        }
         if (pendingUploadCountToday > 0) {
           Spacer(modifier = Modifier.height(4.dp))
           Surface(
@@ -595,6 +614,10 @@ fun CrewConfirmAndShareDialog(
   onRequestOrRefreshLocation: () -> Unit = {},
   onToggleMember: (CrewMember) -> Unit,
   onOpenAddFichaMemberDialog: () -> Unit,
+  workerProfiles: List<WorkerProfile> = emptyList(),
+  defaultSelfMember: CrewMember? = null,
+  onSelectOnlyEnteredForExit: (() -> Unit)? = null,
+  onSelectSoloSelfForExit: (() -> Unit)? = null,
   onDismiss: () -> Unit,
   onConfirm: (
     finalTimeHhMm: String,
@@ -624,45 +647,55 @@ fun CrewConfirmAndShareDialog(
 
   val todayDisplay = remember { SimpleDateFormat("dd/MM/yyyy", Locale.US).format(Date()) }
   val activeEmails = remember(activeCrew) { activeCrew.map { it.normalizedEmail }.toSet() }
-  val membersWithoutEntry = remember(isEntry, workType, customActivityId, activeCrew, todayRecordsForProject, pendingRequestsForProjectToday) {
+  fun memberHasRecordEntry(member: CrewMember): Boolean {
+    val em = member.normalizedEmail
+    val code = member.userCode.trim()
+    return todayRecordsForProject.any { rec ->
+      rec.entryTime.isNotBlank() &&
+        (rec.belongsToUser("", em, code, workerProfiles) || rec.userId == em)
+    }
+  }
+  fun memberHasPendingEntry(member: CrewMember): Boolean {
+    val em = member.normalizedEmail
+    val code = normalizeUserCode(
+      member.userCode.trim().ifBlank {
+        resolveWorkerProfileForIdentity(workerProfiles, em)?.userCode.orEmpty()
+      }
+    )
+    return pendingRequestsForProjectToday.any { req ->
+      val reqTargetEmail = req.targetUserEmail.trim().lowercase(Locale.ROOT)
+      val reqEffectiveTarget = reqTargetEmail.ifBlank { req.requesterEmail.trim().lowercase(Locale.ROOT) }
+      val reqTargetCode = normalizeUserCode(req.userCode)
+      val reqMatchesIdentity =
+        (em.isNotBlank() && reqEffectiveTarget == em) ||
+          (code.isNotBlank() && reqTargetCode.isNotBlank() && reqTargetCode == code) ||
+          (em.isNotBlank() &&
+            resolveWorkerProfileForIdentity(workerProfiles, reqEffectiveTarget, reqTargetCode)?.let { wp ->
+              wp.normalizedEmail == em || (code.isNotBlank() && wp.normalizedUserCode == code)
+            } == true)
+      req.resolvedStatus == ApprovalStatus.PENDING &&
+        (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
+        req.resolvedWorkType == workType &&
+        (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId) &&
+        req.entryTime.isNotBlank() &&
+        reqMatchesIdentity
+    }
+  }
+  val membersWithoutEntry = remember(isEntry, workType, customActivityId, activeCrew, todayRecordsForProject, pendingRequestsForProjectToday, workerProfiles) {
     if (isEntry || workType == AttendanceWorkType.CASA) {
       emptyList()
     } else {
       activeCrew.filter { member ->
-        val em = member.normalizedEmail
-        val hasRecordEntry = todayRecordsForProject.any { rec ->
-          (rec.normalizedEmail == em || rec.userId == em) && rec.entryTime.isNotBlank()
-        }
-        val hasPendingEntry = pendingRequestsForProjectToday.any { req ->
-          req.resolvedStatus == ApprovalStatus.PENDING &&
-            (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
-            req.resolvedWorkType == workType &&
-            (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId) &&
-            req.entryTime.isNotBlank() &&
-            (req.targetUserEmail.equals(em, ignoreCase = true) || req.requesterEmail.equals(em, ignoreCase = true))
-        }
-        !hasRecordEntry && !hasPendingEntry
+        !memberHasRecordEntry(member) && !memberHasPendingEntry(member)
       }
     }
   }
-  val usingPendingEntryNotice = remember(isEntry, workType, customActivityId, activeCrew, todayRecordsForProject, pendingRequestsForProjectToday, membersWithoutEntry) {
+  val usingPendingEntryNotice = remember(isEntry, workType, customActivityId, activeCrew, todayRecordsForProject, pendingRequestsForProjectToday, membersWithoutEntry, workerProfiles) {
     !isEntry &&
       workType != AttendanceWorkType.CASA &&
       membersWithoutEntry.isEmpty() &&
       activeCrew.any { member ->
-        val em = member.normalizedEmail
-        val hasRecordEntry = todayRecordsForProject.any { rec ->
-          (rec.normalizedEmail == em || rec.userId == em) && rec.entryTime.isNotBlank()
-        }
-        val hasPendingEntry = pendingRequestsForProjectToday.any { req ->
-          req.resolvedStatus == ApprovalStatus.PENDING &&
-            (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
-            req.resolvedWorkType == workType &&
-            (workType != AttendanceWorkType.CUSTOM || req.customActivityId == customActivityId) &&
-            req.entryTime.isNotBlank() &&
-            (req.targetUserEmail.equals(em, ignoreCase = true) || req.requesterEmail.equals(em, ignoreCase = true))
-        }
-        !hasRecordEntry && hasPendingEntry
+        !memberHasRecordEntry(member) && memberHasPendingEntry(member)
       }
   }
   val activePolicy = remember(workType, policyForWorkType) { policyForWorkType(workType) }
@@ -829,6 +862,38 @@ fun CrewConfirmAndShareDialog(
               label = { Text("Añadir") },
               modifier = Modifier.testTag("add_custom_crew_member_button"),
             )
+          }
+
+          if (!isEntry && workType != AttendanceWorkType.CASA &&
+            (onSelectSoloSelfForExit != null || onSelectOnlyEnteredForExit != null)
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              if (onSelectSoloSelfForExit != null && defaultSelfMember != null &&
+                (memberHasRecordEntry(defaultSelfMember) || memberHasPendingEntry(defaultSelfMember))
+              ) {
+                AssistChip(
+                  onClick = onSelectSoloSelfForExit,
+                  leadingIcon = {
+                    Icon(Icons.Rounded.Logout, contentDescription = null, modifier = Modifier.size(15.dp))
+                  },
+                  label = { Text("Solo mi salida", maxLines = 1) },
+                  modifier = Modifier.testTag("solo_self_exit_chip"),
+                )
+              }
+              if (onSelectOnlyEnteredForExit != null && membersWithoutEntry.isNotEmpty()) {
+                AssistChip(
+                  onClick = onSelectOnlyEnteredForExit,
+                  leadingIcon = {
+                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(15.dp))
+                  },
+                  label = { Text("Solo con ingreso hoy", maxLines = 1) },
+                  modifier = Modifier.testTag("solo_entered_exit_chip"),
+                )
+              }
+            }
           }
         }
 
@@ -2041,7 +2106,7 @@ fun SelectWorkerFichaDialog(
   val normalizedQuery = query.trim().lowercase(Locale.ROOT)
   val validProfiles = remember(workerProfiles) {
     workerProfiles
-      .filter { it.normalizedEmail.isNotBlank() }
+      .filter { it.hasValidAttendanceFicha }
       .distinctBy { it.normalizedEmail }
       .sortedBy { it.bestDisplayName().lowercase(Locale.ROOT) }
   }
@@ -2066,7 +2131,7 @@ fun SelectWorkerFichaDialog(
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         Text(
-          text = "Selecciona un usuario que tenga su ficha creada para sumarlo a esta asistencia.",
+          text = "Solo aparecen usuarios cuya ficha tiene correo y código asignado.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -2090,7 +2155,7 @@ fun SelectWorkerFichaDialog(
           if (filtered.isEmpty()) {
             Text(
               text = if (validProfiles.isEmpty()) {
-                "No hay fichas de personal creadas."
+                "No hay fichas válidas con correo y código asignado."
               } else {
                 "Sin coincidencias para \"$query\"."
               },

@@ -150,8 +150,10 @@ class AppPreferencesStore(context: Context) {
       enabled = prefs[KEY_REMINDER_ENABLED] ?: true,
       entryBeforeMinutes = prefs[KEY_REMINDER_ENTRY_BEFORE_MIN] ?: 10,
       entryAfterMinutes = prefs[KEY_REMINDER_ENTRY_AFTER_MIN] ?: 5,
+      entryAfterRepeatMinutes = prefs[KEY_REMINDER_ENTRY_AFTER_REPEAT_MIN] ?: 0,
       exitBeforeMinutes = prefs[KEY_REMINDER_EXIT_BEFORE_MIN] ?: 10,
       exitAfterRepeatMinutes = prefs[KEY_REMINDER_EXIT_AFTER_REPEAT_MIN] ?: 20,
+      mutedProjectIds = prefs[KEY_REMINDER_MUTED_PROJECT_IDS] ?: emptySet(),
     ).normalized()
   }
 
@@ -171,8 +173,10 @@ class AppPreferencesStore(context: Context) {
       prefs[KEY_REMINDER_ENABLED] = clean.enabled
       prefs[KEY_REMINDER_ENTRY_BEFORE_MIN] = clean.entryBeforeMinutes
       prefs[KEY_REMINDER_ENTRY_AFTER_MIN] = clean.entryAfterMinutes
+      prefs[KEY_REMINDER_ENTRY_AFTER_REPEAT_MIN] = clean.entryAfterRepeatMinutes
       prefs[KEY_REMINDER_EXIT_BEFORE_MIN] = clean.exitBeforeMinutes
       prefs[KEY_REMINDER_EXIT_AFTER_REPEAT_MIN] = clean.exitAfterRepeatMinutes
+      prefs[KEY_REMINDER_MUTED_PROJECT_IDS] = clean.mutedProjectIds
     }
   }
 
@@ -737,8 +741,10 @@ class AppPreferencesStore(context: Context) {
     val KEY_REMINDER_ENABLED = booleanPreferencesKey("attendance_reminder_enabled")
     val KEY_REMINDER_ENTRY_BEFORE_MIN = intPreferencesKey("attendance_reminder_entry_before_min")
     val KEY_REMINDER_ENTRY_AFTER_MIN = intPreferencesKey("attendance_reminder_entry_after_min")
+    val KEY_REMINDER_ENTRY_AFTER_REPEAT_MIN = intPreferencesKey("attendance_reminder_entry_after_repeat_min")
     val KEY_REMINDER_EXIT_BEFORE_MIN = intPreferencesKey("attendance_reminder_exit_before_min")
     val KEY_REMINDER_EXIT_AFTER_REPEAT_MIN = intPreferencesKey("attendance_reminder_exit_after_repeat_min")
+    val KEY_REMINDER_MUTED_PROJECT_IDS = stringSetPreferencesKey("attendance_reminder_muted_project_ids")
     val KEY_DISMISSED_APP_RELEASE_KEY = stringPreferencesKey("dismissed_app_release_key")
 
     val DEFAULT_REPORT_PROCEDURES = listOf(

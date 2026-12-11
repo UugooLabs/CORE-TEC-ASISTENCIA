@@ -31,12 +31,26 @@ const STYLE_PENDING_CENTER = 22;
 const STYLE_PENDING_PERCENT = 23;
 
 function escapeXml(raw) {
-  return String(raw ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+  let out = '';
+  for (const ch of String(raw ?? '')) {
+    const cp = ch.codePointAt(0);
+    if (cp === 0x26) out += '&amp;';
+    else if (cp === 0x3c) out += '&lt;';
+    else if (cp === 0x3e) out += '&gt;';
+    else if (cp === 0x22) out += '&quot;';
+    else if (cp === 0x27) out += '&apos;';
+    else if (
+      cp === 0x9 ||
+      cp === 0xa ||
+      cp === 0xd ||
+      (cp >= 0x20 && cp <= 0xd7ff) ||
+      (cp >= 0xe000 && cp <= 0xfffd) ||
+      (cp >= 0x10000 && cp <= 0x10ffff)
+    ) {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 function cellRef(col, row) {
@@ -51,23 +65,29 @@ function cellRef(col, row) {
 }
 
 function inlineStrCell(col, row, value, style = 0) {
-  return `<c r="${cellRef(col, row)}" s="${style}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`;
+  const safeVal = escapeXml(value);
+  const spaceAttr = safeVal.length > 0 ? ' xml:space="preserve"' : '';
+  return `<c r="${cellRef(col, row)}" s="${style}" t="inlineStr"><is><t${spaceAttr}>${safeVal}</t></is></c>`;
 }
 
 function integerCell(col, row, value, style = 0) {
-  return `<c r="${cellRef(col, row)}" s="${style}"><v>${Math.round(value || 0)}</v></c>`;
+  const n = Number(value);
+  return `<c r="${cellRef(col, row)}" s="${style}"><v>${Number.isFinite(n) ? Math.round(n) : 0}</v></c>`;
 }
 
 function numberCell(col, row, value, style = 0, decimals = 2) {
-  return `<c r="${cellRef(col, row)}" s="${style}"><v>${Number(value || 0).toFixed(decimals)}</v></c>`;
+  const n = Number(value);
+  return `<c r="${cellRef(col, row)}" s="${style}"><v>${(Number.isFinite(n) ? n : 0).toFixed(decimals)}</v></c>`;
 }
 
 function formulaIntCell(col, row, formula, cached, style = STYLE_TOTAL_INT) {
-  return `<c r="${cellRef(col, row)}" s="${style}"><f>${formula}</f><v>${Math.round(cached || 0)}</v></c>`;
+  const n = Number(cached);
+  return `<c r="${cellRef(col, row)}" s="${style}"><f>${escapeXml(formula)}</f><v>${Number.isFinite(n) ? Math.round(n) : 0}</v></c>`;
 }
 
 function formulaNumCell(col, row, formula, cached, style = STYLE_TOTAL_PERCENT, decimals = 4) {
-  return `<c r="${cellRef(col, row)}" s="${style}"><f>${formula}</f><v>${Number(cached || 0).toFixed(decimals)}</v></c>`;
+  const n = Number(cached);
+  return `<c r="${cellRef(col, row)}" s="${style}"><f>${escapeXml(formula)}</f><v>${(Number.isFinite(n) ? n : 0).toFixed(decimals)}</v></c>`;
 }
 
 export function buildRepairTimelineRows(tasks, includeFutureDates = false) {
@@ -270,7 +290,7 @@ function buildStylesXml() {
     '</borders>' +
     '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
     '<cellXfs count="24">' +
-    '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/>' +
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>' +
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>' +
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>' +
     '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
@@ -296,6 +316,8 @@ function buildStylesXml() {
     '<xf numFmtId="164" fontId="7" fillId="8" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
     '</cellXfs>' +
     '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+    '<dxfs count="0"/>' +
+    '<tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>' +
     '</styleSheet>'
   );
 }
@@ -424,7 +446,7 @@ function buildExecutiveSummaryXml(project, tasks, calendarLogs, includeFutureDat
         inlineStrCell(2, rowNum, task.subtitle || '—', textStyle) +
         integerCell(3, rowNum, doneCount, centerStyle) +
         integerCell(4, rowNum, totalCount, centerStyle) +
-        formulaNumCell(5, rowNum, `IF(D${rowNum}&gt;0,C${rowNum}/D${rowNum},0)`, pctRatio, pctStyle, 4) +
+        formulaNumCell(5, rowNum, `IF(D${rowNum}>0,C${rowNum}/D${rowNum},0)`, pctRatio, pctStyle, 4) +
         inlineStrCell(6, rowNum, statusText, centerStyle) +
         inlineStrCell(7, rowNum, latestDate, centerStyle) +
         inlineStrCell(8, rowNum, nextStepText, textStyle) +
@@ -443,7 +465,7 @@ function buildExecutiveSummaryXml(project, tasks, calendarLogs, includeFutureDat
         inlineStrCell(2, rowNum, `${tasks.length} unidades`, STYLE_TOTAL_LABEL) +
         formulaIntCell(3, rowNum, `SUM(C${firstDataRow}:C${lastDataRow})`, summary.completedSteps, STYLE_TOTAL_INT) +
         formulaIntCell(4, rowNum, `SUM(D${firstDataRow}:D${lastDataRow})`, summary.totalSteps, STYLE_TOTAL_INT) +
-        formulaNumCell(5, rowNum, `IF(D${rowNum}&gt;0,C${rowNum}/D${rowNum},0)`, totalRatio, STYLE_TOTAL_PERCENT, 4) +
+        formulaNumCell(5, rowNum, `IF(D${rowNum}>0,C${rowNum}/D${rowNum},0)`, totalRatio, STYLE_TOTAL_PERCENT, 4) +
         inlineStrCell(6, rowNum, totalRatio >= 0.999 ? 'Finalizado' : 'Activo', STYLE_TOTAL_LABEL) +
         inlineStrCell(7, rowNum, '', STYLE_TOTAL_LABEL) +
         inlineStrCell(8, rowNum, `${pendingStepsCount} etapas restantes`, STYLE_TOTAL_LABEL) +
@@ -624,6 +646,8 @@ export function buildRepairProgressWorkbookUint8Array({
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>' +
     '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>' +
+    '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>' +
     '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
     '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
     sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('') +
@@ -633,14 +657,45 @@ export function buildRepairProgressWorkbookUint8Array({
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
     '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>' +
+    '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>' +
     '</Relationships>';
+
+  const isoNow = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const corePropsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">' +
+    '<dc:creator>Avance WTG</dc:creator>' +
+    '<cp:lastModifiedBy>Avance WTG</cp:lastModifiedBy>' +
+    `<dcterms:created xsi:type="dcterms:W3CDTF">${isoNow}</dcterms:created>` +
+    `<dcterms:modified xsi:type="dcterms:W3CDTF">${isoNow}</dcterms:modified>` +
+    '</cp:coreProperties>';
+
+  const appPropsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">' +
+    '<Application>Microsoft Excel</Application>' +
+    '<DocSecurity>0</DocSecurity>' +
+    '<ScaleCrop>false</ScaleCrop>' +
+    `<HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>Hojas de cálculo</vt:lpstr></vt:variant><vt:variant><vt:i4>${sheets.length}</vt:i4></vt:variant></vt:vector></HeadingPairs>` +
+    `<TitlesOfParts><vt:vector size="${sheets.length}" baseType="lpstr">` +
+    sheets.map((s) => `<vt:lpstr>${escapeXml(s.sheetName)}</vt:lpstr>`).join('') +
+    '</vt:vector></TitlesOfParts>' +
+    '<LinksUpToDate>false</LinksUpToDate>' +
+    '<SharedDoc>false</SharedDoc>' +
+    '<HyperlinksChanged>false</HyperlinksChanged>' +
+    '<AppVersion>16.0300</AppVersion>' +
+    '</Properties>';
 
   const workbookXml =
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    '<bookViews><workbookView xWindow="0" yWindow="0" windowWidth="28800" windowHeight="17400"/></bookViews>' +
     '<sheets>' +
     sheets.map((s, i) => `<sheet name="${escapeXml(s.sheetName)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('') +
-    '</sheets></workbook>';
+    '</sheets>' +
+    '<calcPr calcId="191029" fullCalcOnLoad="1"/>' +
+    '</workbook>';
 
   const workbookRelsXml =
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
@@ -652,6 +707,8 @@ export function buildRepairProgressWorkbookUint8Array({
   const entries = [
     { name: '[Content_Types].xml', content: contentTypesXml },
     { name: '_rels/.rels', content: rootRelsXml },
+    { name: 'docProps/core.xml', content: corePropsXml },
+    { name: 'docProps/app.xml', content: appPropsXml },
     { name: 'xl/workbook.xml', content: workbookXml },
     { name: 'xl/_rels/workbook.xml.rels', content: workbookRelsXml },
     { name: 'xl/styles.xml', content: buildStylesXml() },

@@ -3855,3 +3855,254 @@ test("Approval inbox parity: VIEWER/Invitado submits project request matching pa
   );
 });
 
+test("Attendance hardening: userEmail list/exit visibility on stale memberEmails, approvalRequests requester/target read, and append-only attendanceEvents audit", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 2000);
+
+  const initialMembers = [ALICE_EMAIL, BOB_EMAIL];
+  const initialEditors = [ALICE_EMAIL, BOB_EMAIL];
+  const admins = [ALICE_EMAIL];
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_att_hard").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, initialMembers, initialEditors, admins, ts)
+    )
+  );
+
+  // Alice marks group ENTRY for Bob via normal client write (must match parent memberEmails)
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_att_hard").collection("attendance").doc("bob_norm_2026-12-09").set({
+      ownerId: ALICE_UID,
+      userId: "member_bob_at_example_com",
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      userCode: "TEC-02",
+      markedByEmail: ALICE_EMAIL,
+      markedByName: "Alice",
+      markedAtMillis: Date.now(),
+      projectId: "proj_att_hard",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      memberEmails: initialMembers,
+      editorEmails: initialEditors,
+      adminEmails: admins,
+      dateKey: "2026-12-09",
+      displayDate: "09/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Simulate an attendance doc whose memberEmails fell out of sync (Bob missing from doc memberEmails).
+  // Bob MUST still be able to list by userEmail, close his own open shift (Action 2), and store Action 4 telegramExitMessageId.
+  const bobDocId = "bob_at_example_com_2026-12-10";
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("projects").doc("proj_att_hard").collection("attendance").doc(bobDocId).set({
+      ownerId: ALICE_UID,
+      userId: "member_bob_at_example_com",
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      userCode: "TEC-02",
+      markedByEmail: ALICE_EMAIL,
+      markedByName: "Alice",
+      markedAtMillis: Date.now(),
+      projectId: "proj_att_hard",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      memberEmails: [ALICE_EMAIL], // Bob missing from doc memberEmails
+      editorEmails: [ALICE_EMAIL],
+      adminEmails: admins,
+      dateKey: "2026-12-10",
+      displayDate: "10/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  });
+
+  // Bob lists his own attendance docs via secondary self-email query even when omitted from doc.memberEmails
+  const selfAttSnap = await assertSucceeds(
+    bobDb.collection("projects").doc("proj_att_hard").collection("attendance")
+      .where("userEmail", "==", BOB_EMAIL)
+      .get()
+  );
+  if (selfAttSnap.size < 1) throw new Error("Expected Bob to see his own attendance doc via userEmail query");
+  const bobStaleVisible = selfAttSnap.docs.some((d) => d.id === bobDocId);
+  if (!bobStaleVisible) throw new Error("Expected Bob to see stale-memberEmails attendance doc via userEmail query");
+
+  // Bob closes his own open shift (Action 2) and writes telegramExitMessageId (Action 4)
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_att_hard").collection("attendance").doc(bobDocId).update({
+      exitTime: "18:00",
+      markedByEmail: BOB_EMAIL,
+      markedByName: "Bob",
+      markedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_att_hard").collection("attendance").doc(bobDocId).update({
+      telegramExitMessageId: 4242,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+
+  // Once closed (exitTime != ''), non-approver Bob CANNOT overwrite entryTime or exitTime
+  await assertFails(
+    bobDb.collection("projects").doc("proj_att_hard").collection("attendance").doc(bobDocId).update({
+      exitTime: "19:00",
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  // Approval request with stale memberEmails remains readable via targetUserEmail or requesterEmail queries
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("projects").doc("proj_att_hard").collection("approvalRequests").doc("req_stale_target").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_att_hard",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      memberEmails: [ALICE_EMAIL],
+      editorEmails: [ALICE_EMAIL],
+      adminEmails: admins,
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: ALICE_EMAIL,
+      requesterName: "Alice",
+      requesterRole: "ADMIN",
+      targetRecordId: "",
+      targetUserEmail: BOB_EMAIL,
+      targetUserName: "Bob",
+      targetUserCode: "TEC-02",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      dateKey: "2026-12-10",
+      displayDate: "10/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  });
+
+  const targetReqSnap = await assertSucceeds(
+    bobDb.collection("projects").doc("proj_att_hard").collection("approvalRequests")
+      .where("targetUserEmail", "==", BOB_EMAIL)
+      .get()
+  );
+  if (targetReqSnap.size !== 1) throw new Error("Expected Bob to query PENDING request by targetUserEmail");
+
+  // Unrelated Carol cannot read Bob's request
+  await assertFails(
+    carolDb.collection("projects").doc("proj_att_hard").collection("approvalRequests").doc("req_stale_target").get()
+  );
+
+  // Append-only project attendanceEvents: verified project member can create, cannot forge actorEmail, cannot update or delete
+  const eventPayload = {
+    ownerId: ALICE_UID,
+    projectId: "proj_att_hard",
+    recordId: bobDocId,
+    actorEmail: BOB_EMAIL,
+    actorName: "Bob",
+    targetUserEmail: BOB_EMAIL,
+    targetUserCode: "TEC-02",
+    targetUserName: "Bob",
+    action: "EXIT",
+    timeHhMm: "18:00",
+    lunchTime: "",
+    dateKey: "2026-12-10",
+    displayDate: "10/12/2026",
+    monthKey: "2026-12",
+    workType: "PROYECTO",
+    source: "DIRECT",
+    holiday: false,
+    manualTime: false,
+    latitude: -33.45,
+    longitude: -70.66,
+    note: "",
+    memberEmails: initialMembers,
+    adminEmails: admins,
+    createdAtMillis: Date.now(),
+    createdAt: ts,
+  };
+  const evRef = bobDb.collection("projects").doc("proj_att_hard").collection("attendanceEvents").doc("ev_bob_exit_1");
+  await assertSucceeds(evRef.set(eventPayload));
+  await assertFails(
+    bobDb.collection("projects").doc("proj_att_hard").collection("attendanceEvents").doc("ev_forged").set({
+      ...eventPayload,
+      actorEmail: ALICE_EMAIL,
+    })
+  );
+  await assertFails(evRef.update({ timeHhMm: "20:00" }));
+  await assertFails(evRef.delete());
+
+  // Append-only standaloneAttendanceEvents: owner/target can create, cannot tamper or delete
+  const saEvRef = bobDb.collection("standaloneAttendanceEvents").doc("sa_ev_bob_1");
+  await assertSucceeds(
+    saEvRef.set({
+      ...eventPayload,
+      ownerId: BOB_UID,
+      projectId: "standalone_bodega",
+      workType: "BODEGA",
+      memberEmails: [BOB_EMAIL],
+    })
+  );
+  await assertFails(saEvRef.update({ note: "Alterado" }));
+  await assertFails(saEvRef.delete());
+});
+
+test("Project attendanceExemptEmails: Admin/Owner can exempt any member including owner; non-admin cannot", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+  const members = [ALICE_EMAIL, BOB_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL];
+  const admins = [ALICE_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_exempt").set({
+      ...validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers),
+      attendanceExemptEmails: [],
+    })
+  );
+
+  // Admin/Owner Alice can mark herself (Platinum/Owner) as attendance-exempt
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_exempt").update({
+      attendanceExemptEmails: [ALICE_EMAIL],
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Non-admin Bob cannot modify attendanceExemptEmails
+  await assertFails(
+    bobDb.collection("projects").doc("proj_exempt").update({
+      attendanceExemptEmails: [],
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});

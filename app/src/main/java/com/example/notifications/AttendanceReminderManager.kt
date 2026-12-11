@@ -23,6 +23,7 @@ object AttendanceReminderManager {
   private const val KEY_ENABLED = "enabled"
   private const val KEY_ENTRY_BEFORE = "entry_before_min"
   private const val KEY_ENTRY_AFTER = "entry_after_min"
+  private const val KEY_ENTRY_AFTER_REPEAT = "entry_after_repeat_min"
   private const val KEY_EXIT_BEFORE = "exit_before_min"
   private const val KEY_EXIT_AFTER_REPEAT = "exit_after_repeat_min"
   private const val KEY_DATE_KEY = "date_key"
@@ -69,6 +70,7 @@ object AttendanceReminderManager {
       putBoolean(KEY_ENABLED, cfg.enabled)
       putInt(KEY_ENTRY_BEFORE, cfg.entryBeforeMinutes)
       putInt(KEY_ENTRY_AFTER, cfg.entryAfterMinutes)
+      putInt(KEY_ENTRY_AFTER_REPEAT, cfg.entryAfterRepeatMinutes)
       putInt(KEY_EXIT_BEFORE, cfg.exitBeforeMinutes)
       putInt(KEY_EXIT_AFTER_REPEAT, cfg.exitAfterRepeatMinutes)
       putString(KEY_DATE_KEY, dateKey)
@@ -112,6 +114,7 @@ object AttendanceReminderManager {
       enabled = true,
       entryBeforeMinutes = prefs.getInt(KEY_ENTRY_BEFORE, 10),
       entryAfterMinutes = prefs.getInt(KEY_ENTRY_AFTER, 5),
+      entryAfterRepeatMinutes = prefs.getInt(KEY_ENTRY_AFTER_REPEAT, 0),
       exitBeforeMinutes = prefs.getInt(KEY_EXIT_BEFORE, 10),
       exitAfterRepeatMinutes = prefs.getInt(KEY_EXIT_AFTER_REPEAT, 20),
     ).normalized()
@@ -156,7 +159,8 @@ object AttendanceReminderManager {
       eval.dueNotifications.forEach { due ->
         val notifId = when (due.kind) {
           AttendanceReminderKind.ENTRY_BEFORE,
-          AttendanceReminderKind.ENTRY_AFTER -> NOTIF_ID_ENTRY
+          AttendanceReminderKind.ENTRY_AFTER,
+          AttendanceReminderKind.ENTRY_AFTER_REPEAT -> NOTIF_ID_ENTRY
           AttendanceReminderKind.EXIT_BEFORE,
           AttendanceReminderKind.EXIT_AFTER_REPEAT -> NOTIF_ID_EXIT
         }

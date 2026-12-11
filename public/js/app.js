@@ -20,6 +20,7 @@ import {
   defaultReminderConfig,
   evaluateAttendanceRemindersForDay,
   isProjectAdmin,
+  isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
   normalizeEmail,
   normalizeReminderConfig,
@@ -293,16 +294,22 @@ function dispatchShiftReminderNotifications() {
   const caps = state.capabilities;
   if (!caps?.hasWorkspaceAccess || caps?.isWorkspaceLoading) return;
 
+  const cfg = normalizeReminderConfig(state.reminderConfig);
+  const mutedSet = new Set(cfg.mutedProjectIds || []);
   const activeProjects = (state.projects || []).filter((p) => !p.deleted);
+  const eligibleProjects = activeProjects.filter(
+    (p) => !mutedSet.has(p.id) && !isProjectAttendanceExempt(p, state.userEmail)
+  );
   const now = new Date();
   const todayKey = currentTodayDateKey(now);
   const nowMinute = now.getHours() * 60 + now.getMinutes();
 
+  const preferredEligible = eligibleProjects.find((p) => p.id === state.selectedAttendanceProjectId) || eligibleProjects[0];
   const targetProjId = caps.isCorporateSolo
     ? STANDALONE_OFICINA_PROJECT_ID
     : caps.isBodegueroSolo
     ? STANDALONE_BODEGA_PROJECT_ID
-    : (activeProjects.find((p) => p.id === state.selectedAttendanceProjectId)?.id || activeProjects[0]?.id || '');
+    : preferredEligible?.id || '';
 
   const projectLabel =
     targetProjId === STANDALONE_OFICINA_PROJECT_ID
@@ -324,9 +331,15 @@ function dispatchShiftReminderNotifications() {
       ? STANDALONE_OFICINA_PROJECT_ID
       : caps.isBodegueroSolo || myToday.some((r) => r.workType === 'BODEGA')
       ? STANDALONE_BODEGA_PROJECT_ID
-      : targetProjId;
+      : myToday.find((r) => !!r.projectId)?.projectId || targetProjId;
 
   const matchedProj = activeProjects.find((p) => p.id === effectivePolicyId);
+  const isSuppressed = !effectivePolicyId
+    || mutedSet.has(effectivePolicyId)
+    || (!!matchedProj && isProjectAttendanceExempt(matchedProj, state.userEmail))
+    || (!isStandaloneAttendanceProjectId(effectivePolicyId) && eligibleProjects.length === 0);
+  if (isSuppressed) return;
+
   const policy =
     matchedProj?.overtimePolicy ||
     state.workspaceSchedules?.[effectivePolicyId] ||
@@ -340,7 +353,7 @@ function dispatchShiftReminderNotifications() {
     scheduledWindow: window,
     hasEntryMarked: hasEntry,
     hasExitMarked: hasExit,
-    config: state.reminderConfig,
+    config: cfg,
     firedOccurrenceKeys: firedKeys,
     projectLabel,
   });

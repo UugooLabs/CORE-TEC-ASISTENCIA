@@ -95,6 +95,11 @@ export function buildPortableBackupBundle({
         reportManagerName: String(proj.reportManagerName || '').trim().slice(0, 80),
         reportRecipientEmail: String(proj.reportRecipientEmail || '').trim().slice(0, 300),
         reportCcEmails: String(proj.reportCcEmails || '').trim().slice(0, 500),
+        attendanceExemptEmails: (Array.isArray(proj.attendanceExemptEmails) ? proj.attendanceExemptEmails : [])
+          .map((e) => normalizeEmail(e))
+          .filter((e) => EMAIL_RE.test(e))
+          .filter((e, i, arr) => arr.indexOf(e) === i)
+          .slice(0, 30),
         overtimePolicy: proj.overtimePolicy ? normalizePolicy(proj.overtimePolicy) : null,
         crewRoster: (proj.crewRoster || []).slice(0, 60).map((m) => ({
           email: normalizeEmail(m.email).slice(0, 120),
@@ -335,6 +340,11 @@ export function parsePortableBackupJson(rawInput) {
         reportManagerName: String(p.reportManagerName || '').trim().slice(0, 80),
         reportRecipientEmail: String(p.reportRecipientEmail || '').trim().slice(0, 300),
         reportCcEmails: String(p.reportCcEmails || '').trim().slice(0, 500),
+        attendanceExemptEmails: (Array.isArray(p.attendanceExemptEmails) ? p.attendanceExemptEmails : [])
+          .map((e) => normalizeEmail(e))
+          .filter((e) => EMAIL_RE.test(e))
+          .filter((e, i, arr) => arr.indexOf(e) === i)
+          .slice(0, 30),
         overtimePolicy: p.overtimePolicy && typeof p.overtimePolicy === 'object' ? normalizePolicy(p.overtimePolicy) : null,
         crewRoster: (Array.isArray(p.crewRoster) ? p.crewRoster : [])
           .filter((m) => m && (normalizeEmail(m.email) || String(m.displayName || '').trim()))

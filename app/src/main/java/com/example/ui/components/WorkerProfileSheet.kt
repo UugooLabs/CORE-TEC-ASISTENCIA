@@ -20,15 +20,17 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -712,9 +714,8 @@ fun WorkerProfileDetailDialog(
   ) {
     BoxWithConstraints(
       modifier = Modifier
-        .fillMaxWidth()
-        .systemBarsPadding()
-        .imePadding()
+        .fillMaxSize()
+        .windowInsetsPadding(WindowInsets.safeDrawing)
         .padding(horizontal = 10.dp, vertical = 10.dp),
       contentAlignment = Alignment.Center,
     ) {
@@ -725,7 +726,7 @@ fun WorkerProfileDetailDialog(
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 580.dp)
-          .heightIn(max = maxHeight),
+          .heightIn(max = (maxHeight - 8.dp).coerceAtLeast(240.dp)),
       ) {
         Column(modifier = Modifier.fillMaxWidth()) {
           Column(
@@ -1275,7 +1276,7 @@ fun WorkerProfileDetailDialog(
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(horizontal = 16.dp, vertical = 10.dp),
+              .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
@@ -1432,9 +1433,8 @@ fun EditWorkerProfileDialog(
   ) {
     BoxWithConstraints(
       modifier = Modifier
-        .fillMaxWidth()
-        .systemBarsPadding()
-        .imePadding()
+        .fillMaxSize()
+        .windowInsetsPadding(WindowInsets.safeDrawing)
         .padding(horizontal = 10.dp, vertical = 10.dp),
       contentAlignment = Alignment.Center,
     ) {
@@ -1445,7 +1445,7 @@ fun EditWorkerProfileDialog(
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 580.dp)
-          .heightIn(max = maxHeight),
+          .heightIn(max = (maxHeight - 8.dp).coerceAtLeast(240.dp)),
       ) {
         Column(modifier = Modifier.fillMaxWidth()) {
           Row(
@@ -2020,7 +2020,7 @@ fun EditWorkerProfileDialog(
         Column(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           if (!validationError.isNullOrBlank()) {
@@ -2219,9 +2219,8 @@ fun EditSelfCertificationsDialog(
   ) {
     BoxWithConstraints(
       modifier = Modifier
-        .fillMaxWidth()
-        .systemBarsPadding()
-        .imePadding()
+        .fillMaxSize()
+        .windowInsetsPadding(WindowInsets.safeDrawing)
         .padding(horizontal = 10.dp, vertical = 10.dp),
       contentAlignment = Alignment.Center,
     ) {
@@ -2232,7 +2231,7 @@ fun EditSelfCertificationsDialog(
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 580.dp)
-          .heightIn(max = maxHeight),
+          .heightIn(max = (maxHeight - 8.dp).coerceAtLeast(240.dp)),
       ) {
         Column(modifier = Modifier.fillMaxWidth()) {
           Row(
@@ -2424,7 +2423,7 @@ fun EditSelfCertificationsDialog(
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(horizontal = 16.dp, vertical = 12.dp),
+              .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             OutlinedButton(

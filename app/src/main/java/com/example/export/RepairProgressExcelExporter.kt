@@ -320,6 +320,8 @@ object RepairProgressExcelExporter {
     ZipOutputStream(baos).use { zip ->
       writeZipEntry(zip, "[Content_Types].xml", buildContentTypesXml(sheets.size))
       writeZipEntry(zip, "_rels/.rels", buildRootRelsXml())
+      writeZipEntry(zip, "docProps/core.xml", buildCorePropsXml())
+      writeZipEntry(zip, "docProps/app.xml", buildAppPropsXml(sheets))
       writeZipEntry(zip, "xl/workbook.xml", buildWorkbookXml(sheets))
       writeZipEntry(zip, "xl/_rels/workbook.xml.rels", buildWorkbookRelsXml(sheets.size))
       writeZipEntry(zip, "xl/styles.xml", buildStylesXml())
@@ -722,6 +724,8 @@ object RepairProgressExcelExporter {
     append("""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">""")
     append("""<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>""")
     append("""<Default Extension="xml" ContentType="application/xml"/>""")
+    append("""<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>""")
+    append("""<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>""")
     append("""<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>""")
     append("""<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>""")
     for (i in 1..sheetCount) {
@@ -734,17 +738,54 @@ object RepairProgressExcelExporter {
     """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
       """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""" +
       """<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>""" +
+      """<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>""" +
+      """<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>""" +
       """</Relationships>"""
+
+  private fun buildCorePropsXml(): String {
+    val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+      timeZone = java.util.TimeZone.getTimeZone("UTC")
+    }.format(Date())
+    return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+      """<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">""" +
+      """<dc:creator>Avance WTG</dc:creator>""" +
+      """<cp:lastModifiedBy>Avance WTG</cp:lastModifiedBy>""" +
+      """<dcterms:created xsi:type="dcterms:W3CDTF">$isoNow</dcterms:created>""" +
+      """<dcterms:modified xsi:type="dcterms:W3CDTF">$isoNow</dcterms:modified>""" +
+      """</cp:coreProperties>"""
+  }
+
+  private fun buildAppPropsXml(sheets: List<SheetSpec>): String = buildString {
+    append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+    append("""<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">""")
+    append("""<Application>Microsoft Excel</Application>""")
+    append("""<DocSecurity>0</DocSecurity>""")
+    append("""<ScaleCrop>false</ScaleCrop>""")
+    append("""<HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>Hojas de cálculo</vt:lpstr></vt:variant><vt:variant><vt:i4>${sheets.size}</vt:i4></vt:variant></vt:vector></HeadingPairs>""")
+    append("""<TitlesOfParts><vt:vector size="${sheets.size}" baseType="lpstr">""")
+    sheets.forEach { spec ->
+      append("""<vt:lpstr>${escapeXml(spec.sheetName)}</vt:lpstr>""")
+    }
+    append("""</vt:vector></TitlesOfParts>""")
+    append("""<LinksUpToDate>false</LinksUpToDate>""")
+    append("""<SharedDoc>false</SharedDoc>""")
+    append("""<HyperlinksChanged>false</HyperlinksChanged>""")
+    append("""<AppVersion>16.0300</AppVersion>""")
+    append("""</Properties>""")
+  }
 
   private fun buildWorkbookXml(sheets: List<SheetSpec>): String = buildString {
     append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
     append("""<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""")
+    append("""<bookViews><workbookView xWindow="0" yWindow="0" windowWidth="28800" windowHeight="17400"/></bookViews>""")
     append("<sheets>")
     sheets.forEachIndexed { index, spec ->
       val idx = index + 1
       append("""<sheet name="${escapeXml(spec.sheetName)}" sheetId="$idx" r:id="rId$idx"/>""")
     }
-    append("</sheets></workbook>")
+    append("</sheets>")
+    append("""<calcPr calcId="191029" fullCalcOnLoad="1"/>""")
+    append("</workbook>")
   }
 
   private fun buildWorkbookRelsXml(sheetCount: Int): String = buildString {
@@ -807,7 +848,7 @@ object RepairProgressExcelExporter {
       """<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>""" +
       """<cellXfs count="24">""" +
       // 0: STYLE_BODY
-      """<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/>""" +
+      """<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>""" +
       // 1: STYLE_BODY_WRAP
       """<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>""" +
       // 2: STYLE_BODY_CENTER
@@ -856,6 +897,8 @@ object RepairProgressExcelExporter {
       """<xf numFmtId="164" fontId="7" fillId="8" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>""" +
       """</cellXfs>""" +
       """<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>""" +
+      """<dxfs count="0"/>""" +
+      """<tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>""" +
       """</styleSheet>"""
 
   private fun cellRef(col: Int, row: Int): String {
@@ -869,19 +912,23 @@ object RepairProgressExcelExporter {
     return "${letters.reverse()}$row"
   }
 
-  private fun inlineStrCell(col: Int, row: Int, value: String, style: Int): String =
-    """<c r="${cellRef(col, row)}" s="$style" t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>"""
+  private fun inlineStrCell(col: Int, row: Int, value: String, style: Int): String {
+    val safeVal = escapeXml(value)
+    val spaceAttr = if (safeVal.isNotEmpty()) """ xml:space="preserve"""" else ""
+    return """<c r="${cellRef(col, row)}" s="$style" t="inlineStr"><is><t$spaceAttr>$safeVal</t></is></c>"""
+  }
 
   private fun integerCell(col: Int, row: Int, value: Int, style: Int): String =
     """<c r="${cellRef(col, row)}" s="$style"><v>$value</v></c>"""
 
   private fun numberCell(col: Int, row: Int, value: Double, style: Int, decimals: Int = 2): String {
-    val formatted = String.format(Locale.US, "%.${decimals}f", value)
+    val safe = if (value.isFinite()) value else 0.0
+    val formatted = String.format(Locale.US, "%.${decimals}f", safe)
     return """<c r="${cellRef(col, row)}" s="$style"><v>$formatted</v></c>"""
   }
 
   private fun formulaIntegerCell(col: Int, row: Int, formula: String, cached: Int, style: Int): String =
-    """<c r="${cellRef(col, row)}" s="$style"><f>$formula</f><v>$cached</v></c>"""
+    """<c r="${cellRef(col, row)}" s="$style"><f>${escapeXml(formula)}</f><v>$cached</v></c>"""
 
   private fun formulaNumberCell(
     col: Int,
@@ -891,19 +938,29 @@ object RepairProgressExcelExporter {
     style: Int,
     decimals: Int = 2,
   ): String {
-    val formatted = String.format(Locale.US, "%.${decimals}f", cached)
-    return """<c r="${cellRef(col, row)}" s="$style"><f>$formula</f><v>$formatted</v></c>"""
+    val safe = if (cached.isFinite()) cached else 0.0
+    val formatted = String.format(Locale.US, "%.${decimals}f", safe)
+    return """<c r="${cellRef(col, row)}" s="$style"><f>${escapeXml(formula)}</f><v>$formatted</v></c>"""
   }
 
   private fun escapeXml(raw: String): String = buildString(raw.length + 8) {
-    raw.forEach { ch ->
-      when (ch) {
-        '&' -> append("&amp;")
-        '<' -> append("&lt;")
-        '>' -> append("&gt;")
-        '"' -> append("&quot;")
-        '\'' -> append("&apos;")
-        else -> if (ch.code >= 0x20 || ch == '\t' || ch == '\n' || ch == '\r') append(ch)
+    var i = 0
+    while (i < raw.length) {
+      val cp = raw.codePointAt(i)
+      i += Character.charCount(cp)
+      when (cp) {
+        '&'.code -> append("&amp;")
+        '<'.code -> append("&lt;")
+        '>'.code -> append("&gt;")
+        '"'.code -> append("&quot;")
+        '\''.code -> append("&apos;")
+        else -> {
+          val validXmlChar = cp == 0x9 || cp == 0xA || cp == 0xD ||
+            (cp in 0x20..0xD7FF) ||
+            (cp in 0xE000..0xFFFD) ||
+            (cp in 0x10000..0x10FFFF)
+          if (validXmlChar) appendCodePoint(cp)
+        }
       }
     }
   }

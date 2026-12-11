@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.SupervisorAccount
 import androidx.compose.material.icons.rounded.Warehouse
@@ -70,6 +71,7 @@ fun CollaboratorsSheet(
   onInvite: (email: String, role: CollaboratorRole, adminTier: AdminTier) -> Unit,
   onChangeRole: (email: String, role: CollaboratorRole, adminTier: AdminTier) -> Unit,
   onRemoveMember: (email: String) -> Unit,
+  onToggleAttendanceExempt: (email: String, exempt: Boolean) -> Unit = { _, _ -> },
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   val sheetProperties = rememberImeSafeBottomSheetProperties()
@@ -265,6 +267,7 @@ fun CollaboratorsSheet(
           val memberAdminTier = project.adminTierForEmail(email)
             ?: ficha?.resolvedAdminTier
             ?: AdminTier.NORMAL
+          val isAttendanceExempt = project.isAttendanceExempt(email)
 
           val roleIcon = when (role) {
             CollaboratorRole.OWNER, CollaboratorRole.ADMIN -> Icons.Rounded.AdminPanelSettings
@@ -340,6 +343,20 @@ fun CollaboratorsSheet(
                       style = MaterialTheme.typography.labelSmall,
                       color = roleTint,
                     )
+                    if (isAttendanceExempt) {
+                      Spacer(modifier = Modifier.width(4.dp))
+                      Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(6.dp),
+                      ) {
+                        Text(
+                          text = "No marca asist.",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = MaterialTheme.colorScheme.onSecondaryContainer,
+                          modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                      }
+                    }
                   }
                 }
 
@@ -381,6 +398,23 @@ fun CollaboratorsSheet(
                     tagPrefix = "member_tier_$email",
                   )
                 }
+              }
+
+              if (isAdmin) {
+                FilterChip(
+                  selected = isAttendanceExempt,
+                  enabled = !isSaving,
+                  onClick = { onToggleAttendanceExempt(email, !isAttendanceExempt) },
+                  leadingIcon = {
+                    Icon(
+                      imageVector = Icons.Rounded.NotificationsOff,
+                      contentDescription = null,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  },
+                  label = { Text("No marca asistencia en este proyecto") },
+                  modifier = Modifier.testTag("member_attendance_exempt_toggle_$email"),
+                )
               }
             }
           }

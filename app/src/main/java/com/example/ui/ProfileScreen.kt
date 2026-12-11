@@ -121,6 +121,7 @@ import com.example.data.BackupBundle
 import com.example.data.BackupRestoreMode
 import com.example.data.BackupRestoreSummary
 import com.example.BuildConfig
+import com.example.model.ATTENDANCE_REMINDER_PRESETS
 import com.example.model.AdminTier
 import com.example.model.AppReleaseInfo
 import com.example.model.ApprovalStatus
@@ -859,11 +860,13 @@ fun ProfileScreen(
           }
         }
 
-        // 5b. Notificaciones de jornada (frecuencia configurable antes/después de ingreso y salida)
+        // 5b. Notificaciones de jornada (frecuencia configurable y silencio por proyecto)
         item {
           AttendanceReminderSettingsCard(
             expanded = remindersExpanded,
             config = attendanceReminderConfig,
+            projects = allProjects,
+            userEmail = cleanUserEmail,
             hasNotificationPermission = hasNotificationPermission,
             onRequestPermission = {
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -3307,10 +3310,13 @@ private fun SettingsCodesAndProjectsCard(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AttendanceReminderSettingsCard(
   expanded: Boolean,
   config: AttendanceReminderConfig,
+  projects: List<Project>,
+  userEmail: String,
   hasNotificationPermission: Boolean,
   onRequestPermission: () -> Unit,
   onToggle: () -> Unit,
@@ -3319,8 +3325,23 @@ private fun AttendanceReminderSettingsCard(
   var enabled by remember(config) { mutableStateOf(config.enabled) }
   var entryBeforeText by remember(config) { mutableStateOf(config.entryBeforeMinutes.toString()) }
   var entryAfterText by remember(config) { mutableStateOf(config.entryAfterMinutes.toString()) }
+  var entryAfterRepeatText by remember(config) { mutableStateOf(config.entryAfterRepeatMinutes.toString()) }
   var exitBeforeText by remember(config) { mutableStateOf(config.exitBeforeMinutes.toString()) }
   var exitRepeatText by remember(config) { mutableStateOf(config.exitAfterRepeatMinutes.toString()) }
+  var mutedIds by remember(config) { mutableStateOf(config.mutedProjectIds) }
+
+  val cleanEmail = userEmail.trim().lowercase(Locale.ROOT)
+  val activeProjects = remember(projects) { projects.filter { !it.deleted } }
+
+  fun currentDraftConfig(): AttendanceReminderConfig = AttendanceReminderConfig(
+    enabled = enabled,
+    entryBeforeMinutes = entryBeforeText.toIntOrNull() ?: 0,
+    entryAfterMinutes = entryAfterText.toIntOrNull() ?: 0,
+    entryAfterRepeatMinutes = entryAfterRepeatText.toIntOrNull() ?: 0,
+    exitBeforeMinutes = exitBeforeText.toIntOrNull() ?: 0,
+    exitAfterRepeatMinutes = exitRepeatText.toIntOrNull() ?: 0,
+    mutedProjectIds = mutedIds,
+  ).normalized()
 
   Card(
     modifier = Modifier
@@ -3415,7 +3436,7 @@ private fun AttendanceReminderSettingsCard(
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
               )
               Text(
-                text = "Usa 0 para omitir un aviso puntual",
+                text = "Elige una frecuencia rápida o ajusta cada minuto (0 = omitir)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -3427,6 +3448,36 @@ private fun AttendanceReminderSettingsCard(
             )
           }
 
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "Frecuencia rápida",
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            )
+            val currentPresetId = currentDraftConfig().matchingPresetId()
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              ATTENDANCE_REMINDER_PRESETS.forEach { preset ->
+                FilterChip(
+                  selected = currentPresetId == preset.id,
+                  onClick = {
+                    val updated = currentDraftConfig().withFrequencyPreset(preset)
+                    enabled = updated.enabled
+                    entryBeforeText = updated.entryBeforeMinutes.toString()
+                    entryAfterText = updated.entryAfterMinutes.toString()
+                    entryAfterRepeatText = updated.entryAfterRepeatMinutes.toString()
+                    exitBeforeText = updated.exitBeforeMinutes.toString()
+                    exitRepeatText = updated.exitAfterRepeatMinutes.toString()
+                    onSave(updated)
+                  },
+                  label = { Text(preset.label) },
+                  modifier = Modifier.testTag("reminder_preset_chip_${preset.id}"),
+                )
+              }
+            }
+          }
+
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3434,7 +3485,7 @@ private fun AttendanceReminderSettingsCard(
             OutlinedTextField(
               value = entryBeforeText,
               onValueChange = { raw -> entryBeforeText = raw.filter(Char::isDigit).take(3) },
-              label = { Text("Antes de ingreso (min)") },
+              label = { Text("Antes ingreso (min)") },
               singleLine = true,
               enabled = enabled,
               keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -3445,7 +3496,7 @@ private fun AttendanceReminderSettingsCard(
             OutlinedTextField(
               value = entryAfterText,
               onValueChange = { raw -> entryAfterText = raw.filter(Char::isDigit).take(3) },
-              label = { Text("Después si no marca") },
+              label = { Text("Tras ingreso (min)") },
               singleLine = true,
               enabled = enabled,
               keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -3455,6 +3506,18 @@ private fun AttendanceReminderSettingsCard(
             )
           }
 
+          OutlinedTextField(
+            value = entryAfterRepeatText,
+            onValueChange = { raw -> entryAfterRepeatText = raw.filter(Char::isDigit).take(3) },
+            label = { Text("Repetir ingreso si no marca (cada N min)") },
+            singleLine = true,
+            enabled = enabled,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("reminder_entry_repeat_input"),
+          )
+
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3462,7 +3525,7 @@ private fun AttendanceReminderSettingsCard(
             OutlinedTextField(
               value = exitBeforeText,
               onValueChange = { raw -> exitBeforeText = raw.filter(Char::isDigit).take(3) },
-              label = { Text("Antes de salida (min)") },
+              label = { Text("Antes salida (min)") },
               singleLine = true,
               enabled = enabled,
               keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -3473,7 +3536,7 @@ private fun AttendanceReminderSettingsCard(
             OutlinedTextField(
               value = exitRepeatText,
               onValueChange = { raw -> exitRepeatText = raw.filter(Char::isDigit).take(3) },
-              label = { Text("Repetir tras salida (min)") },
+              label = { Text("Repetir salida (min)") },
               singleLine = true,
               enabled = enabled,
               keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -3483,16 +3546,60 @@ private fun AttendanceReminderSettingsCard(
             )
           }
 
+          if (activeProjects.isNotEmpty()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Text(
+                text = "Silenciar notificaciones por proyecto",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+              )
+              Text(
+                text = "Marca los proyectos donde solo gestionas y no deseas recibir recordatorios de asistencia.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                activeProjects.forEach { proj ->
+                  val isMuted = proj.id in mutedIds
+                  val isExempt = proj.isAttendanceExempt(cleanEmail)
+                  val title = buildString {
+                    if (proj.code.isNotBlank()) append("${proj.code} · ")
+                    append(proj.name)
+                    if (isExempt) append(" (No marca)")
+                  }
+                  FilterChip(
+                    selected = isMuted,
+                    onClick = {
+                      mutedIds = if (isMuted) mutedIds - proj.id else mutedIds + proj.id
+                    },
+                    label = {
+                      Text(
+                        text = title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    },
+                    modifier = Modifier.testTag("reminder_mute_project_${proj.id}"),
+                  )
+                }
+              }
+            }
+          }
+
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             OutlinedButton(
               onClick = {
-                val defaults = AttendanceReminderConfig()
+                val defaults = AttendanceReminderConfig(mutedProjectIds = mutedIds)
                 enabled = defaults.enabled
                 entryBeforeText = defaults.entryBeforeMinutes.toString()
                 entryAfterText = defaults.entryAfterMinutes.toString()
+                entryAfterRepeatText = defaults.entryAfterRepeatMinutes.toString()
                 exitBeforeText = defaults.exitBeforeMinutes.toString()
                 exitRepeatText = defaults.exitAfterRepeatMinutes.toString()
                 onSave(defaults)
@@ -3505,16 +3612,7 @@ private fun AttendanceReminderSettingsCard(
               Text("Por defecto", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Button(
-              onClick = {
-                val next = AttendanceReminderConfig(
-                  enabled = enabled,
-                  entryBeforeMinutes = entryBeforeText.toIntOrNull() ?: 0,
-                  entryAfterMinutes = entryAfterText.toIntOrNull() ?: 0,
-                  exitBeforeMinutes = exitBeforeText.toIntOrNull() ?: 0,
-                  exitAfterRepeatMinutes = exitRepeatText.toIntOrNull() ?: 0,
-                ).normalized()
-                onSave(next)
-              },
+              onClick = { onSave(currentDraftConfig()) },
               modifier = Modifier
                 .weight(1f)
                 .height(48.dp)

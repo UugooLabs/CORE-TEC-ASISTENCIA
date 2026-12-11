@@ -31,12 +31,26 @@ const SPANISH_MONTHS = [
 ];
 
 function escapeXml(raw) {
-  return String(raw ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+  let out = '';
+  for (const ch of String(raw ?? '')) {
+    const cp = ch.codePointAt(0);
+    if (cp === 0x26) out += '&amp;';
+    else if (cp === 0x3c) out += '&lt;';
+    else if (cp === 0x3e) out += '&gt;';
+    else if (cp === 0x22) out += '&quot;';
+    else if (cp === 0x27) out += '&apos;';
+    else if (
+      cp === 0x9 ||
+      cp === 0xa ||
+      cp === 0xd ||
+      (cp >= 0x20 && cp <= 0xd7ff) ||
+      (cp >= 0xe000 && cp <= 0xfffd) ||
+      (cp >= 0x10000 && cp <= 0x10ffff)
+    ) {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 function cellRef(col, row) {
@@ -51,23 +65,29 @@ function cellRef(col, row) {
 }
 
 function inlineStrCell(col, row, value, style = 0) {
-  return `<c r="${cellRef(col, row)}" s="${style}" t="inlineStr"><is><t>${escapeXml(value)}</t></is></c>`;
+  const safeVal = escapeXml(value);
+  const spaceAttr = safeVal.length > 0 ? ' xml:space="preserve"' : '';
+  return `<c r="${cellRef(col, row)}" s="${style}" t="inlineStr"><is><t${spaceAttr}>${safeVal}</t></is></c>`;
 }
 
 function integerCell(col, row, value, style = 0) {
-  return `<c r="${cellRef(col, row)}" s="${style}"><v>${Math.round(value || 0)}</v></c>`;
+  const n = Number(value);
+  return `<c r="${cellRef(col, row)}" s="${style}"><v>${Number.isFinite(n) ? Math.round(n) : 0}</v></c>`;
 }
 
 function numberCell(col, row, value, style = 3) {
-  return `<c r="${cellRef(col, row)}" s="${style}"><v>${Number(value || 0).toFixed(2)}</v></c>`;
+  const n = Number(value);
+  return `<c r="${cellRef(col, row)}" s="${style}"><v>${(Number.isFinite(n) ? n : 0).toFixed(2)}</v></c>`;
 }
 
 function formulaIntCell(col, row, formula, cached, style = 5) {
-  return `<c r="${cellRef(col, row)}" s="${style}"><f>${formula}</f><v>${Math.round(cached || 0)}</v></c>`;
+  const n = Number(cached);
+  return `<c r="${cellRef(col, row)}" s="${style}"><f>${escapeXml(formula)}</f><v>${Number.isFinite(n) ? Math.round(n) : 0}</v></c>`;
 }
 
 function formulaNumCell(col, row, formula, cached, style = 4) {
-  return `<c r="${cellRef(col, row)}" s="${style}"><f>${formula}</f><v>${Number(cached || 0).toFixed(2)}</v></c>`;
+  const n = Number(cached);
+  return `<c r="${cellRef(col, row)}" s="${style}"><f>${escapeXml(formula)}</f><v>${(Number.isFinite(n) ? n : 0).toFixed(2)}</v></c>`;
 }
 
 function formatAuditTimestamp(millis) {
@@ -84,19 +104,21 @@ function formatSpanishMonthTitle(monthKey) {
   return `${SPANISH_MONTHS[m - 1]} ${y}`;
 }
 
-function uniqueSheetName(raw, used) {
+function uniqueSheetName(raw, usedLower) {
   const cleaned = String(raw || 'Hoja')
     .replace(/[:\\/?*[\]]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 31) || 'Hoja';
-  let candidate = cleaned;
+    .replace(/^'+|'+$/g, '')
+    .slice(0, 31)
+    .replace(/'+$/g, '') || 'Hoja';
+  let candidate = cleaned.toLowerCase() === 'history' ? 'Historial' : cleaned;
   let counter = 2;
-  while (used.has(candidate)) {
+  while (usedLower.has(candidate.toLowerCase())) {
     const suffix = ` (${counter++})`;
-    candidate = cleaned.slice(0, 31 - suffix.length) + suffix;
+    candidate = (cleaned.slice(0, 31 - suffix.length).replace(/'+$/g, '') + suffix) || `Hoja${counter}`;
   }
-  used.add(candidate);
+  usedLower.add(candidate.toLowerCase());
   return candidate;
 }
 
@@ -599,8 +621,8 @@ function buildStylesXml() {
     '</borders>' +
     '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
     '<cellXfs count="31">' +
-    '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/>' +
-    '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0"/>' +
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>' +
+    '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>' +
     '<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>' +
     '<xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>' +
     '<xf numFmtId="164" fontId="3" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>' +
@@ -632,6 +654,8 @@ function buildStylesXml() {
     '<xf numFmtId="164" fontId="12" fillId="13" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>' +
     '</cellXfs>' +
     '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+    '<dxfs count="0"/>' +
+    '<tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>' +
     '</styleSheet>'
   );
 }
@@ -660,6 +684,16 @@ export function buildStoredZip(entries) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
+  const now = new Date();
+  const yr = Math.max(1980, Math.min(2107, now.getFullYear()));
+  const dosTime =
+    ((now.getHours() & 0x1f) << 11) |
+    ((now.getMinutes() & 0x3f) << 5) |
+    ((Math.floor(now.getSeconds() / 2)) & 0x1f);
+  const dosDate =
+    (((yr - 1980) & 0x7f) << 9) |
+    (((now.getMonth() + 1) & 0x0f) << 5) |
+    (now.getDate() & 0x1f);
 
   for (const entry of entries) {
     const nameBytes = encoder.encode(entry.name);
@@ -672,6 +706,8 @@ export function buildStoredZip(entries) {
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true); // UTF-8
     lv.setUint16(8, 0, true); // STORED
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
     lv.setUint32(14, crc, true);
     lv.setUint32(18, dataBytes.length, true);
     lv.setUint32(22, dataBytes.length, true);
@@ -685,6 +721,8 @@ export function buildStoredZip(entries) {
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0x0800, true);
     cv.setUint16(10, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
     cv.setUint32(16, crc, true);
     cv.setUint32(20, dataBytes.length, true);
     cv.setUint32(24, dataBytes.length, true);
@@ -946,6 +984,8 @@ export function buildWorkbookUint8Array({
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>' +
     '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>' +
+    '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>' +
     '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
     '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
     sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('') +
@@ -955,14 +995,45 @@ export function buildWorkbookUint8Array({
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
     '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>' +
+    '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>' +
     '</Relationships>';
+
+  const isoNow = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const corePropsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">' +
+    '<dc:creator>Avance WTG</dc:creator>' +
+    '<cp:lastModifiedBy>Avance WTG</cp:lastModifiedBy>' +
+    `<dcterms:created xsi:type="dcterms:W3CDTF">${isoNow}</dcterms:created>` +
+    `<dcterms:modified xsi:type="dcterms:W3CDTF">${isoNow}</dcterms:modified>` +
+    '</cp:coreProperties>';
+
+  const appPropsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">' +
+    '<Application>Microsoft Excel</Application>' +
+    '<DocSecurity>0</DocSecurity>' +
+    '<ScaleCrop>false</ScaleCrop>' +
+    `<HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>Hojas de cálculo</vt:lpstr></vt:variant><vt:variant><vt:i4>${sheets.length}</vt:i4></vt:variant></vt:vector></HeadingPairs>` +
+    `<TitlesOfParts><vt:vector size="${sheets.length}" baseType="lpstr">` +
+    sheets.map((s) => `<vt:lpstr>${escapeXml(s.sheetName)}</vt:lpstr>`).join('') +
+    '</vt:vector></TitlesOfParts>' +
+    '<LinksUpToDate>false</LinksUpToDate>' +
+    '<SharedDoc>false</SharedDoc>' +
+    '<HyperlinksChanged>false</HyperlinksChanged>' +
+    '<AppVersion>16.0300</AppVersion>' +
+    '</Properties>';
 
   const workbookXml =
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    '<bookViews><workbookView xWindow="0" yWindow="0" windowWidth="28800" windowHeight="17400"/></bookViews>' +
     '<sheets>' +
     sheets.map((s, i) => `<sheet name="${escapeXml(s.sheetName)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('') +
-    '</sheets></workbook>';
+    '</sheets>' +
+    '<calcPr calcId="191029" fullCalcOnLoad="1"/>' +
+    '</workbook>';
 
   const workbookRelsXml =
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
@@ -974,6 +1045,8 @@ export function buildWorkbookUint8Array({
   const entries = [
     { name: '[Content_Types].xml', content: contentTypesXml },
     { name: '_rels/.rels', content: rootRelsXml },
+    { name: 'docProps/core.xml', content: corePropsXml },
+    { name: 'docProps/app.xml', content: appPropsXml },
     { name: 'xl/workbook.xml', content: workbookXml },
     { name: 'xl/_rels/workbook.xml.rels', content: workbookRelsXml },
     { name: 'xl/styles.xml', content: buildStylesXml() },

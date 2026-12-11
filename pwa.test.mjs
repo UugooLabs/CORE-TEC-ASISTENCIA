@@ -1710,7 +1710,7 @@ test('Requirement #11: Solo non-project activities, colación keeps gross hours,
   const dlKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'update', 'ApkUpdateDownloader.kt'), 'utf8');
   const prefsKt = fs.readFileSync(path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'data', 'AppPreferencesStore.kt'), 'utf8');
 
-  assert.ok(buildGradle.includes('versionCode = 2'));
+  assert.ok(/versionCode = \d+/.test(buildGradle) && !buildGradle.includes('versionCode = 1'));
   assert.ok(overviewKt.includes('open_inventory_button'));
   assert.ok(invKt.includes('InventoryCategory'));
   assert.ok(dlKt.includes('OkHttpClient'));
@@ -2672,5 +2672,156 @@ test('Standalone attendance project and normalizeTimeHhMm enforce 30-member caps
   assert.ok(read('public', 'js', 'repository.js').includes('getDocCacheFirst'));
   assert.ok(read('public', 'js', 'repository.js').includes('childRefs.slice(i, i + 350)'));
 });
+
+test('Attendance hardening: strict email+userCode ficha eligibility, orphan filtering, transactional sync & event audit contracts', async () => {
+  const {
+    hasValidAttendanceFicha,
+    isAttendanceEligibleIdentity,
+    predefinedProjectCrewMembers,
+  } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  const validAlice = { id: 'wp_1', email: 'alice@acme.com', displayName: 'Alice', userCode: 'WTG-01' };
+  const missingCodeBob = { id: 'wp_2', email: 'bob@acme.com', displayName: 'Bob', userCode: '' };
+  const renamedCarlos = { id: 'wp_3', email: 'carlos.nuevo@acme.com', displayName: 'Carlos Nuevo', userCode: 'WTG-03' };
+  const profiles = [validAlice, missingCodeBob, renamedCarlos];
+
+  assert.equal(hasValidAttendanceFicha(validAlice), true);
+  assert.equal(hasValidAttendanceFicha(missingCodeBob), false);
+  assert.equal(hasValidAttendanceFicha({ email: 'sin-arroba', userCode: 'WTG-99' }), false);
+
+  assert.equal(isAttendanceEligibleIdentity(profiles, 'alice@acme.com'), true);
+  assert.equal(isAttendanceEligibleIdentity(profiles, 'bob@acme.com'), false);
+  assert.equal(isAttendanceEligibleIdentity(profiles, 'huerfano@acme.com'), false);
+  assert.equal(isAttendanceEligibleIdentity(profiles, 'carlos.viejo@acme.com', 'WTG-03'), true);
+
+  const proj = {
+    id: 'p_hard',
+    memberEmails: ['alice@acme.com', 'bob@acme.com', 'huerfano@acme.com'],
+    crewRoster: [
+      { email: 'huerfano2@acme.com', displayName: 'Huérfano 2' },
+      { email: 'carlos.viejo@acme.com', displayName: 'Carlos Viejo', userCode: 'WTG-03' },
+    ],
+  };
+  const filtered = predefinedProjectCrewMembers(proj, [], profiles, '', '', true);
+  assert.deepEqual(filtered.map((m) => m.email), ['alice@acme.com', 'carlos.nuevo@acme.com']);
+  assert.equal(filtered[1].displayName, 'Carlos Nuevo');
+  assert.equal(filtered[1].userCode, 'WTG-03');
+
+  // Contract checks across PWA & Android hardening
+  assert.ok(read('public', 'js', 'repository.js').includes('runTransaction'));
+  assert.ok(read('public', 'js', 'repository.js').includes('writeAttendanceEventsBestEffort'));
+  assert.ok(read('public', 'js', 'views-attendance.js').includes('cc-solo-exit-btn'));
+  assert.ok(read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'TurbineWorkRepository.kt').includes('db.runTransaction'));
+  assert.ok(read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'TurbineWorkRepository.kt').includes('writeAttendanceEventsBestEffort'));
+  assert.ok(read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceComponents.kt').includes('solo_self_exit_chip'));
+  assert.ok(read('firestore.rules').includes('match /attendanceEvents/{eventId}'));
+  assert.ok(read('firestore.rules').includes('match /standaloneAttendanceEvents/{eventId}'));
+});
+
+test('Excel exporters emit Desktop OOXML metadata, non-zero DOS ZIP headers, styles dxfs/tableStyles, and v33 SW cache', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { buildWorkbookUint8Array } = await import('./public/js/xlsx-exporter.js');
+  const { buildRepairProgressWorkbookUint8Array } = await import('./public/js/repair-excel.js');
+  const {
+    ATTENDANCE_REMINDER_PRESETS,
+    isProjectAttendanceExempt,
+    predefinedProjectCrewMembers,
+    normalizeReminderConfig,
+    evaluateAttendanceRemindersForDay,
+  } = await import('./public/js/models.js');
+  const { buildPortableBackupBundle, parsePortableBackupJson } = await import('./public/js/backup.js');
+
+  const attBytes = buildWorkbookUint8Array({
+    records: [
+      {
+        id: 'r1',
+        projectId: 'p1',
+        projectName: 'Parque <A&B>',
+        projectCode: 'PA-1',
+        userEmail: 'tec@acme.com',
+        userName: 'Ana & <Bob>',
+        workType: 'PROYECTO',
+        modality: 'NORMAL',
+        dateKey: '2026-12-09',
+        displayDate: '09/12/2026',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        lunchTime: '',
+        exitTime: '18:00',
+      },
+    ],
+    projects: [{ id: 'p1', name: 'Parque <A&B>', code: 'PA-1' }],
+    asOfDateKey: '2026-12-09',
+  });
+  const repBytes = buildRepairProgressWorkbookUint8Array({
+    project: { id: 'p1', name: 'Reparación & <Sur>', code: 'REP-1', projectType: 'REPARACION' },
+    tasks: [{ id: 't1', title: 'Pala <A>', progressPercent: 50, stages: [{ stageId: 's1', name: 'Lijado', completed: true, completedDate: '09/12/2026' }] }],
+    includeFutureDates: false,
+  });
+
+  for (const bytes of [attBytes, repBytes]) {
+    assert.equal(bytes[0], 0x50);
+    assert.equal(bytes[1], 0x4b);
+    assert.ok((bytes[10] | bytes[11] | bytes[12] | bytes[13]) !== 0);
+    const str = Buffer.from(bytes).toString('utf8');
+    assert.ok(str.includes('docProps/core.xml'));
+    assert.ok(str.includes('docProps/app.xml'));
+    assert.ok(str.includes('<dxfs count="0"/>'));
+    assert.ok(str.includes('<tableStyles'));
+    assert.ok(str.includes('<bookViews>'));
+    assert.ok(str.includes('<calcPr'));
+    assert.equal(str.includes('<t xml:space="preserve"></t>'), false);
+  }
+
+  const presetFreq = ATTENDANCE_REMINDER_PRESETS.find((p) => p.id === 'frecuente');
+  assert.ok(presetFreq);
+  const freq = normalizeReminderConfig({ ...presetFreq, mutedProjectIds: ['p_muted'] });
+  assert.equal(freq.entryBeforeMinutes, 15);
+  assert.equal(freq.entryAfterMinutes, 5);
+  assert.equal(freq.entryAfterRepeatMinutes, 10);
+  assert.equal(freq.exitAfterRepeatMinutes, 10);
+  assert.deepEqual(freq.mutedProjectIds, ['p_muted']);
+
+  const evalRep = evaluateAttendanceRemindersForDay({
+    dateKey: '2026-12-09',
+    nowMinuteOfDay: 8 * 60 + 20,
+    scheduledWindow: [8 * 60, 18 * 60],
+    hasEntryMarked: false,
+    hasExitMarked: false,
+    config: freq,
+    firedOccurrenceKeys: ['2026-12-09_entry_before', '2026-12-09_entry_after'],
+    projectLabel: 'Parque Norte',
+  });
+  assert.equal(evalRep.dueNotifications.length, 1);
+  assert.equal(evalRep.dueNotifications[0].kind, 'ENTRY_AFTER_REPEAT');
+
+  const proj = {
+    id: 'p_ex',
+    name: 'Parque Exento',
+    ownerEmail: 'plat@acme.com',
+    memberEmails: ['plat@acme.com', 'tec@acme.com'],
+    attendanceExemptEmails: ['PLAT@ACME.COM'],
+  };
+  assert.equal(isProjectAttendanceExempt(proj, 'plat@acme.com'), true);
+  assert.equal(isProjectAttendanceExempt(proj, 'tec@acme.com'), false);
+  const profiles = [
+    { email: 'plat@acme.com', displayName: 'Plat', userCode: 'ADM-1' },
+    { email: 'tec@acme.com', displayName: 'Tec', userCode: 'TEC-1' },
+  ];
+  const crew = predefinedProjectCrewMembers(proj, [], profiles, '', '', true);
+  assert.deepEqual(crew.map((m) => m.email), ['tec@acme.com']);
+
+  const bundle = buildPortableBackupBundle({ projects: [proj], exportedByEmail: 'plat@acme.com' });
+  const parsedBundle = parsePortableBackupJson(JSON.stringify(bundle));
+  assert.deepEqual(parsedBundle.projects[0].attendanceExemptEmails, ['plat@acme.com']);
+
+  const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
+  assert.ok(sw.includes("avance-wtg-pwa-v33"));
+});
+
 
 

@@ -91,6 +91,7 @@ service cloud.firestore {
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailList(data, 'adminEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'attendanceExemptEmails') &&
              isValidAdminTiersMap(data) &&
              data.deleted is bool &&
              data.deletedAtMillis is int && data.deletedAtMillis >= 0 &&
@@ -110,6 +111,7 @@ service cloud.firestore {
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailList(data, 'adminEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'attendanceExemptEmails') &&
              isValidAdminTiersMap(data) &&
              data.deleted is bool &&
              data.deletedAtMillis is int &&
@@ -341,6 +343,33 @@ service cloud.firestore {
              data.note is string && data.note.size() <= 150;
     }
 
+    function isValidAttendanceEvent(data, projectId) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.projectId is string && data.projectId == projectId &&
+             data.recordId is string && data.recordId.size() >= 1 && data.recordId.size() <= 160 &&
+             data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 120 &&
+             data.actorName is string && data.actorName.size() <= 100 &&
+             data.targetUserEmail is string && data.targetUserEmail.size() >= 1 && data.targetUserEmail.size() <= 120 &&
+             (!('targetUserCode' in data) || (data.targetUserCode is string && data.targetUserCode.size() <= 30)) &&
+             data.targetUserName is string && data.targetUserName.size() <= 100 &&
+             data.action in ['ENTRY', 'EXIT', 'LUNCH', 'CASA', 'EDIT', 'PAST_DATE'] &&
+             (!('timeHhMm' in data) || isValidTimeOrEmpty(data.timeHhMm)) &&
+             (!('lunchTime' in data) || isValidTimeOrEmpty(data.lunchTime)) &&
+             data.dateKey is string && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+             data.displayDate is string && data.displayDate.size() >= 8 && data.displayDate.size() <= 20 &&
+             data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+             data.workType in ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'] &&
+             data.source in ['DIRECT', 'OFFLINE_QUEUE', 'APPROVAL'] &&
+             (!('holiday' in data) || data.holiday is bool) &&
+             (!('manualTime' in data) || data.manualTime is bool) &&
+             (!('latitude' in data) || isValidGeoCoord(data.latitude)) &&
+             (!('longitude' in data) || isValidGeoCoord(data.longitude)) &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             isValidOptionalEmailListAllowEmpty(data, 'adminEmails') &&
+             data.createdAtMillis is int && data.createdAtMillis >= 0;
+    }
+
     function isValidCrewMemberEntry(entry) {
       return entry is map &&
              entry.keys().hasAll(['email', 'displayName']) &&
@@ -516,7 +545,7 @@ service cloud.firestore {
       allow create: if hasVerifiedEmail() &&
                        isValidId(projectId) &&
                        incoming().keys().hasAll(['ownerId', 'ownerEmail', 'name', 'siteName', 'projectType', 'totalTasks', 'completedTasks', 'partialTasks', 'totalSteps', 'completedSteps', 'progressPercent', 'memberEmails', 'editorEmails', 'memberProfiles', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['ownerId', 'ownerEmail', 'name', 'siteName', 'code', 'projectType', 'displaced', 'startDate', 'endDate', 'totalTasks', 'completedTasks', 'partialTasks', 'totalSteps', 'completedSteps', 'progressPercent', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'memberProfiles', 'crewRoster', 'overtimePolicy', 'reportManagerName', 'reportRecipientEmail', 'reportCcEmails', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'ownerEmail', 'name', 'siteName', 'code', 'projectType', 'displaced', 'startDate', 'endDate', 'totalTasks', 'completedTasks', 'partialTasks', 'totalSteps', 'completedSteps', 'progressPercent', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'attendanceExemptEmails', 'memberProfiles', 'crewRoster', 'overtimePolicy', 'reportManagerName', 'reportRecipientEmail', 'reportCcEmails', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
                        incoming().ownerId == request.auth.uid &&
                        incoming().ownerEmail == userEmail() &&
                        userEmail() in incoming().memberEmails &&
@@ -535,7 +564,7 @@ service cloud.firestore {
                        (
                          // Action 1: Owner or Administrativo management (only Platinum may trash/restore project deleted state)
                          (
-                           incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'name', 'siteName', 'code', 'displaced', 'startDate', 'endDate', 'totalTasks', 'completedTasks', 'partialTasks', 'totalSteps', 'completedSteps', 'progressPercent', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'memberProfiles', 'crewRoster', 'overtimePolicy', 'reportManagerName', 'reportRecipientEmail', 'reportCcEmails', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'updatedAt']) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'name', 'siteName', 'code', 'displaced', 'startDate', 'endDate', 'totalTasks', 'completedTasks', 'partialTasks', 'totalSteps', 'completedSteps', 'progressPercent', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'attendanceExemptEmails', 'memberProfiles', 'crewRoster', 'overtimePolicy', 'reportManagerName', 'reportRecipientEmail', 'reportCcEmails', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'updatedAt']) &&
                            isProjectAdmin(existing()) &&
                            (
                              (
@@ -697,7 +726,7 @@ service cloud.firestore {
           (resource != null && (isProjectMember(existing()) || existing().userId == request.auth.uid || (hasVerifiedEmail() && existing().userEmail == userEmail()))) ||
           (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
         );
-        allow list: if isValidId(projectId) && hasVerifiedEmail() && userEmail() in existing().memberEmails;
+        allow list: if isValidId(projectId) && hasVerifiedEmail() && (userEmail() in existing().memberEmails || existing().userEmail == userEmail());
 
         allow create: if isValidId(projectId) &&
                          isValidId(attendanceId) &&
@@ -737,7 +766,7 @@ service cloud.firestore {
                              request.resource.data.entryTime == resource.data.entryTime &&
                              request.resource.data.dateKey == resource.data.dateKey &&
                              (!('workType' in resource.data) || request.resource.data.workType == resource.data.workType) &&
-                             (isProjectMember(resource.data) || resource.data.userId == request.auth.uid)
+                             (isProjectMember(resource.data) || resource.data.userId == request.auth.uid || (hasVerifiedEmail() && resource.data.userEmail == userEmail()))
                            ) ||
                            // Action 3: Admin team, profile name/code sync & email migration sync
                            (
@@ -747,7 +776,7 @@ service cloud.firestore {
                            // Action 4: Persist Telegram message IDs after sending/updating notification
                            (
                              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['telegramEntryMessageId', 'telegramExitMessageId', 'updatedAt']) &&
-                             (isProjectMember(resource.data) || resource.data.userId == request.auth.uid)
+                             (isProjectMember(resource.data) || resource.data.userId == request.auth.uid || (hasVerifiedEmail() && resource.data.userEmail == userEmail()))
                            )
                          ) &&
                          isValidAttendanceUpdate(request.resource.data);
@@ -758,6 +787,33 @@ service cloud.firestore {
                            isProjectApproverAdmin(projectId, resource.data) ||
                            (isProjectMember(resource.data) && !resource.data.userEmail.matches('.*@.*'))
                          );
+      }
+
+      match /attendanceEvents/{eventId} {
+        allow get: if isValidId(projectId) && isValidId(eventId) && (
+          (resource != null && (isProjectMember(existing()) || (hasVerifiedEmail() && (existing().targetUserEmail == userEmail() || existing().actorEmail == userEmail())))) ||
+          (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
+        );
+        allow list: if isValidId(projectId) && hasVerifiedEmail() && (
+          userEmail() in existing().memberEmails ||
+          existing().targetUserEmail == userEmail() ||
+          existing().actorEmail == userEmail()
+        );
+        allow create: if isValidId(projectId) &&
+                         isValidId(eventId) &&
+                         hasVerifiedEmail() &&
+                         incoming().keys().hasAll(['ownerId', 'projectId', 'recordId', 'actorEmail', 'actorName', 'targetUserEmail', 'targetUserName', 'action', 'dateKey', 'displayDate', 'monthKey', 'workType', 'source', 'memberEmails', 'createdAtMillis', 'createdAt']) &&
+                         incoming().keys().hasOnly(['ownerId', 'projectId', 'recordId', 'actorEmail', 'actorName', 'targetUserEmail', 'targetUserCode', 'targetUserName', 'action', 'timeHhMm', 'lunchTime', 'dateKey', 'displayDate', 'monthKey', 'workType', 'source', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'memberEmails', 'adminEmails', 'createdAtMillis', 'createdAt']) &&
+                         incoming().actorEmail == userEmail() &&
+                         isValidAttendanceEvent(incoming(), projectId) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         (
+                           (exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data)) ||
+                           (existsAfter(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(getAfter(/databases/$(database)/documents/projects/$(projectId)).data)) ||
+                           incoming().targetUserEmail == userEmail()
+                         );
+        allow update: if false;
+        allow delete: if false;
       }
 
       match /crews/{crewId} {
@@ -803,10 +859,10 @@ service cloud.firestore {
 
       match /approvalRequests/{requestId} {
         allow get: if isValidId(projectId) && isValidId(requestId) && (
-          (resource != null && isProjectMember(existing())) ||
+          (resource != null && (isProjectMember(existing()) || (hasVerifiedEmail() && (existing().targetUserEmail == userEmail() || existing().requesterEmail == userEmail())))) ||
           (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
         );
-        allow list: if isValidId(projectId) && hasVerifiedEmail() && userEmail() in existing().memberEmails;
+        allow list: if isValidId(projectId) && hasVerifiedEmail() && (userEmail() in existing().memberEmails || existing().targetUserEmail == userEmail() || existing().requesterEmail == userEmail());
 
         allow create: if isValidId(projectId) &&
                          isValidId(requestId) &&
@@ -1840,6 +1896,45 @@ service cloud.firestore {
                          isStandaloneApproverAdmin(resource.data) ||
                          (resource.data.requesterEmail == userEmail() && resource.data.status == 'PENDING')
                        );
+    }
+
+    // Append-only Attendance Event Log for Corporativo (Oficina) and Bodeguero (Bodega)
+    match /standaloneAttendanceEvents/{eventId} {
+      allow get: if hasVerifiedEmail() && isValidId(eventId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        existing().actorEmail == userEmail() ||
+        existing().targetUserEmail == userEmail() ||
+        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
+        userEmail() in existing().memberEmails ||
+        isWorkspaceApproverAdmin()
+      );
+
+      allow list: if hasVerifiedEmail() && (
+        existing().ownerId == request.auth.uid ||
+        existing().actorEmail == userEmail() ||
+        existing().targetUserEmail == userEmail() ||
+        (('adminEmails' in existing()) && existing().adminEmails is list && userEmail() in existing().adminEmails) ||
+        userEmail() in existing().memberEmails ||
+        isWorkspaceApproverAdmin()
+      );
+
+      allow create: if hasVerifiedEmail() &&
+                       isValidId(eventId) &&
+                       incoming().keys().hasAll(['ownerId', 'projectId', 'recordId', 'actorEmail', 'actorName', 'targetUserEmail', 'targetUserName', 'action', 'dateKey', 'displayDate', 'monthKey', 'workType', 'source', 'memberEmails', 'createdAtMillis', 'createdAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'projectId', 'recordId', 'actorEmail', 'actorName', 'targetUserEmail', 'targetUserCode', 'targetUserName', 'action', 'timeHhMm', 'lunchTime', 'dateKey', 'displayDate', 'monthKey', 'workType', 'source', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'memberEmails', 'adminEmails', 'createdAtMillis', 'createdAt']) &&
+                       incoming().projectId in ['standalone_oficina', 'standalone_bodega'] &&
+                       incoming().actorEmail == userEmail() &&
+                       isValidAttendanceEvent(incoming(), incoming().projectId) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       (
+                         incoming().ownerId == request.auth.uid ||
+                         incoming().targetUserEmail == userEmail() ||
+                         isStandaloneApproverAdmin(incoming())
+                       );
+
+      allow update: if false;
+      allow delete: if false;
     }
 
     // 24h & Manual Backups per user

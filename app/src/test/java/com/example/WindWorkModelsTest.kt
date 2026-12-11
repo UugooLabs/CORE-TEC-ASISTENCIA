@@ -3304,4 +3304,190 @@ Lote</t></si>
     assertEquals(true, proj.adminTiers.size <= 30)
     assertEquals(true, proj.memberEmails.contains("bodeguero@example.com"))
   }
+
+  @Test
+  fun attendanceEligibilityRequiresEmailAndCode_excludesOrphansAndCanonicalizesViaUserCode() {
+    val validAlice = com.example.model.WorkerProfile(
+      id = "wp_alice",
+      email = "alice@acme.com",
+      displayName = "Alice Líder",
+      userCode = "WTG-01",
+    )
+    val missingCodeBob = com.example.model.WorkerProfile(
+      id = "wp_bob",
+      email = "bob@acme.com",
+      displayName = "Bob Sin Código",
+      userCode = "   ",
+    )
+    val renamedCarlos = com.example.model.WorkerProfile(
+      id = "wp_carlos",
+      email = "carlos.nuevo@acme.com",
+      displayName = "Carlos Renombrado",
+      userCode = "WTG-03",
+    )
+    val profiles = listOf(validAlice, missingCodeBob, renamedCarlos)
+
+    assertEquals(true, validAlice.hasValidAttendanceFicha)
+    assertEquals(false, missingCodeBob.hasValidAttendanceFicha)
+    assertEquals(false, com.example.model.WorkerProfile(email = "sin-arroba", userCode = "WTG-99").hasValidAttendanceFicha)
+
+    assertEquals(true, com.example.model.isAttendanceEligibleIdentity(profiles, email = "alice@acme.com"))
+    assertEquals(false, com.example.model.isAttendanceEligibleIdentity(profiles, email = "bob@acme.com"))
+    assertEquals(false, com.example.model.isAttendanceEligibleIdentity(profiles, email = "huerfano@acme.com"))
+    assertEquals(true, com.example.model.isAttendanceEligibleIdentity(profiles, email = "carlos.viejo@acme.com", userCode = "WTG-03"))
+
+    val project = com.example.model.Project(
+      id = "p_elig",
+      name = "Parque Eólico Sur",
+      memberEmails = listOf("alice@acme.com", "bob@acme.com", "huerfano@acme.com"),
+      crewRoster = listOf(
+        com.example.model.CrewMember(email = "huerfano2@acme.com", displayName = "Huérfano Dos"),
+        com.example.model.CrewMember(email = "carlos.viejo@acme.com", displayName = "Carlos Viejo", userCode = "WTG-03"),
+      ),
+    )
+
+    val filtered = com.example.model.predefinedProjectCrewMembers(
+      project = project,
+      workerProfiles = profiles,
+      requireValidFichaCode = true,
+    )
+    assertEquals(listOf("alice@acme.com", "carlos.nuevo@acme.com"), filtered.map { it.normalizedEmail })
+    assertEquals("Carlos Renombrado", filtered.last().displayName)
+    assertEquals("WTG-03", filtered.last().userCode)
+  }
+
+  @Test
+  fun excelExportersEmitValidOoxmlDesktopStructuresAndXmlDom() {
+    val policy = com.example.model.OvertimePolicy(useDailySchedule = true)
+    val rec = com.example.model.AttendanceRecord(
+      id = "rec_ooxml",
+      userId = "u1",
+      userEmail = "tec@acme.com",
+      userName = "Juan & <Ana>",
+      projectId = "p1",
+      projectName = "Parque \"Sur\" & Norte",
+      projectCode = "PN-1",
+      workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+      modality = com.example.model.AttendanceModality.NORMAL.name,
+      dateKey = "2026-12-08",
+      displayDate = "08/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      lunchTime = "13:00",
+      exitTime = "18:00",
+    )
+    val repProj = com.example.model.Project(
+      id = "p1",
+      name = "Parque & Reparación",
+      code = "PR-1",
+      projectType = com.example.model.ProjectType.REPARACION.name,
+    )
+    val repTask = com.example.model.ProjectTask(
+      id = "t1",
+      title = "Pala A <WTG-1>",
+      progressPercent = 50,
+      stages = listOf(
+        com.example.model.TaskStage(stageId = "s1", name = "Lijado", completed = true, completedDate = "08/12/2026"),
+        com.example.model.TaskStage(stageId = "s2", name = "Gelcoat", completed = false),
+      ),
+    )
+
+    val workbooks = listOf(
+      com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+        records = listOf(rec),
+        defaultPolicy = policy,
+        asOfDateKey = "2026-12-08",
+      ),
+      com.example.export.RepairProgressExcelExporter.buildWorkbookBytes(
+        project = repProj,
+        tasks = listOf(repTask),
+        includeFutureDates = false,
+      ),
+    )
+
+    val dbf = javax.xml.parsers.DocumentBuilderFactory.newInstance().apply {
+      isNamespaceAware = true
+    }
+
+    workbooks.forEach { bytes ->
+      val entries = linkedMapOf<String, ByteArray>()
+      java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+        var entry = zis.nextEntry
+        while (entry != null) {
+          entries[entry.name] = zis.readBytes()
+          entry = zis.nextEntry
+        }
+      }
+      assertEquals(true, entries.containsKey("docProps/core.xml"))
+      assertEquals(true, entries.containsKey("docProps/app.xml"))
+      assertEquals(true, entries.containsKey("xl/styles.xml"))
+      assertEquals(true, entries.containsKey("xl/workbook.xml"))
+
+      val stylesXml = entries["xl/styles.xml"]!!.toString(Charsets.UTF_8)
+      val workbookXml = entries["xl/workbook.xml"]!!.toString(Charsets.UTF_8)
+      assertEquals(true, stylesXml.contains("<dxfs count=\"0\"/>"))
+      assertEquals(true, stylesXml.contains("<tableStyles"))
+      assertEquals(true, workbookXml.contains("<bookViews>"))
+      assertEquals(true, workbookXml.contains("<calcPr"))
+
+      entries.filterKeys { it.endsWith(".xml") || it.endsWith(".rels") }.forEach { (name, xmlBytes) ->
+        val parsed = dbf.newDocumentBuilder().parse(java.io.ByteArrayInputStream(xmlBytes))
+        assertEquals(name, true, parsed.documentElement != null)
+      }
+    }
+  }
+
+  @Test
+  fun reminderFrequencyPresetsRepeatEntryProjectMutesAndTeamExemptions_workTogether() {
+    val cfgDefault = com.example.model.AttendanceReminderConfig()
+    assertEquals("estandar", cfgDefault.matchingPresetId())
+    val presetIntensive = com.example.model.ATTENDANCE_REMINDER_PRESETS.first { it.id == "intensiva" }
+    val intensive = cfgDefault.withFrequencyPreset(presetIntensive)
+    assertEquals(15, intensive.entryBeforeMinutes)
+    assertEquals(5, intensive.entryAfterMinutes)
+    assertEquals(5, intensive.entryAfterRepeatMinutes)
+    assertEquals(15, intensive.exitBeforeMinutes)
+    assertEquals(5, intensive.exitAfterRepeatMinutes)
+    assertEquals(true, intensive.isProjectMuted("p1").not())
+
+    val withMute = intensive.copy(mutedProjectIds = setOf("p_muted"))
+    assertEquals(true, withMute.isProjectMuted("p_muted"))
+
+    val evalRepeat = com.example.model.evaluateAttendanceRemindersForDay(
+      dateKey = "2026-12-09",
+      nowMinuteOfDay = 8 * 60 + 10,
+      scheduledWindow = 8 * 60 to 18 * 60,
+      hasEntryMarked = false,
+      hasExitMarked = false,
+      config = intensive,
+      firedOccurrenceKeys = setOf("2026-12-09_entry_before", "2026-12-09_entry_after"),
+      projectLabel = "Parque Test",
+    )
+    assertEquals(
+      listOf(com.example.model.AttendanceReminderKind.ENTRY_AFTER_REPEAT),
+      evalRepeat.dueNotifications.map { it.kind },
+    )
+    assertEquals("2026-12-09_entry_after_repeat_1", evalRepeat.dueNotifications.first().occurrenceKey)
+
+    val project = com.example.model.Project(
+      id = "p_ex",
+      name = "Parque Gestión",
+      ownerEmail = "platinum@acme.com",
+      memberEmails = listOf("platinum@acme.com", "tec@acme.com"),
+      attendanceExemptEmails = listOf("PLATINUM@ACME.COM"),
+    )
+    assertEquals(true, project.isAttendanceExempt("platinum@acme.com"))
+    assertEquals(false, project.isAttendanceExempt("tec@acme.com"))
+
+    val profiles = listOf(
+      com.example.model.WorkerProfile(email = "platinum@acme.com", displayName = "Plat", userCode = "ADM-01"),
+      com.example.model.WorkerProfile(email = "tec@acme.com", displayName = "Tec", userCode = "TEC-02"),
+    )
+    val crew = com.example.model.predefinedProjectCrewMembers(
+      project = project,
+      workerProfiles = profiles,
+      requireValidFichaCode = true,
+    )
+    assertEquals(listOf("tec@acme.com"), crew.map { it.normalizedEmail })
+  }
 }

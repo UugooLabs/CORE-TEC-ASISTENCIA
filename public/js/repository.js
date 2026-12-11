@@ -8,6 +8,7 @@ import {
   getDocsFromCache,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -36,6 +37,7 @@ import {
   inventoryConditionMeta,
   inventoryControlTypeMeta,
   inventoryUnitMeta,
+  hasValidAttendanceFicha,
   isProjectAdmin,
   isProjectSupervisor,
   isStandaloneAttendanceProjectId,
@@ -190,6 +192,75 @@ export function observeProjectSubcollection(
   const clean = normalizeEmail(emailLower || auth.currentUser?.email || '');
   if (!clean && !unfiltered) return () => {};
   const baseRef = collection(db, 'projects', projectId, subName);
+
+  if (!unfiltered && (subName === 'attendance' || subName === 'approvalRequests')) {
+    const bucketMaps = {
+      member: new Map(),
+      selfTarget: new Map(),
+      selfRequester: new Map(),
+    };
+    const emitMerged = () => {
+      const merged = new Map();
+      for (const bucket of Object.values(bucketMaps)) {
+        for (const [id, item] of bucket.entries()) {
+          const prev = merged.get(id);
+          if (!prev || (!prev._hasPendingWrites && item._hasPendingWrites)) {
+            merged.set(id, item);
+          }
+        }
+      }
+      onData([...merged.values()]);
+    };
+    const mapSnap = (bucketKey, snap) => {
+      const next = new Map();
+      snap.docs.forEach((d) => {
+        next.set(d.id, {
+          id: d.id,
+          ...d.data(),
+          _hasPendingWrites: !!d.metadata?.hasPendingWrites,
+        });
+      });
+      bucketMaps[bucketKey] = next;
+      emitMerged();
+    };
+    const unsubs = [
+      onSnapshot(
+        query(baseRef, where('memberEmails', 'array-contains', clean)),
+        { includeMetadataChanges: true },
+        (snap) => mapSnap('member', snap),
+        (err) => onError?.(err)
+      ),
+    ];
+    if (subName === 'attendance') {
+      unsubs.push(
+        onSnapshot(
+          query(baseRef, where('userEmail', '==', clean)),
+          { includeMetadataChanges: true },
+          (snap) => mapSnap('selfTarget', snap),
+          () => {}
+        )
+      );
+    } else {
+      unsubs.push(
+        onSnapshot(
+          query(baseRef, where('targetUserEmail', '==', clean)),
+          { includeMetadataChanges: true },
+          (snap) => mapSnap('selfTarget', snap),
+          () => {}
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(baseRef, where('requesterEmail', '==', clean)),
+          { includeMetadataChanges: true },
+          (snap) => mapSnap('selfRequester', snap),
+          () => {}
+        )
+      );
+    }
+    return () => unsubs.forEach((fn) => fn?.());
+  }
+
   const q = unfiltered ? baseRef : query(baseRef, where('memberEmails', 'array-contains', clean));
   let fallbackUnsub = null;
   const mainUnsub = onSnapshot(
@@ -934,6 +1005,7 @@ export async function createProject({
       supervisorEmails: [],
       adminEmails: [email],
       adminTiers: { [email]: 'PLATINUM' },
+      attendanceExemptEmails: [],
       memberProfiles: [
         {
           email,
@@ -1017,6 +1089,7 @@ async function commitTeamChange(project, {
   adminEmails,
   adminTiers,
   memberProfiles,
+  attendanceExemptEmails = null,
   crewRoster = null,
   changedMemberEmail = null,
   changedMemberRole = null,
@@ -1034,6 +1107,13 @@ async function commitTeamChange(project, {
     memberProfiles,
     updatedAt: serverTimestamp(),
   };
+  if (Array.isArray(attendanceExemptEmails)) {
+    projUpdate.attendanceExemptEmails = attendanceExemptEmails
+      .map(normalizeEmail)
+      .filter(Boolean)
+      .filter((e, i, arr) => arr.indexOf(e) === i)
+      .slice(0, 30);
+  }
   if (Array.isArray(crewRoster)) {
     projUpdate.crewRoster = crewRoster.slice(0, 60);
   }
@@ -1240,6 +1320,7 @@ export async function removeCollaborator(project, targetEmail) {
   const admins = resolvedAdminEmails(project).filter((e) => normalizeEmail(e) !== clean);
   const tiers = { ...(project.adminTiers || {}) };
   delete tiers[clean];
+  const exemptEmails = (project.attendanceExemptEmails || []).map(normalizeEmail).filter((e) => e && e !== clean);
   const profiles = (project.memberProfiles || []).filter((m) => normalizeEmail(m.email) !== clean);
   const roster = (project.crewRoster || []).filter((m) => normalizeEmail(m.email) !== clean);
 
@@ -1251,8 +1332,36 @@ export async function removeCollaborator(project, targetEmail) {
     adminEmails: admins,
     adminTiers: tiers,
     memberProfiles: profiles,
+    attendanceExemptEmails: exemptEmails,
     crewRoster: roster,
   });
+}
+
+export async function setCollaboratorAttendanceExempt(project, targetEmail, exempt) {
+  const { email, uid } = requireUser();
+  if (!isProjectAdmin(project, email, uid)) {
+    throw new Error('Solo un Administrativo puede configurar exenciones de asistencia.');
+  }
+  const clean = normalizeEmail(targetEmail);
+  if (!clean || !clean.includes('@')) throw new Error('Correo inválido.');
+  const isMember =
+    clean === normalizeEmail(project.ownerEmail) ||
+    (project.memberEmails || []).some((e) => normalizeEmail(e) === clean);
+  if (!isMember) throw new Error('El usuario no pertenece a este proyecto.');
+
+  const base = (project.attendanceExemptEmails || [])
+    .map(normalizeEmail)
+    .filter((e) => e && e !== clean)
+    .filter((e, i, arr) => arr.indexOf(e) === i);
+  const updated = exempt ? [...base, clean].slice(0, 30) : base.slice(0, 30);
+
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', project.id), {
+      attendanceExemptEmails: updated,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  return updated;
 }
 
 export async function updateProjectReportDefaults(projectId, { managerName = '', recipientEmail = '', ccEmails = '' }) {
@@ -1468,29 +1577,28 @@ export async function updateProjectOvertimePolicy(projectId, policy) {
   );
 }
 
-export async function addCrewMembersToProjectRoster(project, newMembers) {
+export async function addCrewMembersToProjectRoster(project, newMembers, knownWorkerProfiles = []) {
   requireUser();
+  const enforceFicha = Array.isArray(knownWorkerProfiles) && knownWorkerProfiles.length > 0;
   const current = Array.isArray(project.crewRoster) ? [...project.crewRoster] : [];
   const map = new Map();
-  for (const m of current) {
-    const k = normalizeEmail(m.email) || m.displayName?.toLowerCase();
-    if (k) {
-      map.set(k, {
-        email: normalizeEmail(m.email),
-        displayName: String(m.displayName || '').slice(0, 100),
-        userCode: String(m.userCode || '').trim().slice(0, 30),
+  const putMember = (m) => {
+    const rawEmail = (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120);
+    const rawCode = String(m.userCode || '').trim().slice(0, 30);
+    const matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, rawEmail, rawCode);
+    if (enforceFicha && !hasValidAttendanceFicha(matchedWp)) return;
+    const cleanEmail = (matchedWp ? normalizeEmail(matchedWp.email) : rawEmail).slice(0, 120);
+    if (!cleanEmail) return;
+    if (!map.has(cleanEmail)) {
+      map.set(cleanEmail, {
+        email: cleanEmail,
+        displayName: String(matchedWp?.displayName || m.displayName || cleanEmail.split('@')[0]).trim().slice(0, 100),
+        userCode: String(matchedWp?.userCode || rawCode).trim().slice(0, 30),
       });
     }
-  }
-  for (const m of newMembers || []) {
-    const cleanEmail = normalizeEmail(m.email) || normalizeEmail(m.displayName);
-    if (!cleanEmail) continue;
-    map.set(cleanEmail, {
-      email: cleanEmail.slice(0, 120),
-      displayName: String(m.displayName || cleanEmail.split('@')[0]).trim().slice(0, 100),
-      userCode: String(m.userCode || '').trim().slice(0, 30),
-    });
-  }
+  };
+  for (const m of current) putMember(m);
+  for (const m of newMembers || []) putMember(m);
   await commitWriteQueued(
     updateDoc(doc(db, 'projects', project.id), {
       crewRoster: [...map.values()].slice(0, 60),
@@ -1499,11 +1607,35 @@ export async function addCrewMembersToProjectRoster(project, newMembers) {
   );
 }
 
-export async function saveAttendanceCrew(project, crewName, members) {
+export async function saveAttendanceCrew(project, crewName, members, knownWorkerProfiles = []) {
   const { email } = requireUser();
   const cleanName = String(crewName || '').trim().slice(0, 60);
   if (!cleanName) throw new Error('Ingresa un nombre para el equipo.');
-  if (!members || members.length === 0) throw new Error('Selecciona al menos un integrante.');
+  const enforceFicha = Array.isArray(knownWorkerProfiles) && knownWorkerProfiles.length > 0;
+  const cleanMembers = [];
+  const seen = new Set();
+  for (const m of members || []) {
+    const rawEmail = (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120);
+    const rawCode = String(m.userCode || '').trim().slice(0, 30);
+    const matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, rawEmail, rawCode);
+    if (enforceFicha && !hasValidAttendanceFicha(matchedWp)) continue;
+    const cleanEmail = (matchedWp ? normalizeEmail(matchedWp.email) : rawEmail).slice(0, 120);
+    if (!cleanEmail || seen.has(cleanEmail)) continue;
+    seen.add(cleanEmail);
+    const cleanCode = String(matchedWp?.userCode || rawCode).trim().slice(0, 30);
+    cleanMembers.push({
+      email: cleanEmail,
+      displayName: String(matchedWp?.displayName || m.displayName || cleanEmail.split('@')[0]).trim().slice(0, 100),
+      ...(cleanCode ? { userCode: cleanCode } : {}),
+    });
+  }
+  if (cleanMembers.length === 0) {
+    throw new Error(
+      enforceFicha
+        ? 'Solo puedes guardar integrantes que tengan ficha con correo y código.'
+        : 'Selecciona al menos un integrante.'
+    );
+  }
 
   const ref = doc(collection(db, 'projects', project.id, 'crews'));
   const payload = {
@@ -1512,11 +1644,7 @@ export async function saveAttendanceCrew(project, crewName, members) {
     name: cleanName,
     memberEmails: project.memberEmails || [project.ownerEmail],
     editorEmails: project.editorEmails || [project.ownerEmail],
-    members: members.slice(0, 30).map((m) => ({
-      email: (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120),
-      displayName: String(m.displayName || '').trim().slice(0, 100),
-      ...(String(m.userCode || '').trim() ? { userCode: String(m.userCode || '').trim().slice(0, 30) } : {}),
-    })),
+    members: cleanMembers.slice(0, 30),
     createdByEmail: email,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1526,6 +1654,84 @@ export async function saveAttendanceCrew(project, crewName, members) {
   if ((project.adminEmails || []).length > 0) payload.adminEmails = project.adminEmails;
   await commitWriteQueued(setDoc(ref, payload));
   return ref.id;
+}
+
+async function writeAttendanceEventsBestEffort({
+  project,
+  records,
+  action,
+  source,
+  actorEmail,
+  actorName,
+  actorUid,
+  latitude,
+  longitude,
+  note,
+}) {
+  if (!records || records.length === 0) return;
+  const isStandalone = isStandaloneAttendanceProjectId(project.id);
+  const eventsCol = isStandalone
+    ? collection(db, 'standaloneAttendanceEvents')
+    : collection(db, 'projects', project.id, 'attendanceEvents');
+  const validLat = typeof latitude === 'number' && Number.isFinite(latitude) ? latitude : null;
+  const validLon = typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : null;
+  const effectiveAdmins = (project.adminEmails || []).map(normalizeEmail).filter(Boolean).slice(0, 30);
+
+  for (const rec of records) {
+    try {
+      const targetEmail = normalizeEmail(rec.userEmail || actorEmail);
+      const timeHhMm =
+        action === 'ENTRY'
+          ? rec.entryTime || ''
+          : action === 'EXIT'
+          ? rec.exitTime || ''
+          : action === 'LUNCH'
+          ? rec.lunchTime || ''
+          : action === 'CASA'
+          ? ''
+          : rec.entryTime || rec.exitTime || '';
+      const eventMembers = (
+        isStandalone
+          ? [actorEmail, targetEmail, ...effectiveAdmins]
+          : [...(project.memberEmails || []).map(normalizeEmail), actorEmail, targetEmail]
+      )
+        .filter(Boolean)
+        .filter((v, idx, arr) => arr.indexOf(v) === idx)
+        .slice(0, 30);
+      const payload = {
+        ownerId: isStandalone ? actorUid : project.ownerId || actorUid,
+        projectId: project.id,
+        recordId: String(rec.id || attendanceDocId(targetEmail, rec.dateKey)).slice(0, 160),
+        actorEmail: String(actorEmail || '').slice(0, 120),
+        actorName: String(actorName || '').slice(0, 100),
+        targetUserEmail: targetEmail.slice(0, 120),
+        ...(rec.userCode ? { targetUserCode: String(rec.userCode).trim().slice(0, 30) } : {}),
+        targetUserName: String(rec.userName || '').slice(0, 100),
+        action,
+        timeHhMm: normalizeTimeHhMm(timeHhMm),
+        ...(rec.lunchTime ? { lunchTime: normalizeTimeHhMm(rec.lunchTime) } : {}),
+        dateKey: String(rec.dateKey || ''),
+        displayDate: String(rec.displayDate || rec.dateKey || '').slice(0, 20),
+        monthKey: String(rec.monthKey || ''),
+        workType: String(rec.workType || 'PROYECTO'),
+        source,
+        holiday: !!rec.holiday,
+        manualTime: !!rec.manualTime,
+        memberEmails: eventMembers,
+        ...(effectiveAdmins.length > 0 ? { adminEmails: effectiveAdmins } : {}),
+        createdAtMillis: Date.now(),
+      };
+      if (validLat != null && validLon != null) {
+        payload.latitude = validLat;
+        payload.longitude = validLon;
+      }
+      const cleanNote = String(note || '').trim().slice(0, 200);
+      if (cleanNote) payload.note = cleanNote;
+      await commitWriteQueued(setDoc(doc(eventsCol), payload));
+    } catch {
+      // Best-effort immutable audit log must never block main attendance save
+    }
+  }
 }
 
 export async function upsertAttendanceBatch({
@@ -1567,55 +1773,50 @@ export async function upsertAttendanceBatch({
   const resolvedModality = isStandalone ? 'NORMAL' : clampModalityForWorkType(wtKey, modality);
   const validLat = typeof latitude === 'number' && Number.isFinite(latitude) ? latitude : null;
   const validLon = typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : null;
+  const enforceFicha = Array.isArray(knownWorkerProfiles) && knownWorkerProfiles.length > 0;
 
   const cleanMembers = (members || [])
     .map((m) => {
       const rawEmail = (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120);
       const rawCode = String(m.userCode || '').trim().slice(0, 30);
       const matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, rawEmail, rawCode);
+      if (enforceFicha && !hasValidAttendanceFicha(matchedWp)) return null;
       return {
         email: matchedWp ? normalizeEmail(matchedWp.email) || rawEmail : rawEmail,
         displayName: String(m.displayName || '').trim().slice(0, 100),
         userCode: String(matchedWp?.userCode || rawCode).trim().slice(0, 30),
       };
     })
-    .filter((m) => !!m.email);
+    .filter((m) => !!m && !!m.email);
 
-  const batch = writeBatch(db);
-  for (const m of cleanMembers) {
+  if (cleanMembers.length === 0 && (members || []).length > 0 && enforceFicha) {
+    throw new Error('Los integrantes deben tener ficha con correo y código válido.');
+  }
+
+  const isApproverAdmin =
+    isProjectAdmin(project, actorEmail, uid) && adminTierForEmail(project, actorEmail) !== 'CORPORATE';
+  const cleanEntry = wtKey === 'CASA' ? '' : String(entryTime ?? '').trim();
+  const cleanExit = wtKey === 'CASA' ? '' : String(exitTime ?? '').trim();
+  const cleanLunch = wtKey === 'CASA' ? '' : String(lunchTime ?? '').trim().slice(0, 16);
+
+  const buildMutation = (m, docId, snapData, snapExists, existing) => {
     const targetEmail = m.email;
     const targetCode = m.userCode;
     const resolvedName = resolveProfileDisplayName(targetEmail, m.displayName, knownWorkerProfiles, [project], targetCode);
-    const matches = (existingRecordsForDate || []).filter(
-      (r) =>
-        r.projectId === project.id &&
-        r.dateKey === dateKey &&
-        recordBelongsToUser(r, targetEmail === actorEmail ? uid : '', targetEmail, targetCode, knownWorkerProfiles)
-    );
-    matches.sort((a, b) => {
-      const aOpen = !!a.entryTime && !a.exitTime ? 1 : 0;
-      const bOpen = !!b.entryTime && !b.exitTime ? 1 : 0;
-      return bOpen - aOpen;
-    });
-    const existing = matches[0] || null;
-    const docId = existing?.id || (isStandalone ? `sa_${attendanceDocId(targetEmail, dateKey)}` : attendanceDocId(targetEmail, dateKey));
-    const attRef = isStandalone
-      ? doc(db, 'standaloneAttendance', docId)
-      : doc(db, 'projects', project.id, 'attendance', docId);
-    const snap = await getDocCacheFirst(attRef);
-    const docExists = snap?.exists?.() === true || !!existing;
-
-    const cleanEntry = wtKey === 'CASA' ? '' : String(entryTime ?? '').trim();
-    const cleanExit = wtKey === 'CASA' ? '' : String(exitTime ?? '').trim();
-    const cleanLunch = wtKey === 'CASA' ? '' : String(lunchTime ?? '').trim().slice(0, 16);
-    const existingDataForValidation = docExists ? (snap?.data?.() || existing || {}) : null;
-    const existingEntry = String(existingDataForValidation?.entryTime || '').trim();
-    const effectiveEntry = entryTime != null ? cleanEntry : existingEntry;
+    const existingData = snapData || (!snapExists ? existing : null) || {};
+    const docExists = !!snapExists;
+    const existingEntry = String(existingData.entryTime || '').trim();
+    const existingExit = String(existingData.exitTime || '').trim();
+    const effectiveEntry =
+      entryTime != null && (!docExists || isApproverAdmin || !existingEntry) ? cleanEntry : (existingEntry || cleanEntry);
     if (wtKey !== 'CASA' && cleanExit && !effectiveEntry) {
-      throw new Error('No se puede marcar salida sin un ingreso previo.');
+      throw new Error(`No se puede marcar salida sin un ingreso previo (${resolvedName}).`);
     }
+    const targetUid =
+      targetEmail === actorEmail ? uid : (existingData.userId || existing?.userId || attendanceMemberKeyId(targetEmail));
+    const effectiveMembers = project.memberEmails?.length ? project.memberEmails : [targetEmail];
+    const effectiveEditors = project.editorEmails?.length ? project.editorEmails : [targetEmail];
 
-    const targetUid = targetEmail === actorEmail ? uid : (existing?.userId || attendanceMemberKeyId(targetEmail));
     if (!docExists) {
       const payload = {
         ownerId: project.ownerId || uid,
@@ -1632,8 +1833,8 @@ export async function upsertAttendanceBatch({
         workType: wtKey,
         customActivityId: cleanCustomId,
         modality: resolvedModality,
-        memberEmails: project.memberEmails?.length ? project.memberEmails : [targetEmail],
-        editorEmails: project.editorEmails?.length ? project.editorEmails : [targetEmail],
+        memberEmails: effectiveMembers,
+        editorEmails: effectiveEditors,
         dateKey,
         displayDate: String(displayDate || '').slice(0, 20),
         monthKey,
@@ -1660,62 +1861,182 @@ export async function upsertAttendanceBatch({
         payload.exitLat = validLat;
         payload.exitLon = validLon;
       }
-      batch.set(attRef, payload);
+      return { type: 'create', payload, record: { id: docId, ...payload } };
+    }
+
+    if (!isApproverAdmin && existingExit) {
+      throw new Error(`La jornada de ${resolvedName} (${displayDate}) ya está cerrada; envía una solicitud de edición.`);
+    }
+    const isOpenShiftUpdateOnly = !isApproverAdmin && existingExit === '';
+    const updates = {
+      userName: resolvedName,
+      markedByEmail: actorEmail,
+      markedByName: actorName,
+      markedAtMillis,
+      projectCode: resolvedCode,
+      projectName: resolvedPlace,
+      modality: resolvedModality,
+      displayDate: String(displayDate || '').slice(0, 20),
+      monthKey,
+      updatedAt: serverTimestamp(),
+    };
+    if (targetCode) updates.userCode = targetCode;
+    if (!isOpenShiftUpdateOnly) {
+      updates.workType = wtKey;
+      updates.customActivityId = cleanCustomId;
+      updates.dateKey = dateKey;
+    }
+    if (wtKey === 'CASA' && !isOpenShiftUpdateOnly) {
+      updates.entryTime = '';
+      updates.lunchTime = '';
+      updates.exitTime = '';
+      updates.holiday = false;
+      updates.manualTime = false;
     } else {
-      const updates = {
+      if (entryTime != null && !isOpenShiftUpdateOnly) updates.entryTime = cleanEntry;
+      if (lunchTime != null) updates.lunchTime = cleanLunch;
+      if (exitTime != null) updates.exitTime = cleanExit;
+      if (manualTime) {
+        updates.manualTime = true;
+      } else if (!isOpenShiftUpdateOnly && entryTime != null) {
+        updates.manualTime = false;
+      }
+      if (validLat != null && validLon != null) {
+        if (exitTime != null) {
+          updates.exitLat = validLat;
+          updates.exitLon = validLon;
+        } else {
+          updates.entryLat = validLat;
+          updates.entryLon = validLon;
+        }
+      }
+      if (holiday != null) updates.holiday = !!holiday;
+    }
+    if (note != null) updates.note = String(note).trim().slice(0, 150);
+    return {
+      type: 'update',
+      updates,
+      record: {
+        id: docId,
+        userEmail: targetEmail,
+        userCode: targetCode,
         userName: resolvedName,
-        markedByEmail: actorEmail,
-        markedByName: actorName,
-        markedAtMillis,
-        projectCode: resolvedCode,
-        projectName: resolvedPlace,
-        modality: resolvedModality,
+        dateKey,
         displayDate: String(displayDate || '').slice(0, 20),
         monthKey,
-        updatedAt: serverTimestamp(),
-      };
-      if (targetCode) updates.userCode = targetCode;
-      const existingData = snap?.data?.() || existing || {};
-      const isOpenShiftUpdateOnly =
-        !!existingData &&
-        (existingData.exitTime || '') === '' &&
-        !(isProjectAdmin(project, actorEmail, uid) && adminTierForEmail(project, actorEmail) !== 'CORPORATE');
-      if (!isOpenShiftUpdateOnly) {
-        updates.workType = wtKey;
-        updates.customActivityId = cleanCustomId;
-        updates.dateKey = dateKey;
-      }
-      if (wtKey === 'CASA' && !isOpenShiftUpdateOnly) {
-        updates.entryTime = '';
-        updates.lunchTime = '';
-        updates.exitTime = '';
-        updates.holiday = false;
-        updates.manualTime = false;
-      } else {
-        if (entryTime != null && !isOpenShiftUpdateOnly) updates.entryTime = cleanEntry;
-        if (lunchTime != null) updates.lunchTime = cleanLunch;
-        if (exitTime != null) updates.exitTime = cleanExit;
-        if (manualTime) {
-          updates.manualTime = true;
-        } else if (!isOpenShiftUpdateOnly && entryTime != null) {
-          updates.manualTime = false;
-        }
-        if (validLat != null && validLon != null) {
-          if (exitTime != null) {
-            updates.exitLat = validLat;
-            updates.exitLon = validLon;
+        workType: updates.workType || existingData.workType || wtKey,
+        entryTime: updates.entryTime ?? existingEntry,
+        lunchTime: updates.lunchTime ?? String(existingData.lunchTime || ''),
+        exitTime: updates.exitTime ?? existingExit,
+        holiday: updates.holiday ?? !!existingData.holiday,
+        manualTime: updates.manualTime ?? !!existingData.manualTime,
+      },
+    };
+  };
+
+  const savedRecords = [];
+  let firstError = null;
+  let usedOfflineFallback = !isDeviceOnline();
+
+  for (const m of cleanMembers) {
+    const matches = (existingRecordsForDate || []).filter(
+      (r) =>
+        r.projectId === project.id &&
+        r.dateKey === dateKey &&
+        recordBelongsToUser(r, m.email === actorEmail ? uid : '', m.email, m.userCode, knownWorkerProfiles)
+    );
+    matches.sort((a, b) => {
+      const aOpen = !!a.entryTime && !a.exitTime ? 1 : 0;
+      const bOpen = !!b.entryTime && !b.exitTime ? 1 : 0;
+      return bOpen - aOpen;
+    });
+    const existing = matches[0] || null;
+    const docId =
+      existing?.id || (isStandalone ? `sa_${attendanceDocId(m.email, dateKey)}` : attendanceDocId(m.email, dateKey));
+    const attRef = isStandalone
+      ? doc(db, 'standaloneAttendance', docId)
+      : doc(db, 'projects', project.id, 'attendance', docId);
+
+    let handledViaTx = false;
+    if (isDeviceOnline()) {
+      try {
+        const rec = await runTransaction(db, async (tx) => {
+          const snap = await tx.get(attRef);
+          const mutation = buildMutation(
+            m,
+            docId,
+            snap.exists() ? snap.data() : null,
+            snap.exists(),
+            existing
+          );
+          if (mutation.type === 'create') {
+            tx.set(attRef, mutation.payload);
           } else {
-            updates.entryLat = validLat;
-            updates.entryLon = validLon;
+            tx.update(attRef, mutation.updates);
           }
+          return mutation.record;
+        });
+        savedRecords.push(rec);
+        handledViaTx = true;
+      } catch (err) {
+        if (isOfflineFirestoreError(err)) {
+          usedOfflineFallback = true;
+        } else {
+          if (!firstError) firstError = err;
+          handledViaTx = true;
         }
-        if (holiday != null) updates.holiday = !!holiday;
       }
-      if (note != null) updates.note = String(note).trim().slice(0, 150);
-      batch.update(attRef, updates);
+    }
+
+    if (!handledViaTx) {
+      try {
+        const cachedSnap = await getDocCacheFirst(attRef);
+        const snapExists = cachedSnap?.exists?.() === true || !!existing;
+        const mutation = buildMutation(
+          m,
+          docId,
+          cachedSnap?.data?.() || null,
+          snapExists,
+          existing
+        );
+        if (mutation.type === 'create') {
+          await commitWriteQueued(setDoc(attRef, mutation.payload));
+        } else {
+          await commitWriteQueued(updateDoc(attRef, mutation.updates));
+        }
+        savedRecords.push(mutation.record);
+      } catch (err) {
+        if (!firstError) firstError = err;
+      }
     }
   }
-  await commitWriteQueued(batch.commit());
+
+  if (savedRecords.length === 0) {
+    throw firstError || new Error('No se pudo registrar la asistencia.');
+  }
+
+  const eventAction =
+    wtKey === 'CASA'
+      ? 'CASA'
+      : entryTime != null && exitTime != null
+      ? 'EDIT'
+      : entryTime != null
+      ? 'ENTRY'
+      : exitTime != null
+      ? 'EXIT'
+      : 'LUNCH';
+  await writeAttendanceEventsBestEffort({
+    project,
+    records: savedRecords,
+    action: eventAction,
+    source: usedOfflineFallback ? 'OFFLINE_QUEUE' : 'DIRECT',
+    actorEmail,
+    actorName,
+    actorUid: uid,
+    latitude: validLat,
+    longitude: validLon,
+    note,
+  });
 
   const known = new Set([
     ...(project.memberEmails || []).map(normalizeEmail),
@@ -1724,12 +2045,12 @@ export async function upsertAttendanceBatch({
   const newMembers = cleanMembers.filter((m) => !known.has(m.email));
   if (!isStandalone && newMembers.length > 0) {
     try {
-      await addCrewMembersToProjectRoster(project, newMembers);
+      await addCrewMembersToProjectRoster(project, newMembers, knownWorkerProfiles);
     } catch {
       // ignore non-critical roster sync failure
     }
   }
-  return cleanMembers.length;
+  return savedRecords.length;
 }
 
 export async function deleteAttendanceRecord(projectId, recordId) {
@@ -1780,23 +2101,73 @@ export async function submitAttendanceApprovalRequests({
       ? String(project.name || 'Proyecto').slice(0, 80)
       : String(labelForWorkType(codeCatalog, wtKey, cleanCustomId)).slice(0, 80);
   const effectiveModality = isStandalone ? 'NORMAL' : clampModalityForWorkType(wtKey, modality);
+  const enforceFicha = Array.isArray(knownWorkerProfiles) && knownWorkerProfiles.length > 0;
 
   const cleanMembers = (members || [])
     .map((m) => {
       const rawEmail = (normalizeEmail(m.email) || normalizeEmail(m.displayName)).slice(0, 120);
       const rawCode = String(m.userCode || '').trim().slice(0, 30);
       const matchedWp = resolveWorkerProfileForIdentity(knownWorkerProfiles, rawEmail, rawCode);
+      if (enforceFicha && !hasValidAttendanceFicha(matchedWp)) return null;
       return {
         email: matchedWp ? normalizeEmail(matchedWp.email) || rawEmail : rawEmail,
         displayName: String(m.displayName || '').trim().slice(0, 100),
         userCode: String(matchedWp?.userCode || rawCode).trim().slice(0, 30),
       };
     })
-    .filter((m) => !!m.email);
+    .filter((m) => !!m && !!m.email);
+
+  if (cleanMembers.length === 0 && (members || []).length > 0 && enforceFicha) {
+    throw new Error('Los integrantes deben tener ficha con correo y código válido.');
+  }
 
   const cleanEntry = wtKey === 'CASA' ? '' : normalizeTimeHhMm(entryTime);
   const cleanLunch = wtKey === 'CASA' ? '' : normalizeTimeHhMm(lunchTime);
   const cleanExit = wtKey === 'CASA' ? '' : normalizeTimeHhMm(exitTime);
+
+  // Deduplicate concurrent PENDING ENTRY/MANUAL_ENTRY requests for same target/date/workType
+  let membersToSubmit = cleanMembers;
+  if (requestType === 'ENTRY' || requestType === 'MANUAL_ENTRY') {
+    try {
+      const colRef = isStandalone
+        ? collection(db, 'standaloneApprovals')
+        : collection(db, 'projects', project.id, 'approvalRequests');
+      const existingSnap = await getDocsCacheFirst(
+        query(colRef, where('dateKey', '==', dateKey), where('status', '==', 'PENDING'))
+      );
+      const existingPending = (existingSnap?.docs || [])
+        .map((d) => (typeof d.data === 'function' ? d.data() : d))
+        .filter(
+          (req) =>
+            (req.requestType === 'ENTRY' || req.requestType === 'MANUAL_ENTRY') &&
+            (req.workType || 'PROYECTO') === wtKey &&
+            (wtKey !== 'CUSTOM' || (req.customActivityId || '') === cleanCustomId)
+        );
+      if (existingPending.length > 0) {
+        membersToSubmit = cleanMembers.filter((m) => {
+          const mEmail = normalizeEmail(m.email);
+          const mCode = normalizeUserCode(m.userCode);
+          return !existingPending.some((req) => {
+            const reqEmail = normalizeEmail(req.targetUserEmail);
+            const reqCode = normalizeUserCode(req.targetUserCode || req.userCode || '');
+            if (mEmail && reqEmail === mEmail) return true;
+            if (mCode && reqCode && reqCode === mCode) return true;
+            const wp = resolveWorkerProfileForIdentity(knownWorkerProfiles, reqEmail, reqCode);
+            return !!(
+              wp &&
+              ((mEmail && normalizeEmail(wp.email) === mEmail) || (mCode && normalizeUserCode(wp.userCode) === mCode))
+            );
+          });
+        });
+      }
+    } catch {
+      // Fall back to submitting all cleanMembers if deduplication read fails
+    }
+  }
+  if (membersToSubmit.length === 0) {
+    return 0;
+  }
+
   const effectiveAdmins = (project.adminEmails || [])
     .map(normalizeEmail)
     .filter(Boolean)
@@ -1809,7 +2180,7 @@ export async function submitAttendanceApprovalRequests({
     : (project.editorEmails?.length ? project.editorEmails : [actorEmail]);
 
   const batch = writeBatch(db);
-  for (const m of cleanMembers) {
+  for (const m of membersToSubmit) {
     const reqRef = isStandalone
       ? doc(collection(db, 'standaloneApprovals'))
       : doc(collection(db, 'projects', project.id, 'approvalRequests'));
@@ -1865,7 +2236,7 @@ export async function submitAttendanceApprovalRequests({
     batch.set(reqRef, payload);
   }
   await commitWriteQueued(batch.commit());
-  return cleanMembers.length;
+  return membersToSubmit.length;
 }
 
 export async function attachExitToPendingApprovalRequest({
@@ -4003,6 +4374,10 @@ export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
       if (entry.reportManagerName) payload.reportManagerName = entry.reportManagerName;
       if (entry.reportRecipientEmail) payload.reportRecipientEmail = entry.reportRecipientEmail;
       if (entry.reportCcEmails) payload.reportCcEmails = entry.reportCcEmails;
+      if (entry.attendanceExemptEmails?.length) {
+        const filteredExempt = entry.attendanceExemptEmails.filter((e) => members.includes(normalizeEmail(e))).slice(0, 30);
+        if (filteredExempt.length) payload.attendanceExemptEmails = filteredExempt;
+      }
       if (entry.crewRoster?.length) payload.crewRoster = entry.crewRoster.slice(0, 60);
       if (entry.overtimePolicy) payload.overtimePolicy = entry.overtimePolicy;
       headBatch.set(targetProjRef, payload);
@@ -4023,6 +4398,9 @@ export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
       if (entry.reportManagerName) updates.reportManagerName = entry.reportManagerName;
       if (entry.reportRecipientEmail) updates.reportRecipientEmail = entry.reportRecipientEmail;
       if (entry.reportCcEmails) updates.reportCcEmails = entry.reportCcEmails;
+      if (entry.attendanceExemptEmails?.length) {
+        updates.attendanceExemptEmails = entry.attendanceExemptEmails.map(normalizeEmail).filter(Boolean).slice(0, 30);
+      }
       if (entry.crewRoster?.length) updates.crewRoster = entry.crewRoster.slice(0, 60);
       if (entry.overtimePolicy) updates.overtimePolicy = entry.overtimePolicy;
       headBatch.update(targetProjRef, updates);
