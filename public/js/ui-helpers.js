@@ -101,7 +101,7 @@ export function openOverlayAlert({
           <div class="modal-title">${esc(title)}</div>
           <button class="icon-btn" type="button" id="alert-modal-close-btn" aria-label="Cerrar">✕</button>
         </div>
-        <div class="list-stack">
+        <div class="list-stack" style="padding:16px 16px calc(24px + var(--safe-bottom));overflow-y:auto;">
           <p id="alert-modal-message" style="margin:0;font-size:14px;line-height:1.45;">${esc(message)}</p>
           <div class="modal-actions-2">
             <button type="button" class="btn btn-secondary" id="alert-modal-cancel-btn">${esc(cancelLabel)}</button>
@@ -274,7 +274,7 @@ export async function requestLiveGpsFix({
   // 1) Synchronous call preserves Safari/iOS user-gesture requirement
   const primary = await tryGetCurrent({
     enableHighAccuracy: true,
-    timeout: 12000,
+    timeout: 5500,
     maximumAge: forceFresh ? 0 : GPS_CACHE_MAX_AGE_MS,
   });
   if (cancelled) return { ok: false, denied: false, coords: null, error: '' };
@@ -299,7 +299,7 @@ export async function requestLiveGpsFix({
   // 2) Offline GPS cold-start fallback: brief coarse check + watchPosition for satellite lock
   const coarsePromise = tryGetCurrent({
     enableHighAccuracy: false,
-    timeout: 7000,
+    timeout: 4000,
     maximumAge: 300000,
   });
 
@@ -320,7 +320,7 @@ export async function requestLiveGpsFix({
             }
             resolve(val);
           };
-          watchTimer = setTimeout(() => finish({ pos: null, err: { code: 3 } }), 8000);
+          watchTimer = setTimeout(() => finish({ pos: null, err: { code: 3 } }), 4500);
           try {
             activeWatchId = geo.watchPosition(
               (pos) => {

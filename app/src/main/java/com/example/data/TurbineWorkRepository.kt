@@ -3165,6 +3165,9 @@ class TurbineWorkRepository(
     task: ProjectTask,
     newStages: List<TaskStage>,
     allTasks: List<ProjectTask>,
+    preRepairWorkDays: List<com.example.model.TaskStageWorkDay>? = null,
+    calibratedProgressPercent: Double? = null,
+    updateCalibrationAndPreWork: Boolean = false,
   ): Result<Unit> {
     var path = "projects/${project.id}/tasks/${task.id}"
     return try {
@@ -3172,13 +3175,104 @@ class TurbineWorkRepository(
       require(project.id.isNotBlank() && task.id.isNotBlank())
       val cleanStages = normalizeTaskStagesForSave(newStages)
       val newPercent = calculateStagesProgress(cleanStages)
+      val cleanPreRepair = if (updateCalibrationAndPreWork) {
+        com.example.model.normalizeStageWorkDays(preRepairWorkDays.orEmpty())
+      } else {
+        task.preRepairWorkDays
+      }
+      val cleanCalibrated = if (updateCalibrationAndPreWork) {
+        com.example.model.normalizeOptionalPercent(calibratedProgressPercent)
+      } else {
+        task.calibratedProgressPercent
+      }
+      if (project.resolvedType == ProjectType.REPARACION) {
+        val monotonicError = com.example.model.validateMonotonicRepairTaskPercents(cleanPreRepair, cleanStages)
+        if (monotonicError != null) {
+          return Result.failure(IllegalArgumentException(monotonicError))
+        }
+      }
 
       val taskRef = tasksCollection(project.id).document(task.id)
       val projectRef = projectsCollection().document(project.id)
       path = taskRef.path
 
       val projectedTasks = allTasks.map {
-        if (it.id == task.id) it.copy(stages = cleanStages, progressPercent = newPercent) else it
+        if (it.id == task.id) {
+          it.copy(
+            stages = cleanStages,
+            progressPercent = newPercent,
+            preRepairWorkDays = cleanPreRepair,
+            calibratedProgressPercent = cleanCalibrated,
+          )
+        } else {
+          it
+        }
+      }
+      val summary = computeProjectSummary(projectedTasks, project.resolvedType)
+
+      val updatePayload = mutableMapOf<String, Any>(
+        "stages" to cleanStages.map { it.toMap() },
+        "progressPercent" to newPercent,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      if (updateCalibrationAndPreWork) {
+        updatePayload["preRepairWorkDays"] = cleanPreRepair.map { it.toMap() }
+        updatePayload["calibratedProgressPercent"] = cleanCalibrated ?: FieldValue.delete()
+      }
+
+      val batch = db.batch()
+      batch.update(taskRef, updatePayload)
+      batch.update(projectRef, summaryUpdateMap(summary))
+      batch.commit().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun updateRepairBladeDetails(
+    project: Project,
+    task: ProjectTask,
+    title: String,
+    subtitle: String,
+    sortOrder: Long,
+    observation: String,
+    newStages: List<TaskStage>,
+    allTasks: List<ProjectTask>,
+  ): Result<Unit> {
+    var path = "projects/${project.id}/tasks/${task.id}"
+    return try {
+      requireUserId()
+      require(project.id.isNotBlank() && task.id.isNotBlank())
+      val cleanTitle = title.trim().take(100)
+      require(cleanTitle.isNotEmpty()) { "El nombre de la pala no puede estar vacío" }
+      val cleanSubtitle = subtitle.trim().take(100)
+      val cleanSortOrder = sortOrder.coerceIn(0L, 1_000_000L)
+      val cleanObs = observation.trim().take(150)
+      val cleanStages = normalizeTaskStagesForSave(newStages)
+      require(cleanStages.isNotEmpty()) { "La pala debe conservar al menos un procedimiento" }
+      val newPercent = calculateStagesProgress(cleanStages)
+
+      val taskRef = tasksCollection(project.id).document(task.id)
+      val projectRef = projectsCollection().document(project.id)
+      path = taskRef.path
+
+      val projectedTasks = allTasks.map {
+        if (it.id == task.id) {
+          it.copy(
+            title = cleanTitle,
+            subtitle = cleanSubtitle,
+            sortOrder = cleanSortOrder,
+            observation = cleanObs,
+            stages = cleanStages,
+            progressPercent = newPercent,
+          )
+        } else {
+          it
+        }
       }
       val summary = computeProjectSummary(projectedTasks, project.resolvedType)
 
@@ -3186,6 +3280,10 @@ class TurbineWorkRepository(
       batch.update(
         taskRef,
         mapOf(
+          "title" to cleanTitle,
+          "subtitle" to cleanSubtitle,
+          "sortOrder" to cleanSortOrder,
+          "observation" to cleanObs,
           "stages" to cleanStages.map { it.toMap() },
           "progressPercent" to newPercent,
           "updatedAt" to FieldValue.serverTimestamp(),
@@ -3672,17 +3770,9 @@ class TurbineWorkRepository(
         val childOps = mutableListOf<(com.google.firebase.firestore.WriteBatch) -> Unit>()
 
         entry.tasks.take(500).forEach { task ->
-          val cleanStages = task.stages.take(30).mapNotNull { st ->
-            val sid = st.stageId.ifBlank { UUID.randomUUID().toString().take(12) }.take(64)
-            val sName = st.name.trim().take(80)
-            val sDate = if (st.completed) st.completedDate.trim().take(32) else ""
-            if (sName.isBlank()) null else mapOf(
-              "stageId" to sid,
-              "name" to sName,
-              "completed" to st.completed,
-              "completedDate" to sDate,
-            )
-          }
+          val cleanStages = normalizeTaskStagesForSave(task.stages.filter { it.name.trim().isNotEmpty() }).map { it.toMap() }
+          val cleanPreRepair = com.example.model.normalizeStageWorkDays(task.preRepairWorkDays).map { it.toMap() }
+          val cleanCalibrated = com.example.model.normalizeOptionalPercent(task.calibratedProgressPercent)
           val useTaskId = !creatingNewProject && BackupCodec.isValidFirestoreId(task.id)
           val targetTaskRef = if (useTaskId) {
             targetProjRef.collection("tasks").document(task.id)
@@ -3705,6 +3795,8 @@ class TurbineWorkRepository(
                 put("sortOrder", task.sortOrder.coerceIn(0L, 1_000_000L))
                 put("progressPercent", task.progressPercent.coerceIn(0L, 100L))
                 put("stages", cleanStages)
+                if (cleanPreRepair.isNotEmpty()) put("preRepairWorkDays", cleanPreRepair)
+                if (cleanCalibrated != null) put("calibratedProgressPercent", cleanCalibrated)
                 put("firstPartDate", task.firstPartDate.trim().take(32))
                 put("secondPartDate", task.secondPartDate.trim().take(32))
                 put("hoistResult", BackupCodec.sanitizeHoistResult(task.hoistResult))
@@ -3719,24 +3811,24 @@ class TurbineWorkRepository(
             }
           } else {
             childOps.add { b ->
-              b.update(
-                targetTaskRef,
-                mapOf(
-                  "title" to task.title.trim().ifBlank { "WTG" }.take(100),
-                  "subtitle" to task.subtitle.trim().take(100),
-                  "sortOrder" to task.sortOrder.coerceIn(0L, 1_000_000L),
-                  "progressPercent" to task.progressPercent.coerceIn(0L, 100L),
-                  "stages" to cleanStages,
-                  "firstPartDate" to task.firstPartDate.trim().take(32),
-                  "secondPartDate" to task.secondPartDate.trim().take(32),
-                  "hoistResult" to BackupCodec.sanitizeHoistResult(task.hoistResult),
-                  "observation" to task.observation.trim().take(150),
-                  "deleted" to false,
-                  "deletedAtMillis" to 0L,
-                  "deletedByEmail" to "",
-                  "updatedAt" to FieldValue.serverTimestamp(),
-                )
+              val updatePayload = mutableMapOf<String, Any>(
+                "title" to task.title.trim().ifBlank { "WTG" }.take(100),
+                "subtitle" to task.subtitle.trim().take(100),
+                "sortOrder" to task.sortOrder.coerceIn(0L, 1_000_000L),
+                "progressPercent" to task.progressPercent.coerceIn(0L, 100L),
+                "stages" to cleanStages,
+                "preRepairWorkDays" to cleanPreRepair,
+                "calibratedProgressPercent" to (cleanCalibrated ?: FieldValue.delete()),
+                "firstPartDate" to task.firstPartDate.trim().take(32),
+                "secondPartDate" to task.secondPartDate.trim().take(32),
+                "hoistResult" to BackupCodec.sanitizeHoistResult(task.hoistResult),
+                "observation" to task.observation.trim().take(150),
+                "deleted" to false,
+                "deletedAtMillis" to 0L,
+                "deletedByEmail" to "",
+                "updatedAt" to FieldValue.serverTimestamp(),
               )
+              b.update(targetTaskRef, updatePayload)
             }
           }
           restoredTasks++

@@ -53,8 +53,12 @@ class BackupCodecTest {
               id = "task_1",
               title = "WTG 01 · Pala A",
               progressPercent = 50L,
+              calibratedProgressPercent = 24.5,
+              preRepairWorkDays = listOf(
+                com.example.model.TaskStageWorkDay(date = "01/12/2026", note = "Trabajo previo", calibratedPercent = 5.0)
+              ),
               stages = listOf(
-                TaskStage("st1", "Inspección y lijado", true),
+                TaskStage("st1", "Inspección y lijado", true, completedDate = "02/12/2026", calibratedPercent = 24.5),
                 TaskStage("st2", "Pintura / Gelcoat", false),
               ),
             )
@@ -143,6 +147,10 @@ class BackupCodecTest {
     assertEquals("exequiel@aes.com", p.reportRecipientEmail)
     assertEquals("sup@core-tec.cl", p.reportCcEmails)
     assertEquals(listOf("platinum@acme.com"), p.attendanceExemptEmails)
+    assertEquals(24.5, p.tasks.first().calibratedProgressPercent!!, 0.001)
+    assertEquals("01/12/2026", p.tasks.first().preRepairWorkDays.first().date)
+    assertEquals(5.0, p.tasks.first().preRepairWorkDays.first().calibratedPercent!!, 0.001)
+    assertEquals(24.5, p.tasks.first().stages.first().calibratedPercent!!, 0.001)
     assertEquals(AttendanceModality.NORMAL.name, p.attendance[0].modality)
     assertEquals(true, p.attendance[0].manualTime)
     assertEquals(AttendanceModality.STANDBY.name, p.attendance[1].modality)

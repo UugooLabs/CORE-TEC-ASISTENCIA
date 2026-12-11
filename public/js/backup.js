@@ -3,7 +3,9 @@ import {
   clampModalityForWorkType,
   computeProjectSummary,
   normalizeEmail,
+  normalizeOptionalPercent,
   normalizePolicy,
+  normalizeStageWorkDays,
   normalizeUserCode,
   sanitizeIsoDateKey,
 } from './models.js';
@@ -106,39 +108,40 @@ export function buildPortableBackupBundle({
           displayName: String(m.displayName || '').trim().slice(0, 100),
           userCode: normalizeUserCode(m.userCode),
         })),
-        tasks: tasks.map((t, idx) => ({
-          taskId: String(t.id || `task_${idx}`),
-          title: String(t.title || 'WTG').trim().slice(0, 100),
-          subtitle: String(t.subtitle || '').trim().slice(0, 100),
-          sortOrder: Number.isFinite(Number(t.sortOrder)) ? Number(t.sortOrder) : idx,
-          progressPercent: Math.max(0, Math.min(100, Number(t.progressPercent || 0))),
-          firstPartDate: String(t.firstPartDate || '').trim().slice(0, 32),
-          secondPartDate: String(t.secondPartDate || '').trim().slice(0, 32),
-          hoistResult: sanitizeHoistResult(t.hoistResult),
-          observation: String(t.observation || '').trim().slice(0, 150),
-          stages: (t.stages || []).slice(0, 30).map((st, sIdx) => {
-            const outSt = {
-              stageId: String(st.stageId || `st_${idx}_${sIdx}`).slice(0, 64),
-              name: String(st.name || 'Etapa').trim().slice(0, 80),
-              completed: !!st.completed,
-              completedDate: st.completed ? String(st.completedDate || '').trim().slice(0, 32) : '',
-            };
-            const planned = String(st.plannedDate || '').trim().slice(0, 32);
-            if (planned) outSt.plannedDate = planned;
-            if (Array.isArray(st.workDays) && st.workDays.length > 0) {
-              outSt.workDays = st.workDays
-                .filter((wd) => wd && String(wd.date || '').trim())
-                .slice(0, 60)
-                .map((wd) => {
-                  const obj = { date: String(wd.date).trim().slice(0, 32) };
-                  const note = String(wd.note || '').trim().slice(0, 200);
-                  if (note) obj.note = note;
-                  return obj;
-                });
-            }
-            return outSt;
-          }),
-        })),
+        tasks: tasks.map((t, idx) => {
+          const outTask = {
+            taskId: String(t.id || `task_${idx}`),
+            title: String(t.title || 'WTG').trim().slice(0, 100),
+            subtitle: String(t.subtitle || '').trim().slice(0, 100),
+            sortOrder: Number.isFinite(Number(t.sortOrder)) ? Number(t.sortOrder) : idx,
+            progressPercent: Math.max(0, Math.min(100, Number(t.progressPercent || 0))),
+            firstPartDate: String(t.firstPartDate || '').trim().slice(0, 32),
+            secondPartDate: String(t.secondPartDate || '').trim().slice(0, 32),
+            hoistResult: sanitizeHoistResult(t.hoistResult),
+            observation: String(t.observation || '').trim().slice(0, 150),
+            stages: (t.stages || []).slice(0, 30).map((st, sIdx) => {
+              const outSt = {
+                stageId: String(st.stageId || `st_${idx}_${sIdx}`).slice(0, 64),
+                name: String(st.name || 'Etapa').trim().slice(0, 80),
+                completed: !!st.completed,
+                completedDate: st.completed ? String(st.completedDate || '').trim().slice(0, 32) : '',
+              };
+              const planned = String(st.plannedDate || '').trim().slice(0, 32);
+              if (planned) outSt.plannedDate = planned;
+              const stCal = normalizeOptionalPercent(st.calibratedPercent);
+              if (stCal != null) outSt.calibratedPercent = stCal;
+              if (Array.isArray(st.workDays) && st.workDays.length > 0) {
+                outSt.workDays = normalizeStageWorkDays(st.workDays);
+              }
+              return outSt;
+            }),
+          };
+          const preWork = normalizeStageWorkDays(t.preRepairWorkDays);
+          if (preWork.length > 0) outTask.preRepairWorkDays = preWork;
+          const unitCal = normalizeOptionalPercent(t.calibratedProgressPercent);
+          if (unitCal != null) outTask.calibratedProgressPercent = unitCal;
+          return outTask;
+        }),
         attendance: attendance.map((a) => {
           const wt = normalizeWorkType(a.workType);
           const mod = clampModalityForWorkType(wt, a.modality);
@@ -238,42 +241,43 @@ export function parsePortableBackupJson(rawInput) {
       const tasks = (Array.isArray(p.tasks) ? p.tasks : [])
         .filter((t) => t && typeof t === 'object')
         .slice(0, 500)
-        .map((t, tIdx) => ({
-          taskId: String(t.taskId || t.id || '').trim(),
-          title: String(t.title || `WTG ${tIdx + 1}`).trim().slice(0, 100),
-          subtitle: String(t.subtitle || '').trim().slice(0, 100),
-          sortOrder: Math.max(0, Math.min(1000000, Number(t.sortOrder ?? tIdx) || 0)),
-          progressPercent: Math.max(0, Math.min(100, Number(t.progressPercent ?? 0) || 0)),
-          firstPartDate: String(t.firstPartDate || '').trim().slice(0, 32),
-          secondPartDate: String(t.secondPartDate || '').trim().slice(0, 32),
-          hoistResult: sanitizeHoistResult(t.hoistResult),
-          observation: String(t.observation || '').trim().slice(0, 150),
-          stages: (Array.isArray(t.stages) ? t.stages : [])
-            .filter((s) => s && typeof s === 'object' && String(s.name || '').trim())
-            .slice(0, 30)
-            .map((s, sIdx) => {
-              const outSt = {
-                stageId: String(s.stageId || `st_${pIdx}_${tIdx}_${sIdx}`).slice(0, 64),
-                name: String(s.name).trim().slice(0, 80),
-                completed: !!s.completed,
-                completedDate: s.completed ? String(s.completedDate || '').trim().slice(0, 32) : '',
-              };
-              const planned = String(s.plannedDate || '').trim().slice(0, 32);
-              if (planned) outSt.plannedDate = planned;
-              if (Array.isArray(s.workDays) && s.workDays.length > 0) {
-                outSt.workDays = s.workDays
-                  .filter((wd) => wd && String(wd.date || '').trim())
-                  .slice(0, 60)
-                  .map((wd) => {
-                    const obj = { date: String(wd.date).trim().slice(0, 32) };
-                    const note = String(wd.note || '').trim().slice(0, 200);
-                    if (note) obj.note = note;
-                    return obj;
-                  });
-              }
-              return outSt;
-            }),
-        }));
+        .map((t, tIdx) => {
+          const outT = {
+            taskId: String(t.taskId || t.id || '').trim(),
+            title: String(t.title || `WTG ${tIdx + 1}`).trim().slice(0, 100),
+            subtitle: String(t.subtitle || '').trim().slice(0, 100),
+            sortOrder: Math.max(0, Math.min(1000000, Number(t.sortOrder ?? tIdx) || 0)),
+            progressPercent: Math.max(0, Math.min(100, Number(t.progressPercent ?? 0) || 0)),
+            firstPartDate: String(t.firstPartDate || '').trim().slice(0, 32),
+            secondPartDate: String(t.secondPartDate || '').trim().slice(0, 32),
+            hoistResult: sanitizeHoistResult(t.hoistResult),
+            observation: String(t.observation || '').trim().slice(0, 150),
+            stages: (Array.isArray(t.stages) ? t.stages : [])
+              .filter((s) => s && typeof s === 'object' && String(s.name || '').trim())
+              .slice(0, 30)
+              .map((s, sIdx) => {
+                const outSt = {
+                  stageId: String(s.stageId || `st_${pIdx}_${tIdx}_${sIdx}`).slice(0, 64),
+                  name: String(s.name).trim().slice(0, 80),
+                  completed: !!s.completed,
+                  completedDate: s.completed ? String(s.completedDate || '').trim().slice(0, 32) : '',
+                };
+                const planned = String(s.plannedDate || '').trim().slice(0, 32);
+                if (planned) outSt.plannedDate = planned;
+                const stCal = normalizeOptionalPercent(s.calibratedPercent);
+                if (stCal != null) outSt.calibratedPercent = stCal;
+                if (Array.isArray(s.workDays) && s.workDays.length > 0) {
+                  outSt.workDays = normalizeStageWorkDays(s.workDays);
+                }
+                return outSt;
+              }),
+          };
+          const preWork = normalizeStageWorkDays(t.preRepairWorkDays);
+          if (preWork.length > 0) outT.preRepairWorkDays = preWork;
+          const unitCal = normalizeOptionalPercent(t.calibratedProgressPercent);
+          if (unitCal != null) outT.calibratedProgressPercent = unitCal;
+          return outT;
+        });
 
       const attendance = (Array.isArray(p.attendance) ? p.attendance : [])
         .filter((a) => a && typeof a === 'object' && DATE_KEY_RE.test(String(a.dateKey || '').trim()) && normalizeEmail(a.userEmail))

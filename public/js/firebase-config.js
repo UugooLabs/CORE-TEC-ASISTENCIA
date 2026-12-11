@@ -13,6 +13,7 @@ import {
   getFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  persistentSingleTabManager,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 
 export const FIRESTORE_DATABASE_ID =
@@ -36,15 +37,34 @@ export const firebaseConfig = {
   ...(storedWebAppId ? { appId: storedWebAppId } : {}),
 };
 
+export function isIosStandalone() {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.navigator?.standalone === true ||
+    window.matchMedia?.('(display-mode: standalone)').matches === true
+  );
+}
+
+export function isIosSafari() {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return (/iPad|iPhone|iPod/.test(ua) || (ua.includes('Macintosh') && navigator.maxTouchPoints > 1)) && !(typeof window !== 'undefined' && window.MSStream);
+}
+
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
 let dbInstance;
 try {
+  const useSingleTabCache = isIosSafari() || isIosStandalone();
   dbInstance = initializeFirestore(
     app,
     {
-      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+      localCache: persistentLocalCache({
+        tabManager: useSingleTabCache
+          ? persistentSingleTabManager({ forceOwnership: true })
+          : persistentMultipleTabManager(),
+      }),
     },
     FIRESTORE_DATABASE_ID
   );
@@ -56,20 +76,6 @@ export const db = dbInstance;
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
-
-export function isIosStandalone() {
-  if (typeof window === 'undefined') return false;
-  return (
-    window.navigator.standalone === true ||
-    window.matchMedia('(display-mode: standalone)').matches
-  );
-}
-
-export function isIosSafari() {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent || '';
-  return /iPad|iPhone|iPod/.test(ua) && !window.MSStream;
-}
 
 export async function signInWithGoogle() {
   // In iOS standalone PWAs, signInWithRedirect can keep the user inside the webview;

@@ -2077,7 +2077,9 @@ class ProjectsViewModel(
       val scoped = override.mapNotNull(::resolveEligible).let { list ->
         if (predefinedEmails.isEmpty()) list else list.filter { it.normalizedEmail in predefinedEmails }
       }
-      return deduplicateCrewMembersByEmailAndName(scoped) to false
+      if (scoped.isNotEmpty() || override.isEmpty() || predefined.isEmpty()) {
+        return deduplicateCrewMembersByEmailAndName(scoped) to false
+      }
     }
 
     val sameDayExisting = records
@@ -2108,8 +2110,9 @@ class ProjectsViewModel(
     }
 
     val selfDefault = defaultSelfCrewMember()
+    val isSelfExempt = project.isAttendanceExempt(selfDefault.normalizedEmail)
     if (!requireFichaCode || isValidAttendanceActor(workerProfiles)) {
-      if (predefinedEmails.isEmpty() || selfDefault.normalizedEmail in predefinedEmails) {
+      if ((predefinedEmails.isEmpty() && !isSelfExempt) || selfDefault.normalizedEmail in predefinedEmails) {
         return listOf(selfDefault) to false
       }
     }

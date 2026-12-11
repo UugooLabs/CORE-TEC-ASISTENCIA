@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromCache,
@@ -46,7 +47,9 @@ import {
   normalizeCodeCatalog,
   normalizeConsumableLineSequence,
   normalizeEmail,
+  normalizeOptionalPercent,
   normalizePersonNameForDedup,
+  normalizeStageWorkDays,
   normalizeStagesForSave,
   normalizeTimeHhMm,
   normalizeUserCode,
@@ -55,6 +58,7 @@ import {
   resolveWorkerProfileForIdentity,
   resolvedAdminEmails,
   sanitizeIsoDateKey,
+  validateMonotonicRepairTaskPercents,
   workerProfileDocId,
 } from './models.js';
 import {
@@ -149,6 +153,24 @@ async function commitWriteQueued(promise, timeoutMs = 2500) {
     }),
     new Promise((resolve) => setTimeout(resolve, timeoutMs)),
   ]);
+}
+
+async function runTransactionWithTimeout(updateFn, timeoutMs = 6000) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      runTransaction(db, updateFn),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error('Tiempo de espera agotado en transacción Firestore (offline fallback)');
+          err.code = 'deadline-exceeded';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer != null) clearTimeout(timer);
+  }
 }
 
 function resolveActorName(actorEmail, project, workerProfiles = []) {
@@ -1480,6 +1502,10 @@ export async function addTasksBatch(project, specs) {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    const preWork = normalizeStageWorkDays(spec.preRepairWorkDays || []);
+    const calTaskPct = normalizeOptionalPercent(spec.calibratedProgressPercent);
+    if (preWork.length > 0) payload.preRepairWorkDays = preWork;
+    if (calTaskPct != null) payload.calibratedProgressPercent = calTaskPct;
     if ((project.bodegueroEmails || []).length > 0) payload.bodegueroEmails = project.bodegueroEmails;
     if ((project.supervisorEmails || []).length > 0) payload.supervisorEmails = project.supervisorEmails;
     if ((project.adminEmails || []).length > 0) payload.adminEmails = project.adminEmails;
@@ -1513,16 +1539,69 @@ export async function updateHoistTask(project, task, { firstPartDate, secondPart
   }
 }
 
-export async function updateTaskStages(project, task, stages, observation) {
+export async function updateTaskStages(project, task, stages, observation, options = {}) {
   requireUser();
   const cleanStages = normalizeStagesForSave(stages);
   const done = cleanStages.filter((s) => s.completed).length;
   const pct = cleanStages.length === 0 ? 0 : Math.round((done * 100) / cleanStages.length);
+  const {
+    preRepairWorkDays,
+    calibratedProgressPercent,
+    updateCalibrationAndPreWork = false,
+  } = options || {};
+  const effectivePreRepair = updateCalibrationAndPreWork
+    ? normalizeStageWorkDays(preRepairWorkDays ?? task?.preRepairWorkDays ?? [])
+    : normalizeStageWorkDays(task?.preRepairWorkDays ?? []);
+  if ((project?.projectType || 'REPARACION') === 'REPARACION') {
+    const monotonicError = validateMonotonicRepairTaskPercents(effectivePreRepair, cleanStages);
+    if (monotonicError) {
+      throw new Error(monotonicError);
+    }
+  }
+  const payload = {
+    stages: cleanStages,
+    progressPercent: pct,
+    observation: String(observation ?? task.observation ?? '').trim().slice(0, 150),
+    updatedAt: serverTimestamp(),
+  };
+  if (updateCalibrationAndPreWork) {
+    payload.preRepairWorkDays = effectivePreRepair;
+    const cleanCal = normalizeOptionalPercent(calibratedProgressPercent);
+    payload.calibratedProgressPercent = cleanCal != null ? cleanCal : deleteField();
+  }
+  await commitWriteQueued(
+    updateDoc(doc(db, 'projects', project.id, 'tasks', task.id), payload)
+  );
+  try {
+    await syncProjectSummaryFromTasks(project);
+  } catch (err) {
+    if (!isOfflineFirestoreError(err)) throw err;
+  }
+}
+
+export async function updateTaskDetails(project, task, { title, subtitle, sortOrder, observation, stages }) {
+  requireUser();
+  const cleanTitle = String(title || '').trim().slice(0, 100);
+  if (!cleanTitle) throw new Error('El nombre de la pala no puede estar vacío');
+  const cleanSubtitle = String(subtitle || '').trim().slice(0, 100);
+  const parsedSort = Number.parseInt(sortOrder, 10);
+  const cleanSortOrder = Number.isFinite(parsedSort)
+    ? Math.max(0, Math.min(1000000, parsedSort))
+    : Math.max(0, Number(task?.sortOrder || 0));
+  const cleanObs = String(observation ?? task?.observation ?? '').trim().slice(0, 150);
+  const cleanStages = normalizeStagesForSave(stages || []);
+  if (cleanStages.length === 0) throw new Error('La pala debe conservar al menos un procedimiento');
+  const done = cleanStages.filter((s) => s.completed).length;
+  const pct = Math.round((done * 100) / cleanStages.length);
+
   await commitWriteQueued(
     updateDoc(doc(db, 'projects', project.id, 'tasks', task.id), {
+      title: cleanTitle,
+      subtitle: cleanSubtitle,
+      sortOrder: cleanSortOrder,
+      observation: cleanObs,
       stages: cleanStages,
       progressPercent: pct,
-      observation: String(observation ?? task.observation ?? '').trim().slice(0, 150),
       updatedAt: serverTimestamp(),
     })
   );
@@ -1960,7 +2039,7 @@ export async function upsertAttendanceBatch({
     let handledViaTx = false;
     if (isDeviceOnline()) {
       try {
-        const rec = await runTransaction(db, async (tx) => {
+        const rec = await runTransactionWithTimeout(async (tx) => {
           const snap = await tx.get(attRef);
           const mutation = buildMutation(
             m,
@@ -1975,7 +2054,7 @@ export async function upsertAttendanceBatch({
             tx.update(attRef, mutation.updates);
           }
           return mutation.record;
-        });
+        }, 6000);
         savedRecords.push(rec);
         handledViaTx = true;
       } catch (err) {
@@ -4166,8 +4245,11 @@ export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
           completedDate: st.completed ? String(st.completedDate || '').trim().slice(0, 32) : '',
           plannedDate: st.plannedDate || '',
           workDays: Array.isArray(st.workDays) ? st.workDays : [],
+          calibratedPercent: normalizeOptionalPercent(st.calibratedPercent),
         }))
       );
+      const cleanPreRepair = normalizeStageWorkDays(task.preRepairWorkDays || []);
+      const cleanTaskCal = normalizeOptionalPercent(task.calibratedProgressPercent);
       if (!existingTask || !existingTask.exists()) {
         childOps.push((batch) => {
           const payload = {
@@ -4191,6 +4273,8 @@ export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           };
+          if (cleanPreRepair.length > 0) payload.preRepairWorkDays = cleanPreRepair;
+          if (cleanTaskCal != null) payload.calibratedProgressPercent = cleanTaskCal;
           if (bodegueros.length) payload.bodegueroEmails = bodegueros;
           if (supervisors.length) payload.supervisorEmails = supervisors;
           batch.set(tRef, payload);
@@ -4203,6 +4287,8 @@ export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
             sortOrder: Math.max(0, Math.min(1000000, Number(task.sortOrder || 0))),
             progressPercent: Math.max(0, Math.min(100, Number(task.progressPercent || 0))),
             stages: cleanStages,
+            preRepairWorkDays: cleanPreRepair,
+            calibratedProgressPercent: cleanTaskCal != null ? cleanTaskCal : deleteField(),
             firstPartDate: String(task.firstPartDate || '').slice(0, 32),
             secondPartDate: String(task.secondPartDate || '').slice(0, 32),
             hoistResult: task.hoistResult || '',

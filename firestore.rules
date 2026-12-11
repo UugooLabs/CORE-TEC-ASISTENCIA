@@ -54,13 +54,15 @@ service cloud.firestore {
     }
 
     function isValidOptionalEmailList(data, fieldName) {
-      return !(fieldName in data) ||
-             (data[fieldName] is list && data[fieldName].size() >= 1 && data[fieldName].size() <= 30);
+      let d = data;
+      return !(fieldName in d) ||
+             (d[fieldName] is list && d[fieldName].size() >= 1 && d[fieldName].size() <= 30);
     }
 
     function isValidOptionalEmailListAllowEmpty(data, fieldName) {
-      return !(fieldName in data) ||
-             (data[fieldName] is list && data[fieldName].size() <= 30);
+      let d = data;
+      return !(fieldName in d) ||
+             (d[fieldName] is list && d[fieldName].size() <= 30);
     }
 
     function isValidAdminTiersMap(data) {
@@ -198,54 +200,112 @@ service cloud.firestore {
              data.notes is string && data.notes.size() <= 200;
     }
 
+    function isValidPercentValue(val) {
+      return val == null || ((val is int || val is float) && val >= 0 && val <= 100);
+    }
+
     function isValidStageWorkDay(entry) {
       return entry is map &&
              entry.keys().hasAll(['date']) &&
-             entry.keys().hasOnly(['date', 'note']) &&
+             entry.keys().hasOnly(['date', 'note', 'calibratedPercent']) &&
              entry.date is string && entry.date.size() >= 1 && entry.date.size() <= 32 &&
-             (!('note' in entry) || (entry.note is string && entry.note.size() <= 200));
+             (!('note' in entry) || (entry.note is string && entry.note.size() <= 200)) &&
+             (!('calibratedPercent' in entry) || isValidPercentValue(entry.calibratedPercent));
     }
 
-    function isValidStageEntry(stage) {
-      return stage is map &&
-             stage.keys().hasAll(['stageId', 'name', 'completed']) &&
-             stage.keys().hasOnly(['stageId', 'name', 'completed', 'completedDate', 'plannedDate', 'workDays']) &&
-             stage.stageId is string && stage.stageId.size() >= 1 && stage.stageId.size() <= 64 &&
-             stage.name is string && stage.name.size() >= 1 && stage.name.size() <= 80 &&
-             stage.completed is bool &&
-             (!('completedDate' in stage) || (stage.completedDate is string && stage.completedDate.size() <= 32)) &&
-             (!('plannedDate' in stage) || (stage.plannedDate is string && stage.plannedDate.size() <= 32)) &&
-             (!('workDays' in stage) || (
-               stage.workDays is list &&
-               stage.workDays.size() <= 60 &&
-               (stage.workDays.size() == 0 || isValidStageWorkDay(stage.workDays[0])) &&
-               (stage.workDays.size() <= 1 || isValidStageWorkDay(stage.workDays[stage.workDays.size() - 1]))
-             ));
+    function isValidWorkDaysList(l) {
+      return l is list &&
+             l.size() <= 60 &&
+             (l.size() == 0 || isValidStageWorkDay(l[0])) &&
+             (l.size() <= 1 || (l[l.size() - 1] is map && l[l.size() - 1].date is string));
     }
 
-    function isValidSharedTask(data, projectId) {
-      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
-             data.projectId is string && data.projectId == projectId &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
-             data.memberEmails[0] is string &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
-             data.editorEmails[0] is string &&
-             isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
-             isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
-             isValidOptionalEmailList(data, 'adminEmails') &&
-             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
-             data.subtitle is string && data.subtitle.size() <= 100 &&
-             data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 1000000 &&
-             data.progressPercent is int && data.progressPercent >= 0 && data.progressPercent <= 100 &&
-             data.firstPartDate is string && data.firstPartDate.size() <= 32 &&
-             data.secondPartDate is string && data.secondPartDate.size() <= 32 &&
-             (!('hoistResult' in data) || (data.hoistResult is string && data.hoistResult in ['', 'CERTIFICADO', 'NO_CERTIFICADO'])) &&
-             data.observation is string && data.observation.size() <= 150 &&
-             data.stages is list && data.stages.size() <= 30 &&
-             (data.stages.size() == 0 || isValidStageEntry(data.stages[0])) &&
-             data.deleted is bool &&
-             data.deletedAtMillis is int && data.deletedAtMillis >= 0 &&
-             data.deletedByEmail is string && data.deletedByEmail.size() <= 120;
+    function isValidStageEntry(s) {
+      return s is map &&
+             s.keys().hasAll(['stageId', 'name', 'completed']) &&
+             s.keys().hasOnly(['stageId', 'name', 'completed', 'completedDate', 'plannedDate', 'workDays', 'calibratedPercent']) &&
+             s.stageId is string && s.stageId.size() >= 1 && s.stageId.size() <= 64 &&
+             s.name is string && s.name.size() >= 1 && s.name.size() <= 80 &&
+             s.completed is bool &&
+             (!('completedDate' in s) || (s.completedDate is string && s.completedDate.size() <= 32)) &&
+             (!('plannedDate' in s) || (s.plannedDate is string && s.plannedDate.size() <= 32)) &&
+             (!('calibratedPercent' in s) || isValidPercentValue(s.calibratedPercent)) &&
+             (!('workDays' in s) || isValidWorkDaysList(s.workDays));
+    }
+
+    function isValidTaskContentFields(d) {
+      return d.title is string && d.title.size() >= 1 && d.title.size() <= 100 &&
+             d.subtitle is string && d.subtitle.size() <= 100 &&
+             d.sortOrder is int && d.sortOrder >= 0 && d.sortOrder <= 1000000 &&
+             d.progressPercent is int && d.progressPercent >= 0 && d.progressPercent <= 100 &&
+             d.firstPartDate is string && d.firstPartDate.size() <= 32 &&
+             d.secondPartDate is string && d.secondPartDate.size() <= 32 &&
+             (!('hoistResult' in d) || (d.hoistResult is string && d.hoistResult in ['', 'CERTIFICADO', 'NO_CERTIFICADO'])) &&
+             d.observation is string && d.observation.size() <= 150 &&
+             (!('calibratedProgressPercent' in d) || isValidPercentValue(d.calibratedProgressPercent)) &&
+             (!('preRepairWorkDays' in d) || isValidWorkDaysList(d.preRepairWorkDays)) &&
+             d.stages is list && d.stages.size() <= 30 &&
+             (d.stages.size() == 0 || isValidStageEntry(d.stages[0])) &&
+             d.deleted is bool &&
+             d.deletedAtMillis is int && d.deletedAtMillis >= 0 &&
+             d.deletedByEmail is string && d.deletedByEmail.size() <= 120;
+    }
+
+    function isValidSharedTask(d, projectId) {
+      return d.ownerId is string && d.ownerId.size() >= 1 && d.ownerId.size() <= 128 &&
+             d.projectId is string && d.projectId == projectId &&
+             d.memberEmails is list && d.memberEmails.size() >= 1 && d.memberEmails.size() <= 30 &&
+             d.memberEmails[0] is string &&
+             d.editorEmails is list && d.editorEmails.size() >= 1 && d.editorEmails.size() <= 30 &&
+             d.editorEmails[0] is string &&
+             isValidOptionalEmailListAllowEmpty(d, 'bodegueroEmails') &&
+             isValidOptionalEmailListAllowEmpty(d, 'supervisorEmails') &&
+             isValidOptionalEmailList(d, 'adminEmails') &&
+             isValidTaskContentFields(d);
+    }
+
+    function canUpdateSharedTask(projectId) {
+      let req = request.resource.data;
+      let res = resource.data;
+      return req.ownerId == res.ownerId &&
+             req.projectId == res.projectId &&
+             req.createdAt == res.createdAt &&
+             isValidTimestamp(req.updatedAt) &&
+             (
+               // Action 3: Admin/Owner syncs team lists when project team changes
+               (
+                 req.diff(res).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
+                 isProjectAdmin(res) &&
+                 req.memberEmails is list && req.memberEmails.size() >= 1 && req.memberEmails.size() <= 30 &&
+                 req.editorEmails is list && req.editorEmails.size() >= 1 && req.editorEmails.size() <= 30 &&
+                 isValidOptionalEmailListAllowEmpty(req, 'bodegueroEmails') &&
+                 isValidOptionalEmailListAllowEmpty(req, 'supervisorEmails') &&
+                 isValidOptionalEmailList(req, 'adminEmails')
+               ) ||
+               (
+                 isValidTaskContentFields(req) &&
+                 (
+                   // Action 2b: Supervisor, Técnico, Bodeguero mark progress/dates/observations without calibration or stage add/delete
+                   (
+                     req.diff(res).affectedKeys().hasOnly(['progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'updatedAt']) &&
+                     req.stages.size() == res.stages.size() &&
+                     isProjectEditor(res)
+                   ) ||
+                   // Action 2a: Administrativo Gold/Platinum updates pre-repair work days and calibrated percents
+                   (
+                     req.diff(res).affectedKeys().hasOnly(['progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'preRepairWorkDays', 'calibratedProgressPercent', 'updatedAt']) &&
+                     req.stages.size() == res.stages.size() &&
+                     isProjectApproverAdmin(projectId, res)
+                   ) ||
+                   // Action 1: ONLY Administrativo Platinum edits task metadata, adds/removes stages, or trashes/restores tasks
+                   (
+                     req.diff(res).affectedKeys().hasOnly(['title', 'subtitle', 'sortOrder', 'progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'preRepairWorkDays', 'calibratedProgressPercent', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'updatedAt']) &&
+                     exists(/databases/$(database)/documents/projects/$(projectId)) &&
+                     isProjectPlatinumAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data)
+                   )
+                 )
+               )
+             );
     }
 
     function isValidTaskVoiceNote(data, projectId, taskId) {
@@ -610,7 +670,7 @@ service cloud.firestore {
                          isValidId(taskId) &&
                          hasVerifiedEmail() &&
                          incoming().keys().hasAll(['ownerId', 'projectId', 'memberEmails', 'editorEmails', 'title', 'subtitle', 'sortOrder', 'progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'observation', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['ownerId', 'projectId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'title', 'subtitle', 'sortOrder', 'progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['ownerId', 'projectId', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'title', 'subtitle', 'sortOrder', 'progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'preRepairWorkDays', 'calibratedProgressPercent', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'createdAt', 'updatedAt']) &&
                          isValidSharedTask(incoming(), projectId) &&
                          isValidTimestamp(incoming().createdAt) &&
                          isValidTimestamp(incoming().updatedAt) &&
@@ -620,31 +680,7 @@ service cloud.firestore {
 
         allow update: if isValidId(projectId) &&
                          isValidId(taskId) &&
-                         request.resource.data.ownerId == resource.data.ownerId &&
-                         request.resource.data.projectId == resource.data.projectId &&
-                         request.resource.data.createdAt == resource.data.createdAt &&
-                         isValidTimestamp(request.resource.data.updatedAt) &&
-                         (
-                           // Action 1: ONLY Administrativo Platinum can edit task metadata, add/remove stages, or trash/restore tasks
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'subtitle', 'sortOrder', 'progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'deleted', 'deletedAtMillis', 'deletedByEmail', 'updatedAt']) &&
-                             exists(/databases/$(database)/documents/projects/$(projectId)) &&
-                             isProjectPlatinumAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data)
-                           ) ||
-                           // Action 2: Gold Admin, Supervisor, Técnico, Bodeguero can mark progress on existing stages, dates, hoistResult, and observations, but CANNOT add/delete stages or soft-delete tasks
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['progressPercent', 'stages', 'firstPartDate', 'secondPartDate', 'hoistResult', 'observation', 'updatedAt']) &&
-                             request.resource.data.deleted == resource.data.deleted &&
-                             request.resource.data.stages.size() == resource.data.stages.size() &&
-                             isProjectEditor(resource.data)
-                           ) ||
-                           // Action 3: Admin/Owner syncs memberEmails/editorEmails/bodegueroEmails/supervisorEmails/adminEmails when project team changes
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
-                             isProjectAdmin(resource.data)
-                           )
-                         ) &&
-                         isValidSharedTask(request.resource.data, projectId);
+                         canUpdateSharedTask(projectId);
 
         allow delete: if isValidId(projectId) &&
                          isValidId(taskId) &&

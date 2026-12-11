@@ -66,6 +66,7 @@ import {
   requestLiveGpsFix,
   showToast,
 } from './ui-helpers.js';
+import { isIosSafari, isIosStandalone } from './firebase-config.js';
 import { openWorkerFichaDetailModal } from './views-profiles.js';
 import { downloadExcelWorkbook } from './xlsx-exporter.js';
 
@@ -73,6 +74,20 @@ const MONTHS_ES = [
   'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
   'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
 ];
+
+async function canAutoWarmGpsOnModalOpen() {
+  if (typeof navigator === 'undefined') return false;
+  if (!isIosSafari() && !isIosStandalone()) return true;
+  try {
+    if (navigator.permissions?.query) {
+      const perm = await navigator.permissions.query({ name: 'geolocation' });
+      return perm?.state === 'granted';
+    }
+  } catch {
+    // Ignore Permissions API errors on older WebKit
+  }
+  return false;
+}
 
 function showLocationRequiredLastResortModal({ errorMessage, onLocationAcquired }) {
   openOverlayAlert({
@@ -844,6 +859,7 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
   root.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
+    try {
     const state = getState();
     const activeProjects = state.projects.filter((p) => !p.deleted);
     const isCorporateSolo = !!state.capabilities?.isCorporateSolo;
@@ -996,6 +1012,7 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
     const isActorEligible =
       !state.workerProfilesLoaded ||
       isAttendanceEligibleIdentity(state.workerProfiles, state.userEmail);
+    const extraForProject = (state.attExtraMembersByProject || {})[project.id] || [];
     const roster = isSoloAttendanceLocked
       ? (isActorEligible ? [{ email: state.userEmail, displayName: resolveProfileDisplayName(state.userEmail, state.userDisplayName, state.workerProfiles, activeProjects) }] : [])
       : predefinedProjectCrewMembers(
@@ -1089,6 +1106,10 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         return;
       }
       openPastDateModal(project, selectedCrewMembers, roster, state, isApprover, myRole);
+    }
+    } catch (err) {
+      console.error('[Attendance] action error:', err);
+      showToast(err?.message || 'Error al procesar asistencia');
     }
   });
 }
@@ -1216,11 +1237,12 @@ function openCrewConfirmModal({
   const cachedGps = getCachedGpsCoordinates();
   const gpsState = {
     coords: cachedGps,
-    locating: !cachedGps,
+    locating: false,
     denied: false,
     error: '',
   };
   const gpsCancelRef = { cancel: null };
+  let isModalClosed = false;
 
   const scheduledStartMins = scheduledStartMinutesForDate(activeSchedulePolicy, todayKey);
   const scheduledStartLabel = `${String(Math.floor(scheduledStartMins / 60)).padStart(2, '0')}:${String(scheduledStartMins % 60).padStart(2, '0')}`;
@@ -1397,10 +1419,12 @@ function openCrewConfirmModal({
 
       const triggerGpsCapture = (forceFresh = false) => {
         gpsCancelRef.cancel?.();
+        gpsState.locating = true;
         requestLiveGpsFix({
           forceFresh,
           cancelRef: gpsCancelRef,
           onStatus: (st) => {
+            if (isModalClosed) return;
             gpsState.coords = st.coords || null;
             gpsState.locating = st.status === 'locating';
             gpsState.denied = !!st.denied;
@@ -1540,6 +1564,7 @@ function openCrewConfirmModal({
         }
       }, 10000);
       registerOnClose?.(() => {
+        isModalClosed = true;
         clearInterval(clockTickTimer);
         gpsCancelRef.cancel?.();
         closeOverlayAlert();
@@ -1810,7 +1835,11 @@ function openCrewConfirmModal({
       renderCrewChips();
       syncDynamicSections();
       if (!gpsState.coords) {
-        triggerGpsCapture(false);
+        canAutoWarmGpsOnModalOpen().then((allowWarm) => {
+          if (allowWarm && !isModalClosed && !gpsState.coords) {
+            triggerGpsCapture(false);
+          }
+        });
       }
     }
   );
@@ -1840,7 +1869,12 @@ function openTodayLunchModal({
       ? ' · Sin conexión: guardado en Pendiente de carga'
       : '';
 
+  const soloLunchLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
   const saveLunch = async (lunchVal, close) => {
+    if (!soloLunchLocked && (!selectedCrewMembers || selectedCrewMembers.length === 0)) {
+      showToast('Selecciona o añade un integrante con ficha y código.');
+      return;
+    }
     try {
       await upsertAttendanceBatch({
         project,
@@ -1865,7 +1899,6 @@ function openTodayLunchModal({
     }
   };
 
-  const soloLunchLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
   openModal(
     'Hora de almuerzo',
     `<div class="list-stack">
@@ -1940,10 +1973,11 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
   const cachedGps = getCachedGpsCoordinates();
   const gpsState = {
     coords: cachedGps,
-    locating: !cachedGps,
+    locating: false,
     error: '',
   };
   const gpsCancelRef = { cancel: null };
+  let isModalClosed = false;
 
   const renderMemberChips = (container) => {
     if (!container) return;
@@ -2070,10 +2104,12 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
       };
       const triggerPdGps = (forceFresh = false) => {
         gpsCancelRef.cancel?.();
+        gpsState.locating = true;
         requestLiveGpsFix({
           forceFresh,
           cancelRef: gpsCancelRef,
           onStatus: (st) => {
+            if (isModalClosed) return;
             gpsState.coords = st.coords || null;
             gpsState.locating = st.status === 'locating';
             gpsState.denied = !!st.denied;
@@ -2082,6 +2118,7 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
         });
       };
       registerOnClose?.(() => {
+        isModalClosed = true;
         gpsCancelRef.cancel?.();
         closeOverlayAlert();
       });
@@ -2093,7 +2130,13 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
       };
       syncHolidayBtn();
       syncSubmitAndLocation();
-      if (!gpsState.coords) triggerPdGps(false);
+      if (!gpsState.coords) {
+        canAutoWarmGpsOnModalOpen().then((allowWarm) => {
+          if (allowWarm && !isModalClosed && !gpsState.coords) {
+            triggerPdGps(false);
+          }
+        });
+      }
 
       if (holidayBtn) {
         holidayBtn.onclick = () => {
@@ -2110,6 +2153,9 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
           return showToast('Debes ingresar hora de entrada antes de registrar la salida.');
         }
         const membersList = [...chosen].map((em) => memberMap.get(em) || { email: em, displayName: em.split('@')[0] });
+        if (!soloLocked && membersList.length === 0) {
+          return showToast('Selecciona al menos un integrante con ficha y código.');
+        }
         isSubmitting = true;
         if (submitBtn) {
           submitBtn.disabled = true;
@@ -2178,6 +2224,9 @@ function openPastDateModal(project, initialMembers, roster, state, isApprover, m
         const exitVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-exit')?.value);
         if (workType !== 'CASA' && exitVal && !entryVal) {
           return showToast('Debes ingresar hora de entrada antes de registrar la salida.');
+        }
+        if (!soloLocked && chosen.size === 0) {
+          return showToast('Selecciona al menos un integrante con ficha y código.');
         }
         if (gpsState.coords) {
           await submitPastAttendance(gpsState.coords);

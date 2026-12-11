@@ -1785,6 +1785,133 @@ export function normalizeDdMmYyyyOrEmpty(raw) {
   return clean;
 }
 
+export function normalizeOptionalPercent(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const clamped = Math.max(0, Math.min(100, n));
+  return Math.round(clamped * 100) / 100;
+}
+
+function formatRepairPctForMsg(pct) {
+  const rounded = Math.round(Number(pct || 0) * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : Number(rounded.toFixed(2)).toString();
+}
+
+function collectRepairTimedPercentPoints(preRepairWorkDays = [], stages = []) {
+  const points = [];
+  for (const wd of normalizeStageWorkDays(preRepairWorkDays)) {
+    const pct = normalizeOptionalPercent(wd?.calibratedPercent);
+    if (pct != null && wd?.date) {
+      points.push({ date: wd.date, sortKey: ddMmYyyySortKey(wd.date), phaseOrder: -1, percent: pct });
+    }
+  }
+  (stages || []).forEach((stage, idx) => {
+    const wds = normalizeStageWorkDays(stage?.workDays);
+    const wdPctDates = new Set();
+    for (const wd of wds) {
+      const pct = normalizeOptionalPercent(wd?.calibratedPercent);
+      if (pct != null && wd?.date) {
+        wdPctDates.add(wd.date);
+        points.push({ date: wd.date, sortKey: ddMmYyyySortKey(wd.date), phaseOrder: idx, percent: pct });
+      }
+    }
+    const stPct = normalizeOptionalPercent(stage?.calibratedPercent);
+    if (stPct != null) {
+      const effDate = stage?.completed && stage?.completedDate
+        ? normalizeDdMmYyyyOrEmpty(stage.completedDate)
+        : wds.length > 0
+        ? wds[wds.length - 1].date
+        : '';
+      if (effDate && !wdPctDates.has(effDate)) {
+        points.push({ date: effDate, sortKey: ddMmYyyySortKey(effDate), phaseOrder: idx, percent: stPct });
+      }
+    }
+  });
+  return points.sort((a, b) => a.sortKey.localeCompare(b.sortKey) || a.phaseOrder - b.phaseOrder);
+}
+
+export function boundsForRepairDatePercent(targetDate, targetStageIndex, preRepairWorkDays = [], stages = []) {
+  const cleanTarget = normalizeDdMmYyyyOrEmpty(targetDate);
+  if (!cleanTarget) return { minPercent: null, minDate: null, maxPercent: null, maxDate: null };
+  const targetSortKey = ddMmYyyySortKey(cleanTarget);
+  const points = collectRepairTimedPercentPoints(preRepairWorkDays, stages);
+  let minPercent = null;
+  let minDate = null;
+  let maxPercent = null;
+  let maxDate = null;
+  for (const pt of points) {
+    if (pt.date === cleanTarget && pt.phaseOrder === targetStageIndex) continue;
+    const isBefore = pt.sortKey < targetSortKey || (pt.sortKey === targetSortKey && pt.phaseOrder < targetStageIndex);
+    const isAfter = pt.sortKey > targetSortKey || (pt.sortKey === targetSortKey && pt.phaseOrder > targetStageIndex);
+    if (isBefore && (minPercent == null || pt.percent >= minPercent)) {
+      minPercent = pt.percent;
+      minDate = pt.date;
+    }
+    if (isAfter && (maxPercent == null || pt.percent <= maxPercent)) {
+      maxPercent = pt.percent;
+      maxDate = pt.date;
+    }
+  }
+  return { minPercent, minDate, maxPercent, maxDate };
+}
+
+export function validateMonotonicRepairTaskPercents(preRepairWorkDays = [], stages = []) {
+  const points = collectRepairTimedPercentPoints(preRepairWorkDays, stages);
+  let prevBest = null;
+  for (const pt of points) {
+    if (prevBest && pt.percent + 1e-6 < prevBest.percent) {
+      return `El porcentaje del ${pt.date} (${formatRepairPctForMsg(pt.percent)}%) no puede ser menor al de la fecha anterior ${prevBest.date} (${formatRepairPctForMsg(prevBest.percent)}%).`;
+    }
+    prevBest = pt;
+  }
+  let latestPct = null;
+  let latestLabel = '';
+  for (const wd of normalizeStageWorkDays(preRepairWorkDays)) {
+    const pct = normalizeOptionalPercent(wd?.calibratedPercent);
+    if (pct != null && (latestPct == null || pct >= latestPct)) {
+      latestPct = pct;
+      latestLabel = wd.date;
+    }
+  }
+  for (const stage of stages || []) {
+    const wds = normalizeStageWorkDays(stage?.workDays);
+    const effDate = stage?.completed && stage?.completedDate
+      ? normalizeDdMmYyyyOrEmpty(stage.completedDate)
+      : wds.length > 0
+      ? wds[wds.length - 1].date
+      : '';
+    const stPct = normalizeOptionalPercent(stage?.calibratedPercent);
+    if (!effDate && stPct != null) {
+      if (latestPct != null && stPct + 1e-6 < latestPct) {
+        return `El porcentaje de "${stage?.name || 'procedimiento'}" (${formatRepairPctForMsg(stPct)}%) no puede ser menor al de la fecha anterior ${latestLabel} (${formatRepairPctForMsg(latestPct)}%).`;
+      }
+      latestPct = stPct;
+      latestLabel = stage?.name || 'procedimiento';
+    }
+  }
+  return null;
+}
+
+export function resolvedRepairDateCalibratedPercent(task) {
+  const points = collectRepairTimedPercentPoints(task?.preRepairWorkDays || [], task?.stages || []);
+  if (points.length > 0) return points[points.length - 1].percent;
+  let last = null;
+  for (const st of task?.stages || []) {
+    const pct = normalizeOptionalPercent(st?.calibratedPercent);
+    if (pct != null) last = pct;
+  }
+  return last;
+}
+
+export function resolvedRepairReportedPercent(task) {
+  const cal = normalizeOptionalPercent(task?.calibratedProgressPercent);
+  if (cal != null) return cal;
+  const dateOrStageCal = resolvedRepairDateCalibratedPercent(task);
+  if (dateOrStageCal != null) return dateOrStageCal;
+  return Math.max(0, Math.min(100, Number(task?.progressPercent || 0)));
+}
+
 export function normalizeStageWorkDays(workDays) {
   if (!Array.isArray(workDays) || workDays.length === 0) return [];
   const byDate = new Map();
@@ -1794,8 +1921,10 @@ export function normalizeStageWorkDays(workDays) {
     const cleanNote = String(entry?.note || '').trim().slice(0, 200);
     const prev = byDate.get(cleanDate);
     const note = cleanNote || prev?.note || '';
+    const cal = normalizeOptionalPercent(entry?.calibratedPercent) ?? prev?.calibratedPercent ?? null;
     const obj = { date: cleanDate };
     if (note) obj.note = note;
+    if (cal != null) obj.calibratedPercent = cal;
     byDate.set(cleanDate, obj);
   });
   return [...byDate.values()]
@@ -1825,6 +1954,8 @@ export function normalizeStagesForSave(stages, defaultDate = formatDisplayDate(c
     if (planned) out.plannedDate = planned;
     const workDays = normalizeStageWorkDays(s?.workDays);
     if (workDays.length > 0) out.workDays = workDays;
+    const cal = normalizeOptionalPercent(s?.calibratedPercent);
+    if (cal != null) out.calibratedPercent = cal;
     return out;
   });
 }

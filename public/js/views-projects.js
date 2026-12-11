@@ -6,6 +6,7 @@ import {
   DEFAULT_REPAIR_STAGES,
   PROJECT_TYPES,
   adminTierForEmail,
+  boundsForRepairDatePercent,
   computeProjectSummary,
   ddMmYyyySortKey,
   effectiveRoleForProject,
@@ -14,7 +15,11 @@ import {
   isProjectAttendanceExempt,
   normalizeDdMmYyyyOrEmpty,
   normalizeEmail,
+  normalizeOptionalPercent,
   normalizeStageWorkDays,
+  resolvedRepairDateCalibratedPercent,
+  resolvedRepairReportedPercent,
+  validateMonotonicRepairTaskPercents,
 } from './models.js';
 import { downloadRepairProgressExcelWorkbook } from './repair-excel.js';
 import {
@@ -56,6 +61,7 @@ import {
   updateHoistTask,
   updateProjectDetails,
   updateProjectReportDefaults,
+  updateTaskDetails,
   updateTaskStages,
 } from './repository.js';
 import { esc, openModal, renderAvatar, showToast } from './ui-helpers.js';
@@ -817,11 +823,18 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
   const isRepair = pType === 'REPARACION';
   const isExpanded = !isCleaning || (state?.expandedCleaningTaskIds || []).includes(task.id);
   const completedCount = stages.filter((s) => s.completed).length;
-  const cardAccent = pct >= 100 ? 'var(--primary)' : visual.accent;
+  const displayPct = isRepair ? resolvedRepairReportedPercent(task) : pct;
+  const hasUnitCalibrated = isRepair &&
+    (normalizeOptionalPercent(task.calibratedProgressPercent) != null || resolvedRepairDateCalibratedPercent(task) != null);
+  const preRepairDays = isRepair ? normalizeStageWorkDays(task.preRepairWorkDays) : [];
+  const cardAccent = displayPct >= 100 ? 'var(--primary)' : visual.accent;
   const roleForRepair = effectiveRoleForProject(project, state?.capabilities, state?.userEmail, state?.userUid);
   const isAdminRepair = roleForRepair === 'OWNER' || roleForRepair === 'ADMIN';
   const tierForRepair = state?.capabilities?.effectiveAdminTier || adminTierForEmail(project, state?.userEmail || '');
   const canManageRepairDates = isRepair && isAdminRepair && tierForRepair !== 'CORPORATE';
+  const pctLabelText = hasUnitCalibrated
+    ? `${completedCount}/${stages.length} completadas · ${displayPct}% (Calibrado; calc: ${pct}%)`
+    : `${completedCount}/${stages.length} completadas · ${pct}%`;
 
   return `
     <div class="card" style="padding:13px;">
@@ -832,13 +845,23 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
             ${task._hasPendingWrites ? `<span class="badge badge-standby">⏳</span>` : ''}
           </div>
           ${task.subtitle ? `<div class="muted">${esc(task.subtitle)}</div>` : ''}
-          <div style="font-size:12px;font-weight:700;color:${cardAccent};font-variant-numeric:tabular-nums;">${completedCount}/${stages.length} completadas · ${pct}%</div>
+          <div style="font-size:12px;font-weight:700;color:${cardAccent};font-variant-numeric:tabular-nums;">${pctLabelText}</div>
+          ${
+            isRepair && preRepairDays.length > 0
+              ? `<div class="muted" style="font-size:11px;">🛠️ Trabajos previos: ${preRepairDays.length} día(s) (${esc(preRepairDays[0].date)})</div>`
+              : ''
+          }
         </button>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
-          ${renderCircularGauge(pct, cardAccent, 44, 5, 11)}
+          ${renderCircularGauge(displayPct, cardAccent, 44, 5, 11)}
           ${
             isCleaning
               ? `<button type="button" class="icon-btn" style="min-width:36px;height:36px;padding:0;background:transparent;" data-action="toggle-cleaning-task" data-task="${esc(task.id)}" aria-label="${isExpanded ? 'Contraer' : 'Expandir'}">${isExpanded ? '▲' : '▼'}</button>`
+              : ''
+          }
+          ${
+            isPlatinum && isRepair
+              ? `<button type="button" class="icon-btn" style="min-width:36px;height:36px;padding:0;background:transparent;color:var(--primary);" data-action="edit-repair-blade" data-project="${esc(project.id)}" data-task="${esc(task.id)}" title="Editar datos de la pala" aria-label="Editar ${esc(task.title)}">✏️</button>`
               : ''
           }
           ${
@@ -849,7 +872,7 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
         </div>
       </div>
       <div class="progress-track" style="height:6px;margin-top:8px;">
-        <div class="progress-fill" style="width:${pct}%;background:${cardAccent};"></div>
+        <div class="progress-fill" style="width:${displayPct}%;background:${cardAccent};"></div>
       </div>
       ${
         isExpanded
@@ -860,12 +883,14 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
                     const wd = normalizeStageWorkDays(st.workDays);
                     const notedWd = wd.filter((x) => !!x.note);
                     const latestNote = notedWd[notedWd.length - 1];
+                    const stCal = normalizeOptionalPercent(st.calibratedPercent);
                     return `
                       <div style="display:flex;flex-direction:column;">
                         <div style="display:flex;align-items:center;gap:4px;">
                           <button type="button" class="chk-stage-row" style="flex:1;min-width:0;" ${!canEdit ? 'disabled' : ''} data-action="toggle-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}" data-stage="${idx}">
                             <span class="chk-box ${st.completed ? 'checked' : ''}">${st.completed ? '✓' : ''}</span>
                             <span class="chk-stage-name ${st.completed ? 'checked' : ''}">${esc(st.name)}</span>
+                            ${isRepair && stCal != null ? `<span class="repair-stage-pill repair-pill-done">${stCal}%</span>` : ''}
                             ${wd.length > 0 ? `<span class="repair-stage-pill repair-pill-worked">${wd.length}d</span>` : ''}
                             ${!st.completed && st.plannedDate ? `<span class="repair-stage-pill repair-pill-planned">${esc(st.plannedDate.slice(0, 5))}</span>` : ''}
                             ${st.completed && st.completedDate ? `<span style="font-size:11px;font-weight:700;color:${cardAccent};font-variant-numeric:tabular-nums;flex-shrink:0;">${esc(st.completedDate.slice(0, 5))}</span>` : ''}
@@ -890,6 +915,11 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
                   })
                   .join('')}
               </div>
+              ${
+                canManageRepairDates
+                  ? `<button type="button" class="btn btn-secondary btn-sm btn-block" style="margin-top:8px;" data-action="open-repair-calibration" data-project="${esc(project.id)}" data-task="${esc(task.id)}">🎛️ Trabajos previos y calibración %</button>`
+                  : ''
+              }
               ${
                 isPlatinum && stages.length < 30
                   ? `<button type="button" class="btn btn-secondary btn-sm btn-block" style="margin-top:8px;" data-action="add-custom-stage" data-project="${esc(project.id)}" data-task="${esc(task.id)}">＋ ${isCleaning ? 'Agregar parte' : 'Agregar etapa'}</button>`
@@ -1117,6 +1147,17 @@ export function bindProjectEvents(root, state, { setState }) {
         }
         openRepairStageCalendarModal(p, t, idx);
       }
+    } else if (action === 'open-repair-calibration') {
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      if (p && t) {
+        const roleNow = effectiveRoleForProject(p, state.capabilities, state.userEmail, state.userUid);
+        const effTierNow = state.capabilities?.effectiveAdminTier || adminTierForEmail(p, state.userEmail || '');
+        if ((roleNow !== 'OWNER' && roleNow !== 'ADMIN') || effTierNow === 'CORPORATE') {
+          return showToast('Solo Administrativo Platinum o Gold puede calibrar porcentajes o registrar trabajos previos');
+        }
+        openRepairCalibrationModal(p, t);
+      }
     } else if (action === 'edit-stage-obs') {
       const p = state.projects.find((x) => x.id === btn.dataset.project);
       const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
@@ -1172,6 +1213,11 @@ export function bindProjectEvents(root, state, { setState }) {
           }
         );
       }
+    } else if (action === 'edit-repair-blade') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede editar datos de pala');
+      const p = state.projects.find((x) => x.id === btn.dataset.project);
+      const t = (state.tasksByProject[btn.dataset.project] || []).find((x) => x.id === btn.dataset.task);
+      if (p && t) openEditBladeRepairModal(p, t);
     } else if (action === 'trash-task') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede eliminar unidades');
       const p = state.projects.find((x) => x.id === btn.dataset.project);
@@ -1750,6 +1796,122 @@ function openEditHoistObservationModal(project, task) {
           });
           close();
           showToast('Observación guardada');
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+  );
+}
+
+function openEditBladeRepairModal(project, task) {
+  let stageDrafts = (Array.isArray(task.stages) ? task.stages : []).map((s) => ({
+    ...s,
+    stageId: String(s.stageId || `st_${Math.random().toString(36).slice(2, 10)}`),
+    name: String(s.name || ''),
+  }));
+
+  openModal(
+    `Editar pala · ${task.title}`,
+    `<form id="edit-blade-form" class="list-stack" style="gap:10px;">
+      <div class="field"><label>Nombre de la pala / unidad</label><input class="input" id="eb-title" maxlength="100" required value="${esc(task.title || '')}" /></div>
+      <div class="field"><label>Turbina / Zona / Referencia (opcional)</label><input class="input" id="eb-subtitle" maxlength="100" value="${esc(task.subtitle || '')}" placeholder="Ej. Borde de ataque 32m" /></div>
+      <div class="grid-2">
+        <div class="field"><label>Orden</label><input class="input" type="number" min="0" max="1000000" id="eb-sort" value="${Number(task.sortOrder || 0)}" /></div>
+        <div class="field"><label>Observación general</label><input class="input" id="eb-obs" maxlength="150" value="${esc(task.observation || '')}" /></div>
+      </div>
+      <div class="field">
+        <label>Procedimientos / Etapas (<span id="eb-stage-count">${stageDrafts.length}</span>)</label>
+        <div id="eb-stages-list" class="list-stack" style="gap:6px;"></div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <input class="input" id="eb-new-stage" maxlength="80" placeholder="Agregar procedimiento..." style="flex:1;" />
+        <button type="button" class="btn btn-tonal btn-sm" id="eb-add-stage">＋</button>
+      </div>
+      <button class="btn btn-primary btn-block" type="submit">Guardar cambios</button>
+    </form>`,
+    (body, close) => {
+      const stagesWrap = body.querySelector('#eb-stages-list');
+      const countEl = body.querySelector('#eb-stage-count');
+      const newStageInput = body.querySelector('#eb-new-stage');
+
+      const syncStageNamesFromInputs = () => {
+        stagesWrap.querySelectorAll('[data-eb-stage-idx]').forEach((inp) => {
+          const i = Number(inp.dataset.ebStageIdx);
+          if (stageDrafts[i]) stageDrafts[i].name = inp.value;
+        });
+      };
+
+      const renderStagesList = () => {
+        countEl.textContent = String(stageDrafts.length);
+        stagesWrap.innerHTML = stageDrafts
+          .map(
+            (st, idx) => `
+              <div style="display:flex;align-items:center;gap:4px;">
+                <input class="input" data-eb-stage-idx="${idx}" maxlength="80" value="${esc(st.name)}" placeholder="Paso ${idx + 1}${st.completed ? ' ✓' : ''}" style="flex:1;min-width:0;" />
+                <button type="button" class="icon-btn" style="min-width:34px;height:36px;padding:0;" data-eb-move-up="${idx}" ${idx === 0 ? 'disabled' : ''} aria-label="Subir">▲</button>
+                <button type="button" class="icon-btn" style="min-width:34px;height:36px;padding:0;" data-eb-move-down="${idx}" ${idx === stageDrafts.length - 1 ? 'disabled' : ''} aria-label="Bajar">▼</button>
+                ${stageDrafts.length > 1 ? `<button type="button" class="icon-btn" style="min-width:34px;height:36px;padding:0;color:var(--error);" data-eb-del="${idx}" aria-label="Quitar">✕</button>` : ''}
+              </div>
+            `
+          )
+          .join('');
+      };
+
+      renderStagesList();
+
+      stagesWrap.addEventListener('click', (ev) => {
+        const up = ev.target.closest('[data-eb-move-up]');
+        const down = ev.target.closest('[data-eb-move-down]');
+        const del = ev.target.closest('[data-eb-del]');
+        if (!up && !down && !del) return;
+        syncStageNamesFromInputs();
+        if (up) {
+          const i = Number(up.dataset.ebMoveUp);
+          if (i > 0) [stageDrafts[i - 1], stageDrafts[i]] = [stageDrafts[i], stageDrafts[i - 1]];
+        } else if (down) {
+          const i = Number(down.dataset.ebMoveDown);
+          if (i < stageDrafts.length - 1) [stageDrafts[i], stageDrafts[i + 1]] = [stageDrafts[i + 1], stageDrafts[i]];
+        } else if (del && stageDrafts.length > 1) {
+          const i = Number(del.dataset.ebDel);
+          stageDrafts = stageDrafts.filter((_, idx) => idx !== i);
+        }
+        renderStagesList();
+      });
+
+      body.querySelector('#eb-add-stage').onclick = () => {
+        syncStageNamesFromInputs();
+        const name = (newStageInput.value || '').trim().slice(0, 80);
+        if (!name || stageDrafts.length >= 30) return;
+        stageDrafts.push({
+          stageId: `st_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          completed: false,
+          completedDate: '',
+          plannedDate: '',
+          workDays: [],
+        });
+        newStageInput.value = '';
+        renderStagesList();
+      };
+
+      body.querySelector('#edit-blade-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        syncStageNamesFromInputs();
+        const cleanedStages = stageDrafts.map((s) => ({ ...s, name: String(s.name || '').trim() }));
+        if (cleanedStages.some((s) => !s.name)) {
+          return showToast('Todos los procedimientos deben tener nombre');
+        }
+        try {
+          await updateTaskDetails(project, task, {
+            title: body.querySelector('#eb-title').value,
+            subtitle: body.querySelector('#eb-subtitle').value,
+            sortOrder: body.querySelector('#eb-sort').value,
+            observation: body.querySelector('#eb-obs').value,
+            stages: cleanedStages,
+          });
+          close();
+          showToast('Datos de pala actualizados');
         } catch (err) {
           showToast(err.message);
         }
@@ -2401,6 +2563,18 @@ function fmtTripleDdMmYyyy(year, month, day) {
   return `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${String(year).padStart(4, '0')}`;
 }
 
+function parseOptionalCalibratedPctInput(raw) {
+  const clean = String(raw ?? '').trim().replace(',', '.');
+  if (!clean) return null;
+  const n = Number(clean);
+  return Number.isFinite(n) ? normalizeOptionalPercent(n) : null;
+}
+
+function fmtCalibratedPctInput(val) {
+  const norm = normalizeOptionalPercent(val);
+  return norm == null ? '' : String(norm);
+}
+
 function openRepairStageCalendarModal(project, task, stageIndex) {
   const stage = task.stages?.[stageIndex];
   if (!stage) return;
@@ -2419,13 +2593,43 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
   let completedDate = normalizeDdMmYyyyOrEmpty(stage.completedDate);
   let enableFuture = !completed && !!normalizeDdMmYyyyOrEmpty(stage.plannedDate);
   let plannedDate = normalizeDdMmYyyyOrEmpty(stage.plannedDate);
-  const workDaysMap = new Map(initialWd.map((x) => [x.date, x.note || '']));
+  let stageCalibratedText = fmtCalibratedPctInput(stage.calibratedPercent);
+  const workDaysMap = new Map(
+    initialWd.map((x) => [x.date, { note: x.note || '', calibratedPercent: normalizeOptionalPercent(x.calibratedPercent) }])
+  );
+
+  const buildCandidateStages = () => {
+    const finalCompletedDate = completed ? (completedDate || todayStr) : '';
+    const finalPlannedDate = !completed && enableFuture ? (plannedDate || selectedDate) : '';
+    const finalWorkDays = normalizeStageWorkDays(
+      [...workDaysMap.entries()].map(([date, ent]) => ({
+        date,
+        note: ent.note || '',
+        calibratedPercent: ent.calibratedPercent,
+      }))
+    );
+    const stageCal = parseOptionalCalibratedPctInput(stageCalibratedText);
+    return (task.stages || []).map((s, i) => {
+      if (i !== stageIndex) return s;
+      const next = {
+        ...s,
+        completed,
+        completedDate: finalCompletedDate,
+        plannedDate: finalPlannedDate,
+        workDays: finalWorkDays,
+      };
+      if (stageCal != null) next.calibratedPercent = stageCal;
+      else delete next.calibratedPercent;
+      return next;
+    });
+  };
 
   openModal(
     `📅 ${stage.name}`,
     `
       <div class="muted" style="margin-bottom:8px;">${esc(task.title)} · Calendario y fechas (Platinum / Gold)</div>
       <div id="rc-root" class="list-stack" style="gap:10px;"></div>
+      <div id="rc-error-banner" style="display:none;margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--error-container, #fce8e6);color:var(--on-error-container, #8c1d18);font-size:12.5px;font-weight:600;"></div>
       <div class="modal-actions-2" style="margin-top:12px;">
         <button type="button" class="btn btn-secondary" id="rc-cancel">Cancelar</button>
         <button type="button" class="btn btn-primary" id="rc-save">Guardar cambios</button>
@@ -2433,10 +2637,36 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
     `,
     (body, close) => {
       const rootEl = body.querySelector('#rc-root');
+      const errorBanner = body.querySelector('#rc-error-banner');
+      const saveBtn = body.querySelector('#rc-save');
+
+      const refreshValidationUi = () => {
+        const candidateStages = buildCandidateStages();
+        const err = validateMonotonicRepairTaskPercents(task.preRepairWorkDays || [], candidateStages);
+        if (err) {
+          errorBanner.textContent = err;
+          errorBanner.style.display = 'block';
+          saveBtn.disabled = true;
+        } else {
+          errorBanner.textContent = '';
+          errorBanner.style.display = 'none';
+          saveBtn.disabled = false;
+        }
+        const hintEl = rootEl.querySelector('#rc-day-bounds-hint');
+        if (hintEl) {
+          const b = boundsForRepairDatePercent(selectedDate, stageIndex, task.preRepairWorkDays || [], candidateStages);
+          const parts = [];
+          if (b.minPercent != null) parts.push(`Mín. desde ${b.minDate}: ${b.minPercent}%`);
+          if (b.maxPercent != null) parts.push(`Máx. por fecha posterior (${b.maxDate}): ${b.maxPercent}%`);
+          hintEl.textContent = parts.length ? parts.join(' · ') : 'Regla: no puede ser menor al % de una fecha anterior.';
+        }
+      };
 
       const renderCalendarUi = () => {
         const isSelectedWorked = workDaysMap.has(selectedDate);
-        const selectedNote = workDaysMap.get(selectedDate) || '';
+        const selEntry = workDaysMap.get(selectedDate) || { note: '', calibratedPercent: null };
+        const selectedNote = selEntry.note || '';
+        const selectedDayPctText = fmtCalibratedPctInput(selEntry.calibratedPercent);
         const daysInMonth = new Date(displayYear, displayMonth, 0).getDate();
         const firstDow = (new Date(displayYear, displayMonth - 1, 1).getDay() + 6) % 7;
         const cells = [];
@@ -2445,7 +2675,7 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
           const dStr = fmtTripleDdMmYyyy(displayYear, displayMonth, d);
           const isSel = dStr === selectedDate;
           const isWork = workDaysMap.has(dStr);
-          const hasNote = !!(workDaysMap.get(dStr) || '').trim();
+          const hasNote = !!((workDaysMap.get(dStr)?.note || '').trim());
           const isDone = completed && completedDate === dStr;
           const isPlan = !completed && enableFuture && plannedDate === dStr;
           const isToday = dStr === todayStr;
@@ -2463,6 +2693,7 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
           );
         }
 
+        const candidateStages = buildCandidateStages();
         const sortedDays = [...workDaysMap.entries()].sort((a, b) => ddMmYyyySortKey(a[0]).localeCompare(ddMmYyyySortKey(b[0])));
 
         rootEl.innerHTML = `
@@ -2482,13 +2713,23 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
                    </div>`
                 : ''
             }
+            <div class="field" style="margin-top:8px;margin-bottom:0;">
+              <label style="font-size:11.5px;">% Calibrado en este procedimiento (opcional, 0-100)</label>
+              <input type="number" step="0.1" min="0" max="100" class="input" id="rc-stage-calibrated" placeholder="Vacío = cálculo automático" value="${esc(stageCalibratedText)}" />
+            </div>
           </div>
 
           <div class="card" style="padding:10px;">
             <div class="row-between" style="margin-bottom:8px;">
-              <button type="button" class="icon-btn" id="rc-prev-month" aria-label="Mes anterior">◀</button>
+              <div style="display:flex;align-items:center;gap:2px;">
+                <button type="button" class="icon-btn" id="rc-prev-year" aria-label="Año anterior">«</button>
+                <button type="button" class="icon-btn" id="rc-prev-month" aria-label="Mes anterior">◀</button>
+              </div>
               <strong style="font-size:14px;">${esc(REPAIR_CAL_MONTHS[displayMonth - 1])} ${displayYear}</strong>
-              <button type="button" class="icon-btn" id="rc-next-month" aria-label="Mes siguiente">▶</button>
+              <div style="display:flex;align-items:center;gap:2px;">
+                <button type="button" class="icon-btn" id="rc-next-month" aria-label="Mes siguiente">▶</button>
+                <button type="button" class="icon-btn" id="rc-next-year" aria-label="Año siguiente">»</button>
+              </div>
             </div>
             <div class="repair-cal-weekdays">
               <span>L</span><span>M</span><span>X</span><span>J</span><span>V</span><span>S</span><span>D</span>
@@ -2510,6 +2751,11 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
               <input type="checkbox" id="rc-day-worked" ${isSelectedWorked ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--primary);" />
             </div>
             <textarea class="input" id="rc-day-note" rows="2" maxlength="200" placeholder="Observación del ${esc(selectedDate)} (opcional)…">${esc(selectedNote)}</textarea>
+            <div class="field" style="margin-top:8px;margin-bottom:0;">
+              <label style="font-size:11.5px;">% Calibrado para el ${esc(selectedDate)} (opcional, 0-100)</label>
+              <input type="number" step="0.1" min="0" max="100" class="input" id="rc-day-percent" placeholder="Ej. 15.0" value="${esc(selectedDayPctText)}" />
+              <div id="rc-day-bounds-hint" class="muted" style="font-size:11px;margin-top:4px;"></div>
+            </div>
             <div style="display:flex;gap:6px;margin-top:8px;">
               <button type="button" class="btn btn-tonal btn-sm" style="flex:1;" id="rc-mark-done-day">Cumplido este día</button>
               ${!completed && enableFuture ? `<button type="button" class="btn btn-secondary btn-sm" style="flex:1;" id="rc-set-planned-day">Fijar tentativa</button>` : ''}
@@ -2518,11 +2764,26 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
 
           ${
             sortedDays.length > 0
-              ? `<div style="display:flex;flex-direction:column;gap:4px;">
-                   <div style="font-size:12px;font-weight:700;">Días registrados (${sortedDays.length})</div>
-                   <div style="display:flex;flex-wrap:wrap;gap:5px;">
+              ? `<div style="display:flex;flex-direction:column;gap:6px;">
+                   <div style="font-size:12px;font-weight:700;">Fechas registradas y % por fecha (${sortedDays.length})</div>
+                   <div class="list-stack" style="gap:6px;">
                      ${sortedDays
-                       .map(([dk, note]) => `<button type="button" class="repair-stage-pill ${dk === selectedDate ? 'repair-pill-done' : 'repair-pill-worked'}" data-jump-day="${esc(dk)}">${esc(dk)}${note ? ` · ${esc(note.slice(0, 16))}` : ''}</button>`)
+                       .map(([dk, ent]) => {
+                         const rowBounds = boundsForRepairDatePercent(dk, stageIndex, task.preRepairWorkDays || [], candidateStages);
+                         const pctStr = fmtCalibratedPctInput(ent.calibratedPercent);
+                         const hintTxt = rowBounds.minPercent != null
+                           ? `Mín ${rowBounds.minPercent}%`
+                           : (ent.note ? ent.note.slice(0, 26) : 'Toca para ver en calendario');
+                         return `
+                           <div class="card" style="padding:8px 10px;display:flex;align-items:center;gap:8px;background:${dk === selectedDate ? 'var(--primary-container)' : 'var(--surface-variant)'};">
+                             <button type="button" style="flex:1;min-width:0;text-align:left;padding:0;" data-jump-day="${esc(dk)}">
+                               <div style="font-weight:700;font-size:13px;">${esc(dk)}${completed && completedDate === dk ? ' · Cumplido' : ''}</div>
+                               <div class="muted" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(hintTxt)}</div>
+                             </button>
+                             <input type="number" step="0.1" min="0" max="100" class="input" style="width:90px;min-height:38px;padding:6px 8px;text-align:right;" placeholder="%" data-row-day-pct="${esc(dk)}" value="${esc(pctStr)}" />
+                           </div>
+                         `;
+                       })
                        .join('')}
                    </div>
                  </div>`
@@ -2542,6 +2803,12 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
           </div>
         `;
 
+        rootEl.querySelector('#rc-prev-year').onclick = () => {
+          if (displayYear > 2000) { displayYear -= 1; renderCalendarUi(); }
+        };
+        rootEl.querySelector('#rc-next-year').onclick = () => {
+          if (displayYear < 2100) { displayYear += 1; renderCalendarUi(); }
+        };
         rootEl.querySelector('#rc-prev-month').onclick = () => {
           if (displayMonth === 1) { displayMonth = 12; displayYear -= 1; }
           else displayMonth -= 1;
@@ -2551,6 +2818,10 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
           if (displayMonth === 12) { displayMonth = 1; displayYear += 1; }
           else displayMonth += 1;
           renderCalendarUi();
+        };
+        rootEl.querySelector('#rc-stage-calibrated').oninput = (e) => {
+          stageCalibratedText = String(e.target.value || '').slice(0, 10);
+          refreshValidationUi();
         };
         rootEl.querySelectorAll('[data-cal-day]').forEach((btn) => {
           btn.onclick = () => {
@@ -2564,6 +2835,20 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
             const p = parseDdMmYyyyParts(selectedDate);
             if (p) { displayYear = p.year; displayMonth = p.month; }
             renderCalendarUi();
+          };
+        });
+        rootEl.querySelectorAll('[data-row-day-pct]').forEach((inp) => {
+          inp.oninput = (e) => {
+            const dk = inp.dataset.rowDayPct;
+            const raw = String(e.target.value || '').slice(0, 10);
+            const pctVal = parseOptionalCalibratedPctInput(raw);
+            const prev = workDaysMap.get(dk) || { note: '', calibratedPercent: null };
+            workDaysMap.set(dk, { ...prev, calibratedPercent: pctVal });
+            if (dk === selectedDate) {
+              const selInp = rootEl.querySelector('#rc-day-percent');
+              if (selInp) selInp.value = raw;
+            }
+            refreshValidationUi();
           };
         });
         rootEl.querySelector('#rc-done-toggle').onchange = (e) => {
@@ -2582,7 +2867,7 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
         }
         rootEl.querySelector('#rc-day-worked').onchange = (e) => {
           if (e.target.checked) {
-            if (!workDaysMap.has(selectedDate)) workDaysMap.set(selectedDate, '');
+            if (!workDaysMap.has(selectedDate)) workDaysMap.set(selectedDate, { note: '', calibratedPercent: null });
           } else {
             workDaysMap.delete(selectedDate);
           }
@@ -2590,11 +2875,25 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
         };
         rootEl.querySelector('#rc-day-note').oninput = (e) => {
           const val = String(e.target.value || '').slice(0, 200);
+          const prev = workDaysMap.get(selectedDate) || { note: '', calibratedPercent: null };
           if (val || workDaysMap.has(selectedDate)) {
-            workDaysMap.set(selectedDate, val);
+            workDaysMap.set(selectedDate, { ...prev, note: val });
             const workedChk = rootEl.querySelector('#rc-day-worked');
             if (workedChk && val) workedChk.checked = true;
           }
+        };
+        rootEl.querySelector('#rc-day-percent').oninput = (e) => {
+          const raw = String(e.target.value || '').slice(0, 10);
+          const pctVal = parseOptionalCalibratedPctInput(raw);
+          const prev = workDaysMap.get(selectedDate) || { note: '', calibratedPercent: null };
+          if (raw.trim() || workDaysMap.has(selectedDate)) {
+            workDaysMap.set(selectedDate, { ...prev, calibratedPercent: pctVal });
+            const workedChk = rootEl.querySelector('#rc-day-worked');
+            if (workedChk && raw.trim()) workedChk.checked = true;
+            const rowInp = rootEl.querySelector(`[data-row-day-pct="${selectedDate}"]`);
+            if (rowInp) rowInp.value = raw;
+          }
+          refreshValidationUi();
         };
         rootEl.querySelector('#rc-mark-done-day').onclick = () => {
           completed = true;
@@ -2611,28 +2910,21 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
           if (!enableFuture) plannedDate = '';
           renderCalendarUi();
         };
+
+        refreshValidationUi();
       };
 
       renderCalendarUi();
 
       body.querySelector('#rc-cancel').onclick = close;
-      body.querySelector('#rc-save').onclick = async () => {
-        const finalCompletedDate = completed ? (completedDate || todayStr) : '';
-        const finalPlannedDate = !completed && enableFuture ? (plannedDate || selectedDate) : '';
-        const finalWorkDays = normalizeStageWorkDays(
-          [...workDaysMap.entries()].map(([date, note]) => ({ date, note }))
-        );
-        const updatedStages = task.stages.map((s, i) =>
-          i === stageIndex
-            ? {
-                ...s,
-                completed,
-                completedDate: finalCompletedDate,
-                plannedDate: finalPlannedDate,
-                workDays: finalWorkDays,
-              }
-            : s
-        );
+      saveBtn.onclick = async () => {
+        const updatedStages = buildCandidateStages();
+        const monotonicErr = validateMonotonicRepairTaskPercents(task.preRepairWorkDays || [], updatedStages);
+        if (monotonicErr) {
+          refreshValidationUi();
+          showToast(monotonicErr);
+          return;
+        }
         try {
           await updateTaskStages(project, task, updatedStages, task.observation);
           close();
@@ -2645,11 +2937,291 @@ function openRepairStageCalendarModal(project, task, stageIndex) {
   );
 }
 
+function openRepairCalibrationModal(project, task) {
+  const todayStr = todayDdMmYyyy();
+  const initialPre = normalizeStageWorkDays(task.preRepairWorkDays);
+  const firstStageDate = (task.stages || [])
+    .map((s) => normalizeStageWorkDays(s.workDays)[0]?.date || s.completedDate)
+    .find((d) => !!parseDdMmYyyyParts(d));
+  const seed = parseDdMmYyyyParts(initialPre[0]?.date) ||
+    parseDdMmYyyyParts(firstStageDate) ||
+    parseDdMmYyyyParts(todayStr) ||
+    { year: 2026, month: 12, day: 1 };
+
+  let displayYear = seed.year;
+  let displayMonth = seed.month;
+  let selectedDate = fmtTripleDdMmYyyy(seed.year, seed.month, seed.day);
+  let unitCalibratedText = fmtCalibratedPctInput(task.calibratedProgressPercent);
+  const preDaysMap = new Map(
+    initialPre.map((x) => [x.date, { note: x.note || '', calibratedPercent: normalizeOptionalPercent(x.calibratedPercent) }])
+  );
+  const autoPct = Number(task.progressPercent || 0);
+
+  const buildCandidatePreDays = () =>
+    normalizeStageWorkDays(
+      [...preDaysMap.entries()].map(([date, ent]) => ({
+        date,
+        note: ent.note || '',
+        calibratedPercent: ent.calibratedPercent,
+      }))
+    );
+
+  openModal(
+    `🎛️ Trabajos previos y calibración %`,
+    `
+      <div class="muted" style="margin-bottom:8px;">${esc(task.title)} · Solo Platinum / Gold</div>
+      <div id="rcal-root" class="list-stack" style="gap:10px;"></div>
+      <div id="rcal-error-banner" style="display:none;margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--error-container, #fce8e6);color:var(--on-error-container, #8c1d18);font-size:12.5px;font-weight:600;"></div>
+      <div class="modal-actions-2" style="margin-top:12px;">
+        <button type="button" class="btn btn-secondary" id="rcal-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="rcal-save">Guardar calibración</button>
+      </div>
+    `,
+    (body, close) => {
+      const rootEl = body.querySelector('#rcal-root');
+      const errorBanner = body.querySelector('#rcal-error-banner');
+      const saveBtn = body.querySelector('#rcal-save');
+
+      const refreshPreValidationUi = () => {
+        const candidatePre = buildCandidatePreDays();
+        const err = validateMonotonicRepairTaskPercents(candidatePre, task.stages || []);
+        if (err) {
+          errorBanner.textContent = err;
+          errorBanner.style.display = 'block';
+          saveBtn.disabled = true;
+        } else {
+          errorBanner.textContent = '';
+          errorBanner.style.display = 'none';
+          saveBtn.disabled = false;
+        }
+        const hintEl = rootEl.querySelector('#rcal-day-bounds-hint');
+        if (hintEl) {
+          const b = boundsForRepairDatePercent(selectedDate, -1, candidatePre, task.stages || []);
+          const parts = [];
+          if (b.minPercent != null) parts.push(`Mín. desde ${b.minDate}: ${b.minPercent}%`);
+          if (b.maxPercent != null) parts.push(`Máx. por fecha posterior (${b.maxDate}): ${b.maxPercent}%`);
+          hintEl.textContent = parts.length ? parts.join(' · ') : 'Regla: no puede ser menor al % de una fecha anterior.';
+        }
+      };
+
+      const renderCalUi = () => {
+        const isSelWorked = preDaysMap.has(selectedDate);
+        const selEntry = preDaysMap.get(selectedDate) || { note: '', calibratedPercent: null };
+        const daysInMonth = new Date(displayYear, displayMonth, 0).getDate();
+        const firstDow = (new Date(displayYear, displayMonth - 1, 1).getDay() + 6) % 7;
+        const cells = [];
+        for (let i = 0; i < firstDow; i++) cells.push('<div class="repair-cal-blank"></div>');
+        for (let d = 1; d <= daysInMonth; d++) {
+          const dStr = fmtTripleDdMmYyyy(displayYear, displayMonth, d);
+          const isSel = dStr === selectedDate;
+          const isWork = preDaysMap.has(dStr);
+          const hasNote = !!((preDaysMap.get(dStr)?.note || '').trim());
+          const cls = ['repair-cal-cell', isSel ? 'is-selected' : '', isWork ? 'is-worked' : ''].filter(Boolean).join(' ');
+          cells.push(
+            `<button type="button" class="${cls}" data-pre-day="${esc(dStr)}">
+              <span>${d}</span>
+              ${isWork ? `<span class="repair-cal-dot ${hasNote ? 'has-note' : ''}"></span>` : ''}
+            </button>`
+          );
+        }
+
+        const candidatePre = buildCandidatePreDays();
+        const sortedPre = [...preDaysMap.entries()].sort((a, b) => ddMmYyyySortKey(a[0]).localeCompare(ddMmYyyySortKey(b[0])));
+
+        rootEl.innerHTML = `
+          <div class="card" style="padding:10px;background:var(--primary-container);">
+            <div style="font-weight:700;font-size:13.5px;">Calibración de % reportado</div>
+            <div class="muted" style="font-size:11.5px;margin:4px 0 6px;">
+              Cálculo automático actual: <strong>${autoPct}%</strong>. Puedes ingresar un porcentaje calibrado (incluso menor al real) para alinear con informes enviados por correo y conservar margen.
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label style="font-size:11.5px;">% Calibrado de la unidad (opcional, 0-100)</label>
+              <input type="number" step="0.1" min="0" max="100" class="input" id="rcal-unit-pct" placeholder="Vacío = usar ${autoPct}% automático" value="${esc(unitCalibratedText)}" />
+            </div>
+            ${unitCalibratedText ? `<button type="button" class="btn btn-secondary btn-sm" style="margin-top:6px;" id="rcal-clear-unit">Restablecer automático (${autoPct}%)</button>` : ''}
+          </div>
+
+          <div class="card" style="padding:10px;">
+            <div style="font-weight:700;font-size:13.5px;">Trabajos previos a la primera reparación</div>
+            <div class="muted" style="font-size:11.5px;margin-bottom:8px;">Selecciona cualquier fecha anterior (sin restricción) para registrar jornadas previas y observaciones.</div>
+            <div class="row-between" style="margin-bottom:8px;">
+              <div style="display:flex;align-items:center;gap:2px;">
+                <button type="button" class="icon-btn" id="rcal-prev-year" aria-label="Año anterior">«</button>
+                <button type="button" class="icon-btn" id="rcal-prev-month" aria-label="Mes anterior">◀</button>
+              </div>
+              <strong style="font-size:14px;">${esc(REPAIR_CAL_MONTHS[displayMonth - 1])} ${displayYear}</strong>
+              <div style="display:flex;align-items:center;gap:2px;">
+                <button type="button" class="icon-btn" id="rcal-next-month" aria-label="Mes siguiente">▶</button>
+                <button type="button" class="icon-btn" id="rcal-next-year" aria-label="Año siguiente">»</button>
+              </div>
+            </div>
+            <div class="repair-cal-weekdays">
+              <span>L</span><span>M</span><span>X</span><span>J</span><span>V</span><span>S</span><span>D</span>
+            </div>
+            <div class="repair-cal-grid">${cells.join('')}</div>
+          </div>
+
+          <div class="card" style="padding:10px;background:var(--surface-variant);">
+            <div class="row-between" style="gap:8px;margin-bottom:6px;">
+              <div>
+                <div style="font-weight:700;font-size:13.5px;">Fecha previa: ${esc(selectedDate)}</div>
+                <div class="muted" style="font-size:11.5px;">Trabajo previo a la reparación</div>
+              </div>
+              <input type="checkbox" id="rcal-day-worked" ${isSelWorked ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--primary);" />
+            </div>
+            <textarea class="input" id="rcal-day-note" rows="2" maxlength="200" placeholder="Observación de trabajos previos del ${esc(selectedDate)}…">${esc(selEntry.note || '')}</textarea>
+            <div class="field" style="margin-top:8px;margin-bottom:0;">
+              <label style="font-size:11.5px;">% Calibrado en esta fecha (opcional, 0-100)</label>
+              <input type="number" step="0.1" min="0" max="100" class="input" id="rcal-day-percent" placeholder="Ej. 5.0" value="${esc(fmtCalibratedPctInput(selEntry.calibratedPercent))}" />
+              <div id="rcal-day-bounds-hint" class="muted" style="font-size:11px;margin-top:4px;"></div>
+            </div>
+          </div>
+
+          ${
+            sortedPre.length > 0
+              ? `<div style="display:flex;flex-direction:column;gap:6px;">
+                   <div style="font-size:12px;font-weight:700;">Trabajos previos registrados y % (${sortedPre.length})</div>
+                   <div class="list-stack" style="gap:6px;">
+                     ${sortedPre
+                       .map(([dk, ent]) => {
+                         const rowBounds = boundsForRepairDatePercent(dk, -1, candidatePre, task.stages || []);
+                         const pctStr = fmtCalibratedPctInput(ent.calibratedPercent);
+                         const hintTxt = rowBounds.minPercent != null
+                           ? `Mín ${rowBounds.minPercent}%`
+                           : (ent.note ? ent.note.slice(0, 26) : 'Toca para ver en calendario');
+                         return `
+                           <div class="card" style="padding:8px 10px;display:flex;align-items:center;gap:8px;background:${dk === selectedDate ? 'var(--primary-container)' : 'var(--surface-variant)'};">
+                             <button type="button" style="flex:1;min-width:0;text-align:left;padding:0;" data-jump-pre="${esc(dk)}">
+                               <div style="font-weight:700;font-size:13px;">${esc(dk)}</div>
+                               <div class="muted" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(hintTxt)}</div>
+                             </button>
+                             <input type="number" step="0.1" min="0" max="100" class="input" style="width:90px;min-height:38px;padding:6px 8px;text-align:right;" placeholder="%" data-row-pre-pct="${esc(dk)}" value="${esc(pctStr)}" />
+                           </div>
+                         `;
+                       })
+                       .join('')}
+                   </div>
+                 </div>`
+              : ''
+          }
+        `;
+
+        rootEl.querySelector('#rcal-unit-pct').oninput = (e) => {
+          unitCalibratedText = String(e.target.value || '').slice(0, 10);
+        };
+        const clrBtn = rootEl.querySelector('#rcal-clear-unit');
+        if (clrBtn) {
+          clrBtn.onclick = () => { unitCalibratedText = ''; renderCalUi(); };
+        }
+        rootEl.querySelector('#rcal-prev-year').onclick = () => {
+          if (displayYear > 2000) { displayYear -= 1; renderCalUi(); }
+        };
+        rootEl.querySelector('#rcal-next-year').onclick = () => {
+          if (displayYear < 2100) { displayYear += 1; renderCalUi(); }
+        };
+        rootEl.querySelector('#rcal-prev-month').onclick = () => {
+          if (displayMonth === 1) { displayMonth = 12; displayYear -= 1; } else displayMonth -= 1;
+          renderCalUi();
+        };
+        rootEl.querySelector('#rcal-next-month').onclick = () => {
+          if (displayMonth === 12) { displayMonth = 1; displayYear += 1; } else displayMonth += 1;
+          renderCalUi();
+        };
+        rootEl.querySelectorAll('[data-pre-day]').forEach((btn) => {
+          btn.onclick = () => { selectedDate = btn.dataset.preDay; renderCalUi(); };
+        });
+        rootEl.querySelectorAll('[data-jump-pre]').forEach((btn) => {
+          btn.onclick = () => {
+            selectedDate = btn.dataset.jumpPre;
+            const p = parseDdMmYyyyParts(selectedDate);
+            if (p) { displayYear = p.year; displayMonth = p.month; }
+            renderCalUi();
+          };
+        });
+        rootEl.querySelectorAll('[data-row-pre-pct]').forEach((inp) => {
+          inp.oninput = (e) => {
+            const dk = inp.dataset.rowPrePct;
+            const raw = String(e.target.value || '').slice(0, 10);
+            const pctVal = parseOptionalCalibratedPctInput(raw);
+            const prev = preDaysMap.get(dk) || { note: '', calibratedPercent: null };
+            preDaysMap.set(dk, { ...prev, calibratedPercent: pctVal });
+            if (dk === selectedDate) {
+              const selInp = rootEl.querySelector('#rcal-day-percent');
+              if (selInp) selInp.value = raw;
+            }
+            refreshPreValidationUi();
+          };
+        });
+        rootEl.querySelector('#rcal-day-worked').onchange = (e) => {
+          if (e.target.checked) {
+            if (!preDaysMap.has(selectedDate)) preDaysMap.set(selectedDate, { note: '', calibratedPercent: null });
+          } else {
+            preDaysMap.delete(selectedDate);
+          }
+          renderCalUi();
+        };
+        rootEl.querySelector('#rcal-day-note').oninput = (e) => {
+          const val = String(e.target.value || '').slice(0, 200);
+          const prev = preDaysMap.get(selectedDate) || { note: '', calibratedPercent: null };
+          if (val || preDaysMap.has(selectedDate)) {
+            preDaysMap.set(selectedDate, { ...prev, note: val });
+            const chk = rootEl.querySelector('#rcal-day-worked');
+            if (chk && val) chk.checked = true;
+          }
+        };
+        rootEl.querySelector('#rcal-day-percent').oninput = (e) => {
+          const raw = String(e.target.value || '').slice(0, 10);
+          const pctVal = parseOptionalCalibratedPctInput(raw);
+          const prev = preDaysMap.get(selectedDate) || { note: '', calibratedPercent: null };
+          if (raw.trim() || preDaysMap.has(selectedDate)) {
+            preDaysMap.set(selectedDate, { ...prev, calibratedPercent: pctVal });
+            const chk = rootEl.querySelector('#rcal-day-worked');
+            if (chk && raw.trim()) chk.checked = true;
+            const rowInp = rootEl.querySelector(`[data-row-pre-pct="${selectedDate}"]`);
+            if (rowInp) rowInp.value = raw;
+          }
+          refreshPreValidationUi();
+        };
+
+        refreshPreValidationUi();
+      };
+
+      renderCalUi();
+
+      body.querySelector('#rcal-cancel').onclick = close;
+      saveBtn.onclick = async () => {
+        const finalPre = buildCandidatePreDays();
+        const monotonicErr = validateMonotonicRepairTaskPercents(finalPre, task.stages || []);
+        if (monotonicErr) {
+          refreshPreValidationUi();
+          showToast(monotonicErr);
+          return;
+        }
+        const unitCal = parseOptionalCalibratedPctInput(unitCalibratedText);
+        try {
+          await updateTaskStages(project, task, task.stages || [], task.observation, {
+            preRepairWorkDays: finalPre,
+            calibratedProgressPercent: unitCal,
+            updateCalibrationAndPreWork: true,
+          });
+          close();
+          showToast('Trabajos previos y calibración guardados');
+        } catch (err) {
+          showToast(err.message || 'No se pudo guardar calibración');
+        }
+      };
+    }
+  );
+}
+
 function openRepairProgressExcelModal(project, tasks) {
   const totalStages = tasks.reduce((acc, t) => acc + (t.stages?.length || 0), 0);
   const doneStages = tasks.reduce((acc, t) => acc + (t.stages || []).filter((s) => s.completed).length, 0);
   const workedDaysCount = tasks.reduce(
-    (acc, t) => acc + (t.stages || []).reduce((sAcc, st) => sAcc + normalizeStageWorkDays(st.workDays).length, 0),
+    (acc, t) =>
+      acc +
+      normalizeStageWorkDays(t.preRepairWorkDays).length +
+      (t.stages || []).reduce((sAcc, st) => sAcc + normalizeStageWorkDays(st.workDays).length, 0),
     0
   );
   const futureCount = tasks.reduce(
@@ -2662,10 +3234,55 @@ function openRepairProgressExcelModal(project, tasks) {
     `
       <div class="list-stack" style="gap:10px;">
         <div class="card" style="padding:10px;background:var(--surface-variant);">
-          <div style="font-weight:700;font-size:13px;margin-bottom:4px;">Reporte profesional (3 hojas)</div>
-          <div class="muted" style="font-size:12px;">• <strong>Resumen Ejecutivo</strong>: KPIs y avance por pala.</div>
-          <div class="muted" style="font-size:12px;">• <strong>Avance y Cronograma</strong>: procedimiento por procedimiento, fechas, % acumulado hasta cada punto, observaciones y siguientes pasos (${doneStages}/${totalStages}).</div>
-          <div class="muted" style="font-size:12px;">• <strong>Calendario y Notas</strong>: bitácora diaria con ${workedDaysCount} días registrados.</div>
+          <div style="font-weight:700;font-size:13px;margin-bottom:4px;">Estructura del libro Excel (hasta 3 hojas)</div>
+          <div class="muted" style="font-size:12px;">• <strong>Checklist</strong> (Fija): matriz comparativa (procedimientos en filas × palas en columnas), avance acumulado a la fecha y % oficial (${doneStages}/${totalStages}).</div>
+          <div class="muted" style="font-size:12px;">• <strong>Cronograma Gantt</strong> (Opcional): diagrama por fechas con días trabajados y cierres.</div>
+          <div class="muted" style="font-size:12px;">• <strong>Bitácora Diaria</strong> (Opcional): registro cronológico de ${workedDaysCount} días registrados.</div>
+        </div>
+        <div class="card" style="padding:10px;">
+          <div class="row-between" style="gap:10px;">
+            <div>
+              <div style="font-weight:700;font-size:13px;">Incluir hoja Cronograma Gantt</div>
+              <div class="muted" style="font-size:11.5px;">Agrega pestaña con barras temporales por fechas y secuencia de etapas.</div>
+            </div>
+            <input type="checkbox" id="re-gantt-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
+          </div>
+        </div>
+        <div class="card" style="padding:10px;">
+          <div class="row-between" style="gap:10px;">
+            <div>
+              <div style="font-weight:700;font-size:13px;">Incluir hoja Bitácora Diaria</div>
+              <div class="muted" style="font-size:11.5px;">Agrega pestaña cronológica día por día.</div>
+            </div>
+            <input type="checkbox" id="re-calendar-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
+          </div>
+        </div>
+        <div class="card" style="padding:10px;">
+          <div class="row-between" style="gap:10px;">
+            <div>
+              <div style="font-weight:700;font-size:13px;">Incluir trabajos previos a la reparación</div>
+              <div class="muted" style="font-size:11.5px;">Opcional: incluye actividades previas a la primera reparación en Checklist, Gantt y Bitácora.</div>
+            </div>
+            <input type="checkbox" id="re-prerepair-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
+          </div>
+        </div>
+        <div class="card" style="padding:10px;">
+          <div class="row-between" style="gap:10px;">
+            <div>
+              <div style="font-weight:700;font-size:13px;">Incluir observaciones</div>
+              <div class="muted" style="font-size:11.5px;">Opcional: muestra la columna de observaciones y notas en las hojas seleccionadas.</div>
+            </div>
+            <input type="checkbox" id="re-observations-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
+          </div>
+        </div>
+        <div class="card" style="padding:10px;">
+          <div class="row-between" style="gap:10px;">
+            <div>
+              <div style="font-weight:700;font-size:13px;">Incluir procedimientos siguientes</div>
+              <div class="muted" style="font-size:11.5px;">Opcional: muestra los pasos siguientes a completar en Checklist y Gantt.</div>
+            </div>
+            <input type="checkbox" id="re-next-steps-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
+          </div>
         </div>
         <div class="card" style="padding:10px;">
           <div class="row-between" style="gap:10px;">
@@ -2688,8 +3305,22 @@ function openRepairProgressExcelModal(project, tasks) {
       body.querySelector('#re-cancel').onclick = close;
       body.querySelector('#re-download').onclick = async () => {
         const includeFutureDates = !!body.querySelector('#re-future-switch')?.checked;
+        const includeNextSteps = !!body.querySelector('#re-next-steps-switch')?.checked;
+        const includeGanttSheet = !!body.querySelector('#re-gantt-switch')?.checked;
+        const includeCalendarSheet = !!body.querySelector('#re-calendar-switch')?.checked;
+        const includePreRepair = !!body.querySelector('#re-prerepair-switch')?.checked;
+        const includeObservations = !!body.querySelector('#re-observations-switch')?.checked;
         try {
-          const name = await downloadRepairProgressExcelWorkbook({ project, tasks, includeFutureDates });
+          const name = await downloadRepairProgressExcelWorkbook({
+            project,
+            tasks,
+            includeFutureDates,
+            includeNextSteps,
+            includeGanttSheet,
+            includeCalendarSheet,
+            includePreRepair,
+            includeObservations,
+          });
           close();
           showToast(`Excel generado: ${name}`);
         } catch (err) {

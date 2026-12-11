@@ -1844,8 +1844,12 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
                   .join('')}
               </div>
             </div>`
-          : ''
+        : ''
       }
+      <div class="modal-sticky-actions">
+        ${canEditAll ? `<button type="button" class="btn btn-tonal" style="flex:1;" id="ficha-footer-edit-btn">Editar ficha</button>` : ''}
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="ficha-footer-close-btn">Cerrar</button>
+      </div>
     </div>`,
     (body, close) => {
       body.querySelector('#ficha-prev-month')?.addEventListener('click', () => {
@@ -1862,10 +1866,13 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
           activeProjects
         );
       });
-      body.querySelector('#ficha-edit-btn')?.addEventListener('click', () => {
+      const triggerEditFicha = () => {
         close();
         openEditFichaModal(ficha || { email: cleanEmail, displayName, photoUrl }, state, activeProjects);
-      });
+      };
+      body.querySelector('#ficha-edit-btn')?.addEventListener('click', triggerEditFicha);
+      body.querySelector('#ficha-footer-edit-btn')?.addEventListener('click', triggerEditFicha);
+      body.querySelector('#ficha-footer-close-btn')?.addEventListener('click', close);
       body.querySelector('#ficha-edit-certs-btn')?.addEventListener('click', () => {
         close();
         openEditSelfCertificationsModal(ficha, state, activeProjects, displayName);

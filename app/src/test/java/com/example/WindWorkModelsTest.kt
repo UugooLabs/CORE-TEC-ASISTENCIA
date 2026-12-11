@@ -3490,4 +3490,393 @@ Lote</t></si>
     )
     assertEquals(listOf("tec@acme.com"), crew.map { it.normalizedEmail })
   }
+
+  @Test
+  fun repairCalibrationPreWorkAndAllCompletedStepsExcel_verified() {
+    val stages = com.example.model.normalizeTaskStagesForSave(
+      listOf(
+        com.example.model.TaskStage(
+          stageId = "st1",
+          name = "Inspección inicial",
+          completed = true,
+          completedDate = "02/12/2026",
+          calibratedPercent = 10.5,
+          workDays = listOf(
+            com.example.model.TaskStageWorkDay(date = "01/12/2026", note = "Inicio", calibratedPercent = 6.0),
+            com.example.model.TaskStageWorkDay(date = "02/12/2026", note = "Cierre", calibratedPercent = 10.5),
+          ),
+        ),
+        com.example.model.TaskStage(
+          stageId = "st2",
+          name = "Laminado estructural",
+          completed = true,
+          completedDate = "04/12/2026",
+          calibratedPercent = 22.0,
+        ),
+        com.example.model.TaskStage(
+          stageId = "st3",
+          name = "Gelcoat final",
+          completed = false,
+          plannedDate = "20/12/2026",
+        ),
+      )
+    )
+    val preDaysValid = com.example.model.normalizeStageWorkDays(
+      listOf(
+        com.example.model.TaskStageWorkDay(
+          date = "28/11/2026",
+          note = "Armado de plataforma previa",
+          calibratedPercent = 3.5,
+        )
+      )
+    )
+    assertEquals(null, com.example.model.validateMonotonicRepairTaskPercents(preDaysValid, stages))
+
+    // Equal % on consecutive dates is permitted; lower % on later date is rejected
+    val nonMonotonic = com.example.model.normalizeTaskStagesForSave(
+      listOf(
+        com.example.model.TaskStage(
+          stageId = "nm1",
+          name = "Inspección inicial",
+          completed = true,
+          completedDate = "02/12/2026",
+          workDays = listOf(
+            com.example.model.TaskStageWorkDay(date = "01/12/2026", calibratedPercent = 12.0),
+            com.example.model.TaskStageWorkDay(date = "02/12/2026", calibratedPercent = 9.0),
+          ),
+        )
+      )
+    )
+    val monoError = com.example.model.validateMonotonicRepairTaskPercents(preDaysValid, nonMonotonic)
+    assertEquals(true, monoError != null && monoError.contains("no puede ser menor"))
+
+    val boundsMid = com.example.model.boundsForRepairDatePercent(
+      targetDate = "02/12/2026",
+      targetStageIndex = 0,
+      preRepairWorkDays = preDaysValid,
+      stages = stages,
+    )
+    assertEquals(6.0, boundsMid.minPercent!!, 0.001)
+    assertEquals("01/12/2026", boundsMid.minDate)
+    assertEquals(22.0, boundsMid.maxPercent!!, 0.001)
+    assertEquals("04/12/2026", boundsMid.maxDate)
+
+    val taskB = com.example.model.ProjectTask(
+      id = "t_cal",
+      title = "Pala B",
+      subtitle = "WTG-02",
+      sortOrder = 0,
+      progressPercent = 66L,
+      calibratedProgressPercent = 22.0,
+      preRepairWorkDays = preDaysValid,
+      stages = stages,
+      observation = "Margen reservado",
+    )
+    val taskAutoFromDates = taskB.copy(calibratedProgressPercent = null)
+    assertEquals(22.0, com.example.model.resolvedRepairDateCalibratedPercent(taskAutoFromDates)!!, 0.001)
+    assertEquals(22.0, com.example.model.resolvedRepairReportedPercent(taskAutoFromDates), 0.001)
+
+    val taskA = com.example.model.ProjectTask(
+      id = "t_blade_a",
+      title = "Pala A",
+      subtitle = "WTG-02",
+      sortOrder = 1,
+      progressPercent = 33L,
+      stages = com.example.model.normalizeTaskStagesForSave(
+        listOf(
+          com.example.model.TaskStage(
+            stageId = "a1",
+            name = "Inspección inicial",
+            completed = true,
+            completedDate = "01/12/2026",
+          ),
+          com.example.model.TaskStage(
+            stageId = "a2",
+            name = "Laminado estructural",
+            completed = false,
+            workDays = listOf(com.example.model.TaskStageWorkDay(date = "04/12/2026", note = "En laminado")),
+          ),
+          com.example.model.TaskStage(
+            stageId = "a3",
+            name = "Gelcoat final",
+            completed = false,
+            plannedDate = "24/12/2026",
+          ),
+        )
+      ),
+    )
+
+    assertEquals(22.0, com.example.model.resolvedRepairReportedPercent(taskB), 0.001)
+    assertEquals(100.0, com.example.model.normalizeOptionalPercent(140.0)!!, 0.001)
+
+    val matrixWithNext = com.example.export.RepairProgressExcelExporter.buildChecklistMatrix(
+      tasks = listOf(taskB, taskA),
+      includeFutureDates = true,
+      includeNextSteps = true,
+      includePreRepair = true,
+      includeObservations = true,
+    )
+    assertEquals(6, matrixWithNext.size)
+    assertEquals(0, matrixWithNext[0].stepNumber)
+    assertEquals("Trabajos previos a la reparación", matrixWithNext[0].stepName)
+    assertEquals("◆ 28/11/2026", matrixWithNext[0].cells[0].displayText)
+    assertEquals("—", matrixWithNext[0].cells[1].displayText)
+    assertEquals(0.035, matrixWithNext[0].cumulativeRatio!!, 0.0001)
+    assertEquals(1, matrixWithNext[1].stepNumber)
+    assertEquals("Inspección inicial", matrixWithNext[1].stepName)
+    assertEquals("◷ 01/12/2026", matrixWithNext[1].cells[0].displayText)
+    assertEquals("✓ 01/12/2026", matrixWithNext[1].cells[1].displayText)
+    assertEquals(1, matrixWithNext[2].stepNumber)
+    assertEquals("✓ 02/12/2026", matrixWithNext[2].cells[0].displayText)
+    assertEquals("—", matrixWithNext[2].cells[1].displayText)
+    assertEquals(0.105, matrixWithNext[2].cumulativeRatio!!, 0.0001)
+    assertEquals(2, matrixWithNext[3].stepNumber)
+    assertEquals("✓ 04/12/2026", matrixWithNext[3].cells[0].displayText)
+    assertEquals("◷ 04/12/2026", matrixWithNext[3].cells[1].displayText)
+    assertEquals(3, matrixWithNext[4].stepNumber)
+    assertEquals("◌ Tent. 20/12/2026", matrixWithNext[4].cells[0].displayText)
+    assertEquals(3, matrixWithNext[5].stepNumber)
+    assertEquals("◌ Tent. 24/12/2026", matrixWithNext[5].cells[1].displayText)
+
+    val matrixNoPreNoObs = com.example.export.RepairProgressExcelExporter.buildChecklistMatrix(
+      tasks = listOf(taskB),
+      includeFutureDates = false,
+      includeNextSteps = false,
+      includePreRepair = false,
+      includeObservations = false,
+    )
+    assertEquals(3, matrixNoPreNoObs.size)
+    assertEquals(1, matrixNoPreNoObs[0].stepNumber)
+    assertEquals(0.060, matrixNoPreNoObs[0].cumulativeRatio!!, 0.0001)
+    assertEquals(1, matrixNoPreNoObs[1].stepNumber)
+    assertEquals(0.105, matrixNoPreNoObs[1].cumulativeRatio!!, 0.0001)
+    assertEquals(2, matrixNoPreNoObs[2].stepNumber)
+    assertEquals(0.220, matrixNoPreNoObs[2].cumulativeRatio!!, 0.0001)
+    assertEquals("—", matrixNoPreNoObs[0].observations)
+
+    val tlWithNext = com.example.export.RepairProgressExcelExporter.buildTimelineRows(
+      tasks = listOf(taskB),
+      includeFutureDates = true,
+      includeNextSteps = true,
+      includePreRepair = true,
+    )
+    assertEquals(4, tlWithNext.size)
+    assertEquals(-1, tlWithNext[0].stageIndex)
+    assertEquals("Trabajo previo", tlWithNext[0].statusLabel)
+    assertEquals("28/11/2026", tlWithNext[0].dateDisplay)
+    assertEquals("10.5%", tlWithNext[1].progressDisplayLabel)
+    assertEquals("22.0%", tlWithNext[2].progressDisplayLabel)
+
+    val tlNoNextNoPre = com.example.export.RepairProgressExcelExporter.buildTimelineRows(
+      tasks = listOf(taskB),
+      includeFutureDates = false,
+      includeNextSteps = false,
+      includePreRepair = false,
+    )
+    assertEquals(2, tlNoNextNoPre.size)
+    assertEquals("", tlNoNextNoPre[0].nextStepsSummary)
+
+    val logs = com.example.export.RepairProgressExcelExporter.buildCalendarLogEntries(
+      tasks = listOf(taskB),
+      includeFutureDates = false,
+      includePreRepair = true,
+    )
+    assertEquals("Trabajos previos", logs.first().entryKind)
+    assertEquals("28/11/2026", logs.first().date)
+    assertEquals(0.035, logs.first().taskProgressRatio, 0.0001)
+    assertEquals(
+      false,
+      com.example.export.RepairProgressExcelExporter.buildCalendarLogEntries(
+        tasks = listOf(taskB),
+        includeFutureDates = false,
+        includePreRepair = false,
+      ).any { it.entryKind == "Trabajos previos" }
+    )
+
+    val project = com.example.model.Project(
+      id = "p_cal",
+      name = "San Pedro",
+      siteName = "Sur",
+      code = "SP-1",
+      projectType = com.example.model.ProjectType.REPARACION.name,
+    )
+
+    fun readZip(bytes: ByteArray): Map<String, String> {
+      val map = linkedMapOf<String, String>()
+      java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+        var entry = zis.nextEntry
+        while (entry != null) {
+          map[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+          entry = zis.nextEntry
+        }
+      }
+      return map
+    }
+
+    val entriesFull = readZip(
+      com.example.export.RepairProgressExcelExporter.buildWorkbookBytes(
+        project = project,
+        tasks = listOf(taskB, taskA),
+        includeFutureDates = true,
+        includeNextSteps = true,
+        includeGanttSheet = true,
+        includeCalendarSheet = true,
+        includePreRepair = true,
+        includeObservations = true,
+      )
+    )
+    val workbookFull = entriesFull["xl/workbook.xml"]!!
+    val sheet1Full = entriesFull["xl/worksheets/sheet1.xml"]!!
+    val sheet2Full = entriesFull["xl/worksheets/sheet2.xml"]!!
+    val sheet3Full = entriesFull["xl/worksheets/sheet3.xml"]!!
+
+    assertEquals(true, workbookFull.contains("sheet name=\"Checklist\""))
+    assertEquals(false, workbookFull.contains("Checklist Ejecutivo"))
+    assertEquals(true, workbookFull.contains("Cronograma Gantt"))
+    assertEquals(true, workbookFull.contains("Bitácora Diaria"))
+    assertEquals(false, sheet1Full.contains("Generado:"))
+    assertEquals(false, sheet2Full.contains("Generado:"))
+    assertEquals(false, sheet3Full.contains("Generado:"))
+    assertEquals(false, sheet1Full.contains("DÍAS CALENDARIO"))
+    assertEquals(true, sheet1Full.contains("MATRIZ CHECKLIST DE PROCEDIMIENTOS"))
+    assertEquals(true, sheet1Full.contains("% Avance a la Fecha"))
+    assertEquals(false, sheet1Full.contains(">Cumplimiento<"))
+    assertEquals(false, sheet1Full.contains(">% Paso<"))
+    assertEquals(false, sheet1Full.contains(">Barra de Paso<"))
+    assertEquals(true, sheet1Full.contains("Trabajos previos a la reparación"))
+    assertEquals(true, sheet1Full.contains("◷ 01/12/2026"))
+    assertEquals(true, sheet1Full.contains("✓ 02/12/2026"))
+    assertEquals(true, sheet1Full.contains("✓ 04/12/2026"))
+    assertEquals(true, sheet1Full.contains("◷ 04/12/2026"))
+    assertEquals(true, sheet1Full.contains("◌ Tent. 20/12/2026"))
+    assertEquals(true, sheet1Full.contains("0.0350"))
+    assertEquals(true, sheet1Full.contains("0.1967"))
+    assertEquals(true, sheet1Full.contains("0.2200"))
+    assertEquals(true, sheet2Full.contains("0.1050"))
+    assertEquals(true, sheet1Full.contains("MAX(0,MIN(10,ROUND("))
+    assertEquals(true, sheet2Full.contains("MAX(0,MIN(10,ROUND("))
+    assertEquals(true, sheet1Full.contains("REPT(&quot;█&quot;"))
+    assertEquals(true, sheet1Full.contains("░░"))
+    assertEquals(true, sheet1Full.contains("<conditionalFormatting"))
+    assertEquals(true, sheet1Full.contains("type=\"dataBar\""))
+    assertEquals(true, sheet1Full.contains("COUNTIF("))
+    assertEquals(true, sheet1Full.contains("t=\"str\""))
+    assertEquals(true, sheet1Full.contains("ETAPAS CUMPLIDAS POR PALA"))
+    assertEquals(true, sheet1Full.contains("% AVANCE OFICIAL REPORTADO"))
+    assertEquals(false, sheet1Full.contains("base etapas"))
+    assertEquals(false, sheet1Full.contains("Incluye % calibrado"))
+    assertEquals(true, sheet2Full.contains("CRONOGRAMA GANTT DE REPARACIÓN"))
+    assertEquals(true, sheet2Full.contains("◆"))
+    assertEquals(true, sheet2Full.contains("✓"))
+    assertEquals(true, sheet3Full.contains("BITÁCORA DIARIA —"))
+
+    val entriesNoPreNoObs = readZip(
+      com.example.export.RepairProgressExcelExporter.buildWorkbookBytes(
+        project = project,
+        tasks = listOf(taskB),
+        includeFutureDates = false,
+        includeNextSteps = false,
+        includeGanttSheet = true,
+        includeCalendarSheet = true,
+        includePreRepair = false,
+        includeObservations = false,
+      )
+    )
+    val sheet1Clean = entriesNoPreNoObs["xl/worksheets/sheet1.xml"]!!
+    val sheet2Clean = entriesNoPreNoObs["xl/worksheets/sheet2.xml"]!!
+    val sheet3Clean = entriesNoPreNoObs["xl/worksheets/sheet3.xml"]!!
+    assertEquals(false, sheet1Clean.contains("Trabajos previos a la reparación"))
+    assertEquals(false, sheet1Clean.contains("TRABAJOS PREVIOS"))
+    assertEquals(false, sheet1Clean.contains("Observaciones del Paso"))
+    assertEquals(false, sheet2Clean.contains("Observaciones y Días"))
+    assertEquals(false, sheet3Clean.contains("Observación del Día"))
+    assertEquals(false, sheet3Clean.contains("Armado de plataforma previa"))
+    assertEquals(true, sheet1Clean.contains("0.0600"))
+    assertEquals(true, sheet1Clean.contains("0.1050"))
+    assertEquals(true, sheet1Clean.contains("0.2200"))
+
+    val entriesChecklistOnly = readZip(
+      com.example.export.RepairProgressExcelExporter.buildWorkbookBytes(
+        project = project,
+        tasks = listOf(taskB),
+        includeFutureDates = false,
+        includeNextSteps = false,
+        includeGanttSheet = false,
+        includeCalendarSheet = false,
+        includePreRepair = false,
+        includeObservations = false,
+      )
+    )
+    assertEquals(true, entriesChecklistOnly.containsKey("xl/worksheets/sheet1.xml"))
+    assertEquals(false, entriesChecklistOnly.containsKey("xl/worksheets/sheet2.xml"))
+    assertEquals(false, entriesChecklistOnly.containsKey("xl/worksheets/sheet3.xml"))
+    val sheet1Only = entriesChecklistOnly["xl/worksheets/sheet1.xml"]!!
+    assertEquals(false, sheet1Only.contains("Gelcoat final"))
+    assertEquals(false, sheet1Only.contains("20/12/2026"))
+
+    val entriesTwoSheets = readZip(
+      com.example.export.RepairProgressExcelExporter.buildWorkbookBytes(
+        project = project,
+        tasks = emptyList(),
+        includeFutureDates = false,
+        includeNextSteps = true,
+        includeGanttSheet = true,
+        includeCalendarSheet = false,
+        includePreRepair = false,
+        includeObservations = false,
+      )
+    )
+    assertEquals(true, entriesTwoSheets.containsKey("xl/worksheets/sheet1.xml"))
+    assertEquals(true, entriesTwoSheets.containsKey("xl/worksheets/sheet2.xml"))
+    assertEquals(false, entriesTwoSheets.containsKey("xl/worksheets/sheet3.xml"))
+
+    val dbf = javax.xml.parsers.DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+    listOf(entriesFull, entriesNoPreNoObs, entriesChecklistOnly, entriesTwoSheets).forEach { entryMap ->
+      entryMap.filterKeys { it.endsWith(".xml") || it.endsWith(".rels") }.forEach { (name, xml) ->
+        val doc = dbf.newDocumentBuilder().parse(java.io.ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
+        assertEquals(name, true, doc.documentElement != null)
+      }
+    }
+  }
+
+  @Test
+  fun attendanceExemption_excludesOnlyExemptMemberAndPreservesGroupCrewAndReminders() {
+    val project = com.example.model.Project(
+      id = "p_group_ex",
+      name = "Parque Eólico Norte",
+      ownerEmail = "plat@acme.com",
+      adminEmails = listOf("plat@acme.com"),
+      memberEmails = listOf("plat@acme.com", "sup@acme.com", "tec1@acme.com", "tec2@acme.com"),
+      attendanceExemptEmails = listOf("PLAT@ACME.COM"),
+    )
+    val profiles = listOf(
+      com.example.model.WorkerProfile(email = "plat@acme.com", displayName = "Admin Plat", userCode = "ADM-01"),
+      com.example.model.WorkerProfile(email = "sup@acme.com", displayName = "Supervisor", userCode = "SUP-01"),
+      com.example.model.WorkerProfile(email = "tec1@acme.com", displayName = "Tecnico 1", userCode = "TEC-01"),
+      com.example.model.WorkerProfile(email = "tec2@acme.com", displayName = "Tecnico 2", userCode = "TEC-02"),
+    )
+    val crew = com.example.model.predefinedProjectCrewMembers(
+      project = project,
+      extraMembers = listOf(
+        com.example.model.CrewMember(email = "plat@acme.com", displayName = "Admin Plat", userCode = "ADM-01"),
+      ),
+      workerProfiles = profiles,
+      requireValidFichaCode = true,
+    )
+    assertEquals(true, project.isAttendanceExempt("plat@acme.com"))
+    assertEquals(false, project.isAttendanceExempt("sup@acme.com"))
+    assertEquals(false, project.isAttendanceExempt("tec1@acme.com"))
+    assertEquals(listOf("sup@acme.com", "tec1@acme.com", "tec2@acme.com"), crew.map { it.normalizedEmail })
+
+    // Only projects where the user is neither muted nor exempt produce attendance reminders
+    val reminderCfg = com.example.model.AttendanceReminderConfig(enabled = true)
+    val activeProjectsForPlat = listOf(project).filter {
+      !reminderCfg.isProjectMuted(it.id) && !it.isAttendanceExempt("plat@acme.com")
+    }
+    val activeProjectsForTec1 = listOf(project).filter {
+      !reminderCfg.isProjectMuted(it.id) && !it.isAttendanceExempt("tec1@acme.com")
+    }
+    assertEquals(0, activeProjectsForPlat.size)
+    assertEquals(listOf("p_group_ex"), activeProjectsForTec1.map { it.id })
+  }
 }

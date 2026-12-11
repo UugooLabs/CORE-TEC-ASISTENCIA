@@ -25,6 +25,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -58,6 +60,9 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.model.ProjectTask
+import com.example.model.TaskStage
+import java.util.UUID
 import com.example.model.DefaultFieldPresets
 import com.example.model.ProjectType
 import com.example.model.TurbineRangeGenerator
@@ -833,6 +838,241 @@ fun AddBladeRepairSheet(
             .testTag("confirm_add_blade_button"),
         ) {
           Text(if (isSaving) "Guardando..." else "Agregar Pala")
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EditBladeRepairSheet(
+  task: ProjectTask,
+  isSaving: Boolean,
+  onDismiss: () -> Unit,
+  onSaveBlade: (
+    title: String,
+    subtitle: String,
+    sortOrder: Long,
+    observation: String,
+    stages: List<TaskStage>,
+  ) -> Unit,
+) {
+  val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+  val sheetProperties = rememberImeSafeBottomSheetProperties()
+  var titleText by remember(task.id) { mutableStateOf(task.title) }
+  var subtitleText by remember(task.id) { mutableStateOf(task.subtitle) }
+  var sortOrderText by remember(task.id) { mutableStateOf(task.sortOrder.toString()) }
+  var observationText by remember(task.id) { mutableStateOf(task.observation) }
+  val editableStages = remember(task.id) {
+    mutableStateListOf<TaskStage>().apply { addAll(task.stages) }
+  }
+  var newStageText by remember(task.id) { mutableStateOf("") }
+
+  val cleanTitle = titleText.trim()
+  val allStagesNamed = editableStages.isNotEmpty() && editableStages.all { it.name.trim().isNotEmpty() }
+
+  ModalBottomSheet(
+    onDismissRequest = onDismiss,
+    sheetState = sheetState,
+    properties = sheetProperties,
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .imePadding()
+        .verticalScroll(rememberScrollState())
+        .padding(horizontal = 20.dp)
+        .padding(bottom = 28.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Text(
+        text = "Editar Datos de Pala",
+        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+      )
+
+      OutlinedTextField(
+        value = titleText,
+        onValueChange = { if (it.length <= 100) titleText = it },
+        label = { Text("Nombre de la pala / unidad") },
+        placeholder = { Text("Ej. WTG 05 · Pala A") },
+        singleLine = true,
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("edit_blade_title_input"),
+      )
+
+      OutlinedTextField(
+        value = subtitleText,
+        onValueChange = { if (it.length <= 100) subtitleText = it },
+        label = { Text("Turbina / Zona / Referencia (opcional)") },
+        placeholder = { Text("Ej. Borde de ataque 32m") },
+        singleLine = true,
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("edit_blade_subtitle_input"),
+      )
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        OutlinedTextField(
+          value = sortOrderText,
+          onValueChange = { raw ->
+            val digits = raw.filter { it.isDigit() }.take(4)
+            sortOrderText = digits
+          },
+          label = { Text("Orden") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+          singleLine = true,
+          modifier = Modifier
+            .width(96.dp)
+            .testTag("edit_blade_sort_input"),
+        )
+        OutlinedTextField(
+          value = observationText,
+          onValueChange = { if (it.length <= 150) observationText = it },
+          label = { Text("Observación general (opcional)") },
+          singleLine = true,
+          modifier = Modifier
+            .weight(1f)
+            .testTag("edit_blade_obs_input"),
+        )
+      }
+
+      Text(
+        text = "Procedimientos / Etapas (${editableStages.size})",
+        style = MaterialTheme.typography.titleMedium,
+      )
+
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        editableStages.forEachIndexed { idx, st ->
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              OutlinedTextField(
+                value = st.name,
+                onValueChange = { nextName ->
+                  if (nextName.length <= 80) {
+                    editableStages[idx] = st.copy(name = nextName)
+                  }
+                },
+                label = { Text(if (st.completed) "Paso ${idx + 1} ✓" else "Paso ${idx + 1}") },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(
+                onClick = {
+                  if (idx > 0) {
+                    val moved = editableStages.removeAt(idx)
+                    editableStages.add(idx - 1, moved)
+                  }
+                },
+                enabled = idx > 0,
+                modifier = Modifier.size(48.dp),
+              ) {
+                Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Subir procedimiento")
+              }
+              IconButton(
+                onClick = {
+                  if (idx < editableStages.lastIndex) {
+                    val moved = editableStages.removeAt(idx)
+                    editableStages.add(idx + 1, moved)
+                  }
+                },
+                enabled = idx < editableStages.lastIndex,
+                modifier = Modifier.size(48.dp),
+              ) {
+                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Bajar procedimiento")
+              }
+              if (editableStages.size > 1) {
+                IconButton(
+                  onClick = { editableStages.removeAt(idx) },
+                  modifier = Modifier.size(48.dp),
+                ) {
+                  Icon(Icons.Rounded.Close, contentDescription = "Quitar procedimiento")
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (editableStages.size < 30) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedTextField(
+            value = newStageText,
+            onValueChange = { if (it.length <= 80) newStageText = it },
+            label = { Text("Agregar procedimiento") },
+            placeholder = { Text("Ej. Lijado fino, Pintura...") },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+          )
+          IconButton(
+            onClick = {
+              val clean = newStageText.trim()
+              if (clean.isNotEmpty()) {
+                editableStages.add(
+                  TaskStage(
+                    stageId = UUID.randomUUID().toString().take(12),
+                    name = clean,
+                    completed = false,
+                  )
+                )
+                newStageText = ""
+              }
+            },
+            modifier = Modifier.size(48.dp),
+          ) {
+            Icon(Icons.Rounded.Add, contentDescription = "Agregar procedimiento")
+          }
+        }
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        OutlinedButton(
+          onClick = onDismiss,
+          modifier = Modifier
+            .weight(1f)
+            .height(50.dp),
+        ) {
+          Text("Cancelar")
+        }
+        Button(
+          onClick = {
+            val parsedSort = sortOrderText.toLongOrNull() ?: task.sortOrder
+            onSaveBlade(
+              cleanTitle,
+              subtitleText.trim(),
+              parsedSort,
+              observationText.trim(),
+              editableStages.map { it.copy(name = it.name.trim()) },
+            )
+          },
+          enabled = cleanTitle.isNotEmpty() && allStagesNamed && !isSaving,
+          modifier = Modifier
+            .weight(1f)
+            .height(50.dp)
+            .testTag("confirm_edit_blade_button"),
+        ) {
+          Text(if (isSaving) "Guardando..." else "Guardar")
         }
       }
     }

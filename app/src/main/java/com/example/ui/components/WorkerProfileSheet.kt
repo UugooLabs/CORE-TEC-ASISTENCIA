@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -716,7 +718,9 @@ fun WorkerProfileDetailDialog(
       modifier = Modifier
         .fillMaxSize()
         .windowInsetsPadding(WindowInsets.safeDrawing)
-        .padding(horizontal = 10.dp, vertical = 10.dp),
+        .navigationBarsPadding()
+        .imePadding()
+        .padding(horizontal = 10.dp, vertical = 14.dp),
       contentAlignment = Alignment.Center,
     ) {
       Surface(
@@ -726,7 +730,7 @@ fun WorkerProfileDetailDialog(
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 580.dp)
-          .heightIn(max = (maxHeight - 8.dp).coerceAtLeast(240.dp)),
+          .heightIn(max = (maxHeight * 0.90f).coerceAtLeast(240.dp)),
       ) {
         Column(modifier = Modifier.fillMaxWidth()) {
           Column(
@@ -1271,12 +1275,11 @@ fun WorkerProfileDetailDialog(
             }
           }
           }
-          }
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
+              .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
@@ -1303,6 +1306,7 @@ fun WorkerProfileDetailDialog(
             ) {
               Text("Cerrar")
             }
+          }
           }
         }
       }
@@ -1435,7 +1439,9 @@ fun EditWorkerProfileDialog(
       modifier = Modifier
         .fillMaxSize()
         .windowInsetsPadding(WindowInsets.safeDrawing)
-        .padding(horizontal = 10.dp, vertical = 10.dp),
+        .navigationBarsPadding()
+        .imePadding()
+        .padding(horizontal = 10.dp, vertical = 14.dp),
       contentAlignment = Alignment.Center,
     ) {
       Surface(
@@ -1445,7 +1451,7 @@ fun EditWorkerProfileDialog(
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 580.dp)
-          .heightIn(max = (maxHeight - 8.dp).coerceAtLeast(240.dp)),
+          .heightIn(max = (maxHeight * 0.90f).coerceAtLeast(240.dp)),
       ) {
         Column(modifier = Modifier.fillMaxWidth()) {
           Row(
@@ -2013,108 +2019,107 @@ fun EditWorkerProfileDialog(
             modifier = Modifier.fillMaxWidth(),
           )
 
-        }
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          if (!validationError.isNullOrBlank()) {
-            Text(
-              text = validationError.orEmpty(),
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.error,
-            )
-          }
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(top = 6.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            OutlinedButton(
-              onClick = onDismiss,
-              modifier = Modifier
-                .weight(1f)
-                .height(48.dp),
-            ) {
-              Text("Cancelar")
+            if (!validationError.isNullOrBlank()) {
+              Text(
+                text = validationError.orEmpty(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+              )
             }
-            Button(
-              onClick = {
-                val cleanEmail = email.trim().lowercase(Locale.ROOT)
-                val cleanName = displayName.trim()
-                val cleanCodeNorm = com.example.model.normalizeUserCode(userCode)
-                val prevEmailNorm = initialProfile?.normalizedEmail.orEmpty()
-                val collidingFicha = if (cleanCodeNorm.isNotBlank()) {
-                  existingFichas.firstOrNull { f ->
-                    com.example.model.normalizeUserCode(f.userCode) == cleanCodeNorm &&
-                      f.normalizedEmail != cleanEmail &&
-                      (prevEmailNorm.isBlank() || f.normalizedEmail != prevEmailNorm) &&
-                      (initialProfile?.id.isNullOrBlank() || f.id != initialProfile?.id)
-                  }
-                } else {
-                  null
-                }
-                when {
-                  !cleanEmail.contains("@") || cleanEmail.length < 5 -> {
-                    validationError = "Ingresa un correo de Google válido para acoplar la ficha."
-                  }
-                  cleanName.isEmpty() -> {
-                    validationError = "Ingresa el nombre completo del integrante."
-                  }
-                  collidingFicha != null -> {
-                    validationError = "El código \"${userCode.trim()}\" ya pertenece a ${collidingFicha.bestDisplayName()}."
-                  }
-                  else -> {
-                    val base = initialProfile ?: WorkerProfile()
-                    val cleanAssignments = selectedProjectIds.mapNotNull { pid ->
-                      val (aStart, aEnd) = assignmentDates[pid] ?: ("" to "")
-                      val sClean = sanitizeIsoDateKey(aStart)
-                      val eClean = sanitizeIsoDateKey(aEnd)
-                      if (sClean.isNotBlank() || eClean.isNotBlank()) {
-                        WorkerProjectAssignment(
-                          projectId = pid,
-                          startDate = sClean,
-                          endDate = eClean,
-                        )
-                      } else {
-                        null
-                      }
-                    }
-                    onSave(
-                      base.copy(
-                        email = cleanEmail,
-                        displayName = cleanName.take(100),
-                        userCode = userCode.trim().take(30),
-                        photoUrl = photoUrl.ifBlank { knownGooglePhotoForEmail },
-                        role = role.name,
-                        adminTier = if (role == CollaboratorRole.ADMIN) adminTier.name else AdminTier.NORMAL.name,
-                        temporaryWarehouseKeeper = temporaryWarehouseKeeper,
-                        irataLevel = irataLevel.trim().take(40),
-                        irataRenewalDate = irataRenewalDate.trim().take(32),
-                        gwoCert = gwoCert.trim().take(80),
-                        gwoRenewalDate = gwoRenewalDate.trim().take(32),
-                        driverLicense = driverLicense.trim().take(40),
-                        contractEndDate = sanitizeIsoDateKey(contractEndDate),
-                        projectAssignments = cleanAssignments,
-                        notes = notes.trim().take(200),
-                      ),
-                      selectedProjectIds,
-                    )
-                  }
-                }
-              },
-              enabled = !isSaving,
-              modifier = Modifier
-                .weight(1f)
-                .height(48.dp)
-                .testTag("save_worker_profile_button"),
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              Text(if (isSaving) "Guardando..." else "Guardar ficha")
+              OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                  .weight(1f)
+                  .height(48.dp),
+              ) {
+                Text("Cancelar")
+              }
+              Button(
+                onClick = {
+                  val cleanEmail = email.trim().lowercase(Locale.ROOT)
+                  val cleanName = displayName.trim()
+                  val cleanCodeNorm = com.example.model.normalizeUserCode(userCode)
+                  val prevEmailNorm = initialProfile?.normalizedEmail.orEmpty()
+                  val collidingFicha = if (cleanCodeNorm.isNotBlank()) {
+                    existingFichas.firstOrNull { f ->
+                      com.example.model.normalizeUserCode(f.userCode) == cleanCodeNorm &&
+                        f.normalizedEmail != cleanEmail &&
+                        (prevEmailNorm.isBlank() || f.normalizedEmail != prevEmailNorm) &&
+                        (initialProfile?.id.isNullOrBlank() || f.id != initialProfile?.id)
+                    }
+                  } else {
+                    null
+                  }
+                  when {
+                    !cleanEmail.contains("@") || cleanEmail.length < 5 -> {
+                      validationError = "Ingresa un correo de Google válido para acoplar la ficha."
+                    }
+                    cleanName.isEmpty() -> {
+                      validationError = "Ingresa el nombre completo del integrante."
+                    }
+                    collidingFicha != null -> {
+                      validationError = "El código \"${userCode.trim()}\" ya pertenece a ${collidingFicha.bestDisplayName()}."
+                    }
+                    else -> {
+                      val base = initialProfile ?: WorkerProfile()
+                      val cleanAssignments = selectedProjectIds.mapNotNull { pid ->
+                        val (aStart, aEnd) = assignmentDates[pid] ?: ("" to "")
+                        val sClean = sanitizeIsoDateKey(aStart)
+                        val eClean = sanitizeIsoDateKey(aEnd)
+                        if (sClean.isNotBlank() || eClean.isNotBlank()) {
+                          WorkerProjectAssignment(
+                            projectId = pid,
+                            startDate = sClean,
+                            endDate = eClean,
+                          )
+                        } else {
+                          null
+                        }
+                      }
+                      onSave(
+                        base.copy(
+                          email = cleanEmail,
+                          displayName = cleanName.take(100),
+                          userCode = userCode.trim().take(30),
+                          photoUrl = photoUrl.ifBlank { knownGooglePhotoForEmail },
+                          role = role.name,
+                          adminTier = if (role == CollaboratorRole.ADMIN) adminTier.name else AdminTier.NORMAL.name,
+                          temporaryWarehouseKeeper = temporaryWarehouseKeeper,
+                          irataLevel = irataLevel.trim().take(40),
+                          irataRenewalDate = irataRenewalDate.trim().take(32),
+                          gwoCert = gwoCert.trim().take(80),
+                          gwoRenewalDate = gwoRenewalDate.trim().take(32),
+                          driverLicense = driverLicense.trim().take(40),
+                          contractEndDate = sanitizeIsoDateKey(contractEndDate),
+                          projectAssignments = cleanAssignments,
+                          notes = notes.trim().take(200),
+                        ),
+                        selectedProjectIds,
+                      )
+                    }
+                  }
+                },
+                enabled = !isSaving,
+                modifier = Modifier
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("save_worker_profile_button"),
+              ) {
+                Text(if (isSaving) "Guardando..." else "Guardar ficha")
+              }
             }
           }
         }
@@ -2221,7 +2226,9 @@ fun EditSelfCertificationsDialog(
       modifier = Modifier
         .fillMaxSize()
         .windowInsetsPadding(WindowInsets.safeDrawing)
-        .padding(horizontal = 10.dp, vertical = 10.dp),
+        .navigationBarsPadding()
+        .imePadding()
+        .padding(horizontal = 10.dp, vertical = 14.dp),
       contentAlignment = Alignment.Center,
     ) {
       Surface(
@@ -2231,7 +2238,7 @@ fun EditSelfCertificationsDialog(
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 580.dp)
-          .heightIn(max = (maxHeight - 8.dp).coerceAtLeast(240.dp)),
+          .heightIn(max = (maxHeight * 0.90f).coerceAtLeast(240.dp)),
       ) {
         Column(modifier = Modifier.fillMaxWidth()) {
           Row(
@@ -2416,14 +2423,12 @@ fun EditSelfCertificationsDialog(
                 .testTag("self_cert_license_input"),
             )
           }
-          }
-
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
+              .padding(top = 8.dp, bottom = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             OutlinedButton(
@@ -2446,6 +2451,7 @@ fun EditSelfCertificationsDialog(
             ) {
               Text(if (isSaving) "Guardando..." else "Guardar")
             }
+          }
           }
         }
       }

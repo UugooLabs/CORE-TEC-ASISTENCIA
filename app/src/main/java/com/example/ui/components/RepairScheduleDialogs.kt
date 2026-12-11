@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CalendarMonth
@@ -32,8 +33,11 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EventAvailable
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TableView
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,10 +71,13 @@ import com.example.model.Project
 import com.example.model.ProjectTask
 import com.example.model.TaskStage
 import com.example.model.TaskStageWorkDay
+import com.example.model.boundsForRepairDatePercent
 import com.example.model.ddMmYyyySortKey
 import com.example.model.normalizeDdMmYyyyOrEmpty
+import com.example.model.normalizeOptionalPercent
 import com.example.model.normalizeStageWorkDays
 import com.example.model.todayDdMmYyyy
+import com.example.model.validateMonotonicRepairTaskPercents
 import java.io.File
 import java.util.Calendar
 import java.util.Locale
@@ -93,6 +101,21 @@ private fun parseDdMmYyyyTriple(raw: String): Triple<Int, Int, Int>? {
 private fun formatTripleDdMmYyyy(year: Int, month1to12: Int, day: Int): String =
   "%02d/%02d/%04d".format(Locale.US, day, month1to12, year)
 
+private fun formatOptionalPercentInput(value: Double?): String {
+  val norm = normalizeOptionalPercent(value) ?: return ""
+  return if (norm % 1.0 == 0.0) {
+    norm.toInt().toString()
+  } else {
+    String.format(Locale.US, "%.2f", norm).trimEnd('0').trimEnd('.')
+  }
+}
+
+private fun parseOptionalPercentInput(raw: String): Double? {
+  val clean = raw.trim().replace(',', '.')
+  if (clean.isEmpty()) return null
+  return normalizeOptionalPercent(clean.toDoubleOrNull())
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RepairStageScheduleDialog(
@@ -104,6 +127,7 @@ fun RepairStageScheduleDialog(
     completedDate: String,
     plannedDate: String,
     workDays: List<TaskStageWorkDay>,
+    stageCalibratedPercent: Double?,
   ) -> Unit,
 ) {
   val todayStr = remember { todayDdMmYyyy() }
@@ -127,6 +151,9 @@ fun RepairStageScheduleDialog(
   var completedDate by remember { mutableStateOf(normalizeDdMmYyyyOrEmpty(stage.completedDate)) }
   var enablePlannedFuture by remember { mutableStateOf(!stage.completed && stage.plannedDate.isNotBlank()) }
   var plannedDate by remember { mutableStateOf(normalizeDdMmYyyyOrEmpty(stage.plannedDate)) }
+  var stageCalibratedText by remember(stage.stageId) {
+    mutableStateOf(formatOptionalPercentInput(stage.calibratedPercent))
+  }
 
   val workDaysMap = remember(stage.stageId) {
     mutableStateMapOf<String, String>().apply {
@@ -135,9 +162,54 @@ fun RepairStageScheduleDialog(
       }
     }
   }
+  val workDaysPercentMap = remember(stage.stageId) {
+    mutableStateMapOf<String, String>().apply {
+      normalizeStageWorkDays(stage.workDays).forEach { wd ->
+        val fmt = formatOptionalPercentInput(wd.calibratedPercent)
+        if (fmt.isNotEmpty()) put(wd.date, fmt)
+      }
+    }
+  }
 
   val isSelectedWorked = selectedDate in workDaysMap
   val selectedDayNote = workDaysMap[selectedDate].orEmpty()
+  val selectedDayPercentText = workDaysPercentMap[selectedDate].orEmpty()
+
+  val stageIdx = remember(task.id, stage.stageId) {
+    task.stages.indexOfFirst { it.stageId == stage.stageId }.coerceAtLeast(0)
+  }
+  val candidateWorkDays = normalizeStageWorkDays(
+    workDaysMap.entries.map { (dateKey, noteVal) ->
+      TaskStageWorkDay(
+        date = dateKey,
+        note = noteVal,
+        calibratedPercent = parseOptionalPercentInput(workDaysPercentMap[dateKey].orEmpty()),
+      )
+    }
+  )
+  val candidateStages = task.stages.map { st ->
+    if (st.stageId == stage.stageId) {
+      st.copy(
+        completed = completed,
+        completedDate = if (completed) completedDate.ifBlank { todayStr } else "",
+        plannedDate = if (!completed && enablePlannedFuture) plannedDate.ifBlank { selectedDate } else "",
+        workDays = candidateWorkDays,
+        calibratedPercent = parseOptionalPercentInput(stageCalibratedText),
+      )
+    } else {
+      st
+    }
+  }
+  val selectedDateBounds = boundsForRepairDatePercent(
+    targetDate = selectedDate,
+    targetStageIndex = stageIdx,
+    preRepairWorkDays = task.preRepairWorkDays,
+    stages = candidateStages,
+  )
+  val monotonicError = validateMonotonicRepairTaskPercents(
+    preRepairWorkDays = task.preRepairWorkDays,
+    stages = candidateStages,
+  )
 
   val daysInDisplayMonth = remember(displayYear, displayMonth) {
     val cal = Calendar.getInstance(Locale.US).apply {
@@ -304,6 +376,23 @@ fun RepairStageScheduleDialog(
                     }
                   }
                 }
+
+                OutlinedTextField(
+                  value = stageCalibratedText,
+                  onValueChange = { next ->
+                    if (next.length <= 8) stageCalibratedText = next
+                  },
+                  label = { Text("% Calibrado en este procedimiento (opcional, 0-100)") },
+                  placeholder = { Text("Ej. 18.5 (vacío = automático)") },
+                  supportingText = {
+                    Text("Útil para alinear el % de avance acumulado (incluso menor al cálculo matemático).")
+                  },
+                  singleLine = true,
+                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("repair_stage_calibrated_percent_input"),
+                )
               }
             }
 
@@ -324,36 +413,52 @@ fun RepairStageScheduleDialog(
                   verticalAlignment = Alignment.CenterVertically,
                   horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                  IconButton(
-                    onClick = {
-                      if (displayMonth == 1) {
-                        displayMonth = 12
-                        displayYear -= 1
-                      } else {
-                        displayMonth -= 1
-                      }
-                    },
-                    modifier = Modifier.size(48.dp),
-                  ) {
-                    Icon(Icons.Rounded.ChevronLeft, contentDescription = "Mes anterior")
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                      onClick = { if (displayYear > 2000) displayYear -= 1 },
+                      modifier = Modifier.size(40.dp),
+                    ) {
+                      Icon(Icons.Rounded.FastRewind, contentDescription = "Año anterior")
+                    }
+                    IconButton(
+                      onClick = {
+                        if (displayMonth == 1) {
+                          displayMonth = 12
+                          displayYear -= 1
+                        } else {
+                          displayMonth -= 1
+                        }
+                      },
+                      modifier = Modifier.size(44.dp),
+                    ) {
+                      Icon(Icons.Rounded.ChevronLeft, contentDescription = "Mes anterior")
+                    }
                   }
                   Text(
                     text = "${SPANISH_MONTH_NAMES[displayMonth - 1]} $displayYear",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                   )
-                  IconButton(
-                    onClick = {
-                      if (displayMonth == 12) {
-                        displayMonth = 1
-                        displayYear += 1
-                      } else {
-                        displayMonth += 1
-                      }
-                    },
-                    modifier = Modifier.size(48.dp),
-                  ) {
-                    Icon(Icons.Rounded.ChevronRight, contentDescription = "Mes siguiente")
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                      onClick = {
+                        if (displayMonth == 12) {
+                          displayMonth = 1
+                          displayYear += 1
+                        } else {
+                          displayMonth += 1
+                        }
+                      },
+                      modifier = Modifier.size(44.dp),
+                    ) {
+                      Icon(Icons.Rounded.ChevronRight, contentDescription = "Mes siguiente")
+                    }
+                    IconButton(
+                      onClick = { if (displayYear < 2100) displayYear += 1 },
+                      modifier = Modifier.size(40.dp),
+                    ) {
+                      Icon(Icons.Rounded.FastForward, contentDescription = "Año siguiente")
+                    }
                   }
                 }
 
@@ -516,6 +621,7 @@ fun RepairStageScheduleDialog(
                         }
                       } else {
                         workDaysMap.remove(selectedDate)
+                        workDaysPercentMap.remove(selectedDate)
                       }
                     },
                     modifier = Modifier.testTag("repair_day_worked_switch"),
@@ -537,6 +643,45 @@ fun RepairStageScheduleDialog(
                   modifier = Modifier
                     .fillMaxWidth()
                     .testTag("repair_day_note_input"),
+                )
+
+                val selectedDayBoundsHint = buildList {
+                  selectedDateBounds.minPercent?.let {
+                    add("Mín. desde ${selectedDateBounds.minDate}: ${formatOptionalPercentInput(it)}%")
+                  }
+                  selectedDateBounds.maxPercent?.let {
+                    add("Máx. por fecha posterior (${selectedDateBounds.maxDate}): ${formatOptionalPercentInput(it)}%")
+                  }
+                }.joinToString(" · ").ifBlank {
+                  "Regla: no puede ser menor al % de una fecha anterior."
+                }
+                val selectedDayPctParsed = parseOptionalPercentInput(selectedDayPercentText)
+                val selectedDayPctError = selectedDayPctParsed != null && (
+                  (selectedDateBounds.minPercent != null && selectedDayPctParsed + 1e-6 < selectedDateBounds.minPercent!!) ||
+                    (selectedDateBounds.maxPercent != null && selectedDayPctParsed - 1e-6 > selectedDateBounds.maxPercent!!)
+                  )
+
+                OutlinedTextField(
+                  value = selectedDayPercentText,
+                  onValueChange = { next ->
+                    if (next.length <= 8) {
+                      if (next.isNotBlank()) {
+                        workDaysPercentMap[selectedDate] = next
+                        if (selectedDate !in workDaysMap) workDaysMap[selectedDate] = ""
+                      } else {
+                        workDaysPercentMap.remove(selectedDate)
+                      }
+                    }
+                  },
+                  label = { Text("% Calibrado para el $selectedDate (opcional, 0-100)") },
+                  placeholder = { Text("Ej. 15.0") },
+                  supportingText = { Text(selectedDayBoundsHint) },
+                  isError = selectedDayPctError,
+                  singleLine = true,
+                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("repair_day_calibrated_percent_input"),
                 )
 
                 Row(
@@ -570,49 +715,95 @@ fun RepairStageScheduleDialog(
               }
             }
 
-            // Logged Work Days Chips
+            // Logged Work Days List with Direct Per-Date % Editing
             if (workDaysMap.isNotEmpty()) {
               val sortedEntries = workDaysMap.entries
                 .sortedBy { ddMmYyyySortKey(it.key) }
               Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                  text = "Días registrados en calendario (${sortedEntries.size})",
+                  text = "Fechas registradas y % por fecha (${sortedEntries.size})",
                   style = MaterialTheme.typography.labelLarge,
                   fontWeight = FontWeight.SemiBold,
                 )
-                FlowRow(
-                  horizontalArrangement = Arrangement.spacedBy(6.dp),
-                  verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                  sortedEntries.forEach { (dateKey, note) ->
-                    Surface(
-                      shape = RoundedCornerShape(10.dp),
-                      color = if (dateKey == selectedDate) {
-                        MaterialTheme.colorScheme.primaryContainer
-                      } else {
-                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-                      },
-                      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                      modifier = Modifier.clickable {
-                        selectedDate = dateKey
-                        parseDdMmYyyyTriple(dateKey)?.let { (y, m, _) ->
-                          displayYear = y
-                          displayMonth = m
-                        }
-                      },
+                sortedEntries.forEach { (dateKey, note) ->
+                  val rowPctText = workDaysPercentMap[dateKey].orEmpty()
+                  val rowPctVal = parseOptionalPercentInput(rowPctText)
+                  val rowBounds = boundsForRepairDatePercent(
+                    targetDate = dateKey,
+                    targetStageIndex = stageIdx,
+                    preRepairWorkDays = task.preRepairWorkDays,
+                    stages = candidateStages,
+                  )
+                  val rowHasError = rowPctVal != null && (
+                    (rowBounds.minPercent != null && rowPctVal + 1e-6 < rowBounds.minPercent!!) ||
+                      (rowBounds.maxPercent != null && rowPctVal - 1e-6 > rowBounds.maxPercent!!)
+                    )
+                  Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (dateKey == selectedDate) {
+                      MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                    } else {
+                      MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                    },
+                    border = BorderStroke(
+                      1.dp,
+                      if (rowHasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                  ) {
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                      Column(
+                        modifier = Modifier
+                          .weight(1f)
+                          .clickable {
+                            selectedDate = dateKey
+                            parseDdMmYyyyTriple(dateKey)?.let { (y, m, _) ->
+                              displayYear = y
+                              displayMonth = m
+                            }
+                          },
                       ) {
                         Text(
-                          text = if (note.isNotBlank()) "$dateKey · ${note.take(18)}" else dateKey,
-                          style = MaterialTheme.typography.labelMedium,
+                          text = if (completed && completedDate == dateKey) "$dateKey · Cumplido" else dateKey,
+                          style = MaterialTheme.typography.labelLarge,
+                          fontWeight = FontWeight.Bold,
+                        )
+                        val minHint = rowBounds.minPercent?.let { "Mín ${formatOptionalPercentInput(it)}%" }
+                        val subText = listOfNotNull(
+                          note.takeIf { it.isNotBlank() }?.take(28),
+                          minHint,
+                        ).joinToString(" · ").ifBlank { "Toca para ver en calendario" }
+                        Text(
+                          text = subText,
+                          style = MaterialTheme.typography.bodySmall,
+                          color = if (rowHasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                           maxLines = 1,
                           overflow = TextOverflow.Ellipsis,
                         )
                       }
+                      OutlinedTextField(
+                        value = rowPctText,
+                        onValueChange = { next ->
+                          if (next.length <= 8) {
+                            if (next.isNotBlank()) workDaysPercentMap[dateKey] = next
+                            else workDaysPercentMap.remove(dateKey)
+                          }
+                        },
+                        label = { Text("%") },
+                        placeholder = { Text("0-100") },
+                        singleLine = true,
+                        isError = rowHasError,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                          .width(96.dp)
+                          .testTag("repair_date_row_pct_$dateKey"),
+                      )
                     }
                   }
                 }
@@ -672,6 +863,25 @@ fun RepairStageScheduleDialog(
             }
           }
 
+          if (monotonicError != null) {
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer,
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .testTag("repair_schedule_monotonic_error"),
+            ) {
+              Text(
+                text = monotonicError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+              )
+            }
+          }
+
           HorizontalDivider()
 
           // Sticky Footer
@@ -690,15 +900,16 @@ fun RepairStageScheduleDialog(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Button(
+              enabled = monotonicError == null,
               onClick = {
                 val finalCompletedDate = if (completed) completedDate.ifBlank { todayStr } else ""
                 val finalPlannedDate = if (!completed && enablePlannedFuture) plannedDate.ifBlank { selectedDate } else ""
-                val finalWorkDays = workDaysMap.entries.map { TaskStageWorkDay(date = it.key, note = it.value) }
                 onSave(
                   completed,
                   finalCompletedDate,
                   finalPlannedDate,
-                  normalizeStageWorkDays(finalWorkDays),
+                  candidateWorkDays,
+                  parseOptionalPercentInput(stageCalibratedText),
                 )
               },
               modifier = Modifier
@@ -706,6 +917,603 @@ fun RepairStageScheduleDialog(
                 .testTag("repair_schedule_save_button"),
             ) {
               Text("Guardar cambios")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun RepairPreWorkAndCalibrationDialog(
+  task: ProjectTask,
+  onDismiss: () -> Unit,
+  onSave: (
+    preRepairWorkDays: List<TaskStageWorkDay>,
+    calibratedProgressPercent: Double?,
+  ) -> Unit,
+) {
+  val todayStr = remember { todayDdMmYyyy() }
+  val initialTriple = remember(task.id) {
+    normalizeStageWorkDays(task.preRepairWorkDays).firstOrNull()?.date?.let { parseDdMmYyyyTriple(it) }
+      ?: task.stages.firstNotNullOfOrNull { st ->
+        normalizeStageWorkDays(st.workDays).firstOrNull()?.date?.let { parseDdMmYyyyTriple(it) }
+          ?: parseDdMmYyyyTriple(st.completedDate)
+      }
+      ?: parseDdMmYyyyTriple(todayStr)
+      ?: Triple(2026, 12, 1)
+  }
+
+  var displayYear by remember { mutableIntStateOf(initialTriple.first) }
+  var displayMonth by remember { mutableIntStateOf(initialTriple.second) }
+  var selectedDate by remember {
+    mutableStateOf(
+      formatTripleDdMmYyyy(initialTriple.first, initialTriple.second, initialTriple.third)
+    )
+  }
+  var unitCalibratedText by remember(task.id) {
+    mutableStateOf(formatOptionalPercentInput(task.calibratedProgressPercent))
+  }
+
+  val preWorkNotesMap = remember(task.id) {
+    mutableStateMapOf<String, String>().apply {
+      normalizeStageWorkDays(task.preRepairWorkDays).forEach { wd ->
+        put(wd.date, wd.note)
+      }
+    }
+  }
+  val preWorkPercentMap = remember(task.id) {
+    mutableStateMapOf<String, String>().apply {
+      normalizeStageWorkDays(task.preRepairWorkDays).forEach { wd ->
+        val fmt = formatOptionalPercentInput(wd.calibratedPercent)
+        if (fmt.isNotEmpty()) put(wd.date, fmt)
+      }
+    }
+  }
+
+  val isSelectedPreWorked = selectedDate in preWorkNotesMap
+  val selectedDayNote = preWorkNotesMap[selectedDate].orEmpty()
+  val selectedDayPercentText = preWorkPercentMap[selectedDate].orEmpty()
+  val doneCount = task.stages.count { it.completed }
+  val candidatePreDays = normalizeStageWorkDays(
+    preWorkNotesMap.entries.map { (dk, note) ->
+      TaskStageWorkDay(
+        date = dk,
+        note = note,
+        calibratedPercent = parseOptionalPercentInput(preWorkPercentMap[dk].orEmpty()),
+      )
+    }
+  )
+  val preSelectedBounds = boundsForRepairDatePercent(
+    targetDate = selectedDate,
+    targetStageIndex = -1,
+    preRepairWorkDays = candidatePreDays,
+    stages = task.stages,
+  )
+  val preMonotonicError = validateMonotonicRepairTaskPercents(
+    preRepairWorkDays = candidatePreDays,
+    stages = task.stages,
+  )
+
+  val daysInDisplayMonth = remember(displayYear, displayMonth) {
+    val cal = Calendar.getInstance(Locale.US).apply {
+      clear()
+      set(displayYear, displayMonth - 1, 1)
+    }
+    cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+  }
+  val leadingBlankCells = remember(displayYear, displayMonth) {
+    val cal = Calendar.getInstance(Locale.US).apply {
+      clear()
+      set(displayYear, displayMonth - 1, 1)
+    }
+    (cal.get(Calendar.DAY_OF_WEEK) + 5) % 7
+  }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    BoxWithConstraints(
+      modifier = Modifier
+        .fillMaxWidth()
+        .systemBarsPadding()
+        .imePadding()
+        .padding(horizontal = 14.dp, vertical = 12.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Surface(
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 540.dp)
+          .heightIn(max = maxHeight * 0.92f),
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp,
+      ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(start = 20.dp, end = 12.dp, top = 16.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Tune,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Trabajos previos y calibración %",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+              )
+              Text(
+                text = "${task.title} · Solo Platinum / Gold",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            IconButton(
+              onClick = onDismiss,
+              modifier = Modifier.size(48.dp),
+            ) {
+              Icon(Icons.Rounded.Close, contentDescription = "Cerrar")
+            }
+          }
+
+          HorizontalDivider()
+
+          Column(
+            modifier = Modifier
+              .weight(1f, fill = false)
+              .verticalScroll(rememberScrollState())
+              .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = "Calibración de % reportado de ${task.title}",
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.Bold,
+                )
+                Text(
+                  text = "Cálculo automático actual: ${task.progressPercent}% ($doneCount/${task.stages.size} etapas). Puedes ingresar un porcentaje inferior o calibrado para alinearlo con informes enviados por correo y conservar margen.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                  value = unitCalibratedText,
+                  onValueChange = { if (it.length <= 8) unitCalibratedText = it },
+                  label = { Text("% Calibrado de la unidad (opcional, 0-100)") },
+                  placeholder = { Text("Vacío = usar ${task.progressPercent}% automático") },
+                  singleLine = true,
+                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("repair_unit_calibrated_percent_input"),
+                )
+                if (unitCalibratedText.isNotBlank()) {
+                  TextButton(
+                    onClick = { unitCalibratedText = "" },
+                    modifier = Modifier.testTag("repair_unit_clear_calibration_btn"),
+                  ) {
+                    Text("Restablecer a cálculo automático (${task.progressPercent}%)")
+                  }
+                }
+              }
+            }
+
+            Surface(
+              shape = RoundedCornerShape(16.dp),
+              color = MaterialTheme.colorScheme.surfaceContainerLow,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = "Trabajos previos a la primera reparación",
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.Bold,
+                )
+                Text(
+                  text = "Selecciona cualquier fecha anterior (sin restricción) para registrar jornadas previas y observaciones.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                      onClick = { if (displayYear > 2000) displayYear -= 1 },
+                      modifier = Modifier.size(40.dp),
+                    ) {
+                      Icon(Icons.Rounded.FastRewind, contentDescription = "Año anterior")
+                    }
+                    IconButton(
+                      onClick = {
+                        if (displayMonth == 1) {
+                          displayMonth = 12
+                          displayYear -= 1
+                        } else {
+                          displayMonth -= 1
+                        }
+                      },
+                      modifier = Modifier.size(44.dp),
+                    ) {
+                      Icon(Icons.Rounded.ChevronLeft, contentDescription = "Mes anterior")
+                    }
+                  }
+                  Text(
+                    text = "${SPANISH_MONTH_NAMES[displayMonth - 1]} $displayYear",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                  )
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                      onClick = {
+                        if (displayMonth == 12) {
+                          displayMonth = 1
+                          displayYear += 1
+                        } else {
+                          displayMonth += 1
+                        }
+                      },
+                      modifier = Modifier.size(44.dp),
+                    ) {
+                      Icon(Icons.Rounded.ChevronRight, contentDescription = "Mes siguiente")
+                    }
+                    IconButton(
+                      onClick = { if (displayYear < 2100) displayYear += 1 },
+                      modifier = Modifier.size(40.dp),
+                    ) {
+                      Icon(Icons.Rounded.FastForward, contentDescription = "Año siguiente")
+                    }
+                  }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth()) {
+                  listOf("L", "M", "X", "J", "V", "S", "D").forEach { wd ->
+                    Text(
+                      text = wd,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      fontWeight = FontWeight.Bold,
+                      textAlign = TextAlign.Center,
+                      modifier = Modifier.weight(1f),
+                    )
+                  }
+                }
+
+                val totalCells = leadingBlankCells + daysInDisplayMonth
+                val rowCount = (totalCells + 6) / 7
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                  for (r in 0 until rowCount) {
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                      for (c in 0 until 7) {
+                        val cellIdx = r * 7 + c
+                        val dayNum = cellIdx - leadingBlankCells + 1
+                        if (dayNum < 1 || dayNum > daysInDisplayMonth) {
+                          Spacer(modifier = Modifier.weight(1f).height(42.dp))
+                        } else {
+                          val dateStr = formatTripleDdMmYyyy(displayYear, displayMonth, dayNum)
+                          val isSelected = selectedDate == dateStr
+                          val isPreWorked = dateStr in preWorkNotesMap
+                          val hasNote = !preWorkNotesMap[dateStr].isNullOrBlank()
+                          Box(
+                            modifier = Modifier
+                              .weight(1f)
+                              .height(42.dp)
+                              .clip(RoundedCornerShape(10.dp))
+                              .background(
+                                if (isPreWorked) MaterialTheme.colorScheme.secondaryContainer
+                                else MaterialTheme.colorScheme.surface
+                              )
+                              .border(
+                                width = if (isSelected) 2.dp else 1.dp,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(10.dp),
+                              )
+                              .clickable { selectedDate = dateStr },
+                            contentAlignment = Alignment.Center,
+                          ) {
+                            Column(
+                              horizontalAlignment = Alignment.CenterHorizontally,
+                              verticalArrangement = Arrangement.Center,
+                            ) {
+                              Text(
+                                text = dayNum.toString(),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (isSelected || isPreWorked) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isPreWorked) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                              )
+                              if (isPreWorked) {
+                                Box(
+                                  modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(if (hasNote) 6.dp else 4.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.secondary),
+                                )
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = "Fecha previa: $selectedDate",
+                      style = MaterialTheme.typography.titleSmall,
+                      fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                      text = "Activa para registrar trabajos previos a la primera reparación",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  Switch(
+                    checked = isSelectedPreWorked,
+                    onCheckedChange = { checked ->
+                      if (checked) {
+                        if (selectedDate !in preWorkNotesMap) preWorkNotesMap[selectedDate] = ""
+                      } else {
+                        preWorkNotesMap.remove(selectedDate)
+                        preWorkPercentMap.remove(selectedDate)
+                      }
+                    },
+                    modifier = Modifier.testTag("pre_repair_day_worked_switch"),
+                  )
+                }
+
+                OutlinedTextField(
+                  value = selectedDayNote,
+                  onValueChange = { next ->
+                    val clamped = next.take(200)
+                    if (clamped.isNotEmpty() || selectedDate in preWorkNotesMap) {
+                      preWorkNotesMap[selectedDate] = clamped
+                    }
+                  },
+                  label = { Text("Observación de trabajos previos ($selectedDate)") },
+                  placeholder = { Text("Ej. Inspección inicial, limpieza de zona y acceso") },
+                  minLines = 2,
+                  maxLines = 4,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("pre_repair_day_note_input"),
+                )
+
+                val preBoundsHint = buildList {
+                  preSelectedBounds.minPercent?.let {
+                    add("Mín. desde ${preSelectedBounds.minDate}: ${formatOptionalPercentInput(it)}%")
+                  }
+                  preSelectedBounds.maxPercent?.let {
+                    add("Máx. por fecha posterior (${preSelectedBounds.maxDate}): ${formatOptionalPercentInput(it)}%")
+                  }
+                }.joinToString(" · ").ifBlank {
+                  "Regla: no puede ser menor al % de una fecha anterior."
+                }
+                val preDayPctParsed = parseOptionalPercentInput(selectedDayPercentText)
+                val preDayPctError = preDayPctParsed != null && (
+                  (preSelectedBounds.minPercent != null && preDayPctParsed + 1e-6 < preSelectedBounds.minPercent!!) ||
+                    (preSelectedBounds.maxPercent != null && preDayPctParsed - 1e-6 > preSelectedBounds.maxPercent!!)
+                  )
+
+                OutlinedTextField(
+                  value = selectedDayPercentText,
+                  onValueChange = { next ->
+                    if (next.length <= 8) {
+                      if (next.isNotBlank()) {
+                        preWorkPercentMap[selectedDate] = next
+                        if (selectedDate !in preWorkNotesMap) preWorkNotesMap[selectedDate] = ""
+                      } else {
+                        preWorkPercentMap.remove(selectedDate)
+                      }
+                    }
+                  },
+                  label = { Text("% Calibrado en esta fecha previa (opcional, 0-100)") },
+                  placeholder = { Text("Ej. 5.0") },
+                  supportingText = { Text(preBoundsHint) },
+                  isError = preDayPctError,
+                  singleLine = true,
+                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("pre_repair_day_percent_input"),
+                )
+              }
+            }
+
+            if (preWorkNotesMap.isNotEmpty()) {
+              val sortedPre = preWorkNotesMap.entries.sortedBy { ddMmYyyySortKey(it.key) }
+              Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                  text = "Trabajos previos registrados y % (${sortedPre.size})",
+                  style = MaterialTheme.typography.labelLarge,
+                  fontWeight = FontWeight.SemiBold,
+                )
+                sortedPre.forEach { (dk, note) ->
+                  val rowPctText = preWorkPercentMap[dk].orEmpty()
+                  val rowPctVal = parseOptionalPercentInput(rowPctText)
+                  val rowBounds = boundsForRepairDatePercent(
+                    targetDate = dk,
+                    targetStageIndex = -1,
+                    preRepairWorkDays = candidatePreDays,
+                    stages = task.stages,
+                  )
+                  val rowHasError = rowPctVal != null && (
+                    (rowBounds.minPercent != null && rowPctVal + 1e-6 < rowBounds.minPercent!!) ||
+                      (rowBounds.maxPercent != null && rowPctVal - 1e-6 > rowBounds.maxPercent!!)
+                    )
+                  Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (dk == selectedDate) {
+                      MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                    } else {
+                      MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                    },
+                    border = BorderStroke(
+                      1.dp,
+                      if (rowHasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                  ) {
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      Column(
+                        modifier = Modifier
+                          .weight(1f)
+                          .clickable {
+                            selectedDate = dk
+                            parseDdMmYyyyTriple(dk)?.let { (y, m, _) ->
+                              displayYear = y
+                              displayMonth = m
+                            }
+                          },
+                      ) {
+                        Text(
+                          text = dk,
+                          style = MaterialTheme.typography.labelLarge,
+                          fontWeight = FontWeight.Bold,
+                        )
+                        val minHint = rowBounds.minPercent?.let { "Mín ${formatOptionalPercentInput(it)}%" }
+                        val subText = listOfNotNull(
+                          note.takeIf { it.isNotBlank() }?.take(28),
+                          minHint,
+                        ).joinToString(" · ").ifBlank { "Toca para ver en calendario" }
+                        Text(
+                          text = subText,
+                          style = MaterialTheme.typography.bodySmall,
+                          color = if (rowHasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                      OutlinedTextField(
+                        value = rowPctText,
+                        onValueChange = { next ->
+                          if (next.length <= 8) {
+                            if (next.isNotBlank()) preWorkPercentMap[dk] = next
+                            else preWorkPercentMap.remove(dk)
+                          }
+                        },
+                        label = { Text("%") },
+                        placeholder = { Text("0-100") },
+                        singleLine = true,
+                        isError = rowHasError,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                          .width(96.dp)
+                          .testTag("pre_repair_date_row_pct_$dk"),
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if (preMonotonicError != null) {
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer,
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .testTag("pre_repair_monotonic_error"),
+            ) {
+              Text(
+                text = preMonotonicError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+              )
+            }
+          }
+
+          HorizontalDivider()
+
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            TextButton(
+              onClick = onDismiss,
+              modifier = Modifier.height(48.dp),
+            ) {
+              Text("Cancelar")
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Button(
+              enabled = preMonotonicError == null,
+              onClick = {
+                onSave(
+                  candidatePreDays,
+                  parseOptionalPercentInput(unitCalibratedText),
+                )
+              },
+              modifier = Modifier
+                .height(48.dp)
+                .testTag("pre_repair_calibration_save_button"),
+            ) {
+              Text("Guardar calibración")
             }
           }
         }
@@ -744,20 +1552,39 @@ fun RepairProgressExcelDialog(
   tasks: List<ProjectTask>,
   generatedFile: File?,
   onDismiss: () -> Unit,
-  onGenerate: (includeFutureDates: Boolean) -> Unit,
+  onGenerate: (
+    includeFutureDates: Boolean,
+    includeNextSteps: Boolean,
+    includeGanttSheet: Boolean,
+    includeCalendarSheet: Boolean,
+    includePreRepair: Boolean,
+    includeObservations: Boolean,
+  ) -> Unit,
   onShareFile: (File) -> Unit,
   onSaveFileToDevice: (File) -> Unit,
 ) {
   var includeFutureDates by remember { mutableStateOf(false) }
+  var includeNextSteps by remember { mutableStateOf(true) }
+  var includeGanttSheet by remember { mutableStateOf(true) }
+  var includeCalendarSheet by remember { mutableStateOf(true) }
+  var includePreRepair by remember { mutableStateOf(true) }
+  var includeObservations by remember { mutableStateOf(true) }
 
   val totalStages = remember(tasks) { tasks.sumOf { it.stages.size } }
   val completedStages = remember(tasks) { tasks.sumOf { t -> t.stages.count { it.completed } } }
+  val preWorkDaysTotal = remember(tasks) {
+    tasks.sumOf { normalizeStageWorkDays(it.preRepairWorkDays).size }
+  }
   val workedDaysTotal = remember(tasks) {
-    tasks.sumOf { t -> t.stages.sumOf { normalizeStageWorkDays(it.workDays).size } }
+    tasks.sumOf { t ->
+      normalizeStageWorkDays(t.preRepairWorkDays).size +
+        t.stages.sumOf { normalizeStageWorkDays(it.workDays).size }
+    }
   }
   val futurePlannedTotal = remember(tasks) {
     tasks.sumOf { t -> t.stages.count { !it.completed && it.plannedDate.isNotBlank() } }
   }
+  val activeSheetCount = 1 + (if (includeGanttSheet) 1 else 0) + (if (includeCalendarSheet) 1 else 0)
 
   Dialog(
     onDismissRequest = onDismiss,
@@ -835,21 +1662,140 @@ fun RepairProgressExcelDialog(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
               ) {
                 Text(
-                  text = "Contenido del reporte Excel (3 hojas)",
+                  text = "Estructura del libro Excel ($activeSheetCount ${if (activeSheetCount == 1) "hoja" else "hojas"})",
                   style = MaterialTheme.typography.labelLarge,
                   fontWeight = FontWeight.Bold,
                 )
                 Text(
-                  text = "• Resumen Ejecutivo: KPIs globales, avance por pala y próximos pasos.",
+                  text = "• Checklist (Fija): Matriz comparativa (procedimientos en filas × palas en columnas), avance acumulado a la fecha y porcentaje oficial ($completedStages/$totalStages cumplidas).",
                   style = MaterialTheme.typography.bodySmall,
                 )
-                Text(
-                  text = "• Avance y Cronograma: Procedimiento por procedimiento, fecha cumplida, % avance acumulado hasta ese punto, observaciones y pasos siguientes ($completedStages/$totalStages cumplidas).",
-                  style = MaterialTheme.typography.bodySmall,
+                if (includeGanttSheet) {
+                  Text(
+                    text = "• Cronograma Gantt (Opcional): Diagrama temporal por fechas con trabajos previos, días trabajados y cierres.",
+                    style = MaterialTheme.typography.bodySmall,
+                  )
+                }
+                if (includeCalendarSheet) {
+                  Text(
+                    text = "• Bitácora Diaria (Opcional): Registro cronológico de $workedDaysTotal días en calendario y observaciones.",
+                    style = MaterialTheme.typography.bodySmall,
+                  )
+                }
+              }
+            }
+
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = if (includeGanttSheet) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+              } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+              },
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Incluir hoja Cronograma Gantt",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                  )
+                  Text(
+                    text = "Agrega una pestaña con barras de fechas y secuencia por procedimiento.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                  checked = includeGanttSheet,
+                  onCheckedChange = { includeGanttSheet = it },
+                  modifier = Modifier.testTag("repair_excel_gantt_switch"),
                 )
-                Text(
-                  text = "• Calendario y Notas: Bitácora cronológica de $workedDaysTotal días trabajados y observaciones diarias.",
-                  style = MaterialTheme.typography.bodySmall,
+              }
+            }
+
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = if (includeCalendarSheet) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+              } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+              },
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Incluir hoja Bitácora Diaria",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                  )
+                  Text(
+                    text = "Agrega la pestaña cronológica día por día con trabajos previos y notas.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                  checked = includeCalendarSheet,
+                  onCheckedChange = { includeCalendarSheet = it },
+                  modifier = Modifier.testTag("repair_excel_calendar_switch"),
+                )
+              }
+            }
+
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = if (includeNextSteps) {
+                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+              } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+              },
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Incluir procedimientos siguientes",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                  )
+                  Text(
+                    text = if (includeNextSteps) {
+                      "Incluye procedimientos pendientes/siguientes en Checklist y Gantt."
+                    } else {
+                      "Muestra solo trabajos previos, procedimientos cumplidos y en curso."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                  checked = includeNextSteps,
+                  onCheckedChange = { includeNextSteps = it },
+                  modifier = Modifier.testTag("repair_excel_next_steps_switch"),
                 )
               }
             }
@@ -895,8 +1841,95 @@ fun RepairProgressExcelDialog(
               }
             }
 
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = if (includePreRepair) {
+                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+              } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+              },
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Incluir trabajos previos a la reparación",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                  )
+                  Text(
+                    text = if (preWorkDaysTotal > 0) {
+                      "Hay $preWorkDaysTotal días previos registrados. Opcional en Checklist, Gantt y Bitácora."
+                    } else {
+                      "Opcional: incluye actividades previas a la primera reparación."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                  checked = includePreRepair,
+                  onCheckedChange = { includePreRepair = it },
+                  modifier = Modifier.testTag("repair_excel_prerepair_switch"),
+                )
+              }
+            }
+
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = if (includeObservations) {
+                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+              } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+              },
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Incluir observaciones",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                  )
+                  Text(
+                    text = "Opcional: muestra la columna de observaciones y notas en las hojas seleccionadas.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                  checked = includeObservations,
+                  onCheckedChange = { includeObservations = it },
+                  modifier = Modifier.testTag("repair_excel_observations_switch"),
+                )
+              }
+            }
+
             Button(
-              onClick = { onGenerate(includeFutureDates) },
+              onClick = {
+                onGenerate(
+                  includeFutureDates,
+                  includeNextSteps,
+                  includeGanttSheet,
+                  includeCalendarSheet,
+                  includePreRepair,
+                  includeObservations,
+                )
+              },
               modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)

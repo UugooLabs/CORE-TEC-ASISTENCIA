@@ -2615,9 +2615,20 @@ test('Repair stage calendar workDays, optional future plannedDate, and executive
   assert.equal(bytesReal[0], 0x50);
   assert.equal(bytesReal[1], 0x4b);
   const textReal = Buffer.from(bytesReal).toString('utf8');
-  assert.ok(textReal.includes('Resumen Ejecutivo'));
-  assert.ok(textReal.includes('Avance y Cronograma'));
-  assert.ok(textReal.includes('Calendario y Notas'));
+  assert.ok(textReal.includes('sheet name="Checklist"'));
+  assert.equal(textReal.includes('Checklist Ejecutivo'), false);
+  assert.ok(textReal.includes('Cronograma Gantt'));
+  assert.ok(textReal.includes('Bitácora Diaria'));
+  assert.ok(textReal.includes('MATRIZ CHECKLIST DE PROCEDIMIENTOS'));
+  assert.ok(textReal.includes('% Avance a la Fecha'));
+  assert.equal(textReal.includes('Generado:'), false);
+  assert.equal(textReal.includes('DÍAS CALENDARIO'), false);
+  assert.ok(textReal.includes('◷ 02/12/2026'));
+  assert.ok(textReal.includes('✓ 04/12/2026'));
+  assert.ok(textReal.includes('◷ 05/12/2026'));
+  assert.ok(textReal.includes('REPT(&quot;█&quot;'));
+  assert.ok(textReal.includes('<conditionalFormatting'));
+  assert.ok(textReal.includes('type="dataBar"'));
   assert.ok(textReal.includes('Inicio inspección'));
   assert.equal(textReal.includes('18/12/2026'), false);
 
@@ -2631,6 +2642,7 @@ test('Repair stage calendar workDays, optional future plannedDate, and executive
   const bytesFuture = buildRepairProgressWorkbookUint8Array({ project, tasks, includeFutureDates: true });
   const textFuture = Buffer.from(bytesFuture).toString('utf8');
   assert.ok(textFuture.includes('18/12/2026 (Tentativo)'));
+  assert.ok(textFuture.includes('◌ Tent. 18/12/2026'));
   assert.ok(textFuture.includes('22/12/2026'));
 
   // Parity checks
@@ -2638,6 +2650,12 @@ test('Repair stage calendar workDays, optional future plannedDate, and executive
   assert.ok(read('public', 'sw.js').includes('/js/repair-excel.js'));
   assert.ok(read('public', 'js', 'views-projects.js').includes('openRepairStageCalendarModal'));
   assert.ok(read('public', 'js', 'views-projects.js').includes('openRepairProgressExcelModal'));
+  assert.ok(read('public', 'js', 'views-projects.js').includes('openEditBladeRepairModal'));
+  assert.ok(read('public', 'js', 'repository.js').includes('updateTaskDetails'));
+  assert.ok(read('public', 'js', 'views-projects.js').includes('re-gantt-switch'));
+  assert.ok(read('public', 'js', 'views-projects.js').includes('re-calendar-switch'));
+  assert.ok(read('public', 'js', 'views-projects.js').includes('re-prerepair-switch'));
+  assert.ok(read('public', 'js', 'views-projects.js').includes('re-observations-switch'));
 });
 
 test('Standalone attendance project and normalizeTimeHhMm enforce 30-member caps and HH:mm formatting', async () => {
@@ -2820,8 +2838,382 @@ test('Excel exporters emit Desktop OOXML metadata, non-zero DOS ZIP headers, sty
   assert.deepEqual(parsedBundle.projects[0].attendanceExemptEmails, ['plat@acme.com']);
 
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(sw.includes("avance-wtg-pwa-v33"));
+  assert.ok(sw.includes("avance-wtg-pwa-v39"));
 });
+
+test('Repair Excel emits 1 row per date, enforces monotonic per-date calibrated percents, omits Generado timestamp, and keeps Desktop OOXML', async () => {
+  const {
+    boundsForRepairDatePercent,
+    normalizeOptionalPercent,
+    normalizeStagesForSave,
+    resolvedRepairDateCalibratedPercent,
+    resolvedRepairReportedPercent,
+    validateMonotonicRepairTaskPercents,
+  } = await import('./public/js/models.js');
+  const {
+    buildRepairChecklistMatrix,
+    buildRepairTimelineRows,
+    buildRepairCalendarLogEntries,
+    buildRepairProgressWorkbookUint8Array,
+  } = await import('./public/js/repair-excel.js');
+  const { buildPortableBackupBundle, parsePortableBackupJson } = await import('./public/js/backup.js');
+
+  const stages = normalizeStagesForSave([
+    {
+      stageId: 'st1',
+      name: 'Inspección inicial',
+      completed: true,
+      completedDate: '02/12/2026',
+      calibratedPercent: 10.5,
+      workDays: [
+        { date: '01/12/2026', note: 'Inicio inspección', calibratedPercent: 6.0 },
+        { date: '02/12/2026', note: 'Cierre inspección', calibratedPercent: 10.5 },
+      ],
+    },
+    {
+      stageId: 'st2',
+      name: 'Laminado estructural',
+      completed: true,
+      completedDate: '04/12/2026',
+      calibratedPercent: 22.0,
+      workDays: [{ date: '04/12/2026', note: 'Laminado completo', calibratedPercent: 22.0 }],
+    },
+    {
+      stageId: 'st3',
+      name: 'Gelcoat final',
+      completed: false,
+      plannedDate: '20/12/2026',
+    },
+  ]);
+
+  const preDaysValid = [{ date: '28/11/2026', note: 'Armado de plataforma previa', calibratedPercent: 3.5 }];
+  assert.equal(validateMonotonicRepairTaskPercents(preDaysValid, stages), null);
+
+  // Equal % on consecutive dates is permitted
+  const equalStages = normalizeStagesForSave([
+    {
+      stageId: 'eq1',
+      name: 'Inspección',
+      completed: true,
+      completedDate: '02/12/2026',
+      workDays: [
+        { date: '01/12/2026', calibratedPercent: 10.5 },
+        { date: '02/12/2026', calibratedPercent: 10.5 },
+      ],
+    },
+  ]);
+  assert.equal(validateMonotonicRepairTaskPercents(preDaysValid, equalStages), null);
+
+  // Later date strictly lower than earlier date is rejected
+  const nonMonotonicStages = normalizeStagesForSave([
+    {
+      stageId: 'nm1',
+      name: 'Inspección inicial',
+      completed: true,
+      completedDate: '02/12/2026',
+      workDays: [
+        { date: '01/12/2026', calibratedPercent: 12.0 },
+        { date: '02/12/2026', calibratedPercent: 9.0 },
+      ],
+    },
+  ]);
+  const monoErr = validateMonotonicRepairTaskPercents(preDaysValid, nonMonotonicStages);
+  assert.ok(monoErr && monoErr.includes('no puede ser menor'));
+
+  // Bounds helper exposes previous minimum and future maximum
+  const bMid = boundsForRepairDatePercent('02/12/2026', 0, preDaysValid, stages);
+  assert.equal(bMid.minPercent, 6.0);
+  assert.equal(bMid.minDate, '01/12/2026');
+  assert.equal(bMid.maxPercent, 22.0);
+  assert.equal(bMid.maxDate, '04/12/2026');
+
+  const task = {
+    id: 't_cal',
+    title: 'Pala B',
+    subtitle: 'WTG-02',
+    sortOrder: 0,
+    progressPercent: 66,
+    calibratedProgressPercent: 22.0, // deliberately lower than mathematical 66.7%
+    preRepairWorkDays: preDaysValid,
+    stages,
+    observation: 'Margen reservado para cierre',
+  };
+
+  // Fallback when unit-level calibratedProgressPercent is omitted -> uses latest chronological per-date %
+  const taskAutoFromDates = { ...task, calibratedProgressPercent: null };
+  assert.equal(resolvedRepairDateCalibratedPercent(taskAutoFromDates), 22.0);
+  assert.equal(resolvedRepairReportedPercent(taskAutoFromDates), 22.0);
+
+  const taskBladeA = {
+    id: 't_blade_a',
+    title: 'Pala A',
+    subtitle: 'WTG-02',
+    sortOrder: 1,
+    progressPercent: 33,
+    stages: normalizeStagesForSave([
+      { stageId: 'a1', name: 'Inspección inicial', completed: true, completedDate: '01/12/2026' },
+      { stageId: 'a2', name: 'Laminado estructural', completed: false, workDays: [{ date: '04/12/2026', note: 'Avance parcial' }] },
+      { stageId: 'a3', name: 'Gelcoat final', completed: false, plannedDate: '24/12/2026' },
+    ]),
+  };
+
+  assert.equal(normalizeOptionalPercent(120), 100);
+  assert.equal(resolvedRepairReportedPercent(task), 22.0);
+
+  // Matrix emits 1 row per date (Step 0 pre-repair + 2 dates on Step 1 + 1 date on Step 2 + 2 tentative dates on Step 3)
+  const matrixWithNext = buildRepairChecklistMatrix([task, taskBladeA], true, true, true, true);
+  assert.equal(matrixWithNext.length, 6);
+  assert.equal(matrixWithNext[0].stepNumber, 0);
+  assert.equal(matrixWithNext[0].stepName, 'Trabajos previos a la reparación');
+  assert.equal(matrixWithNext[0].cells[0].displayText, '◆ 28/11/2026');
+  assert.equal(matrixWithNext[0].cells[1].displayText, '—');
+  assert.ok(Math.abs(matrixWithNext[0].cumulativeRatio - 0.035) < 0.0001);
+  assert.equal(matrixWithNext[1].stepNumber, 1);
+  assert.equal(matrixWithNext[1].stepName, 'Inspección inicial');
+  assert.equal(matrixWithNext[1].cells[0].displayText, '◷ 01/12/2026');
+  assert.equal(matrixWithNext[1].cells[1].displayText, '✓ 01/12/2026');
+  assert.equal(matrixWithNext[2].stepNumber, 1);
+  assert.equal(matrixWithNext[2].cells[0].displayText, '✓ 02/12/2026');
+  assert.equal(matrixWithNext[2].cells[1].displayText, '—');
+  assert.ok(Math.abs(matrixWithNext[2].cumulativeRatio - 0.105) < 0.0001);
+  assert.equal(matrixWithNext[3].stepNumber, 2);
+  assert.equal(matrixWithNext[3].stepName, 'Laminado estructural');
+  assert.equal(matrixWithNext[3].doneCount, 1);
+  assert.equal(matrixWithNext[3].cells[0].displayText, '✓ 04/12/2026');
+  assert.equal(matrixWithNext[3].cells[1].displayText, '◷ 04/12/2026');
+  assert.equal(matrixWithNext[4].stepNumber, 3);
+  assert.equal(matrixWithNext[4].cells[0].displayText, '◌ Tent. 20/12/2026');
+  assert.equal(matrixWithNext[5].stepNumber, 3);
+  assert.equal(matrixWithNext[5].cells[1].displayText, '◌ Tent. 24/12/2026');
+
+  const matrixNoPreNoObs = buildRepairChecklistMatrix([task], false, false, false, false);
+  assert.equal(matrixNoPreNoObs.length, 3); // 01/12 (6%), 02/12 (10.5%) on step 1 + 04/12 (22%) on step 2
+  assert.equal(matrixNoPreNoObs[0].stepNumber, 1);
+  assert.ok(Math.abs(matrixNoPreNoObs[0].cumulativeRatio - 0.06) < 0.0001);
+  assert.equal(matrixNoPreNoObs[1].stepNumber, 1);
+  assert.ok(Math.abs(matrixNoPreNoObs[1].cumulativeRatio - 0.105) < 0.0001);
+  assert.equal(matrixNoPreNoObs[2].stepNumber, 2);
+  assert.ok(Math.abs(matrixNoPreNoObs[2].cumulativeRatio - 0.22) < 0.0001);
+  assert.equal(matrixNoPreNoObs[0].observations, '—');
+
+  // Timeline puts pre-repair day BEFORE Stage 1, with calibrated % and optional next steps
+  const tlWithNext = buildRepairTimelineRows([task], true, true, true);
+  assert.equal(tlWithNext.length, 4);
+  assert.equal(tlWithNext[0].stageIndex, -1);
+  assert.equal(tlWithNext[0].statusLabel, 'Trabajo previo');
+  assert.equal(tlWithNext[0].dateDisplay, '28/11/2026');
+  assert.equal(tlWithNext[1].progressDisplayLabel, '10.5%');
+  assert.equal(tlWithNext[2].progressDisplayLabel, '22.0%');
+  assert.ok(tlWithNext[3].nextStepsSummary.includes('Etapa final pendiente'));
+
+  const tlNoNextNoPre = buildRepairTimelineRows([task], false, false, false);
+  assert.equal(tlNoNextNoPre.length, 2); // Pre-repair + pending st3 omitted
+  assert.equal(tlNoNextNoPre[0].nextStepsSummary, '');
+
+  // Calendar logs include pre-repair day with calibrated date ratio when includePreRepair=true
+  const logs = buildRepairCalendarLogEntries([task], false, true);
+  assert.equal(logs[0].entryKind, 'Trabajos previos');
+  assert.equal(logs[0].date, '28/11/2026');
+  assert.ok(Math.abs(logs[0].taskProgressRatio - 0.035) < 0.0001);
+  assert.equal(buildRepairCalendarLogEntries([task], false, false).some((l) => l.entryKind === 'Trabajos previos'), false);
+
+  const project = { id: 'p_rep', name: 'San Pedro', siteName: 'Sur', code: 'SP-1', projectType: 'REPARACION' };
+  const wbWithAll = Buffer.from(
+    buildRepairProgressWorkbookUint8Array({
+      project,
+      tasks: [task, taskBladeA],
+      includeFutureDates: true,
+      includeNextSteps: true,
+      includeGanttSheet: true,
+      includeCalendarSheet: true,
+      includePreRepair: true,
+      includeObservations: true,
+    })
+  ).toString('utf8');
+  assert.ok(wbWithAll.includes('CHECKLIST DE REPARACIÓN'));
+  assert.equal(wbWithAll.includes('Generado:'), false);
+  assert.equal(wbWithAll.includes('Checklist Ejecutivo'), false);
+  assert.equal(wbWithAll.includes('DÍAS CALENDARIO'), false);
+  assert.ok(wbWithAll.includes('MATRIZ CHECKLIST DE PROCEDIMIENTOS'));
+  assert.ok(wbWithAll.includes('% Avance a la Fecha'));
+  assert.equal(wbWithAll.includes('>Cumplimiento<'), false);
+  assert.equal(wbWithAll.includes('>% Paso<'), false);
+  assert.equal(wbWithAll.includes('>Barra de Paso<'), false);
+  assert.ok(wbWithAll.includes('Trabajos previos a la reparación'));
+  assert.ok(wbWithAll.includes('Inspección inicial'));
+  assert.ok(wbWithAll.includes('Laminado estructural'));
+  assert.ok(wbWithAll.includes('Gelcoat final'));
+  assert.ok(wbWithAll.includes('◷ 01/12/2026'));
+  assert.ok(wbWithAll.includes('✓ 02/12/2026'));
+  assert.ok(wbWithAll.includes('✓ 04/12/2026'));
+  assert.ok(wbWithAll.includes('◷ 04/12/2026'));
+  assert.ok(wbWithAll.includes('◌ Tent. 20/12/2026'));
+  assert.ok(wbWithAll.includes('MAX(0,MIN(10,ROUND('));
+  assert.ok(wbWithAll.includes('REPT(&quot;█&quot;'));
+  assert.ok(wbWithAll.includes('░░'));
+  assert.ok(wbWithAll.includes('<conditionalFormatting'));
+  assert.ok(wbWithAll.includes('type="dataBar"'));
+  assert.ok(wbWithAll.includes('COUNTIF('));
+  assert.ok(wbWithAll.includes('t="str"'));
+  assert.ok(wbWithAll.includes('ETAPAS CUMPLIDAS POR PALA'));
+  assert.ok(wbWithAll.includes('% AVANCE OFICIAL REPORTADO'));
+  assert.ok(wbWithAll.includes('CRONOGRAMA GANTT DE REPARACIÓN'));
+  assert.ok(wbWithAll.includes('BITÁCORA DIARIA —'));
+  assert.ok(wbWithAll.includes('0.2200'));
+  assert.ok(wbWithAll.includes('0.1050'));
+  assert.ok(wbWithAll.includes('0.0600'));
+  assert.ok(wbWithAll.includes('0.0350'));
+  // Client-facing % must NOT leak mathematical baseline hints
+  assert.equal(wbWithAll.includes('base etapas'), false);
+  assert.equal(wbWithAll.includes('Incluye % calibrado'), false);
+
+  // Without optional pre-repair & observations across all 3 sheets
+  const wbNoPreNoObs = Buffer.from(
+    buildRepairProgressWorkbookUint8Array({
+      project,
+      tasks: [task],
+      includeFutureDates: false,
+      includeNextSteps: false,
+      includeGanttSheet: true,
+      includeCalendarSheet: true,
+      includePreRepair: false,
+      includeObservations: false,
+    })
+  ).toString('utf8');
+  assert.equal(wbNoPreNoObs.includes('Trabajos previos a la reparación'), false);
+  assert.equal(wbNoPreNoObs.includes('TRABAJOS PREVIOS'), false);
+  assert.equal(wbNoPreNoObs.includes('Observaciones del Paso'), false);
+  assert.equal(wbNoPreNoObs.includes('Observaciones y Días'), false);
+  assert.equal(wbNoPreNoObs.includes('Observación del Día'), false);
+  assert.equal(wbNoPreNoObs.includes('Armado de plataforma previa'), false);
+  assert.ok(wbNoPreNoObs.includes('0.0600'));
+  assert.ok(wbNoPreNoObs.includes('0.1050'));
+  assert.ok(wbNoPreNoObs.includes('0.2200'));
+
+  // Single-sheet Checklist-only export omits Gantt and Bitácora sheets
+  const wbChecklistOnly = Buffer.from(
+    buildRepairProgressWorkbookUint8Array({
+      project,
+      tasks: [task],
+      includeFutureDates: false,
+      includeNextSteps: false,
+      includeGanttSheet: false,
+      includeCalendarSheet: false,
+      includePreRepair: false,
+      includeObservations: false,
+    })
+  ).toString('utf8');
+  assert.ok(wbChecklistOnly.includes('sheet name="Checklist"'));
+  assert.equal(wbChecklistOnly.includes('Cronograma Gantt'), false);
+  assert.equal(wbChecklistOnly.includes('Bitácora Diaria'), false);
+  assert.equal(wbChecklistOnly.includes('xl/worksheets/sheet2.xml'), false);
+  assert.equal(wbChecklistOnly.includes('20/12/2026'), false);
+  assert.equal(wbChecklistOnly.includes('Gelcoat final'), false);
+
+  // Backup round-trip preserves calibration + preRepairWorkDays
+  const bundle = buildPortableBackupBundle({
+    projects: [project],
+    tasksByProject: { [project.id]: [task] },
+    exportedByEmail: 'plat@acme.com',
+  });
+  const parsed = parsePortableBackupJson(JSON.stringify(bundle));
+  const restoredTask = parsed.projects[0].tasks[0];
+  assert.equal(restoredTask.calibratedProgressPercent, 22.0);
+  assert.equal(restoredTask.preRepairWorkDays[0].date, '28/11/2026');
+  assert.equal(restoredTask.preRepairWorkDays[0].calibratedPercent, 3.5);
+  assert.equal(restoredTask.stages[0].calibratedPercent, 10.5);
+});
+
+test('Attendance exemptions keep remaining group members markable and iOS PWA clock-in avoids ungesture GPS/IDB stalls', async () => {
+  const {
+    isProjectAttendanceExempt,
+    predefinedProjectCrewMembers,
+  } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1) Exempting one Platinum/Gold admin or member only removes that exempt person from predefined crew
+  const project = {
+    id: 'p_group',
+    name: 'Parque Grupo',
+    ownerEmail: 'admin.plat@acme.com',
+    adminEmails: ['admin.plat@acme.com'],
+    memberEmails: ['admin.plat@acme.com', 'sup@acme.com', 'tec1@acme.com', 'tec2@acme.com'],
+    attendanceExemptEmails: ['admin.plat@acme.com'],
+  };
+  const profiles = [
+    { email: 'admin.plat@acme.com', displayName: 'Admin Plat', userCode: 'ADM-01' },
+    { email: 'sup@acme.com', displayName: 'Supervisor', userCode: 'SUP-01' },
+    { email: 'tec1@acme.com', displayName: 'Tecnico 1', userCode: 'TEC-01' },
+    { email: 'tec2@acme.com', displayName: 'Tecnico 2', userCode: 'TEC-02' },
+  ];
+  const roster = predefinedProjectCrewMembers(project, [], profiles, 'admin.plat@acme.com', 'Admin Plat', true);
+  assert.equal(isProjectAttendanceExempt(project, 'admin.plat@acme.com'), true);
+  assert.equal(isProjectAttendanceExempt(project, 'sup@acme.com'), false);
+  assert.deepEqual(
+    roster.map((m) => m.email),
+    ['sup@acme.com', 'tec1@acme.com', 'tec2@acme.com']
+  );
+
+  // Even if an exempt member tries to be re-added via extraMembers, predefinedProjectCrewMembers excludes ONLY them
+  const rosterWithExtraAttempt = predefinedProjectCrewMembers(
+    project,
+    [
+      { email: 'admin.plat@acme.com', displayName: 'Admin Plat', userCode: 'ADM-01' },
+      { email: 'tec3@acme.com', displayName: 'Tecnico 3', userCode: 'TEC-03' },
+    ],
+    [...profiles, { email: 'tec3@acme.com', displayName: 'Tecnico 3', userCode: 'TEC-03' }],
+    'admin.plat@acme.com',
+    'Admin Plat',
+    true
+  );
+  assert.deepEqual(
+    rosterWithExtraAttempt.map((m) => m.email),
+    ['sup@acme.com', 'tec1@acme.com', 'tec2@acme.com', 'tec3@acme.com']
+  );
+
+  // 2) Web PWA click handler declares extraForProject cleanly & wraps attendance actions in try/catch
+  const attSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-attendance.js'), 'utf8');
+  assert.ok(attSrc.includes('const extraForProject = (state.attExtraMembersByProject || {})[project.id] || [];'));
+  assert.ok(attSrc.includes("console.error('[Attendance] action error:'"));
+  assert.ok(attSrc.includes('async function canAutoWarmGpsOnModalOpen()'));
+  assert.ok(attSrc.includes('canAutoWarmGpsOnModalOpen().then((allowWarm) =>'));
+  assert.ok(attSrc.includes("Selecciona al menos un integrante con ficha y código."));
+
+  // 3) iOS Safari / standalone PWA Firestore single-tab persistence, transaction timeout, and shorter GPS fallback
+  const fbSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'firebase-config.js'), 'utf8');
+  assert.ok(fbSrc.includes('persistentSingleTabManager'));
+  assert.ok(fbSrc.includes('isIosSafari() || isIosStandalone()'));
+  assert.ok(fbSrc.includes('persistentSingleTabManager({ forceOwnership: true })'));
+
+  const repoSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'repository.js'), 'utf8');
+  assert.ok(repoSrc.includes('async function runTransactionWithTimeout('));
+  assert.ok(repoSrc.includes('await runTransactionWithTimeout(async (tx) => {'));
+
+  const uiSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'ui-helpers.js'), 'utf8');
+  assert.ok(uiSrc.includes('timeout: 5500'));
+  assert.ok(uiSrc.includes('padding:16px 16px calc(24px + var(--safe-bottom));overflow-y:auto;'));
+
+  // 4) requestLiveGpsFix handles permission denial immediately within user gesture without stalling
+  clearCachedGpsCoordinates();
+  const prevWindow = globalThis.window;
+  globalThis.window = { isSecureContext: true };
+  try {
+    const deniedRes = await requestLiveGpsFix({
+      forceFresh: true,
+      geo: {
+        getCurrentPosition: (_ok, errCb) => errCb({ code: 1 }),
+      },
+    });
+    assert.equal(deniedRes.ok, false);
+    assert.equal(deniedRes.denied, true);
+    assert.ok(deniedRes.error.includes('iPhone'));
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+
 
 
 

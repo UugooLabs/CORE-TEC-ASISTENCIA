@@ -170,6 +170,19 @@ object BackupCodec {
         tObj.put("secondPartDate", t.secondPartDate.trim().take(32))
         tObj.put("hoistResult", sanitizeHoistResult(t.hoistResult))
         tObj.put("observation", t.observation.trim().take(150))
+        com.example.model.normalizeOptionalPercent(t.calibratedProgressPercent)?.let {
+          tObj.put("calibratedProgressPercent", it)
+        }
+        val preList = com.example.model.normalizeStageWorkDays(t.preRepairWorkDays)
+        if (preList.isNotEmpty()) {
+          val preArr = JSONArray()
+          preList.forEach { wd ->
+            val wObj = JSONObject().put("date", wd.date).put("note", wd.note)
+            wd.calibratedPercent?.let { wObj.put("calibratedPercent", it) }
+            preArr.put(wObj)
+          }
+          tObj.put("preRepairWorkDays", preArr)
+        }
         val stArr = JSONArray()
         t.stages.take(30).forEach { st ->
           val stObj = JSONObject()
@@ -179,11 +192,16 @@ object BackupCodec {
             .put("completedDate", if (st.completed) st.completedDate.trim().take(32) else "")
           val cleanPlanned = st.plannedDate.trim().take(32)
           if (cleanPlanned.isNotEmpty()) stObj.put("plannedDate", cleanPlanned)
+          com.example.model.normalizeOptionalPercent(st.calibratedPercent)?.let {
+            stObj.put("calibratedPercent", it)
+          }
           val wdList = com.example.model.normalizeStageWorkDays(st.workDays)
           if (wdList.isNotEmpty()) {
             val wdArr = JSONArray()
             wdList.forEach { wd ->
-              wdArr.put(JSONObject().put("date", wd.date).put("note", wd.note))
+              val wObj = JSONObject().put("date", wd.date).put("note", wd.note)
+              wd.calibratedPercent?.let { wObj.put("calibratedPercent", it) }
+              wdArr.put(wObj)
             }
             stObj.put("workDays", wdArr)
           }
@@ -330,15 +348,22 @@ object BackupCodec {
               val wObj = wdArr.optJSONObject(wIdx) ?: continue
               val wDate = wObj.optString("date", "").trim().take(32)
               if (wDate.isNotEmpty()) {
+                val calVal = if (wObj.has("calibratedPercent") && !wObj.isNull("calibratedPercent")) {
+                  com.example.model.normalizeOptionalPercent(wObj.optDouble("calibratedPercent", Double.NaN))
+                } else null
                 parsedWorkDays.add(
                   com.example.model.TaskStageWorkDay(
                     date = wDate,
                     note = wObj.optString("note", "").trim().take(200),
+                    calibratedPercent = calVal,
                   )
                 )
               }
             }
           }
+          val stageCal = if (sObj.has("calibratedPercent") && !sObj.isNull("calibratedPercent")) {
+            com.example.model.normalizeOptionalPercent(sObj.optDouble("calibratedPercent", Double.NaN))
+          } else null
           parsedStages.add(
             TaskStage(
               stageId = sObj.optString("stageId", "").ifBlank { "st_${i}_${tIdx}_$sIdx" }.take(64),
@@ -347,9 +372,33 @@ object BackupCodec {
               completedDate = if (completed) sObj.optString("completedDate", "").trim().take(32) else "",
               plannedDate = sObj.optString("plannedDate", "").trim().take(32),
               workDays = com.example.model.normalizeStageWorkDays(parsedWorkDays),
+              calibratedPercent = stageCal,
             )
           )
         }
+        val preArr = tObj.optJSONArray("preRepairWorkDays")
+        val parsedPreWorkDays = mutableListOf<com.example.model.TaskStageWorkDay>()
+        if (preArr != null) {
+          for (pIdx in 0 until preArr.length()) {
+            val wObj = preArr.optJSONObject(pIdx) ?: continue
+            val wDate = wObj.optString("date", "").trim().take(32)
+            if (wDate.isNotEmpty()) {
+              val calVal = if (wObj.has("calibratedPercent") && !wObj.isNull("calibratedPercent")) {
+                com.example.model.normalizeOptionalPercent(wObj.optDouble("calibratedPercent", Double.NaN))
+              } else null
+              parsedPreWorkDays.add(
+                com.example.model.TaskStageWorkDay(
+                  date = wDate,
+                  note = wObj.optString("note", "").trim().take(200),
+                  calibratedPercent = calVal,
+                )
+              )
+            }
+          }
+        }
+        val taskCal = if (tObj.has("calibratedProgressPercent") && !tObj.isNull("calibratedProgressPercent")) {
+          com.example.model.normalizeOptionalPercent(tObj.optDouble("calibratedProgressPercent", Double.NaN))
+        } else null
         parsedTasks.add(
           ProjectTask(
             id = tObj.optString("taskId", "").trim(),
@@ -361,6 +410,8 @@ object BackupCodec {
             secondPartDate = tObj.optString("secondPartDate", "").trim().take(32),
             hoistResult = sanitizeHoistResult(tObj.optString("hoistResult", "")),
             observation = tObj.optString("observation", "").trim().take(150),
+            preRepairWorkDays = com.example.model.normalizeStageWorkDays(parsedPreWorkDays),
+            calibratedProgressPercent = taskCal,
             stages = parsedStages.take(30),
           )
         )
@@ -657,6 +708,7 @@ object BackupCodec {
           else com.example.model.TaskStageWorkDay(
             date = wdDate,
             note = ((w["note"] as? String) ?: "").trim().take(200),
+            calibratedPercent = com.example.model.normalizeOptionalPercent((w["calibratedPercent"] as? Number)?.toDouble()),
           )
         }
         TaskStage(
@@ -666,6 +718,18 @@ object BackupCodec {
           completedDate = if (completed) ((st["completedDate"] as? String) ?: "").trim().take(32) else "",
           plannedDate = ((st["plannedDate"] as? String) ?: "").trim().take(32),
           workDays = com.example.model.normalizeStageWorkDays(parsedWd),
+          calibratedPercent = com.example.model.normalizeOptionalPercent((st["calibratedPercent"] as? Number)?.toDouble()),
+        )
+      }
+      @Suppress("UNCHECKED_CAST")
+      val rawPre = (tMap["preRepairWorkDays"] as? List<Map<String, Any?>>).orEmpty()
+      val parsedPre = rawPre.mapNotNull { w ->
+        val wdDate = ((w["date"] as? String) ?: "").trim().take(32)
+        if (wdDate.isBlank()) null
+        else com.example.model.TaskStageWorkDay(
+          date = wdDate,
+          note = ((w["note"] as? String) ?: "").trim().take(200),
+          calibratedPercent = com.example.model.normalizeOptionalPercent((w["calibratedPercent"] as? Number)?.toDouble()),
         )
       }
       ProjectTask(
@@ -679,6 +743,8 @@ object BackupCodec {
         secondPartDate = ((tMap["secondPartDate"] as? String) ?: "").trim().take(32),
         hoistResult = sanitizeHoistResult(tMap["hoistResult"] as? String),
         observation = ((tMap["observation"] as? String) ?: "").trim().take(150),
+        preRepairWorkDays = com.example.model.normalizeStageWorkDays(parsedPre),
+        calibratedProgressPercent = com.example.model.normalizeOptionalPercent((tMap["calibratedProgressPercent"] as? Number)?.toDouble()),
       )
     }
 

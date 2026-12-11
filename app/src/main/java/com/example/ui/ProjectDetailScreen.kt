@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.EventAvailable
@@ -98,6 +99,7 @@ import com.example.model.computeProjectSummary
 import com.example.model.sortHoistTasksBySecondDateDesc
 import com.example.ui.components.AddBladeRepairSheet
 import com.example.ui.components.AddTurbinesSheet
+import com.example.ui.components.EditBladeRepairSheet
 import com.example.ui.components.CircularProgressGauge
 import com.example.ui.components.CollaboratorsSheet
 import com.example.ui.components.HoistEmailReportSheet
@@ -113,12 +115,17 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.TableView
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.ui.platform.LocalContext
 import com.example.export.RepairProgressExcelExporter
 import com.example.model.normalizeStageWorkDays
+import com.example.model.resolvedRepairDateCalibratedPercent
+import com.example.model.resolvedRepairReportedPercent
+import com.example.ui.components.RepairPreWorkAndCalibrationDialog
 import com.example.ui.components.RepairProgressExcelDialog
 import com.example.ui.components.RepairStageScheduleDialog
 import java.io.File
+import java.util.Locale
 import com.example.ui.theme.CompleteGreenDark
 import com.example.ui.theme.CompleteGreenLight
 import com.example.ui.theme.ErrorRedDark
@@ -173,8 +180,10 @@ fun ProjectDetailScreen(
   var showRepairExcelDialog by remember { mutableStateOf(false) }
   var exportedRepairExcelFile by remember { mutableStateOf<File?>(null) }
   var taskToTrash by remember { mutableStateOf<ProjectTask?>(null) }
+  var taskToEditDetails by remember { mutableStateOf<ProjectTask?>(null) }
   var stageToDelete by remember { mutableStateOf<Pair<ProjectTask, TaskStage>?>(null) }
   var repairStageScheduleTarget by remember { mutableStateOf<Pair<ProjectTask, TaskStage>?>(null) }
+  var repairPreWorkCalibrationTarget by remember { mutableStateOf<ProjectTask?>(null) }
   var taskForNewStage by remember { mutableStateOf<ProjectTask?>(null) }
   var taskForObservation by remember { mutableStateOf<ProjectTask?>(null) }
   var manualDateTarget by remember { mutableStateOf<ManualHoistDateTarget?>(null) }
@@ -726,11 +735,13 @@ fun ProjectDetailScreen(
                         onToggleExpand = { viewModel.toggleTaskExpanded(task.id) },
                         onToggleStage = { stageId -> viewModel.toggleStage(task, stageId) },
                         onOpenStageCalendar = { stage -> repairStageScheduleTarget = task to stage },
+                        onOpenPreRepairCalibration = { repairPreWorkCalibrationTarget = task },
                         onAddStageClick = { taskForNewStage = task },
                         onRemoveStage = { stage ->
                           stageToDelete = task to stage
                         },
                         onEditObservation = { taskForObservation = task },
+                        onEditBladeDetails = { taskToEditDetails = task },
                         onMoveToTrash = {
                           taskToTrash = task
                         },
@@ -864,12 +875,32 @@ fun ProjectDetailScreen(
     )
   }
 
+  taskToEditDetails?.let { targetTask ->
+    EditBladeRepairSheet(
+      task = targetTask,
+      isSaving = isSaving,
+      onDismiss = { taskToEditDetails = null },
+      onSaveBlade = { newTitle, newSubtitle, newSortOrder, newObservation, newStages ->
+        viewModel.updateRepairBladeDetails(
+          task = targetTask,
+          title = newTitle,
+          subtitle = newSubtitle,
+          sortOrder = newSortOrder,
+          observation = newObservation,
+          stages = newStages,
+          isPlatinumOverride = isPlatinum,
+        )
+        taskToEditDetails = null
+      },
+    )
+  }
+
   repairStageScheduleTarget?.let { (targetTask, targetStage) ->
     RepairStageScheduleDialog(
       task = targetTask,
       stage = targetStage,
       onDismiss = { repairStageScheduleTarget = null },
-      onSave = { completed, completedDate, plannedDate, workDays ->
+      onSave = { completed, completedDate, plannedDate, workDays, stageCalibratedPercent ->
         viewModel.updateRepairStageSchedule(
           task = targetTask,
           stageId = targetStage.stageId,
@@ -877,9 +908,26 @@ fun ProjectDetailScreen(
           completedDate = completedDate,
           plannedDate = plannedDate,
           workDays = workDays,
+          stageCalibratedPercent = stageCalibratedPercent,
           isGoldOrPlatinumOverride = canManageRepairDates,
         )
         repairStageScheduleTarget = null
+      },
+    )
+  }
+
+  repairPreWorkCalibrationTarget?.let { targetTask ->
+    RepairPreWorkAndCalibrationDialog(
+      task = targetTask,
+      onDismiss = { repairPreWorkCalibrationTarget = null },
+      onSave = { preRepairWorkDays, calibratedProgressPercent ->
+        viewModel.updateRepairPreWorkAndCalibration(
+          task = targetTask,
+          preRepairWorkDays = preRepairWorkDays,
+          calibratedProgressPercent = calibratedProgressPercent,
+          isGoldOrPlatinumOverride = canManageRepairDates,
+        )
+        repairPreWorkCalibrationTarget = null
       },
     )
   }
@@ -890,13 +938,18 @@ fun ProjectDetailScreen(
       tasks = tasks,
       generatedFile = exportedRepairExcelFile,
       onDismiss = { showRepairExcelDialog = false },
-      onGenerate = { includeFuture ->
+      onGenerate = { includeFuture, includeNextSteps, includeGanttSheet, includeCalendarSheet, includePreRepair, includeObservations ->
         runCatching {
           RepairProgressExcelExporter.writeWorkbookToCache(
             context = context,
             project = project,
             tasks = tasks,
             includeFutureDates = includeFuture,
+            includeNextSteps = includeNextSteps,
+            includeGanttSheet = includeGanttSheet,
+            includeCalendarSheet = includeCalendarSheet,
+            includePreRepair = includePreRepair,
+            includeObservations = includeObservations,
           )
         }.onSuccess { file ->
           exportedRepairExcelFile = file
@@ -1495,6 +1548,13 @@ private fun HoistDateMarkButton(
   }
 }
 
+private fun formatRepairPctCompact(value: Double): String =
+  if (value % 1.0 == 0.0) {
+    value.toInt().toString()
+  } else {
+    String.format(Locale.US, "%.1f", value)
+  }
+
 @Composable
 private fun ChecklistTaskCard(
   task: ProjectTask,
@@ -1507,14 +1567,24 @@ private fun ChecklistTaskCard(
   onToggleExpand: () -> Unit,
   onToggleStage: (String) -> Unit,
   onOpenStageCalendar: (TaskStage) -> Unit = {},
+  onOpenPreRepairCalibration: () -> Unit = {},
   onAddStageClick: () -> Unit,
   onRemoveStage: (TaskStage) -> Unit,
   onEditObservation: () -> Unit,
+  onEditBladeDetails: () -> Unit = {},
   onMoveToTrash: () -> Unit,
 ) {
   val isDark = LocalIsDarkTheme.current
   val completeColor = if (isDark) CompleteGreenDark else CompleteGreenLight
-  val cardAccent = if (task.progressPercent >= 100L) completeColor else accentColor
+  val displayPercent = if (projectType == ProjectType.REPARACION) {
+    resolvedRepairReportedPercent(task)
+  } else {
+    task.progressPercent.toDouble()
+  }
+  val hasCalibratedPercent = projectType == ProjectType.REPARACION &&
+    (task.calibratedProgressPercent != null || resolvedRepairDateCalibratedPercent(task) != null)
+  val preRepairDays = remember(task.preRepairWorkDays) { normalizeStageWorkDays(task.preRepairWorkDays) }
+  val cardAccent = if (displayPercent >= 100.0) completeColor else accentColor
   val doneCount = task.stages.count { it.completed }
 
   Card(
@@ -1552,29 +1622,55 @@ private fun ChecklistTaskCard(
             )
           }
           Text(
-            text = "$doneCount/${task.stages.size} completadas · ${task.progressPercent}%",
+            text = if (hasCalibratedPercent) {
+              "$doneCount/${task.stages.size} completadas · ${formatRepairPctCompact(displayPercent)}% (Calibrado; calc: ${task.progressPercent}%)"
+            } else {
+              "$doneCount/${task.stages.size} completadas · ${task.progressPercent}%"
+            },
             style = MonoMetricStyle.copy(
               fontSize = 12.sp,
               color = cardAccent,
             ),
           )
+          if (projectType == ProjectType.REPARACION && preRepairDays.isNotEmpty()) {
+            Text(
+              text = "Trabajos previos: ${preRepairDays.size} día(s) (${preRepairDays.first().date})",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
           CircularProgressGauge(
-            percent = task.progressPercent.toDouble(),
+            percent = displayPercent,
             accentColor = cardAccent,
-            size = 48.dp,
+            size = 46.dp,
             strokeWidth = 5.dp,
           )
-          IconButton(
-            onClick = onToggleExpand,
-            modifier = Modifier.size(48.dp),
-          ) {
-            Icon(
-              imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-              contentDescription = if (isExpanded) "Contraer" else "Expandir",
-            )
+          if (canManageStructure && projectType == ProjectType.REPARACION) {
+            IconButton(
+              onClick = onEditBladeDetails,
+              modifier = Modifier
+                .size(48.dp)
+                .testTag("edit_blade_btn_${task.id}"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Edit,
+                contentDescription = "Editar ${task.title}",
+                tint = MaterialTheme.colorScheme.primary,
+              )
+            }
+          } else {
+            IconButton(
+              onClick = onToggleExpand,
+              modifier = Modifier.size(48.dp),
+            ) {
+              Icon(
+                imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (isExpanded) "Contraer" else "Expandir",
+              )
+            }
           }
           if (canManageStructure) {
             IconButton(
@@ -1592,7 +1688,7 @@ private fun ChecklistTaskCard(
       }
 
       LinearProgressBar(
-        percent = task.progressPercent.toDouble(),
+        percent = displayPercent,
         accentColor = cardAccent,
         height = 6.dp,
       )
@@ -1633,6 +1729,20 @@ private fun ChecklistTaskCard(
                   maxLines = 2,
                   overflow = TextOverflow.Ellipsis,
                 )
+                if (projectType == ProjectType.REPARACION && stage.calibratedPercent != null) {
+                  Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.padding(end = 4.dp),
+                  ) {
+                    Text(
+                      text = "${formatRepairPctCompact(stage.calibratedPercent)}%",
+                      style = MonoMetricStyle.copy(fontSize = 10.sp),
+                      color = MaterialTheme.colorScheme.onPrimaryContainer,
+                      modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                  }
+                }
                 if (workDays.isNotEmpty()) {
                   Surface(
                     shape = RoundedCornerShape(6.dp),
@@ -1710,6 +1820,37 @@ private fun ChecklistTaskCard(
                   modifier = Modifier.padding(start = 48.dp, end = 12.dp, bottom = 4.dp),
                 )
               }
+            }
+          }
+
+          if (projectType == ProjectType.REPARACION && preRepairDays.isNotEmpty()) {
+            val notedPre = preRepairDays.filter { it.note.isNotBlank() }
+            if (notedPre.isNotEmpty()) {
+              val latestPre = notedPre.last()
+              Text(
+                text = "🛠️ Previo (${latestPre.date}): ${latestPre.note}" +
+                  if (notedPre.size > 1) " (+${notedPre.size - 1} más)" else "",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+              )
+            }
+          }
+
+          if (canManageRepairDates && projectType == ProjectType.REPARACION) {
+            OutlinedButton(
+              onClick = onOpenPreRepairCalibration,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("pre_repair_calibration_btn_${task.id}"),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Trabajos previos y calibración %", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
           }
 

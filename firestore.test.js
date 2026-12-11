@@ -4106,3 +4106,123 @@ test("Project attendanceExemptEmails: Admin/Owner can exempt any member includin
     })
   );
 });
+
+test("Repair calibration and preRepairWorkDays: Platinum/Gold can set pre-repair days & lower calibrated percents; invalid bounds & lower roles rejected", async () => {
+  const GOLD_UID = "gold_cal_111";
+  const GOLD_EMAIL = "gold@example.com";
+  const TECH_UID = "tech_cal_222";
+  const TECH_EMAIL = "tech@example.com";
+  const SUP_UID = "sup_cal_333";
+  const SUP_EMAIL = "sup@example.com";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const goldDb = testEnv.authenticatedContext(GOLD_UID, { email: GOLD_EMAIL, email_verified: true }).firestore();
+  const techDb = testEnv.authenticatedContext(TECH_UID, { email: TECH_EMAIL, email_verified: true }).firestore();
+  const supDb = testEnv.authenticatedContext(SUP_UID, { email: SUP_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, GOLD_EMAIL, SUP_EMAIL, TECH_EMAIL];
+  const editors = [ALICE_EMAIL, GOLD_EMAIL, SUP_EMAIL, TECH_EMAIL];
+  const admins = [ALICE_EMAIL, GOLD_EMAIL];
+  const adminTiers = {
+    [ALICE_EMAIL]: "PLATINUM",
+    [GOLD_EMAIL]: "GOLD",
+  };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_cal").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [SUP_EMAIL], adminTiers)
+    )
+  );
+
+  const taskRef = aliceDb.collection("projects").doc("proj_cal").collection("tasks").doc("task_cal_1");
+  await assertSucceeds(
+    taskRef.set({
+      ...validSharedTaskPayload(ALICE_UID, "proj_cal", members, editors, admins, ts),
+      supervisorEmails: [SUP_EMAIL],
+      preRepairWorkDays: [
+        { date: "01/12/2026", note: "Acceso y montaje previo", calibratedPercent: 5.5 },
+      ],
+      calibratedProgressPercent: 18.5,
+    })
+  );
+
+  // Gold admin CAN update preRepairWorkDays, lower unit calibratedProgressPercent, and per-stage/day calibratedPercent
+  await assertSucceeds(
+    goldDb.collection("projects").doc("proj_cal").collection("tasks").doc("task_cal_1").update({
+      preRepairWorkDays: [
+        { date: "30/11/2026", note: "Movilización", calibratedPercent: 4.0 },
+        { date: "01/12/2026", note: "Acceso previo", calibratedPercent: 8.5 },
+      ],
+      stages: [
+        {
+          stageId: "s1",
+          name: "Lijado",
+          completed: true,
+          completedDate: "03/12/2026",
+          calibratedPercent: 18.5,
+          workDays: [
+            { date: "02/12/2026", note: "Inicio", calibratedPercent: 12.0 },
+            { date: "03/12/2026", note: "Cierre lijado", calibratedPercent: 18.5 },
+          ],
+        },
+        { stageId: "s2", name: "Gelcoat", completed: false },
+      ],
+      progressPercent: 50,
+      calibratedProgressPercent: 18.5,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Platinum admin CAN edit title and add a stage (Action 1) even with preRepairWorkDays & calibration present
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_cal").collection("tasks").doc("task_cal_1").update({
+      title: "Pala Calibrada",
+      stages: [
+        {
+          stageId: "s1",
+          name: "Lijado",
+          completed: true,
+          completedDate: "03/12/2026",
+          calibratedPercent: 18.5,
+          workDays: [
+            { date: "02/12/2026", note: "Inicio", calibratedPercent: 12.0 },
+            { date: "03/12/2026", note: "Cierre lijado", calibratedPercent: 18.5 },
+          ],
+        },
+        { stageId: "s2", name: "Gelcoat", completed: false },
+        { stageId: "s3", name: "Acabado", completed: false, plannedDate: "20/12/2026" },
+      ],
+      updatedAt: new Date(Date.now() - 950),
+    })
+  );
+
+  // Out-of-bounds calibratedProgressPercent (> 100 or < 0) rejected even for Platinum
+  await assertFails(
+    aliceDb.collection("projects").doc("proj_cal").collection("tasks").doc("task_cal_1").update({
+      calibratedProgressPercent: 105,
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("projects").doc("proj_cal").collection("tasks").doc("task_cal_1").update({
+      calibratedProgressPercent: -1,
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+
+  // Supervisor and Technician CANNOT modify preRepairWorkDays or calibratedProgressPercent
+  await assertFails(
+    supDb.collection("projects").doc("proj_cal").collection("tasks").doc("task_cal_1").update({
+      calibratedProgressPercent: 99,
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+  await assertFails(
+    techDb.collection("projects").doc("proj_cal").collection("tasks").doc("task_cal_1").update({
+      preRepairWorkDays: [{ date: "29/11/2026", note: "No autorizado" }],
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+});
+

@@ -547,6 +547,7 @@ class ProjectDetailViewModel(
     completedDate: String,
     plannedDate: String,
     workDays: List<TaskStageWorkDay>,
+    stageCalibratedPercent: Double? = null,
     isGoldOrPlatinumOverride: Boolean? = null,
   ) {
     val project = currentProject()
@@ -560,6 +561,7 @@ class ProjectDetailViewModel(
           completedDate = if (completed) completedDate.trim().ifBlank { today } else "",
           plannedDate = if (!completed) plannedDate.trim() else "",
           workDays = com.example.model.normalizeStageWorkDays(workDays),
+          calibratedPercent = com.example.model.normalizeOptionalPercent(stageCalibratedPercent),
         )
       } else {
         stage
@@ -573,6 +575,37 @@ class ProjectDetailViewModel(
         .onSuccess { _feedbackMessage.value = "Calendario y fechas guardados" }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "Error al guardar fechas"
+        }
+    }
+  }
+
+  fun updateRepairPreWorkAndCalibration(
+    task: ProjectTask,
+    preRepairWorkDays: List<TaskStageWorkDay>,
+    calibratedProgressPercent: Double?,
+    isGoldOrPlatinumOverride: Boolean? = null,
+  ) {
+    val project = currentProject()
+    if (!ensurePlatinumOrGoldAdmin(project, "calibrar porcentajes o registrar trabajos previos", isGoldOrPlatinumOverride) || project == null) return
+    val tasks = currentTasks()
+    val cleanPre = com.example.model.normalizeStageWorkDays(preRepairWorkDays)
+    val cleanCal = com.example.model.normalizeOptionalPercent(calibratedProgressPercent)
+    viewModelScope.launch {
+      _isSaving.value = true
+      val result = repository.updateTaskStages(
+        project = project,
+        task = task,
+        newStages = task.stages,
+        allTasks = tasks,
+        preRepairWorkDays = cleanPre,
+        calibratedProgressPercent = cleanCal,
+        updateCalibrationAndPreWork = true,
+      )
+      _isSaving.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Trabajos previos y calibración guardados" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al guardar calibración"
         }
     }
   }
@@ -614,6 +647,39 @@ class ProjectDetailViewModel(
       result.onFailure { error ->
         _feedbackMessage.value = error.localizedMessage ?: "Error al quitar etapa"
       }
+    }
+  }
+
+  fun updateRepairBladeDetails(
+    task: ProjectTask,
+    title: String,
+    subtitle: String,
+    sortOrder: Long,
+    observation: String,
+    stages: List<TaskStage>,
+    isPlatinumOverride: Boolean? = null,
+  ) {
+    val project = currentProject()
+    if (!ensurePlatinumAdmin(project, "editar datos de la pala", isPlatinumOverride) || project == null) return
+    val tasks = currentTasks()
+    viewModelScope.launch {
+      _isSaving.value = true
+      val result = repository.updateRepairBladeDetails(
+        project = project,
+        task = task,
+        title = title,
+        subtitle = subtitle,
+        sortOrder = sortOrder,
+        observation = observation,
+        newStages = stages,
+        allTasks = tasks,
+      )
+      _isSaving.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Datos de pala actualizados" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "Error al editar datos de la pala"
+        }
     }
   }
 

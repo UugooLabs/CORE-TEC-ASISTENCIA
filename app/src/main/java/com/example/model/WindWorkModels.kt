@@ -366,11 +366,14 @@ fun workerProfileDocId(emailOrName: String): String {
 data class TaskStageWorkDay(
   val date: String = "", // dd/MM/yyyy
   val note: String = "",
+  val calibratedPercent: Double? = null, // 0.0..100.0 opcional
 ) {
   fun toMap(): Map<String, Any> = buildMap {
     put("date", date.trim().take(32))
     val cleanNote = note.trim().take(200)
     if (cleanNote.isNotEmpty()) put("note", cleanNote)
+    val cleanCal = normalizeOptionalPercent(calibratedPercent)
+    if (cleanCal != null) put("calibratedPercent", cleanCal)
   }
 }
 
@@ -383,6 +386,7 @@ data class TaskStage(
   val completedDate: String = "",
   val plannedDate: String = "", // dd/MM/yyyy (fecha tentativa futura opcional)
   val workDays: List<TaskStageWorkDay> = emptyList(),
+  val calibratedPercent: Double? = null, // 0.0..100.0 opcional acumulado en este procedimiento
 ) {
   fun toMap(): Map<String, Any> = buildMap {
     put("stageId", stageId)
@@ -393,6 +397,8 @@ data class TaskStage(
     if (cleanPlanned.isNotEmpty()) put("plannedDate", cleanPlanned)
     val cleanWorkDays = normalizeStageWorkDays(workDays)
     if (cleanWorkDays.isNotEmpty()) put("workDays", cleanWorkDays.map { it.toMap() })
+    val cleanCal = normalizeOptionalPercent(calibratedPercent)
+    if (cleanCal != null) put("calibratedPercent", cleanCal)
   }
 }
 
@@ -522,6 +528,8 @@ data class ProjectTask(
   val secondPartDate: String = "",
   val hoistResult: String = "", // "", "CERTIFICADO", "NO_CERTIFICADO"
   val observation: String = "",
+  val preRepairWorkDays: List<TaskStageWorkDay> = emptyList(),
+  val calibratedProgressPercent: Double? = null,
   val deleted: Boolean = false,
   val deletedAtMillis: Long = 0L,
   val deletedByEmail: String = "",
@@ -3526,6 +3534,154 @@ fun normalizeDdMmYyyyOrEmpty(raw: String): String {
   return clean
 }
 
+fun normalizeOptionalPercent(raw: Double?): Double? {
+  if (raw == null || !raw.isFinite()) return null
+  val clamped = raw.coerceIn(0.0, 100.0)
+  return kotlin.math.round(clamped * 100.0) / 100.0
+}
+
+private fun formatRepairPctForMsg(pct: Double): String {
+  val rounded = kotlin.math.round(pct * 100.0) / 100.0
+  return if (rounded % 1.0 == 0.0) {
+    rounded.toInt().toString()
+  } else {
+    String.format(Locale.US, "%.2f", rounded).trimEnd('0').trimEnd('.')
+  }
+}
+
+private data class RepairTimedPercentPoint(
+  val date: String,
+  val sortKey: String,
+  val phaseOrder: Int, // -1 for pre-repair, 0..N for stageIndex
+  val percent: Double,
+)
+
+private fun collectRepairTimedPercentPoints(
+  preRepairWorkDays: List<TaskStageWorkDay>,
+  stages: List<TaskStage>,
+): List<RepairTimedPercentPoint> {
+  val points = mutableListOf<RepairTimedPercentPoint>()
+  normalizeStageWorkDays(preRepairWorkDays).forEach { wd ->
+    val pct = normalizeOptionalPercent(wd.calibratedPercent)
+    if (pct != null && wd.date.isNotBlank()) {
+      points.add(RepairTimedPercentPoint(wd.date, ddMmYyyySortKey(wd.date), -1, pct))
+    }
+  }
+  stages.forEachIndexed { idx, stage ->
+    val wds = normalizeStageWorkDays(stage.workDays)
+    val wdPctDates = mutableSetOf<String>()
+    wds.forEach { wd ->
+      val pct = normalizeOptionalPercent(wd.calibratedPercent)
+      if (pct != null && wd.date.isNotBlank()) {
+        wdPctDates.add(wd.date)
+        points.add(RepairTimedPercentPoint(wd.date, ddMmYyyySortKey(wd.date), idx, pct))
+      }
+    }
+    val stPct = normalizeOptionalPercent(stage.calibratedPercent)
+    if (stPct != null) {
+      val effDate = when {
+        stage.completed && stage.completedDate.isNotBlank() -> normalizeDdMmYyyyOrEmpty(stage.completedDate)
+        wds.isNotEmpty() -> wds.last().date
+        else -> ""
+      }
+      if (effDate.isNotBlank() && effDate !in wdPctDates) {
+        points.add(RepairTimedPercentPoint(effDate, ddMmYyyySortKey(effDate), idx, stPct))
+      }
+    }
+  }
+  return points.sortedWith(compareBy<RepairTimedPercentPoint> { it.sortKey }.thenBy { it.phaseOrder })
+}
+
+data class RepairDatePercentBounds(
+  val minPercent: Double? = null,
+  val minDate: String? = null,
+  val maxPercent: Double? = null,
+  val maxDate: String? = null,
+)
+
+fun boundsForRepairDatePercent(
+  targetDate: String,
+  targetStageIndex: Int, // -1 for pre-repair
+  preRepairWorkDays: List<TaskStageWorkDay>,
+  stages: List<TaskStage>,
+): RepairDatePercentBounds {
+  val cleanTarget = normalizeDdMmYyyyOrEmpty(targetDate)
+  if (cleanTarget.isEmpty()) return RepairDatePercentBounds()
+  val targetSortKey = ddMmYyyySortKey(cleanTarget)
+  val points = collectRepairTimedPercentPoints(preRepairWorkDays, stages)
+  var minPct: Double? = null
+  var minDate: String? = null
+  var maxPct: Double? = null
+  var maxDate: String? = null
+  points.forEach { pt ->
+    if (pt.date == cleanTarget && pt.phaseOrder == targetStageIndex) return@forEach
+    val isBefore = pt.sortKey < targetSortKey || (pt.sortKey == targetSortKey && pt.phaseOrder < targetStageIndex)
+    val isAfter = pt.sortKey > targetSortKey || (pt.sortKey == targetSortKey && pt.phaseOrder > targetStageIndex)
+    if (isBefore && (minPct == null || pt.percent >= minPct!!)) {
+      minPct = pt.percent
+      minDate = pt.date
+    }
+    if (isAfter && (maxPct == null || pt.percent <= maxPct!!)) {
+      maxPct = pt.percent
+      maxDate = pt.date
+    }
+  }
+  return RepairDatePercentBounds(minPct, minDate, maxPct, maxDate)
+}
+
+fun validateMonotonicRepairTaskPercents(
+  preRepairWorkDays: List<TaskStageWorkDay>,
+  stages: List<TaskStage>,
+): String? {
+  val points = collectRepairTimedPercentPoints(preRepairWorkDays, stages)
+  var prevBest: RepairTimedPercentPoint? = null
+  points.forEach { pt ->
+    val prev = prevBest
+    if (prev != null && pt.percent + 1e-6 < prev.percent) {
+      return "El porcentaje del ${pt.date} (${formatRepairPctForMsg(pt.percent)}%) no puede ser menor al de la fecha anterior ${prev.date} (${formatRepairPctForMsg(prev.percent)}%)."
+    }
+    prevBest = pt
+  }
+  // Check dateless stage calibratedPercent against earlier stages' calibrated percents as fallback
+  var latestPct: Double? = null
+  var latestLabel = ""
+  normalizeStageWorkDays(preRepairWorkDays).forEach { wd ->
+    val pct = normalizeOptionalPercent(wd.calibratedPercent)
+    if (pct != null && (latestPct == null || pct >= latestPct!!)) {
+      latestPct = pct
+      latestLabel = wd.date
+    }
+  }
+  stages.forEach { stage ->
+    val wds = normalizeStageWorkDays(stage.workDays)
+    val effDate = when {
+      stage.completed && stage.completedDate.isNotBlank() -> normalizeDdMmYyyyOrEmpty(stage.completedDate)
+      wds.isNotEmpty() -> wds.last().date
+      else -> ""
+    }
+    val stPct = normalizeOptionalPercent(stage.calibratedPercent)
+    if (effDate.isBlank() && stPct != null) {
+      if (latestPct != null && stPct + 1e-6 < latestPct!!) {
+        return "El porcentaje de \"${stage.name}\" (${formatRepairPctForMsg(stPct)}%) no puede ser menor al de la fecha anterior $latestLabel (${formatRepairPctForMsg(latestPct!!)}%)."
+      }
+      latestPct = stPct
+      latestLabel = stage.name
+    }
+  }
+  return null
+}
+
+fun resolvedRepairDateCalibratedPercent(task: ProjectTask): Double? {
+  val points = collectRepairTimedPercentPoints(task.preRepairWorkDays, task.stages)
+  if (points.isNotEmpty()) return points.last().percent
+  return task.stages.mapNotNull { normalizeOptionalPercent(it.calibratedPercent) }.lastOrNull()
+}
+
+fun resolvedRepairReportedPercent(task: ProjectTask): Double =
+  normalizeOptionalPercent(task.calibratedProgressPercent)
+    ?: resolvedRepairDateCalibratedPercent(task)
+    ?: task.progressPercent.toDouble().coerceIn(0.0, 100.0)
+
 fun normalizeStageWorkDays(workDays: List<TaskStageWorkDay>): List<TaskStageWorkDay> {
   if (workDays.isEmpty()) return emptyList()
   val byDate = linkedMapOf<String, TaskStageWorkDay>()
@@ -3537,6 +3693,7 @@ fun normalizeStageWorkDays(workDays: List<TaskStageWorkDay>): List<TaskStageWork
       byDate[cleanDate] = TaskStageWorkDay(
         date = cleanDate,
         note = cleanNote.ifBlank { existing?.note.orEmpty() },
+        calibratedPercent = normalizeOptionalPercent(entry.calibratedPercent) ?: existing?.calibratedPercent,
       )
     }
   }
@@ -3562,6 +3719,7 @@ fun normalizeTaskStagesForSave(
       completedDate = cleanDate,
       plannedDate = normalizeDdMmYyyyOrEmpty(stage.plannedDate).take(32),
       workDays = normalizeStageWorkDays(stage.workDays),
+      calibratedPercent = normalizeOptionalPercent(stage.calibratedPercent),
     )
   }
 }
