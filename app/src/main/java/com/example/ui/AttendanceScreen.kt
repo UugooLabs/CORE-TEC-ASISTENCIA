@@ -567,20 +567,6 @@ fun AttendanceScreen(
         .padding(innerPadding),
       contentAlignment = Alignment.TopCenter,
     ) {
-      val headerDestText = remember(
-        isSoloRestricted,
-        selectedTodayWorkType,
-        selectedTodayCustomActivityId,
-        selectedProject,
-        workspaceCodeCatalog,
-      ) {
-        if (!isSoloRestricted && selectedTodayWorkType == AttendanceWorkType.PROYECTO && selectedProject != null) {
-          if (selectedProject.code.isNotBlank()) "${selectedProject.name} · ${selectedProject.code}" else selectedProject.name
-        } else {
-          workspaceCodeCatalog.pillLabelFor(selectedTodayWorkType, selectedTodayCustomActivityId)
-        }
-      }
-
       LazyColumn(
         state = lazyListState,
         modifier = Modifier
@@ -599,26 +585,6 @@ fun AttendanceScreen(
                 )
               },
             )
-          }
-        }
-
-        if (effectiveClockProject != null) {
-          item {
-            Surface(
-              shape = RoundedCornerShape(50.dp),
-              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-              modifier = Modifier.testTag("active_destination_pill"),
-            ) {
-              Text(
-                text = headerDestText,
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-              )
-            }
           }
         }
 

@@ -755,10 +755,18 @@ data class AttendanceMarkingSettings(
   fun withUserSetting(email: String, setting: UserAttendanceMarkingSetting): AttendanceMarkingSettings {
     val clean = email.trim().lowercase(Locale.ROOT)
     if (clean.isBlank()) {
+      val next = userSettings.mapValues { (_, prev) ->
+        prev.copy(
+          showViaje = if (setting.showViaje != showViaje) setting.showViaje else prev.showViaje,
+          showCongreso = if (setting.showCongreso != showCongreso) setting.showCongreso else prev.showCongreso,
+          showCurso = if (setting.showCurso != showCurso) setting.showCurso else prev.showCurso,
+        )
+      }
       return copy(
         showViaje = setting.showViaje,
         showCongreso = setting.showCongreso,
         showCurso = setting.showCurso,
+        userSettings = next,
       )
     }
     val next = userSettings.toMutableMap()
@@ -834,7 +842,7 @@ enum class AttendanceWorkType(
     val todaySelectableFixedTypes: List<AttendanceWorkType> = listOf(BODEGA, VIAJE, CURSO, CONGRESO)
     val corporateSoloTypes: List<AttendanceWorkType> = listOf(OFICINA, VIAJE, CURSO, CONGRESO)
     val bodegueroSoloTypes: List<AttendanceWorkType> = listOf(BODEGA, VIAJE, CURSO, CONGRESO)
-    val pastSelectableTypes: List<AttendanceWorkType> = listOf(PROYECTO, OFICINA, BODEGA, VIAJE, CURSO, CONGRESO)
+    val pastSelectableTypes: List<AttendanceWorkType> = listOf(PROYECTO, BODEGA, VIAJE, CURSO, CONGRESO)
 
     fun selectableTypesFor(
       isCorporateSolo: Boolean,

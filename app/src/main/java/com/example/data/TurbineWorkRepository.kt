@@ -4649,6 +4649,21 @@ class TurbineWorkRepository(
         !proj.deleted &&
           proj.isAdmin(actorEmail, uid) &&
           proj.adminTierForEmail(actorEmail) != AdminTier.CORPORATE
+      } ?: run {
+        val adminsSnap = if (isDeviceOnline()) {
+          runCatching { withTimeoutOrNull(4000L) { workspaceConfigCollection().document("admins").get(Source.SERVER).await() } }.getOrNull()
+        } else null
+        val fallbackSnap = adminsSnap ?: getDocumentCacheFirstOrNull(workspaceConfigCollection().document("admins"))
+        @Suppress("UNCHECKED_CAST")
+        val approvers = (fallbackSnap?.get("approverEmails") as? List<*>)
+          ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT) }
+          ?.toSet()
+          ?: emptySet()
+        if (actorEmail in approvers) {
+          adminProjects.firstOrNull { !it.deleted }
+        } else {
+          null
+        }
       } ?: return Result.failure(
         IllegalStateException("Necesitas al menos un proyecto administrado por Platinum/Gold para guardar ajustes de marcado.")
       )
@@ -4661,31 +4676,50 @@ class TurbineWorkRepository(
         .toMap()
 
       val docRef = workspaceConfigCollection().document("attendanceSettings")
-      val existing = getDocumentCacheFirstOrNull(docRef)
+      val serverExisting = if (isDeviceOnline()) {
+        runCatching { withTimeoutOrNull(6000L) { docRef.get(Source.SERVER).await() } }.getOrNull()
+      } else {
+        null
+      }
+      val existing = serverExisting ?: getDocumentCacheFirstOrNull(docRef)
+      val updates = buildMap<String, Any> {
+        put("sourceProjectId", sourceProject.id)
+        put("showViaje", settings.showViaje)
+        put("showCongreso", settings.showCongreso)
+        put("showCurso", settings.showCurso)
+        put("userSettings", cleanUserSettings)
+        put("updatedByEmail", actorEmail)
+        put("updatedAt", FieldValue.serverTimestamp())
+      }
       if (existing?.exists() != true) {
         val payload = buildMap<String, Any> {
           put("ownerId", uid)
-          put("sourceProjectId", sourceProject.id)
-          put("showViaje", settings.showViaje)
-          put("showCongreso", settings.showCongreso)
-          put("showCurso", settings.showCurso)
-          put("userSettings", cleanUserSettings)
-          put("updatedByEmail", actorEmail)
+          putAll(updates)
           put("createdAt", FieldValue.serverTimestamp())
-          put("updatedAt", FieldValue.serverTimestamp())
         }
-        docRef.set(payload).awaitQueued()
+        try {
+          if (isDeviceOnline()) {
+            kotlinx.coroutines.withTimeout(10000L) { docRef.set(payload).await() }
+          } else {
+            docRef.set(payload).awaitQueued()
+          }
+        } catch (e: Exception) {
+          if (e is CancellationException) throw e
+          val retryServerSnap = if (isDeviceOnline()) {
+            runCatching { withTimeoutOrNull(5000L) { docRef.get(Source.SERVER).await() } }.getOrNull()
+          } else null
+          if (retryServerSnap?.exists() == true) {
+            kotlinx.coroutines.withTimeout(10000L) { docRef.update(updates).await() }
+          } else {
+            throw e
+          }
+        }
       } else {
-        val updates = buildMap<String, Any> {
-          put("sourceProjectId", sourceProject.id)
-          put("showViaje", settings.showViaje)
-          put("showCongreso", settings.showCongreso)
-          put("showCurso", settings.showCurso)
-          put("userSettings", cleanUserSettings)
-          put("updatedByEmail", actorEmail)
-          put("updatedAt", FieldValue.serverTimestamp())
+        if (isDeviceOnline()) {
+          kotlinx.coroutines.withTimeout(10000L) { docRef.update(updates).await() }
+        } else {
+          docRef.update(updates).awaitQueued()
         }
-        docRef.update(updates).awaitQueued()
       }
       Result.success(Unit)
     } catch (e: CancellationException) {

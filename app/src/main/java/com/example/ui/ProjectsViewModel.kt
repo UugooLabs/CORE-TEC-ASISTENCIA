@@ -1775,13 +1775,15 @@ class ProjectsViewModel(
     val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
     viewModelScope.launch {
       _isMutating.value = true
-      preferencesStore.saveAttendanceMarkingSettings(settings)
       val result = repository.updateWorkspaceAttendanceSettings(settings, activeProjects)
       _isMutating.value = false
       result
-        .onSuccess { _feedbackMessage.value = "Ajustes de marcado guardados" }
+        .onSuccess {
+          preferencesStore.saveAttendanceMarkingSettings(settings)
+          _feedbackMessage.value = "Ajustes de marcado guardados"
+        }
         .onFailure { error ->
-          _feedbackMessage.value = error.localizedMessage ?: "Ajustes de marcado guardados localmente"
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudieron sincronizar los ajustes de marcado"
         }
     }
   }

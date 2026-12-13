@@ -6,6 +6,7 @@ import {
   WORK_TYPES,
   adminTierForEmail,
   allowsCrewSelectionForWorkType,
+  applyGlobalMarkingFieldSetting,
   approvalNotificationKey,
   buildGeneralAttendanceDayOverview,
   buildGeneralCalendarMonthMap,
@@ -447,10 +448,6 @@ export function renderAttendanceTab(state) {
   const todayExtraCount = Math.max(0, todayRecordsForScope.length - 4);
 
   const todayHeadlineEs = formatTodayHeadlineEs(todayKey);
-  const headerDestinationLabel =
-    !isSoloRestricted && workType === 'PROYECTO' && selectedProject
-      ? `${selectedProject.name}${selectedProject.code ? ` · ${selectedProject.code}` : ''}`
-      : pillLabelForWorkType(codeCatalog, workType, selectedCustomId);
 
   const selfStats = !isAdminPlatinumOrGold
     ? computeUserMonthlyProfileStats({
@@ -470,7 +467,6 @@ export function renderAttendanceTab(state) {
     <div class="list-stack">
       <div class="att-page-header">
         <div class="att-page-title">Asistencia</div>
-        ${clockProject ? `<div class="att-project-pill">${esc(headerDestinationLabel)}</div>` : ''}
       </div>
 
       ${
@@ -505,21 +501,18 @@ export function renderAttendanceTab(state) {
 
               <div class="att-today-headline">${esc(todayHeadlineEs)}</div>
 
-              ${
-                !isSoloRestricted
-                  ? `<div class="chips-scroll" style="margin-bottom:8px;">
-                      ${activeProjects
+              <div class="chips-scroll att-dest-scroll" style="margin-bottom:12px;">
+                ${
+                  !isSoloRestricted
+                    ? activeProjects
                         .map(
                           (p) => `<button class="chip ${selectedProject?.id === p.id && workType === 'PROYECTO' ? 'selected' : ''}" data-action="select-att-project" data-id="${esc(p.id)}">
                             ${p.code ? `${esc(p.code)} · ` : ''}${esc(p.name)}
                           </button>`
                         )
-                        .join('')}
-                    </div>`
-                  : ''
-              }
-
-              <div class="chips-scroll" style="margin-bottom:10px;">
+                        .join('')
+                    : ''
+                }
                 ${visibleTodayFixedTypes
                   .map(
                     (wtKey) =>
@@ -539,8 +532,8 @@ export function renderAttendanceTab(state) {
                   ? `<div class="att-modality-stack" style="margin-bottom:12px;">
                       <div class="att-modality-label">Modalidad:</div>
                       <div class="att-modality-track">
-                        <button type="button" class="att-modality-seg ${modality === 'NORMAL' ? 'selected' : ''}" data-action="select-att-modality" data-mod="NORMAL">⚡ Normal</button>
-                        <button type="button" class="att-modality-seg ${modality === 'STANDBY' ? 'selected is-standby' : ''}" data-action="select-att-modality" data-mod="STANDBY">🛏️ Standby</button>
+                        <button type="button" class="att-modality-seg ${modality === 'NORMAL' ? 'selected' : ''}" data-action="select-att-modality" data-mod="NORMAL"><svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Normal</button>
+                        <button type="button" class="att-modality-seg ${modality === 'STANDBY' ? 'selected is-standby' : ''}" data-action="select-att-modality" data-mod="STANDBY"><svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 17v-6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v6"/><path d="M2 15h20"/><path d="M6 9V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></svg> Standby</button>
                       </div>
                     </div>`
                   : ''
@@ -548,12 +541,12 @@ export function renderAttendanceTab(state) {
 
               <div class="att-clock-grid" style="margin-bottom:10px;">
                 <button class="clock-tile is-primary-entry ${markedEntries.length > 0 || pendingEntriesToday.length > 0 ? 'is-marked-entry' : ''}" data-action="mark-entry">
-                  <span class="clock-tile-icon">↪</span>
+                  <span class="clock-tile-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg></span>
                   <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Entrada' : 'Inicio')}</div>
                   <div class="clock-tile-sub">${esc(markedEntries.length > 0 || pendingEntriesToday.length > 0 ? entryTimeSub : entryTileLabel)}</div>
                 </button>
                 <button class="clock-tile ${markedExits.length > 0 || pendingExitsToday.length > 0 ? 'is-marked-exit' : !canMarkExit ? 'is-blocked' : ''}" data-action="mark-exit">
-                  <span class="clock-tile-icon">↩</span>
+                  <span class="clock-tile-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></span>
                   <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Salida' : 'Fin')}</div>
                   <div class="clock-tile-sub">${esc(markedExits.length > 0 || pendingExitsToday.length > 0 ? exitTimeSub : exitTileLabel)}</div>
                 </button>
@@ -561,11 +554,11 @@ export function renderAttendanceTab(state) {
 
               <div class="att-clock-grid">
                 <button class="att-lunch-btn ${markedLunches.length > 0 ? 'is-active' : ''}" data-action="mark-lunch">
-                  <span>☕</span>
+                  <svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><line x1="6" y1="2" x2="6" y2="4"/><line x1="10" y1="2" x2="10" y2="4"/><line x1="14" y1="2" x2="14" y2="4"/></svg>
                   <span>${esc(markedLunches.length > 0 ? `Almuerzo · ${markedLunches[markedLunches.length - 1].lunchTime}` : 'Almuerzo (1h)')}</span>
                 </button>
                 <button class="att-lunch-btn" data-action="open-past-date">
-                  <span>📅</span>
+                  <svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="12" y1="14" x2="12" y2="18"/><line x1="10" y1="16" x2="14" y2="16"/></svg>
                   <span>Fecha anterior</span>
                 </button>
               </div>
@@ -607,13 +600,13 @@ export function renderAttendanceTab(state) {
 
       ${
         isAdminPlatinumOrGold
-          ? `<div class="card">
+          ? `<div class="card att-excel-card">
               <div class="row-between" style="gap:12px;">
                 <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;">
-                  <span style="font-size:22px;line-height:1;">📄</span>
+                  <span class="att-icon-badge" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="m10 13 4 4"/><path d="m14 13-4 4"/></svg></span>
                   <div class="section-title" style="line-height:1.25;">Reporte Mensual (Excel)</div>
                 </div>
-                <button class="btn btn-secondary btn-sm" data-action="export-excel" style="min-height:44px;padding:0 14px;">⬇ Descargar</button>
+                <button class="btn btn-secondary btn-sm att-download-btn" data-action="export-excel"><svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Descargar</button>
               </div>
             </div>
             <div class="att-color-legend" role="region" aria-label="Códigos de colores de asistencia">
@@ -643,7 +636,7 @@ export function renderAttendanceTab(state) {
                 detailId: 'att-cal-day-detail',
                 targetEmail: state.userEmail,
               })}
-              <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+              <div style="display:flex;justify-content:flex-end;margin-top:8px;">
                 <button type="button" class="btn btn-tonal btn-sm" data-action="open-my-ficha">Ver mi ficha completa</button>
               </div>
             </div>`
@@ -657,12 +650,12 @@ export function renderAttendanceTab(state) {
                 </div>
                 <button class="att-month-nav-btn" data-action="next-att-month" aria-label="Mes siguiente">▶</button>
               </div>
-              <button class="btn btn-primary btn-block" data-action="open-my-ficha">📅 Ver mi ficha y calendario</button>
+              <button class="btn btn-primary btn-block" data-action="open-my-ficha">Ver mi ficha y calendario</button>
             </div>`
       }
 
       <div class="att-section-toggle" data-action="toggle-records-section">
-        <div class="section-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🕒 Mis registros de ${esc(monthTitle)} (${myAndMarkedRecs.length})</div>
+        <div class="section-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Mis registros de ${esc(monthTitle)} (${myAndMarkedRecs.length})</div>
         <span class="muted">${recordsCollapsed ? '▼' : '▲'}</span>
       </div>
       ${
@@ -683,12 +676,14 @@ export function renderAttendanceTab(state) {
 
       ${
         isAdminPlatinumOrGold
-          ? `<div class="card">
-              <button class="btn btn-secondary btn-block" data-action="open-general-settings" style="justify-content:flex-start;text-align:left;padding:10px 12px;height:auto;">
-                <div style="min-width:0;width:100%;">
-                  <div style="font-weight:700;font-size:13.5px;">⚙️ Ajustes generales asistencias</div>
+          ? `<div class="card" style="padding:10px;">
+              <button class="att-settings-launch-btn" data-action="open-general-settings">
+                <span class="att-icon-badge" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>
+                <span style="min-width:0;flex:1;">
+                  <div style="font-weight:700;font-size:13.5px;color:var(--text);">Ajustes generales asistencias</div>
                   <div class="muted" style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(selectedProject ? `Marcado · Horario · ${selectedProject.name}` : 'Marcado · Horario')}</div>
-                </div>
+                </span>
+                <span class="muted" style="font-size:14px;font-weight:800;">›</span>
               </button>
             </div>`
           : ''
@@ -2209,29 +2204,35 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
   const isCorporateSolo = !!state.capabilities?.isCorporateSolo;
   const isBodegueroSolo = !!state.capabilities?.isBodegueroSolo;
   const isSoloRestricted = !!state.capabilities?.isSoloRestrictedAttendance;
+  const isCorpTarget =
+    isCorporateSolo ||
+    project?.id === STANDALONE_OFICINA_PROJECT_ID ||
+    opts.initialWorkType === 'OFICINA' ||
+    existingRecord?.workType === 'OFICINA';
+  const isBodTarget = !isCorpTarget && (isBodegueroSolo || project?.id === STANDALONE_BODEGA_PROJECT_ID);
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
   const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
   const allowedPast = pastSelectableTypesFor(
     markingSettings,
     state.userEmail,
-    isCorporateSolo,
-    isBodegueroSolo
+    isCorpTarget,
+    isBodTarget
   );
   const requestedWt =
     opts.initialWorkType ||
     existingRecord?.workType ||
     state.attWorkType ||
-    (isCorporateSolo ? 'OFICINA' : isBodegueroSolo ? 'BODEGA' : 'PROYECTO');
+    (isCorpTarget ? 'OFICINA' : isBodTarget ? 'BODEGA' : 'PROYECTO');
   const clampedRequestedWt =
-    isCorporateSolo && requestedWt === 'PROYECTO' ? 'OFICINA' : requestedWt;
+    isCorpTarget && requestedWt === 'PROYECTO' ? 'OFICINA' : requestedWt;
   const workType =
     clampedRequestedWt === 'CUSTOM'
       ? 'CUSTOM'
       : allowedPast.includes(clampedRequestedWt)
       ? clampedRequestedWt
-      : isCorporateSolo
+      : isCorpTarget
       ? 'OFICINA'
-      : isBodegueroSolo
+      : isBodTarget
       ? 'BODEGA'
       : 'PROYECTO';
   const customActivityId =
@@ -2596,7 +2597,7 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
   const isStandalone = isStandaloneAttendanceProjectId(project.id);
   const isCorpStandalone = project.id === STANDALONE_OFICINA_PROJECT_ID;
   const isBodStandalone = project.id === STANDALONE_BODEGA_PROJECT_ID;
-  const isCorpSolo = isCorpStandalone || !!state.capabilities?.isCorporateSolo;
+  const isCorpSolo = isCorpStandalone || rec.workType === 'OFICINA' || !!state.capabilities?.isCorporateSolo;
   const isBodSolo = isBodStandalone || !!state.capabilities?.isBodegueroSolo;
   const hideProyectoOpt = isStandalone || isCorpSolo || isBodSolo;
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
@@ -2800,21 +2801,30 @@ function openGeneralAttendanceSettingsModal({
             <span class="gs-code-badge">${esc(codeForWorkType(codeCatalog, 'VIAJE') || '003')}</span>
             <strong style="font-size:13.5px;">${esc(labelForWorkType(codeCatalog, 'VIAJE'))}</strong>
           </span>
-          <input type="checkbox" id="gs-show-viaje" ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
+          <span class="gs-switch-control">
+            <input type="checkbox" class="gs-switch-input" id="gs-show-viaje" ${canEdit ? '' : 'disabled'} />
+            <span class="gs-switch-track" aria-hidden="true"></span>
+          </span>
         </label>
         <label class="gs-switch-row ${currentToggleValues().showCongreso ? 'is-active' : ''}">
           <span style="display:flex;align-items:center;gap:8px;min-width:0;">
             <span class="gs-code-badge">${esc(codeForWorkType(codeCatalog, 'CONGRESO') || '006')}</span>
             <strong style="font-size:13.5px;">${esc(labelForWorkType(codeCatalog, 'CONGRESO'))}</strong>
           </span>
-          <input type="checkbox" id="gs-show-congreso" ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
+          <span class="gs-switch-control">
+            <input type="checkbox" class="gs-switch-input" id="gs-show-congreso" ${canEdit ? '' : 'disabled'} />
+            <span class="gs-switch-track" aria-hidden="true"></span>
+          </span>
         </label>
         <label class="gs-switch-row ${currentToggleValues().showCurso ? 'is-active' : ''}">
           <span style="display:flex;align-items:center;gap:8px;min-width:0;">
             <span class="gs-code-badge">${esc(codeForWorkType(codeCatalog, 'CURSO') || '004')}</span>
             <strong style="font-size:13.5px;">${esc(labelForWorkType(codeCatalog, 'CURSO'))}</strong>
           </span>
-          <input type="checkbox" id="gs-show-curso" ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
+          <span class="gs-switch-control">
+            <input type="checkbox" class="gs-switch-input" id="gs-show-curso" ${canEdit ? '' : 'disabled'} />
+            <span class="gs-switch-track" aria-hidden="true"></span>
+          </span>
         </label>
         ${
           canEdit
@@ -2905,10 +2915,7 @@ function openGeneralAttendanceSettingsModal({
       const applyToggleChange = (field, checked) => {
         if (!canEdit) return;
         if (selectedProfileEmail === '__ALL__') {
-          workingSettings = {
-            ...workingSettings,
-            [field]: checked,
-          };
+          workingSettings = applyGlobalMarkingFieldSetting(workingSettings, field, checked);
         } else {
           const prevUser = resolveMarkingSettingsForUser(workingSettings, selectedProfileEmail);
           workingSettings = {

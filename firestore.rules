@@ -1313,8 +1313,16 @@ service cloud.firestore {
                        isValidTimestamp(incoming().createdAt) &&
                        isValidTimestamp(incoming().updatedAt) &&
                        existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
-                       isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
-                       !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                       (
+                         (
+                           isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                           !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data)
+                         ) ||
+                         (
+                           configId == 'attendanceSettings' &&
+                           isWorkspaceApproverAdmin()
+                         )
+                       ) &&
                        (
                          (
                            configId == 'schedules' &&
@@ -1360,8 +1368,16 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        isValidTimestamp(incoming().updatedAt) &&
                        existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
-                       isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
-                       !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                       (
+                         (
+                           isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                           !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data)
+                         ) ||
+                         (
+                           configId == 'attendanceSettings' &&
+                           isWorkspaceApproverAdmin()
+                         )
+                       ) &&
                        (
                          (
                            configId == 'schedules' &&

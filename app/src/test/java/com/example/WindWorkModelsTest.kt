@@ -3918,10 +3918,17 @@ Lote</t></si>
     assertEquals(
       listOf(
         com.example.model.AttendanceWorkType.PROYECTO,
-        com.example.model.AttendanceWorkType.OFICINA,
         com.example.model.AttendanceWorkType.BODEGA,
       ),
       com.example.model.AttendanceWorkType.pastSelectableTypesFor(hiddenSettings),
+    )
+    assertEquals(
+      false,
+      com.example.model.AttendanceWorkType.OFICINA in com.example.model.AttendanceWorkType.selectableTypesFor(
+        isCorporateSolo = false,
+        isBodegueroSolo = false,
+        includeProyecto = false,
+      ),
     )
 
     val proj = com.example.model.Project(
@@ -4069,6 +4076,15 @@ Lote</t></si>
     assertEquals(false, disabled.showCurso)
     assertEquals(false, disabled.isWorkTypeEnabled(com.example.model.AttendanceWorkType.VIAJE, "juan@acme.com"))
     assertEquals(false, disabled.isWorkTypeEnabled(com.example.model.AttendanceWorkType.CURSO, "otro@acme.com"))
+
+    // Global ("Todos") toggle updates propagate to existing per-user overrides
+    val globalReEnabledViaje = disabled.withUserSetting(
+      "",
+      com.example.model.UserAttendanceMarkingSetting(showViaje = true, showCongreso = false, showCurso = false),
+    )
+    assertEquals(true, globalReEnabledViaje.showViaje)
+    assertEquals(true, globalReEnabledViaje.isWorkTypeEnabled(com.example.model.AttendanceWorkType.VIAJE, "juan@acme.com"))
+    assertEquals(false, globalReEnabledViaje.isWorkTypeEnabled(com.example.model.AttendanceWorkType.CONGRESO, "juan@acme.com"))
 
     // 2. hasMissingExit when entry exists without exit, cleared when exit is added
     val p = com.example.model.Project(

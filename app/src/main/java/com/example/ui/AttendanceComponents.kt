@@ -2708,11 +2708,7 @@ fun GeneralAttendanceSettingsDialog(
           showCurso = draftSettings.showCurso,
         )
       )
-      draftSettings = draftSettings.copy(
-        showViaje = updated.showViaje,
-        showCongreso = updated.showCongreso,
-        showCurso = updated.showCurso,
-      )
+      draftSettings = draftSettings.withUserSetting("", updated)
     } else {
       val current = draftSettings.forUser(em)
       draftSettings = draftSettings.withUserSetting(em, transform(current))

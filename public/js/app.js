@@ -819,7 +819,11 @@ function render() {
         <div class="topbar-actions">
           ${caps.canRotateRoles ? `<button class="icon-btn" data-shell-action="rotate-role" title="Probar vistas de rol">🎭 ${esc(caps.activePreview?.shortLabel || 'Platinum')}</button>` : ''}
           ${isIosSafari() && !isIosStandalone() ? `<button class="icon-btn" data-shell-action="ios-install" title="Instalar en iPhone">📲 iPhone</button>` : ''}
-          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Tema">${resolveEffectiveDarkTheme() ? '☀️' : '🌙'}</button>
+          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Tema">${
+            resolveEffectiveDarkTheme()
+              ? `<svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`
+              : `<svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`
+          }</button>
           <button class="icon-btn" data-shell-action="sign-out" aria-label="Cerrar sesión">Salir</button>
         </div>
       </header>
@@ -868,22 +872,22 @@ function render() {
           ${
             caps.canSeeProjectsTab
               ? `<button class="nav-item ${state.activeTab === 'projects' ? 'active' : ''}" data-nav="projects">
-                  <span>🏗️</span><span>Proyectos</span>
+                  <span class="nav-pill"><svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 20h20"/><path d="M5 20V8l7-4 7 4v12"/><path d="M9 20v-6h6v6"/></svg></span><span>Proyectos</span>
                 </button>`
               : ''
           }
           <button class="nav-item ${state.activeTab === 'attendance' ? 'active' : ''}" data-nav="attendance">
-            <span>🕒</span><span>Asistencia</span>
+            <span class="nav-pill"><svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg></span><span>Asistencia</span>
           </button>
           ${
             caps.hasBodegaNavTab
               ? `<button class="nav-item ${state.activeTab === 'inventory' ? 'active' : ''}" data-nav="inventory">
-                  <span>📦</span><span>Bodega</span>
+                  <span class="nav-pill"><svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg></span><span>Bodega</span>
                 </button>`
               : ''
           }
           <button class="nav-item ${state.activeTab === 'profiles' ? 'active' : ''}" data-nav="profiles">
-            <span>👤</span><span>Perfiles</span>
+            <span class="nav-pill"><svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span><span>Perfiles</span>
             ${profileBadgeCount > 0 ? `<span class="nav-badge">${profileBadgeCount}</span>` : ''}
           </button>
         </div>
@@ -1285,7 +1289,9 @@ function startUserSubscriptions(user, email) {
         render();
       }
     },
-    () => {}
+    (err) => {
+      console.warn('[AttendanceSettings] observer error:', err);
+    }
   );
 
   unsubWorkspaceAdmins = observeWorkspaceAdmins(

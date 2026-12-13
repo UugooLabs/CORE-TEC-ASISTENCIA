@@ -628,6 +628,8 @@ test('Requirement #10: gross 45h schedule (colación no resta), OFICINA 005, no 
   assert.equal(WORK_TYPES.OFICINA.fixedCode, '005');
   assert.equal(PAST_WORK_TYPES.includes('CASA'), false);
   assert.equal(TODAY_FIXED_WORK_TYPES.includes('CASA'), false);
+  assert.equal(TODAY_FIXED_WORK_TYPES.includes('OFICINA'), false);
+  assert.equal(PAST_WORK_TYPES.includes('OFICINA'), false);
   assert.deepEqual(selectableWorkTypesFor(true, false), ['OFICINA', 'VIAJE', 'CURSO', 'CONGRESO']);
   assert.deepEqual(selectableWorkTypesFor(false, true), ['BODEGA', 'VIAJE', 'CURSO', 'CONGRESO']);
 
@@ -2838,7 +2840,7 @@ test('Excel exporters emit Desktop OOXML metadata, non-zero DOS ZIP headers, sty
   assert.deepEqual(parsedBundle.projects[0].attendanceExemptEmails, ['plat@acme.com']);
 
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(sw.includes("avance-wtg-pwa-v45"));
+  assert.ok(sw.includes("avance-wtg-pwa-v46"));
 });
 
 test('Repair Excel emits 1 row per date, enforces monotonic per-date calibrated percents, omits Generado timestamp, and keeps Desktop OOXML', async () => {
@@ -3335,11 +3337,15 @@ test('General calendar, marking settings toggles, PROJECT_CASA_SPLIT, official b
   const hiddenSettings = { showViaje: false, showCongreso: false, showCurso: false };
   assert.deepEqual(
     selectableWorkTypesFor(false, false, true, hiddenSettings),
-    ['PROYECTO', 'OFICINA', 'BODEGA']
+    ['PROYECTO', 'BODEGA']
+  );
+  assert.deepEqual(
+    selectableWorkTypesFor(true, false, true, hiddenSettings),
+    ['OFICINA']
   );
   assert.deepEqual(
     pastSelectableTypesFor(hiddenSettings),
-    ['PROYECTO', 'OFICINA', 'BODEGA']
+    ['PROYECTO', 'BODEGA']
   );
   assert.equal(
     selectableWorkTypesFor(false, false, true, { showViaje: true, showCongreso: false, showCurso: true }).includes('CONGRESO'),
@@ -3547,12 +3553,24 @@ test('Per-user marking settings, disable-all, calendar hasMissingExit, and assig
   assert.equal(pastSelectableTypesFor(settings, 'juan@acme.com').includes('VIAJE'), false);
   assert.equal(pastSelectableTypesFor(settings, 'juan@acme.com').includes('CURSO'), true);
 
+  const {
+    applyGlobalMarkingFieldSetting,
+    TODAY_FIXED_WORK_TYPES: TODAY_TYPES,
+  } = await import('./public/js/models.js');
+  assert.equal(TODAY_TYPES.includes('OFICINA'), false);
+  assert.equal(pastSelectableTypesFor(settings, 'otro@acme.com', false, false).includes('OFICINA'), false);
+
   const disabled = disableMarkingSettingsForAll(settings, ['juan@acme.com', 'otro@acme.com']);
   assert.equal(disabled.showViaje, false);
   assert.equal(disabled.showCongreso, false);
   assert.equal(disabled.showCurso, false);
   assert.equal(isWorkTypeEnabledBySettings('VIAJE', disabled, 'juan@acme.com'), false);
   assert.equal(isWorkTypeEnabledBySettings('CURSO', disabled, 'otro@acme.com'), false);
+
+  const globalViajeOn = applyGlobalMarkingFieldSetting(disabled, 'showViaje', true);
+  assert.equal(globalViajeOn.showViaje, true);
+  assert.equal(isWorkTypeEnabledBySettings('VIAJE', globalViajeOn, 'juan@acme.com'), true);
+  assert.equal(isWorkTypeEnabledBySettings('CURSO', globalViajeOn, 'juan@acme.com'), false);
 
   // 3. Calendar hasMissingExit & general day entry-only detection + assigned project routing
   const proj = {
@@ -3702,7 +3720,15 @@ test('Per-user marking settings, disable-all, calendar hasMissingExit, and assig
   assert.ok(attSrc2.includes('gs-switch-row'));
   assert.ok(attSrc2.includes('select-att-cal-day'));
   assert.ok(attSrc2.includes('lockedSoloEmail'));
+  assert.ok(attSrc2.includes('att-dest-scroll'));
+  assert.equal(attSrc2.includes('att-project-pill'), false);
   assert.equal(attSrc2.includes("action === 'select-general-member' && rawTargetDate >= todayKey"), false);
+
+  const androidAttScreen = fs.readFileSync(
+    path.join(process.cwd(), 'app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceScreen.kt'),
+    'utf8'
+  );
+  assert.equal(androidAttScreen.includes('active_destination_pill'), false);
 
   const profSrc2 = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
   assert.ok(profSrc2.includes('renderTimePillsHtml'));
@@ -3712,7 +3738,7 @@ test('Per-user marking settings, disable-all, calendar hasMissingExit, and assig
   assert.ok(profSrc2.includes('forceCorporateOficina'));
 
   const swSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes('avance-wtg-pwa-v45'));
+  assert.ok(swSrc.includes('avance-wtg-pwa-v46'));
 });
 
 

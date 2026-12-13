@@ -721,42 +721,73 @@ export function observeWorkspaceAttendanceSettings(onData, onError) {
 
 export async function updateWorkspaceAttendanceSettings(settings, adminProjects) {
   const { uid, email } = requireUser();
-  const eligible = (adminProjects || []).filter(
-    (p) => !p.deleted && isProjectAdmin(p, email, uid) && adminTierForEmail(p, email) !== 'CORPORATE'
+  const active = (adminProjects || []).filter((p) => !p.deleted);
+  let eligible = active.filter(
+    (p) => isProjectAdmin(p, email, uid) && adminTierForEmail(p, email) !== 'CORPORATE'
   );
+  if (eligible.length === 0 && active.length > 0) {
+    try {
+      const adminsSnap = await getDocCacheFirst(doc(db, 'workspaceConfig', 'admins'));
+      const approvers = Array.isArray(adminsSnap?.data?.()?.approverEmails)
+        ? adminsSnap.data().approverEmails.map((em) => normalizeEmail(em))
+        : [];
+      if (approvers.includes(email)) {
+        eligible = active;
+      }
+    } catch {
+      // ignore fallback check
+    }
+  }
   if (eligible.length === 0) {
     throw new Error('Necesitas al menos un proyecto administrado por Platinum o Gold para guardar ajustes de marcado.');
   }
   const sourceProj = eligible[0];
   const clean = normalizeAttendanceMarkingSettings(settings);
   const ref = doc(db, 'workspaceConfig', 'attendanceSettings');
-  const snap = await getDocCacheFirst(ref);
+  let snap = null;
+  if (isDeviceOnline()) {
+    try {
+      snap = await Promise.race([
+        getDoc(ref),
+        new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
+      ]);
+    } catch {
+      snap = null;
+    }
+  }
+  if (!snap) {
+    snap = await getDocCacheFirst(ref);
+  }
+  const baseFields = {
+    sourceProjectId: sourceProj.id,
+    showViaje: clean.showViaje,
+    showCongreso: clean.showCongreso,
+    showCurso: clean.showCurso,
+    userSettings: clean.userSettings || {},
+    updatedByEmail: email,
+    updatedAt: serverTimestamp(),
+  };
   if (snap?.exists?.() !== true) {
-    await commitWriteQueued(
-      setDoc(ref, {
-        ownerId: uid,
-        sourceProjectId: sourceProj.id,
-        showViaje: clean.showViaje,
-        showCongreso: clean.showCongreso,
-        showCurso: clean.showCurso,
-        userSettings: clean.userSettings || {},
-        updatedByEmail: email,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
+    try {
+      await commitWriteQueued(
+        setDoc(ref, {
+          ownerId: uid,
+          ...baseFields,
+          createdAt: serverTimestamp(),
+        })
+      );
+    } catch (err) {
+      if (isDeviceOnline()) {
+        const retrySnap = await getDoc(ref).catch(() => null);
+        if (retrySnap?.exists?.()) {
+          await commitWriteQueued(updateDoc(ref, baseFields));
+          return;
+        }
+      }
+      throw err;
+    }
   } else {
-    await commitWriteQueued(
-      updateDoc(ref, {
-        sourceProjectId: sourceProj.id,
-        showViaje: clean.showViaje,
-        showCongreso: clean.showCongreso,
-        showCurso: clean.showCurso,
-        userSettings: clean.userSettings || {},
-        updatedByEmail: email,
-        updatedAt: serverTimestamp(),
-      })
-    );
+    await commitWriteQueued(updateDoc(ref, baseFields));
   }
 }
 

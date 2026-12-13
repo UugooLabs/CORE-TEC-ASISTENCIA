@@ -82,8 +82,8 @@ export const EDITABLE_BUILT_IN_WORK_TYPES = ['OFICINA', 'BODEGA', 'VIAJE', 'CURS
 export const STANDALONE_OFICINA_PROJECT_ID = 'standalone_oficina';
 export const STANDALONE_BODEGA_PROJECT_ID = 'standalone_bodega';
 
-export const TODAY_FIXED_WORK_TYPES = ['OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO'];
-export const PAST_WORK_TYPES = ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO'];
+export const TODAY_FIXED_WORK_TYPES = ['BODEGA', 'VIAJE', 'CURSO', 'CONGRESO'];
+export const PAST_WORK_TYPES = ['PROYECTO', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO'];
 export const CORPORATE_SOLO_WORK_TYPES = ['OFICINA', 'VIAJE', 'CURSO', 'CONGRESO'];
 export const BODEGUERO_SOLO_WORK_TYPES = ['BODEGA', 'VIAJE', 'CURSO', 'CONGRESO'];
 
@@ -242,6 +242,23 @@ export function disableMarkingSettingsForAll(markingSettings = defaultAttendance
     showViaje: false,
     showCongreso: false,
     showCurso: false,
+    userSettings: nextUsers,
+  };
+}
+
+export function applyGlobalMarkingFieldSetting(markingSettings = defaultAttendanceMarkingSettings(), field, checked) {
+  const s = normalizeAttendanceMarkingSettings(markingSettings);
+  const val = !!checked;
+  const nextUsers = {};
+  for (const [k, u] of Object.entries(s.userSettings || {})) {
+    nextUsers[k] = {
+      ...u,
+      [field]: val,
+    };
+  }
+  return {
+    ...s,
+    [field]: val,
     userSettings: nextUsers,
   };
 }
