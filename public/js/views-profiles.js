@@ -19,7 +19,6 @@ import {
   defaultOvertimePolicy,
   defaultReminderConfig,
   effectiveIsApproverAdmin,
-  effectiveIsSupervisor,
   formatIsoDateShortDisplay,
   formatLunchWindow,
   formatMonthTitleEs,
@@ -33,6 +32,8 @@ import {
   normalizePolicy,
   normalizeReminderConfig,
   predefinedProjectCrewMembers,
+  recordBelongsToUser,
+  resolveAssignedProjectForAttendanceMember,
   resolveConciseCargoLabel,
   resolveProfileDisplayName,
   resolveWorkerProfileForIdentity,
@@ -102,32 +103,19 @@ export function renderProfilesTab(state) {
     )
     .sort((a, b) => (b.resolvedAtMillis || 0) - (a.resolvedAtMillis || 0));
 
-  // Filter visible requests according to role & AdminTier
   let inboxRequests = [];
-  let inboxTitle = 'Historial de mis solicitudes';
-  let inboxSubtitle = 'Estado de tus solicitudes enviadas';
+  let inboxTitle = 'Mis Solicitudes';
 
   if (isCorporateOnly) {
     inboxRequests = allApprovals.filter((r) => normalizeEmail(r.requesterEmail) === state.userEmail);
-    inboxTitle = 'Confirmaciones de mis solicitudes';
-    inboxSubtitle = 'Administrativo Corporativo: solo confirmaciones de tus solicitudes (no aprueba terceros).';
+    inboxTitle = 'Mis Confirmaciones';
   } else if (caps.canApproveAllAttendanceRequests) {
     inboxRequests = allApprovals.filter((r) => {
       if (isStandaloneAttendanceProjectId(r.projectId)) return true;
       const p = activeProjects.find((pr) => pr.id === r.projectId);
       return (p && effectiveIsApproverAdmin(p, caps, state.userEmail, state.userUid)) || normalizeEmail(r.requesterEmail) === state.userEmail;
     });
-    inboxTitle = 'Bandeja de Solicitudes (Administrativo)';
-    inboxSubtitle = 'Aprueba o rechaza ingresos, fechas pasadas, ediciones y eliminaciones';
-  } else if (caps.isAnySupervisorEffective) {
-    inboxRequests = allApprovals.filter((r) => {
-      const p = activeProjects.find((pr) => pr.id === r.projectId);
-      const isSup = p && effectiveIsSupervisor(p, caps, state.userEmail);
-      const isForSup = !APPROVAL_TYPES[r.requestType]?.requiresAdminOnly;
-      return (isSup && isForSup) || normalizeEmail(r.requesterEmail) === state.userEmail;
-    });
-    inboxTitle = 'Bandeja del Supervisor';
-    inboxSubtitle = 'Autoriza ingresos, horas manuales y fechas anteriores de tu proyecto';
+    inboxTitle = 'Bandeja';
   } else {
     inboxRequests = allApprovals.filter((r) => normalizeEmail(r.requesterEmail) === state.userEmail);
   }
@@ -168,9 +156,9 @@ export function renderProfilesTab(state) {
   const renderInboxSection = () => `
     <div class="card">
       <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-inbox">
-        <div>
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
           <div class="section-title">${esc(inboxTitle)}${inboxRequests.length > 0 ? ` (${inboxRequests.length})` : ''}</div>
-          <div class="section-subtitle">${pendingCount > 0 ? `${pendingCount} pendiente(s) por aprobar · ` : ''}${esc(inboxSubtitle)}</div>
+          ${pendingCount > 0 ? `<span class="badge badge-amber">${pendingCount} pend.</span>` : ''}
         </div>
         <span style="font-size:14px;font-weight:800;flex-shrink:0;margin-left:8px;">${state.inboxExpanded ? '▲' : '▼'}</span>
       </button>
@@ -273,22 +261,15 @@ export function renderProfilesTab(state) {
 
   return `
     <div class="list-stack">
-      <div class="profile-page-header">
-        <div class="profile-page-title">${caps.isPlatinumEffective ? 'Perfil y Respaldos' : 'Perfil'}</div>
-        <div class="profile-page-sub">${
-          caps.isPlatinumEffective
-            ? 'Fichas de personal, cuenta Google, tema y copias cada 24h'
-            : 'Fichas de personal, certificaciones, horarios y tema'
-        }</div>
+      <div class="profile-header-row">
+        <div class="profile-page-title">Perfil</div>
+        ${caps.isPlatinumEffective ? '<span class="badge badge-green">Respaldos 24h</span>' : ''}
       </div>
 
       ${
         needsNotifPrompt
           ? `<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;border-radius:16px;">
-              <div style="min-width:0;flex:1;">
-                <div style="font-weight:700;font-size:13.5px;">🔔 Activa notificaciones</div>
-                <div class="muted" style="font-size:12px;">Recibe alertas cuando aprueben o rechacen tus solicitudes y recordatorios de jornada.</div>
-              </div>
+              <div style="font-weight:700;font-size:13.5px;min-width:0;flex:1;">🔔 Activar notificaciones</div>
               <button type="button" class="btn btn-tonal btn-sm" data-action="request-notification-perm">Activar</button>
             </div>`
           : ''
@@ -313,7 +294,7 @@ export function renderProfilesTab(state) {
                       </div>
                       <div style="font-size:12.5px;">
                         ${esc(APPROVAL_TYPES[r.requestType]?.label || r.requestType)} · ${esc(r.targetUserName || r.targetUserEmail)}
-                        ${r.resolvedByName ? `<br/>Por: ${esc(r.resolvedByName)} (${r.resolvedByRole === 'SUPERVISOR' ? 'Supervisor' : 'Administrativo'})` : ''}
+                        ${r.resolvedByName ? `<br/>Por: ${esc(r.resolvedByName)} (Administrativo)` : ''}
                         ${r.resolutionNote ? `<br/><strong>Motivo:</strong> ${esc(r.resolutionNote)}` : ''}
                       </div>
                     </div>`;
@@ -334,7 +315,6 @@ export function renderProfilesTab(state) {
           <div style="flex:1;min-width:0;">
             <div style="font-weight:800;font-size:17px;line-height:1.2;">${esc(selfCard.displayName)}</div>
             <div class="muted" style="font-size:12.5px;word-break:break-all;">${esc(state.userEmail)}</div>
-            <div style="font-size:11.5px;color:var(--primary);font-weight:700;margin-top:2px;">✓ Sincronizado con Google Cloud</div>
             <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">
               <span class="badge ${selfCard.isAdmin ? 'badge-amber' : 'badge-green'}">${esc(selfTierLabel)}</span>
               ${selfCard.userCode ? `<span class="badge">Cód. ${esc(selfCard.userCode)}</span>` : ''}
@@ -353,13 +333,6 @@ export function renderProfilesTab(state) {
               </div>`
             : ''
         }
-
-        <div class="muted" style="font-size:11.5px;margin-bottom:10px;">${
-          caps.isPlatinumEffective
-            ? 'Toca tu tarjeta para ver ficha, foto o cambiar correo'
-            : 'Toca tu tarjeta para ver ficha o cambiar foto'
-        }</div>
-
         <div style="border-top:1px solid var(--outline-variant);padding-top:10px;">
           <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:4px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-self-labor-ficha">
             <div style="min-width:0;flex:1;">
@@ -397,10 +370,7 @@ export function renderProfilesTab(state) {
         caps.canManageWorkerProfiles
           ? `<div class="card">
               <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-fichas">
-                <div>
-                  <div class="section-title">Fichas de Colaboradores (${otherFichas.length})</div>
-                  <div class="section-subtitle">Agregar colaboradores, certificaciones, códigos y proyectos</div>
-                </div>
+                <div class="section-title">Fichas (${otherFichas.length})</div>
                 <span style="font-size:14px;font-weight:800;">${state.fichasExpanded ? '▲' : '▼'}</span>
               </button>
               ${
@@ -409,7 +379,7 @@ export function renderProfilesTab(state) {
                       <button class="btn btn-primary btn-sm btn-block" style="margin-bottom:10px;" data-action="new-worker-ficha">+ Nueva ficha</button>
                       ${
                         otherFichas.length === 0
-                          ? `<div class="muted" style="text-align:center;padding:12px;">Aún no hay fichas de otros colaboradores.</div>`
+                          ? `<div class="muted" style="text-align:center;padding:12px;">Sin fichas registradas.</div>`
                           : `<div class="list-stack">
                               ${otherFichas
                                 .map((f) => renderCollaboratorFichaCardHtml(f, state, activeProjects))
@@ -425,14 +395,11 @@ export function renderProfilesTab(state) {
 
       <div class="prof-section-head">
         <span style="font-size:18px;">👥</span>
-        <div>
-          <div class="section-title">Equipo y colaboradores (${projectCollabEntries.length})</div>
-          <div class="section-subtitle">Toca cualquier tarjeta para ver su ficha y certificaciones</div>
-        </div>
+        <div class="section-title">Equipo (${projectCollabEntries.length})</div>
       </div>
       ${
         projectCollabEntries.length === 0
-          ? `<div class="card" style="padding:14px;"><div class="muted" style="text-align:center;">Aún no hay colaboradores ni fichas registradas.</div></div>`
+          ? `<div class="card" style="padding:14px;"><div class="muted" style="text-align:center;">Sin colaboradores registrados.</div></div>`
           : `<div class="collab-grid-3">
               ${projectCollabEntries
                 .map((entry) => {
@@ -478,8 +445,8 @@ export function renderProfilesTab(state) {
           ? `<div class="card" style="${caps.isPreviewActive ? 'border-color:var(--tertiary);border-width:1.5px;' : ''}">
               <div class="row-between" style="margin-bottom:8px;">
                 <div style="min-width:0;flex:1;">
-                  <div class="section-title">⇄ Rotación de Roles (Platinum)</div>
-                  <div class="section-subtitle">${caps.isPreviewActive ? `Viendo la app como: ${esc(caps.activePreview.label)}` : 'Prueba cómo ven la aplicación los demás perfiles'}</div>
+                  <div class="section-title">⇄ Rotación de Roles</div>
+                  ${caps.isPreviewActive ? `<div class="section-subtitle" style="color:var(--primary);">Vista: ${esc(caps.activePreview.label)}</div>` : ''}
                 </div>
                 ${caps.isPreviewActive ? `<button type="button" class="btn btn-tonal btn-sm" data-shell-action="reset-role">Restaurar</button>` : ''}
               </div>
@@ -508,10 +475,7 @@ function renderCodesProjectsSettingsCard(state, activeProjects, caps) {
   return `
     <div class="card">
       <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-settings-codes">
-        <div>
-          <div class="section-title">Ajustes · Códigos y Proyectos</div>
-          <div class="section-subtitle">Editar códigos de asistencia, actividades y proyectos</div>
-        </div>
+        <div class="section-title">Ajustes · Códigos y Proyectos</div>
         <span style="font-size:14px;font-weight:800;">${expanded ? '▲' : '▼'}</span>
       </button>
       ${
@@ -638,20 +602,21 @@ function renderCollaboratorFichaCardHtml(ficha, state, activeProjects) {
         </div>
         <span class="muted" style="font-weight:800;">›</span>
       </div>
-      <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px;">
-        ${ficha.irataLevel ? `<span class="badge badge-green">IRATA: ${esc(ficha.irataLevel)}${ficha.irataRenewalDate ? ` · ${esc(ficha.irataRenewalDate)}` : ''}</span>` : ''}
-        ${ficha.gwoCert ? `<span class="badge badge-amber">GWO: ${esc(ficha.gwoCert)}${ficha.gwoRenewalDate ? ` · ${esc(ficha.gwoRenewalDate)}` : ''}</span>` : ''}
-        ${ficha.driverLicense ? `<span class="badge">Lic. ${esc(ficha.driverLicense)}</span>` : ''}
-        ${contractEndFmt ? `<span class="badge">Fin contrato: ${esc(contractEndFmt)}</span>` : ''}
-        ${!ficha.irataLevel && !ficha.gwoCert && !ficha.driverLicense && !contractEndFmt ? `<span class="muted" style="font-size:11.5px;">Certificaciones: sin registros</span>` : ''}
-      </div>
-      <div class="muted" style="font-size:11.5px;">
-        <strong>Proyectos:</strong> ${
-          projDisplayList.length === 0
-            ? 'Solo ficha (sin proyecto asignado)'
-            : esc(projDisplayList.join(', '))
-        }
-      </div>
+      ${
+        ficha.irataLevel || ficha.gwoCert || ficha.driverLicense || contractEndFmt
+          ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px;">
+              ${ficha.irataLevel ? `<span class="badge badge-green">IRATA: ${esc(ficha.irataLevel)}${ficha.irataRenewalDate ? ` · ${esc(ficha.irataRenewalDate)}` : ''}</span>` : ''}
+              ${ficha.gwoCert ? `<span class="badge badge-amber">GWO: ${esc(ficha.gwoCert)}${ficha.gwoRenewalDate ? ` · ${esc(ficha.gwoRenewalDate)}` : ''}</span>` : ''}
+              ${ficha.driverLicense ? `<span class="badge">Lic. ${esc(ficha.driverLicense)}</span>` : ''}
+              ${contractEndFmt ? `<span class="badge">Fin contrato: ${esc(contractEndFmt)}</span>` : ''}
+            </div>`
+          : ''
+      }
+      ${
+        projDisplayList.length === 0
+          ? `<span class="badge">Sin proyecto</span>`
+          : `<div class="muted" style="font-size:11.5px;"><strong>Proyectos:</strong> ${esc(projDisplayList.join(', '))}</div>`
+      }
     </div>
   `;
 }
@@ -713,10 +678,7 @@ function renderShiftReminderSettingsCard(state) {
               }
               <form id="settings-reminder-form" class="list-stack">
                 <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
-                  <div>
-                    <strong style="font-size:13px;">Recordatorios de ingreso y salida</strong>
-                    <div class="muted">Elige una frecuencia rápida o ajusta cada minuto (0 = omitir)</div>
-                  </div>
+                  <strong style="font-size:13px;">Recordatorios de ingreso y salida</strong>
                   <input type="checkbox" id="rem-enabled" ${cfg.enabled ? 'checked' : ''} />
                 </label>
                 <div>
@@ -754,8 +716,7 @@ function renderShiftReminderSettingsCard(state) {
                 ${
                   activeProjects.length > 0
                     ? `<div style="border-top:1px solid var(--outline-variant);padding-top:10px;">
-                        <div style="font-size:12.5px;font-weight:700;margin-bottom:4px;">Silenciar notificaciones por proyecto</div>
-                        <div class="muted" style="font-size:11.5px;margin-bottom:8px;">Útil si solo gestionas ese proyecto y no quieres avisos de marcación.</div>
+                        <div style="font-size:12.5px;font-weight:700;margin-bottom:8px;">Silenciar por proyecto</div>
                         <div class="chips-row">
                           ${activeProjects
                             .map((proj) => {
@@ -883,9 +844,6 @@ function renderAppReleasePublisherCard(state) {
       ${
         expanded
           ? `<div style="margin-top:12px;border-top:1px solid var(--outline-variant);padding-top:12px;" class="list-stack">
-              <div class="muted" style="font-size:12.5px;">
-                Pega aquí el enlace HTTPS directo de tu nuevo APK (por ejemplo GitHub Releases o Vercel). La app Android avisará al instante a todo el equipo.
-              </div>
               ${
                 rel
                   ? `<div class="card-subtle list-stack" style="gap:6px;">
@@ -937,10 +895,7 @@ function openPublishAppReleaseModal(state, activeProjects) {
         <textarea class="textarea" id="rel-notes" maxlength="400" rows="3" placeholder="Mejoras en asistencia y correcciones...">${esc(cur?.releaseNotes || '')}</textarea>
       </div>
       <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
-        <div>
-          <strong style="font-size:13px;">Actualización obligatoria</strong>
-          <div class="muted">Mantiene visible el banner hasta actualizar</div>
-        </div>
+        <strong style="font-size:13px;">Actualización obligatoria</strong>
         <input type="checkbox" id="rel-mandatory" ${cur?.mandatory ? 'checked' : ''} />
       </label>
       <button class="btn btn-primary btn-block" type="submit" id="rel-submit">Publicar en Firebase</button>
@@ -981,7 +936,6 @@ function openPublishAppReleaseModal(state, activeProjects) {
 
 function canResolveApprovalRequest(req, activeProjects, caps, state) {
   const proj = resolveApprovalProject(req, activeProjects, state);
-  const typeMeta = APPROVAL_TYPES[req.requestType] || APPROVAL_TYPES.ENTRY;
   const isStandalone = isStandaloneAttendanceProjectId(req.projectId);
   return (
     req.status === 'PENDING' &&
@@ -989,8 +943,7 @@ function canResolveApprovalRequest(req, activeProjects, caps, state) {
     caps.effectiveAdminTier !== 'CORPORATE' &&
     (isStandalone
       ? caps.canApproveAllAttendanceRequests
-      : effectiveIsApproverAdmin(proj, caps, state.userEmail, state.userUid) ||
-        (!typeMeta.requiresAdminOnly && effectiveIsSupervisor(proj, caps, state.userEmail)))
+      : effectiveIsApproverAdmin(proj, caps, state.userEmail, state.userUid))
   );
 }
 
@@ -1009,6 +962,17 @@ function resolveApprovalProject(req, activeProjects, state) {
   return null;
 }
 
+export function renderTimePillsHtml({ entryTime = '', exitTime = '', lunchTime = '' } = {}) {
+  const cleanEntry = String(entryTime || '').trim();
+  const cleanExit = String(exitTime || '').trim();
+  const cleanLunch = String(lunchTime || '').trim();
+  return `<div class="att-time-pills">
+    <span class="att-time-pill is-entry">➔ Ing ${esc(cleanEntry || '—')}</span>
+    <span class="att-time-pill is-exit">⇠ Sal ${esc(cleanExit || '—')}</span>
+    ${cleanLunch ? `<span class="att-time-pill is-lunch">☕ ${esc(formatLunchWindow(cleanLunch))}</span>` : ''}
+  </div>`;
+}
+
 function renderApprovalCard(req, activeProjects, caps, state) {
   const proj = resolveApprovalProject(req, activeProjects, state);
   const typeMeta = APPROVAL_TYPES[req.requestType] || APPROVAL_TYPES.ENTRY;
@@ -1023,8 +987,10 @@ function renderApprovalCard(req, activeProjects, caps, state) {
     caps.effectiveAdminTier !== 'CORPORATE' &&
     (isStandalone
       ? caps.canApproveAllAttendanceRequests
-      : (effectiveIsApproverAdmin(proj, caps, state.userEmail, state.userUid) ||
-          (!typeMeta.requiresAdminOnly && effectiveIsSupervisor(proj, caps, state.userEmail))));
+      : effectiveIsApproverAdmin(proj, caps, state.userEmail, state.userUid));
+  const requesterLabel = req.requesterName || req.requesterEmail || '';
+  const targetLabel = req.targetUserName || req.targetUserEmail || '';
+  const showRequester = requesterLabel && requesterLabel.toLowerCase() !== targetLabel.toLowerCase();
 
   return `
     <div class="card-subtle" style="${req.status === 'REJECTED' ? 'border-color:var(--error);background:var(--error-bg);' : ''}">
@@ -1034,12 +1000,22 @@ function renderApprovalCard(req, activeProjects, caps, state) {
       </div>
       <div style="font-size:13px;font-weight:700;">${esc(req.projectName)} · ${esc(req.displayDate || req.dateKey)}</div>
       <div class="muted" style="color:inherit;opacity:0.85;">
-        Técnico: ${esc(req.targetUserName || req.targetUserEmail)} · Solicitado por: ${esc(req.requesterName || req.requesterEmail)}
-        <br/>
-        ${req.workType === 'CASA' ? '001 · En casa' : `Ing ${esc(req.entryTime || '--:--')}${req.exitTime ? ` · Sal ${esc(req.exitTime)}` : ''} · ${req.workType === 'PROYECTO' && req.modality === 'STANDBY' ? 'Standby' : 'Normal'}`}
-        ${req.resolvedByName ? `<br/>Resuelto por: ${esc(req.resolvedByName)} (${req.resolvedByRole === 'SUPERVISOR' ? 'Supervisor' : 'Administrativo'})` : ''}
-        ${req.resolutionNote ? `<br/><strong>Motivo rechazo:</strong> ${esc(req.resolutionNote)}` : ''}
+        ${esc(targetLabel)}${showRequester ? ` · ${esc(requesterLabel)}` : ''}
       </div>
+      ${
+        req.workType === 'CASA'
+          ? `<div class="att-time-pills"><span class="att-time-pill">🏠 001 · En casa</span></div>`
+          : `${renderTimePillsHtml({ entryTime: req.entryTime, exitTime: req.exitTime, lunchTime: req.lunchTime })}
+             <div class="muted" style="font-size:11.5px;margin-top:3px;">${req.workType === 'PROYECTO' && req.modality === 'STANDBY' ? 'Standby' : 'Normal'}</div>`
+      }
+      ${
+        req.resolvedByName || req.resolutionNote
+          ? `<div class="muted" style="font-size:11.5px;margin-top:3px;">
+              ${req.resolvedByName ? `${esc(req.resolvedByName)}` : ''}
+              ${req.resolutionNote ? `${req.resolvedByName ? ' · ' : ''}<strong>Motivo:</strong> ${esc(req.resolutionNote)}` : ''}
+            </div>`
+          : ''
+      }
       ${
         canResolve
           ? `<div class="grid-2" style="margin-top:8px;">
@@ -1360,10 +1336,10 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
       const dk = btn.dataset.calDate || '';
       const nextDk = state.selfCalSelectedDateKey === dk ? '' : dk;
       setState?.({ selfCalSelectedDateKey: nextDk });
-    } else if (action === 'cal-register-hours') {
+    } else if (action === 'cal-register-hours' || action === 'cal-modify-hours') {
       const dk = btn.dataset.calDate || '';
       const targetEmail = normalizeEmail(btn.dataset.targetEmail || state.userEmail);
-      launchRegisterHoursFromCalendar(dk, targetEmail, state, activeProjects);
+      launchRegisterHoursFromCalendar(dk, targetEmail, state, activeProjects, action === 'cal-modify-hours');
     } else if (action === 'add-custom-activity') {
       openAddCustomActivityModal(state, activeProjects);
     } else if (action === 'delete-custom-activity') {
@@ -1541,8 +1517,8 @@ function openSettingsNewProjectModal() {
       <label class="card-subtle" style="display:flex;align-items:flex-start;gap:10px;margin-bottom:12px;cursor:pointer;">
         <input type="checkbox" id="snp-displaced" style="margin-top:3px;" />
         <div>
-          <strong style="font-size:13px;">Proyecto desplazado (fuera de casa)</strong>
-          <div class="muted">Autocompleta los días sin marca como proyecto (0:00) en lugar de En casa.</div>
+          <strong style="font-size:13px;">Desplazado (fuera de casa)</strong>
+          <div class="muted">Días sin marca = proyecto (0:00)</div>
         </div>
       </label>
       <button class="btn btn-primary btn-block" type="submit">Crear proyecto</button>
@@ -1584,8 +1560,8 @@ function openSettingsEditProjectModal(project) {
       <label class="card-subtle" style="display:flex;align-items:flex-start;gap:10px;margin-bottom:12px;cursor:pointer;">
         <input type="checkbox" id="sep-displaced" ${project.displaced ? 'checked' : ''} style="margin-top:3px;" />
         <div>
-          <strong style="font-size:13px;">Proyecto desplazado (fuera de casa)</strong>
-          <div class="muted">Autocompleta los días sin marca como proyecto (0:00) en lugar de En casa.</div>
+          <strong style="font-size:13px;">Desplazado (fuera de casa)</strong>
+          <div class="muted">Días sin marca = proyecto (0:00)</div>
         </div>
       </label>
       <button class="btn btn-primary btn-block" type="submit">Guardar cambios</button>
@@ -1621,10 +1597,10 @@ function openChangeSelfEmailModal(state, activeProjects) {
       <div class="muted" style="font-size:12.5px;"><strong>Cuenta actual:</strong> ${esc(state.userEmail)}</div>
       ${
         canMigrateSelf
-          ? `<div style="font-size:13px;">Si cambias a otra cuenta Google, se transferirá tu ficha, certificaciones, proyectos, cuadrillas y asistencias al nuevo correo.</div>
+          ? `<div style="font-size:13px;">Transfiere tu ficha, proyectos y asistencias al nuevo correo.</div>
              <div class="field"><label>Nuevo correo Google *</label><input class="input" type="email" id="new-account-email-input" placeholder="nuevo.correo@gmail.com" required /></div>
              <button class="btn btn-primary btn-block" type="submit" id="confirm-change-email-btn">Migrar cuenta</button>`
-          : `<div class="card-subtle" style="font-size:13px;">Por seguridad e integridad de permisos, solo Administrativo Platinum puede actualizar su correo desde su ficha.</div>`
+          : `<div class="role-lock-pill">🔒 Solo Admin Platinum</div>`
       }
     </form>`,
     (body, close) => {
@@ -1748,7 +1724,7 @@ const CAL_CATEGORY_META = {
   FUTURE: { label: 'Sin marcar', shortTag: '' },
 };
 
-function launchRegisterHoursFromCalendar(dateKey, targetEmail, state, activeProjects) {
+export function launchRegisterHoursFromCalendar(dateKey, targetEmail, state, activeProjects, forceModify = false) {
   if (!dateKey || dateKey > currentTodayDateKey()) {
     showToast('No puedes registrar horas en fechas futuras');
     return;
@@ -1760,51 +1736,108 @@ function launchRegisterHoursFromCalendar(dateKey, targetEmail, state, activeProj
     displayName: targetProf?.displayName || cleanTarget.split('@')[0],
     userCode: targetProf?.userCode || '',
   };
+  const allRecords = Object.values(state.attendanceByProject || {}).flat();
+  const existingRec =
+    allRecords.find(
+      (r) =>
+        r.dateKey === dateKey &&
+        !String(r.id || '').startsWith('auto_') &&
+        recordBelongsToUser(r, cleanTarget === state.userEmail ? state.userUid : '', cleanTarget, targetProf?.userCode || '', state.workerProfiles) &&
+        (!!String(r.entryTime || '').trim() ||
+          !!String(r.exitTime || '').trim() ||
+          String(r.workType || '').toUpperCase() === 'CASA')
+    ) || null;
+  const isModifyMode = forceModify || !!existingRec;
   const isSoloRestricted = !!state.capabilities?.isSoloRestrictedAttendance;
   const isCorp = !!state.capabilities?.isCorporateSolo;
+  const isTargetCorp =
+    targetProf?.role === 'ADMIN' && String(targetProf?.adminTier || '').toUpperCase() === 'CORPORATE';
+  const forceCorporateOficina = isCorp || isTargetCorp;
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
-  const realProj =
-    activeProjects.find((p) => p.id === state.selectedAttendanceProjectId) ||
-    activeProjects.find((p) => (p.memberEmails || []).some((e) => normalizeEmail(e) === cleanTarget)) ||
-    activeProjects[0] ||
-    null;
-  const targetProject = isSoloRestricted || !realProj
-    ? createStandaloneAttendanceProject({
-        isCorporate: isCorp || (!realProj && targetProf?.role !== 'BODEGUERO'),
-        ownerId: state.userUid,
-        ownerEmail: state.userEmail,
-        adminEmails: [state.userEmail],
-        adminTiers: {},
-        codeCatalog,
-      })
-    : realProj;
-  const roster = isSoloRestricted
-    ? [memberObj]
-    : predefinedProjectCrewMembers(targetProject, [memberObj], state.workerProfiles, state.userEmail, state.userDisplayName, !!state.workerProfilesLoaded);
-  const isApprover = isSoloRestricted ? false : effectiveIsApproverAdmin(targetProject, state.capabilities, state.userEmail, state.userUid);
-  const myRole = isSoloRestricted ? (isCorp ? 'ADMIN' : 'BODEGUERO') : roleForProject(targetProject, state.userEmail, state.userUid);
+  const resolvedProjId = forceCorporateOficina
+    ? STANDALONE_OFICINA_PROJECT_ID
+    : resolveAssignedProjectForAttendanceMember(
+        cleanTarget,
+        existingRec?.projectId || state.selectedAttendanceProjectId || '',
+        activeProjects,
+        state.workerProfiles
+      );
+  const isStandaloneTarget = forceCorporateOficina || isStandaloneAttendanceProjectId(resolvedProjId);
+  const realProj = !isStandaloneTarget ? activeProjects.find((p) => p.id === resolvedProjId) || null : null;
+  const targetProject =
+    isSoloRestricted || isStandaloneTarget || !realProj
+      ? createStandaloneAttendanceProject({
+          isCorporate: forceCorporateOficina || resolvedProjId === STANDALONE_OFICINA_PROJECT_ID,
+          ownerId: state.userUid,
+          ownerEmail: state.userEmail,
+          adminEmails: [state.userEmail],
+          adminTiers: {},
+          codeCatalog,
+        })
+      : realProj;
+  const roster =
+    isSoloRestricted || isStandaloneTarget
+      ? [memberObj]
+      : predefinedProjectCrewMembers(
+          targetProject,
+          [memberObj],
+          state.workerProfiles,
+          state.userEmail,
+          state.userDisplayName,
+          !!state.workerProfilesLoaded
+        );
+  const isApprover = isSoloRestricted
+    ? false
+    : isStandaloneTarget
+    ? !!state.capabilities?.canApproveAllAttendanceRequests
+    : effectiveIsApproverAdmin(targetProject, state.capabilities, state.userEmail, state.userUid);
+  const myRole = isSoloRestricted
+    ? isCorp
+      ? 'ADMIN'
+      : 'BODEGUERO'
+    : roleForProject(targetProject, state.userEmail, state.userUid);
+  const rawInitialWt =
+    existingRec?.workType ||
+    (resolvedProjId === STANDALONE_OFICINA_PROJECT_ID
+      ? 'OFICINA'
+      : resolvedProjId === STANDALONE_BODEGA_PROJECT_ID
+      ? 'BODEGA'
+      : 'PROYECTO');
+  const clampedInitialWt =
+    forceCorporateOficina && rawInitialWt === 'PROYECTO' ? 'OFICINA' : rawInitialWt;
   openPastDateModal(targetProject, [memberObj], roster, state, isApprover, myRole, {
     initialDateKey: dateKey,
     initialMemberEmails: [cleanTarget],
+    initialWorkType: clampedInitialWt,
+    existingRecord: existingRec,
+    isModifyMode,
   });
 }
 
-function renderCalendarDayDetailHtml(dayEntry, state, activeProjects, targetEmail = '') {
+export function renderCalendarDayDetailHtml(dayEntry, state, activeProjects, targetEmail = '') {
   if (!dayEntry) return '';
   const projectsById = new Map((activeProjects || []).map((p) => [p.id, p]));
   const codeCatalog = normalizeCodeCatalog(state?.workspaceCodeCatalog);
   const workerProfiles = state?.workerProfiles || [];
   const catMeta = CAL_CATEGORY_META[dayEntry.category] || { label: dayEntry.category, shortTag: '' };
   const canRegisterDate = dayEntry.dateKey <= currentTodayDateKey();
+  const canSeeLocation = !!state?.capabilities?.canApproveAllAttendanceRequests;
+  const hasRealRegistered = (dayEntry.records || []).some(
+    (r) =>
+      !String(r.id || '').startsWith('auto_') &&
+      (!!String(r.entryTime || '').trim() ||
+        !!String(r.exitTime || '').trim() ||
+        String(r.workType || '').toUpperCase() === 'CASA')
+  );
 
   let recordsHtml = '';
   if (!dayEntry.records || dayEntry.records.length === 0) {
     recordsHtml = `<div class="muted" style="font-size:12px;">${
       dayEntry.category === 'FUTURE'
-        ? 'Día futuro sin marcación aún.'
+        ? 'Sin registro.'
         : dayEntry.category === 'PROJECT_CASA_SPLIT'
-        ? 'Desplazamiento en proyecto sin horas registradas aún.'
-        : 'Día en casa sin ingreso.'
+        ? 'Sin horas registradas.'
+        : 'En casa.'
     }</div>`;
   } else {
     recordsHtml = dayEntry.records
@@ -1813,26 +1846,35 @@ function renderCalendarDayDetailHtml(dayEntry, state, activeProjects, targetEmai
         const code = resolvedCodeForRecord(rec, projectsById, codeCatalog);
         const placeName = resolvedPlaceForRecord(rec, projectsById, codeCatalog);
         const place = code ? `[${code}] ${placeName}` : placeName;
-        const modSeg = wt === 'PROYECTO' && String(rec.modality || '').toUpperCase() === 'STANDBY' ? ' [Standby]' : '';
-        const lunchSeg = wt !== 'CASA' && rec.lunchTime ? ` · Almuerzo ${formatLunchWindow(rec.lunchTime)}` : '';
-        const mainLine =
-          wt === 'CASA'
-            ? `${place} · ${rec.note || 'Sin marca de ingreso'}`
-            : `${place}${modSeg} · Ingreso: ${rec.entryTime || '—'} · Salida: ${rec.exitTime || '—'}${lunchSeg}`;
+        const modSeg = wt === 'PROYECTO' && String(rec.modality || '').toUpperCase() === 'STANDBY' ? ' · Standby' : '';
         const marker =
           String(rec.markedByEmail || '').toLowerCase() === 'sistema'
-            ? rec.markedByName || 'Automático (sin ingreso)'
+            ? rec.markedByName || 'Automático'
             : rec.markedByEmail || rec.markedByName
             ? resolveProfileDisplayName(rec.markedByEmail, rec.markedByName, workerProfiles, activeProjects)
             : '';
         const ms = Number(rec.markedAtMillis || 0) || Number(rec.updatedAtMillis || 0);
-        const tsStr = ms > 0 ? new Intl.DateTimeFormat('es-CL', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(ms)) : '';
-        const auditLine = marker || tsStr ? `${marker ? `Registrado por ${marker}` : ''}${marker && tsStr ? ' · ' : ''}${tsStr}` : '';
-        const locSummary = formatRecordLocationSummary(rec);
+        const tsStr =
+          ms > 0
+            ? new Intl.DateTimeFormat('es-CL', {
+                day: '2-digit',
+                month: '2-digit',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+              }).format(new Date(ms))
+            : '';
+        const auditLine = marker || tsStr ? `${marker || ''}${marker && tsStr ? ' · ' : ''}${tsStr}` : '';
+        const locSummary = canSeeLocation ? formatRecordLocationSummary(rec) : '';
         return `<div style="padding-top:4px;">
-          <div style="font-size:12.5px;font-weight:600;">${esc(mainLine)}</div>
-          ${auditLine ? `<div class="muted" style="font-size:11.5px;">${esc(auditLine)}</div>` : ''}
-          ${locSummary ? `<div style="font-size:11.5px;color:var(--primary);">📍 ${esc(locSummary)}</div>` : ''}
+          <div style="font-size:12.5px;font-weight:700;">${esc(place)}${esc(modSeg)}</div>
+          ${
+            wt === 'CASA'
+              ? `<div class="muted" style="font-size:12px;">${esc(rec.note || 'En casa')}</div>`
+              : renderTimePillsHtml({ entryTime: rec.entryTime, exitTime: rec.exitTime, lunchTime: rec.lunchTime })
+          }
+          ${auditLine ? `<div class="muted" style="font-size:11.5px;margin-top:2px;">${esc(auditLine)}</div>` : ''}
+          ${locSummary ? `<div style="font-size:11.5px;color:var(--primary);margin-top:2px;">📍 ${esc(locSummary)}</div>` : ''}
         </div>`;
       })
       .join('');
@@ -1840,16 +1882,23 @@ function renderCalendarDayDetailHtml(dayEntry, state, activeProjects, targetEmai
 
   return `<div class="card-subtle" style="margin-top:8px;border:1px solid var(--outline-variant);">
     <div style="font-weight:800;font-size:13px;margin-bottom:4px;">${esc(dayEntry.displayDate)} · ${esc(catMeta.label)}</div>
+    ${
+      dayEntry.hasMissingExit
+        ? `<div class="att-modal-notice is-error" style="margin:6px 0;">⚠️ Falta salida</div>`
+        : ''
+    }
     ${recordsHtml}
     ${
       canRegisterDate
-        ? `<button type="button" class="btn btn-tonal btn-sm btn-block" style="margin-top:8px;" data-action="cal-register-hours" data-cal-date="${esc(dayEntry.dateKey)}" data-target-email="${esc(targetEmail || state?.userEmail || '')}">📅 Registrar horas en esta fecha</button>`
+        ? hasRealRegistered
+          ? `<button type="button" class="btn btn-secondary btn-sm btn-block" style="margin-top:8px;" data-action="cal-modify-hours" data-cal-date="${esc(dayEntry.dateKey)}" data-target-email="${esc(targetEmail || state?.userEmail || '')}">✏️ Modificar fecha</button>`
+          : `<button type="button" class="btn btn-tonal btn-sm btn-block" style="margin-top:8px;" data-action="cal-register-hours" data-cal-date="${esc(dayEntry.dateKey)}" data-target-email="${esc(targetEmail || state?.userEmail || '')}">📅 Registrar horas</button>`
         : ''
     }
   </div>`;
 }
 
-function renderProfileCalendarBlockHtml(stats, state, activeProjects, opts = {}) {
+export function renderProfileCalendarBlockHtml(stats, state, activeProjects, opts = {}) {
   const firstDow = stats.calendarDays[0]?.dayOfWeekMondayFirst || 1;
   const calPad = [...Array(firstDow - 1).fill(null), ...stats.calendarDays];
   while (calPad.length % 7 !== 0) calPad.push(null);
@@ -1860,10 +1909,11 @@ function renderProfileCalendarBlockHtml(stats, state, activeProjects, opts = {})
 
   return `
     <div>
-      <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Calendario del mes · ${esc(formatMonthTitleEs(stats.monthKey))} (toca un día)</div>
+      <div style="font-weight:700;font-size:13px;margin-bottom:6px;">Calendario · ${esc(formatMonthTitleEs(stats.monthKey))}</div>
       <div class="chips-row" style="margin-bottom:6px;font-size:11px;">
         <span class="badge badge-green">Proyecto</span>
         <span class="badge cal-PROJECT_CASA_SPLIT">Proy. s/hrs</span>
+        <span class="badge badge-missing-exit">Falta salida</span>
         <span class="badge badge-oficina">Oficina</span>
         <span class="badge badge-bodega">Bodega</span>
         <span class="badge badge-standby">Standby</span>
@@ -1877,7 +1927,8 @@ function renderProfileCalendarBlockHtml(stats, state, activeProjects, opts = {})
             const catClass = cell.category === 'WORK_100' ? 'PROJECT' : cell.category;
             const meta = CAL_CATEGORY_META[cell.category] || { shortTag: '' };
             const selClass = selectedDk && cell.dateKey === selectedDk ? ' is-selected' : '';
-            return `<button type="button" class="cal-cell cal-${catClass}${selClass}" data-cal-date="${esc(cell.dateKey)}" ${actionAttr}>
+            const missingExitClass = cell.hasMissingExit ? ' cal-missing-exit' : '';
+            return `<button type="button" class="cal-cell cal-${catClass}${missingExitClass}${selClass}" data-cal-date="${esc(cell.dateKey)}" ${actionAttr}>
               <span class="cal-day">${cell.dayOfMonth}</span>
               ${meta.shortTag ? `<span>${esc(meta.shortTag)}</span>` : ''}
             </button>`;
@@ -1980,7 +2031,7 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
           ${isOwn && !canEditAll ? `<button type="button" class="btn btn-tonal btn-sm" id="ficha-edit-certs-btn">Editar cert. y licencia</button>` : ''}
         </div>
         <div class="muted">
-          <strong>Proyectos:</strong> ${esc(memberProjectNamesWithDates.join(', ') || 'Sin proyecto asignado (perfil activo solo con ficha)')}<br/>
+          <strong>Proyectos:</strong> ${esc(memberProjectNamesWithDates.join(', ') || 'Sin proyecto asignado')}<br/>
           ${detailContractEndFmt ? `<strong>Fin contrato:</strong> ${esc(detailContractEndFmt)}<br/>` : ''}
           <strong>IRATA:</strong> ${esc(ficha?.irataLevel || '—')}${ficha?.irataRenewalDate ? ` (Renov: ${esc(ficha.irataRenewalDate)})` : ''}<br/>
           <strong>GWO:</strong> ${esc(ficha?.gwoCert || '—')}${ficha?.gwoRenewalDate ? ` (Renov: ${esc(ficha.gwoRenewalDate)})` : ''}<br/>
@@ -2010,12 +2061,13 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
     </div>`,
     (body, close) => {
       const bindCalDetailRegisterBtn = () => {
-        body.querySelectorAll('#ficha-cal-day-detail [data-action="cal-register-hours"]').forEach((regBtn) => {
+        body.querySelectorAll('#ficha-cal-day-detail [data-action="cal-register-hours"], #ficha-cal-day-detail [data-action="cal-modify-hours"]').forEach((regBtn) => {
           regBtn.addEventListener('click', () => {
             const dk = regBtn.dataset.calDate || '';
             const em = regBtn.dataset.targetEmail || cleanEmail;
+            const isMod = regBtn.dataset.action === 'cal-modify-hours';
             close();
-            launchRegisterHoursFromCalendar(dk, em, state, activeProjects);
+            launchRegisterHoursFromCalendar(dk, em, state, activeProjects, isMod);
           });
         });
       };
@@ -2138,10 +2190,7 @@ function openEditFichaModal(ficha, state, activeProjects) {
         <div id="ff-avatar-preview">${renderAvatar(currentPhotoUrl, ficha?.displayName || cleanEmailLower || 'N', true)}</div>
         <div style="flex:1;min-width:0;">
           <div style="font-weight:700;font-size:13px;" id="ff-photo-status">
-            ${currentPhotoUrl ? 'Foto de perfil vinculada' : 'Foto de Google automática'}
-          </div>
-          <div class="muted" style="font-size:12px;">
-            ${currentPhotoUrl ? 'Se guardará en su ficha.' : 'Aparecerá su foto de Google automáticamente apenas inicie sesión con este correo.'}
+            ${currentPhotoUrl ? 'Foto vinculada' : 'Foto de Google automática'}
           </div>
         </div>
       </div>
@@ -2186,7 +2235,7 @@ function openEditFichaModal(ficha, state, activeProjects) {
           <input type="checkbox" id="ff-temp-bod" ${ficha?.temporaryWarehouseKeeper ? 'checked' : ''} style="margin-top:3px;width:18px;height:18px;" />
           <span>
             <strong style="display:block;font-size:13.5px;">Bodeguero temporal</strong>
-            <span class="muted" style="font-size:12px;">Sin cambiar su cargo ni su tipo de asistencia, otorga facultades completas de Bodega y acceso directo.</span>
+            <span class="muted" style="font-size:12px;">Otorga permisos de Bodega.</span>
           </span>
         </label>
       </div>
@@ -2194,7 +2243,7 @@ function openEditFichaModal(ficha, state, activeProjects) {
       ${
         adminProjs.length > 0
           ? `<div class="field">
-              <label>Proyectos asignados (opcional · define inicio/fin por proyecto si aplica)</label>
+              <label>Proyectos asignados (opcional)</label>
               <div class="list-stack" id="ff-projects-wrap">
                 ${adminProjs
                   .map((p) => {
@@ -2334,7 +2383,6 @@ function openEditSelfCertificationsModal(ficha, state, activeProjects, fallbackN
   openModal(
     'Mis Certificaciones y Licencia',
     `<form id="self-certs-form" class="list-stack">
-      <div class="muted" style="font-size:12.5px;">Actualiza tus certificaciones IRATA, GWO y licencia de conducir.</div>
       <div class="grid-2">
         <div class="field"><label>IRATA (ej. L1, L2, L3)</label><input class="input" id="sc-irata" maxlength="30" value="${esc(ficha?.irataLevel || '')}" placeholder="Ej. IRATA L2" /></div>
         <div class="field"><label>Renovación IRATA</label><input class="input" type="date" id="sc-irata-date" value="${esc(sanitizeIsoDateKey(ficha?.irataRenewalDate))}" /></div>

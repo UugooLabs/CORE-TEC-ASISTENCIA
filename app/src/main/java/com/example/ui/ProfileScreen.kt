@@ -100,6 +100,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -121,30 +122,39 @@ import com.example.data.BackupBundle
 import com.example.data.BackupRestoreMode
 import com.example.data.BackupRestoreSummary
 import com.example.BuildConfig
+import com.example.location.DeviceCoordinates
+import com.example.location.DeviceLocationHelper
 import com.example.model.ATTENDANCE_REMINDER_PRESETS
 import com.example.model.AdminTier
 import com.example.model.AppReleaseInfo
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceModality
+import com.example.model.AttendanceRecord
 import com.example.model.AttendanceReminderConfig
 import com.example.model.AttendanceWorkType
 import com.example.model.BackupRecord
+import com.example.model.CalendarDayEntry
 import com.example.model.ActivityCodeOverride
 import com.example.model.CollaboratorDirectoryEntry
 import com.example.model.CollaboratorRole
+import com.example.model.CrewMember
 import com.example.model.CustomAttendanceActivity
 import com.example.model.Project
 import com.example.model.ProjectType
 import com.example.model.RolePreviewOption
+import com.example.model.STANDALONE_BODEGA_PROJECT_ID
+import com.example.model.STANDALONE_OFICINA_PROJECT_ID
 import com.example.model.WorkerProfile
 import com.example.model.WorkspaceCodeCatalog
 import com.example.model.approvalNotificationKey
 import com.example.model.computeUserMonthlyProfileStats
+import com.example.model.currentTodayDateKey
 import com.example.model.formatCoordinatesLabel
 import com.example.model.formatIsoDateShortDisplay
 import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.resolveConciseCargoLabel
+import com.example.model.resolveWorkerProfileForIdentity
 import com.example.notifications.AttendanceNotificationHelper
 import com.example.telegram.TelegramBotClient
 import com.example.ui.components.CollaboratorFichaDetailCard
@@ -168,6 +178,19 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.launch
+
+private data class ProfileCalendarPastRequest(
+  val dateKey: String,
+  val targetEmail: String,
+  val targetName: String,
+  val targetUserCode: String,
+  val project: Project,
+  val workType: AttendanceWorkType,
+  val customActivityId: String,
+  val modality: AttendanceModality,
+  val existingRecord: AttendanceRecord?,
+  val isModifyMode: Boolean,
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -246,6 +269,130 @@ fun ProfileScreen(
   var showCreateCustomActivityDialog by remember { mutableStateOf(false) }
   var projectToEditInSettings by remember { mutableStateOf<Project?>(null) }
   var showCreateProjectInSettings by remember { mutableStateOf(false) }
+  var calendarPastRequest by remember { mutableStateOf<ProfileCalendarPastRequest?>(null) }
+
+  var currentCoords by remember { mutableStateOf<DeviceCoordinates?>(null) }
+  var isLocatingLocation by remember { mutableStateOf(false) }
+  var hasLocationPermission by remember {
+    mutableStateOf(DeviceLocationHelper.hasLocationPermission(context))
+  }
+  var isLocationServiceEnabled by remember {
+    mutableStateOf(DeviceLocationHelper.isLocationServiceEnabled(context))
+  }
+  var locationAttemptSeq by remember { mutableIntStateOf(0) }
+
+  val refreshLocationOnly: () -> Unit = {
+    if (!isLocatingLocation) {
+      scope.launch {
+        isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
+        isLocatingLocation = true
+        val coords = DeviceLocationHelper.fetchBestCurrentLocation(context)
+        if (coords != null) currentCoords = coords
+        isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
+        isLocatingLocation = false
+        locationAttemptSeq += 1
+      }
+    }
+  }
+
+  val locationPermissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestMultiplePermissions(),
+  ) { results ->
+    val granted = results.values.any { it } || DeviceLocationHelper.hasLocationPermission(context)
+    hasLocationPermission = granted
+    isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
+    if (granted) refreshLocationOnly() else locationAttemptSeq += 1
+  }
+
+  val requestOrRefreshLocation: () -> Unit = {
+    hasLocationPermission = DeviceLocationHelper.hasLocationPermission(context)
+    isLocationServiceEnabled = DeviceLocationHelper.isLocationServiceEnabled(context)
+    if (hasLocationPermission) {
+      refreshLocationOnly()
+    } else {
+      locationPermissionLauncher.launch(DeviceLocationHelper.locationPermissions)
+    }
+  }
+
+  val todayKey = remember { currentTodayDateKey() }
+
+  fun openCalendarRegisterDialog(dateKey: String, targetEmail: String, targetName: String) {
+    if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+      Toast.makeText(
+        context,
+        "Tu ficha de personal debe tener correo y código asignado para registrar fechas",
+        Toast.LENGTH_LONG,
+      ).show()
+      return
+    }
+    val ficha = resolveWorkerProfileForIdentity(workerProfiles, targetEmail)
+    val isCorporate = capabilities.isCorporateSolo ||
+      (ficha?.resolvedRole == CollaboratorRole.ADMIN && AdminTier.fromRaw(ficha.adminTier) == AdminTier.CORPORATE)
+    val isBodeguero = capabilities.isBodegueroSolo
+    val isSolo = capabilities.isSoloRestrictedAttendance || isCorporate
+    val defaultProj = when {
+      isCorporate -> viewModel.standaloneProjectForCurrentUser(true)
+      isSolo -> viewModel.standaloneProjectForCurrentUser(false)
+      else -> allProjects.firstOrNull { !it.deleted && it.memberEmails.any { m -> m.equals(targetEmail, ignoreCase = true) } }
+        ?: allProjects.firstOrNull { !it.deleted }
+        ?: viewModel.standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+    }
+    val defaultWorkType = when {
+      isCorporate || defaultProj.id == STANDALONE_OFICINA_PROJECT_ID -> AttendanceWorkType.OFICINA
+      isBodeguero || defaultProj.id == STANDALONE_BODEGA_PROJECT_ID -> AttendanceWorkType.BODEGA
+      else -> AttendanceWorkType.PROYECTO
+    }
+    selectedFichaEmail = null
+    requestOrRefreshLocation()
+    calendarPastRequest = ProfileCalendarPastRequest(
+      dateKey = dateKey,
+      targetEmail = targetEmail,
+      targetName = targetName,
+      targetUserCode = ficha?.userCode.orEmpty(),
+      project = defaultProj,
+      workType = defaultWorkType,
+      customActivityId = "",
+      modality = AttendanceModality.NORMAL,
+      existingRecord = null,
+      isModifyMode = false,
+    )
+  }
+
+  fun openCalendarModifyDialog(day: CalendarDayEntry, targetEmail: String, targetName: String) {
+    if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+      Toast.makeText(
+        context,
+        "Tu ficha de personal debe tener correo y código asignado para modificar fechas",
+        Toast.LENGTH_LONG,
+      ).show()
+      return
+    }
+    val existingRec = day.records.firstOrNull {
+      !it.id.startsWith("auto_") &&
+        (it.entryTime.isNotBlank() || it.exitTime.isNotBlank() || it.resolvedWorkType == AttendanceWorkType.CASA)
+    } ?: return
+    val ficha = resolveWorkerProfileForIdentity(workerProfiles, targetEmail)
+    val targetProj = projectsById[existingRec.projectId]
+      ?: viewModel.resolveProjectForRecordOrRequest(existingRec.projectId, existingRec.adminEmails)
+      ?: if (isStandaloneAttendanceProjectId(existingRec.projectId)) {
+        viewModel.standaloneScheduleTarget(existingRec.projectId)
+      } else null
+      ?: viewModel.standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+    selectedFichaEmail = null
+    requestOrRefreshLocation()
+    calendarPastRequest = ProfileCalendarPastRequest(
+      dateKey = day.dateKey,
+      targetEmail = targetEmail,
+      targetName = targetName,
+      targetUserCode = ficha?.userCode.orEmpty(),
+      project = targetProj,
+      workType = existingRec.resolvedWorkType,
+      customActivityId = existingRec.customActivityId,
+      modality = existingRec.resolvedModality,
+      existingRecord = existingRec,
+      isModifyMode = true,
+    )
+  }
 
   val saveBackupJsonLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -361,8 +508,7 @@ fun ProfileScreen(
     else allApprovalRequests.filter { req ->
       val proj = viewModel.resolveProjectForRecordOrRequest(req.projectId, req.adminEmails)
         ?: return@filter false
-      val managesInbox = viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview) ||
-        viewModel.effectiveIsSupervisor(proj, capabilities.activePreview)
+      val managesInbox = viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
       managesInbox && req.isPending
     }.sortedByDescending { it.requestedAtMillis }
   }
@@ -379,8 +525,7 @@ fun ProfileScreen(
     else allApprovalRequests.filter { req ->
       val proj = viewModel.resolveProjectForRecordOrRequest(req.projectId, req.adminEmails)
         ?: return@filter false
-      val managesInbox = viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview) ||
-        viewModel.effectiveIsSupervisor(proj, capabilities.activePreview)
+      val managesInbox = viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
       managesInbox && !req.isPending
     }.sortedByDescending { it.resolvedAtMillis.coerceAtLeast(it.requestedAtMillis) }
   }
@@ -437,20 +582,27 @@ fun ProfileScreen(
     topBar = {
       TopAppBar(
         title = {
-          Column {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
             Text(
-              text = if (capabilities.isPlatinumEffective) "Perfil y Respaldos" else "Perfil",
-              style = MaterialTheme.typography.titleLarge,
+              text = "Perfil",
+              style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
             )
-            Text(
-              text = if (capabilities.isPlatinumEffective) {
-                "Fichas de personal, cuenta Google, tema y copias cada 24h"
-              } else {
-                "Fichas de personal, certificaciones, horarios y tema"
-              },
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (capabilities.isPlatinumEffective) {
+              Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(999.dp),
+              ) {
+                Text(
+                  text = "Respaldos 24h",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                  color = MaterialTheme.colorScheme.onPrimaryContainer,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+              }
+            }
           }
         },
         colors = TopAppBarDefaults.topAppBarColors(
@@ -493,17 +645,11 @@ fun ProfileScreen(
                   contentDescription = null,
                   tint = MaterialTheme.colorScheme.primary,
                 )
-                Column(modifier = Modifier.weight(1f)) {
-                  Text(
-                    text = "Activa notificaciones",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                  )
-                  Text(
-                    text = "Recibe alertas cuando aprueben o rechacen tus solicitudes.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
+                Text(
+                  text = "Activar notificaciones",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                  modifier = Modifier.weight(1f),
+                )
                 TextButton(
                   onClick = { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
                 ) {
@@ -571,6 +717,7 @@ fun ProfileScreen(
               onToggleExpanded = { inboxExpanded = !inboxExpanded },
               historyExpanded = inboxHistoryExpanded,
               onToggleHistory = { inboxHistoryExpanded = !inboxHistoryExpanded },
+              showLocationSummary = capabilities.canApproveAllAttendanceRequests,
               isMutating = isMutating,
               onApprove = { viewModel.approveAttendanceRequest(it) },
               onReject = { req ->
@@ -615,6 +762,14 @@ fun ProfileScreen(
             onOpenDetailFicha = { selectedFichaEmail = cleanUserEmail },
             workerProfiles = workerProfiles,
             allProjects = allProjects,
+            todayKey = todayKey,
+            showLocationSummary = capabilities.canApproveAllAttendanceRequests,
+            onRegisterHoursForDate = { dk ->
+              openCalendarRegisterDialog(dk, cleanUserEmail, resolvedSelf.bestDisplayName())
+            },
+            onModifyDateHours = { day ->
+              openCalendarModifyDialog(day, cleanUserEmail, resolvedSelf.bestDisplayName())
+            },
           )
         }
 
@@ -635,6 +790,7 @@ fun ProfileScreen(
               onToggleExpanded = { inboxExpanded = !inboxExpanded },
               historyExpanded = inboxHistoryExpanded,
               onToggleHistory = { inboxHistoryExpanded = !inboxHistoryExpanded },
+              showLocationSummary = capabilities.canApproveAllAttendanceRequests,
               isMutating = isMutating,
               onApprove = { viewModel.approveAttendanceRequest(it) },
               onReject = { req ->
@@ -674,21 +830,13 @@ fun ProfileScreen(
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                   )
-                  Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                      text = "Fichas de Colaboradores (${otherFichas.size})",
-                      style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                      text = "Agregar colaboradores, certificaciones, códigos y proyectos",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                  }
+                  Text(
+                    text = "Fichas (${otherFichas.size})",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                  )
                   Icon(
                     imageVector = if (fichasExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                     contentDescription = if (fichasExpanded) "Plegar fichas de colaboradores" else "Desplegar fichas de colaboradores",
@@ -719,7 +867,7 @@ fun ProfileScreen(
                         modifier = Modifier.fillMaxWidth(),
                       ) {
                         Text(
-                          text = "Aún no hay fichas de otros colaboradores. Presiona \"Nueva ficha\" para registrar un técnico, supervisor, bodeguero o administrativo.",
+                          text = "Sin fichas registradas.",
                           style = MaterialTheme.typography.bodySmall,
                           color = MaterialTheme.colorScheme.onSurfaceVariant,
                           modifier = Modifier.padding(14.dp),
@@ -764,17 +912,10 @@ fun ProfileScreen(
               contentDescription = null,
               tint = MaterialTheme.colorScheme.primary,
             )
-            Column {
-              Text(
-                text = "Equipo y colaboradores (${collaborators.size})",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-              )
-              Text(
-                text = "Toca cualquier tarjeta para ver su ficha y certificaciones",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
+            Text(
+              text = "Equipo (${collaborators.size})",
+              style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            )
           }
         }
 
@@ -786,7 +927,7 @@ fun ProfileScreen(
               border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
               Text(
-                text = "Aún no tienes fichas o colaboradores registrados.",
+                text = "Sin colaboradores registrados.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(16.dp),
@@ -1243,6 +1384,7 @@ fun ProfileScreen(
       isAnyAdmin = isAnyAdmin,
       isSelf = isSelfProfile,
       showMonthlyStats = isSelfProfile || isAnyAdmin,
+      showLocationSummary = capabilities.canApproveAllAttendanceRequests,
       googlePhotoFallback = if (isSelfProfile) userPhotoUrl.ifBlank { collabPhoto } else collabPhoto,
       isMutating = isMutating,
       onPrevMonth = { viewModel.shiftAttendanceMonth(-1) },
@@ -1273,6 +1415,12 @@ fun ProfileScreen(
         selectedFichaEmail = null
       },
       onDismiss = { selectedFichaEmail = null },
+      onRegisterHoursForDate = { dk ->
+        openCalendarRegisterDialog(dk, detailProfile.normalizedEmail, detailProfile.bestDisplayName())
+      },
+      onModifyDateHours = { day ->
+        openCalendarModifyDialog(day, detailProfile.normalizedEmail, detailProfile.bestDisplayName())
+      },
     )
   }
 
@@ -1348,7 +1496,7 @@ fun ProfileScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
           Text(
-            text = "Si cambias a otra cuenta Google, se transferirá tu ficha, certificaciones, proyectos, cuadrillas y asistencias al nuevo correo.",
+            text = "Transfiere tu ficha, proyectos y asistencias al nuevo correo.",
             style = MaterialTheme.typography.bodySmall,
           )
           OutlinedTextField(
@@ -1761,6 +1909,80 @@ fun ProfileScreen(
       },
     )
   }
+
+  calendarPastRequest?.let { req ->
+    val isSolo = capabilities.isSoloRestrictedAttendance
+    val extraMembersMap by viewModel.extraCrewMembersByProject.collectAsStateWithLifecycle()
+    val dialogPredefinedMembers = remember(req.project, extraMembersMap, workerProfiles, isSolo) {
+      if (isSolo || isStandaloneAttendanceProjectId(req.project.id)) {
+        listOf(viewModel.defaultSelfCrewMember())
+      } else {
+        viewModel.predefinedMembersForProject(
+          project = req.project,
+          extraMembers = extraMembersMap[req.project.id].orEmpty(),
+          workerProfiles = workerProfiles,
+        )
+      }
+    }
+    val prefilled = CrewMember(
+      email = req.targetEmail,
+      displayName = req.targetName,
+      userCode = req.targetUserCode,
+    )
+    AddPastAttendanceDialog(
+      project = req.project,
+      inheritedWorkType = req.workType,
+      inheritedCustomActivityId = req.customActivityId,
+      inheritedModality = req.modality,
+      predefinedMembers = dialogPredefinedMembers,
+      allRecords = allAttendance,
+      workerProfiles = workerProfiles,
+      defaultSelf = viewModel.defaultSelfCrewMember(),
+      isSoloRestricted = isSolo,
+      initialDateKey = req.dateKey,
+      initialSelectedMembers = if (req.targetEmail.isNotBlank()) listOf(prefilled) else null,
+      initialExistingRecord = req.existingRecord,
+      isModifyMode = req.isModifyMode,
+      codeCatalog = workspaceCodeCatalog,
+      approvalNoticeForProject = { chosenProj, alreadyRegistered ->
+        val isProjApproverAdmin = viewModel.effectiveIsApproverAdmin(chosenProj, capabilities.activePreview)
+        when {
+          isProjApproverAdmin -> null
+          alreadyRegistered || req.isModifyMode ->
+            "Esta fecha ya está marcada: modificarla enviará una solicitud al Administrativo Gold o Platinum."
+          else ->
+            "Registrar una fecha anterior enviará una solicitud para autorización de Administrativo Gold o Platinum."
+        }
+      },
+      hasLocationPermission = hasLocationPermission,
+      isLocatingLocation = isLocatingLocation,
+      isLocationServiceEnabled = isLocationServiceEnabled,
+      locationAttemptSeq = locationAttemptSeq,
+      currentCoords = currentCoords,
+      onRequestOrRefreshLocation = requestOrRefreshLocation,
+      isMutating = isMutating,
+      onAddFichaMember = { proj, prof -> viewModel.addFichaCrewMember(proj, prof) },
+      onDismiss = { calendarPastRequest = null },
+      onSave = { proj, utcMillis, members, entry, exit, lunchTime, _, note, workType, customActivityId, modality, lat, lon ->
+        viewModel.savePastAttendance(
+          project = proj,
+          utcDateMillis = utcMillis,
+          members = members,
+          entryTime = entry,
+          exitTime = exit,
+          lunchTime = lunchTime,
+          holiday = false,
+          note = note,
+          workType = workType,
+          modality = modality,
+          latitude = lat,
+          longitude = lon,
+          customActivityId = customActivityId,
+        )
+        calendarPastRequest = null
+      },
+    )
+  }
 }
 
 @Composable
@@ -1904,6 +2126,10 @@ private fun SelfProfileFichaCard(
   onOpenDetailFicha: () -> Unit,
   workerProfiles: List<WorkerProfile>,
   allProjects: List<Project>,
+  todayKey: String = currentTodayDateKey(),
+  showLocationSummary: Boolean = false,
+  onRegisterHoursForDate: ((String) -> Unit)? = null,
+  onModifyDateHours: ((CalendarDayEntry) -> Unit)? = null,
 ) {
   val isDark = LocalIsDarkTheme.current
   val effectiveRole = remember(profile, projectAssignments) {
@@ -1983,22 +2209,6 @@ private fun SelfProfileFichaCard(
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.CloudDone,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(15.dp),
-              )
-              Text(
-                text = "Sincronizado con Google Cloud",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-              )
-            }
             FlowRow(
               horizontalArrangement = Arrangement.spacedBy(6.dp),
               verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -2122,15 +2332,6 @@ private fun SelfProfileFichaCard(
             }
           }
         }
-        Text(
-          text = if (conciseCargo == "Administrativo" && adminTier == AdminTier.PLATINUM) {
-            "Toca tu tarjeta para ver ficha, foto o cambiar correo"
-          } else {
-            "Toca tu tarjeta para ver ficha o cambiar foto"
-          },
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
       }
 
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -2186,6 +2387,10 @@ private fun SelfProfileFichaCard(
           showMonthHeader = true,
           workerProfiles = workerProfiles,
           projects = allProjects,
+          todayKey = todayKey,
+          showLocationSummary = showLocationSummary,
+          onRegisterHoursForDate = onRegisterHoursForDate,
+          onModifyDateHours = onModifyDateHours,
         )
       }
     }
@@ -2450,15 +2655,16 @@ private fun RoleRotationCard(
           )
           Column {
             Text(
-              text = "Rotación de Roles (Platinum)",
+              text = "Rotación de Roles",
               style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
             )
-            Text(
-              text = activePreview?.let { "Viendo la app como: ${it.label}" }
-                ?: "Prueba cómo ven la aplicación los demás perfiles",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            activePreview?.let {
+              Text(
+                text = "Vista: ${it.label}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+              )
+            }
           }
         }
         if (activePreview != null) {
@@ -2508,6 +2714,7 @@ private fun ApprovalInboxCard(
   onToggleExpanded: () -> Unit,
   historyExpanded: Boolean,
   onToggleHistory: () -> Unit,
+  showLocationSummary: Boolean = false,
   isMutating: Boolean,
   onApprove: (AttendanceApprovalRequest) -> Unit,
   onReject: (AttendanceApprovalRequest) -> Unit,
@@ -2568,25 +2775,14 @@ private fun ApprovalInboxCard(
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary,
           )
-          Column {
-            Text(
-              text = when {
-                canManageInbox -> "Bandeja de Solicitudes (${pendingRequests.size})"
-                isCorporateAdminOnly -> "Confirmaciones de mis solicitudes (${mySubmittedRequests.size})"
-                else -> "Mis Solicitudes (${mySubmittedRequests.size})"
-              },
-              style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-            )
-            Text(
-              text = when {
-                canManageInbox -> "Ingresos, horas manuales, fechas anteriores y ediciones"
-                isCorporateAdminOnly -> "Solo confirmaciones de aprobación o rechazo de tus solicitudes"
-                else -> "Estado de tus solicitudes enviadas a aprobación"
-              },
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
+          Text(
+            text = when {
+              canManageInbox -> "Bandeja (${pendingRequests.size})"
+              isCorporateAdminOnly -> "Mis Confirmaciones (${mySubmittedRequests.size})"
+              else -> "Mis Solicitudes (${mySubmittedRequests.size})"
+            },
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+          )
         }
         Row(
           verticalAlignment = Alignment.CenterVertically,
@@ -2624,7 +2820,7 @@ private fun ApprovalInboxCard(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Text(
-              text = "No tienes solicitudes pendientes por autorizar.",
+              text = "Sin solicitudes pendientes.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               modifier = Modifier.padding(12.dp),
@@ -2632,11 +2828,11 @@ private fun ApprovalInboxCard(
           }
         } else {
           pendingRequests.forEach { req ->
-            val isAdminProj = isAdminForProject(req.projectId)
-            val canResolve = !req.resolvedType.requiresAdminOnly || isAdminProj
+            val canResolve = isAdminForProject(req.projectId)
             ApprovalRequestRow(
               request = req,
               canResolve = canResolve,
+              showLocationSummary = showLocationSummary,
               isMutating = isMutating,
               onApprove = { onApprove(req) },
               onReject = { onReject(req) },
@@ -2710,9 +2906,9 @@ private fun ApprovalInboxCard(
         ) {
           Text(
             text = if (isCorporateAdminOnly) {
-              "Aún no tienes confirmaciones de solicitudes propias."
+              "Sin confirmaciones."
             } else {
-              "Aún no has enviado solicitudes."
+              "Sin solicitudes."
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2744,22 +2940,13 @@ private fun ApprovalInboxCard(
 private fun ApprovalRequestRow(
   request: AttendanceApprovalRequest,
   canResolve: Boolean,
+  showLocationSummary: Boolean = false,
   isMutating: Boolean,
   onApprove: () -> Unit,
   onReject: () -> Unit,
 ) {
   val isEditOrDelete = request.resolvedType.requiresAdminOnly
-  val timeRange = buildString {
-    if (request.resolvedWorkType == AttendanceWorkType.CASA) {
-      append("001 · En casa")
-    } else {
-      append("Ing: ${request.entryTime.ifBlank { "—" }}")
-      if (request.lunchTime.isNotBlank()) append(" · Alm: ${request.lunchTime}")
-      if (request.exitTime.isNotBlank()) append(" · Sal: ${request.exitTime}")
-      if (request.resolvedModality == AttendanceModality.STANDBY) append(" · Standby")
-    }
-  }
-  val gpsLabel = formatCoordinatesLabel(request.latitude, request.longitude)
+  val gpsLabel = if (showLocationSummary) formatCoordinatesLabel(request.latitude, request.longitude) else null
 
   Surface(
     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -2807,10 +2994,31 @@ private fun ApprovalRequestRow(
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
-      Text(
-        text = timeRange,
-        style = MaterialTheme.typography.bodySmall,
-      )
+      if (request.resolvedWorkType == AttendanceWorkType.CASA) {
+        Text(
+          text = "001 · En casa",
+          style = MaterialTheme.typography.bodySmall,
+        )
+      } else {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          HighlightedEntryExitRow(
+            entryTime = request.entryTime,
+            exitTime = request.exitTime,
+            lunchTime = request.lunchTime,
+            modifier = Modifier.weight(1f, fill = false),
+          )
+          if (request.resolvedWorkType == AttendanceWorkType.PROYECTO && request.resolvedModality == AttendanceModality.STANDBY) {
+            Text(
+              text = "Standby",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+              color = MaterialTheme.colorScheme.tertiary,
+            )
+          }
+        }
+      }
       if (request.originalSummary.isNotBlank()) {
         Text(
           text = request.originalSummary,
@@ -2820,14 +3028,14 @@ private fun ApprovalRequestRow(
       }
       if (request.note.isNotBlank()) {
         Text(
-          text = "Nota: ${request.note}",
+          text = request.note,
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
       Text(
         text = buildString {
-          append("Solicitó: ${request.requesterName.ifBlank { request.requesterEmail }} (${request.resolvedRequesterRole.shortLabel})")
+          append("${request.requesterName.ifBlank { request.requesterEmail }} (${request.resolvedRequesterRole.shortLabel})")
           if (gpsLabel != null) append(" · GPS: $gpsLabel")
         },
         style = MaterialTheme.typography.labelSmall,
@@ -2878,7 +3086,7 @@ private fun ApprovalRequestRow(
           ) {
             Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(
-              text = "Solo un Administrativo puede aprobar ediciones o eliminaciones",
+              text = "Requiere Administrativo",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -3477,17 +3685,11 @@ private fun AttendanceReminderSettingsCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
           ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = "Recordatorios de ingreso y salida",
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-              )
-              Text(
-                text = "Elige una frecuencia rápida o ajusta cada minuto (0 = omitir)",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
+            Text(
+              text = "Recordatorios de ingreso y salida",
+              style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+              modifier = Modifier.weight(1f),
+            )
             Switch(
               checked = enabled,
               onCheckedChange = { enabled = it },
@@ -3597,13 +3799,8 @@ private fun AttendanceReminderSettingsCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
               Text(
-                text = "Silenciar notificaciones por proyecto",
+                text = "Silenciar por proyecto",
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-              )
-              Text(
-                text = "Marca los proyectos donde solo gestionas y no deseas recibir recordatorios de asistencia.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
               FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3923,11 +4120,6 @@ private fun AppReleasePublisherCard(
       AnimatedVisibility(visible = expanded) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           HorizontalDivider()
-          Text(
-            text = "Publica aquí la nueva versión y su enlace HTTPS (GitHub Releases o Vercel). La app avisará a todo el equipo al instante y, si activas Telegram, enviará el anuncio con enlace directo.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
           if (currentRelease != null) {
             Surface(
               color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -3986,7 +4178,7 @@ private fun AppReleasePublisherCard(
           }
           if (!telegramConfigured) {
             Text(
-              text = "Nota: Para envío automático por Telegram desde Android, configura TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID en Secrets.",
+              text = "Telegram no configurado en Secrets",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -4101,17 +4293,11 @@ private fun PublishAppReleaseDialog(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = "Actualización obligatoria",
-              style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-            )
-            Text(
-              text = "Mantiene fijo el banner hasta instalarla",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
+          Text(
+            text = "Actualización obligatoria",
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            modifier = Modifier.weight(1f),
+          )
           Switch(checked = mandatory, onCheckedChange = { mandatory = it })
         }
         Row(
@@ -4119,17 +4305,11 @@ private fun PublishAppReleaseDialog(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = "Avisar por Bot de Telegram",
-              style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-            )
-            Text(
-              text = "Envía versión, novedades y link al grupo",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
+          Text(
+            text = "Avisar por Telegram",
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            modifier = Modifier.weight(1f),
+          )
           Switch(checked = notifyTelegram, onCheckedChange = { notifyTelegram = it })
         }
         validationError?.let { err ->

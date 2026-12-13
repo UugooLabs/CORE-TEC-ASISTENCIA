@@ -173,7 +173,7 @@ data class EffectiveUserCapabilities(
     get() = canApproveAllAttendanceRequests
 
   val canApproveSupervisorInbox: Boolean
-    get() = canApproveAllAttendanceRequests || isAnySupervisorEffective
+    get() = canApproveAllAttendanceRequests
 
   val isSoloRestrictedAttendance: Boolean
     get() = isCorporateSolo || isBodegueroSolo
@@ -722,23 +722,83 @@ data class WorkspaceCodeCatalog(
   }
 }
 
-data class AttendanceMarkingSettings(
+data class UserAttendanceMarkingSetting(
   val showViaje: Boolean = true,
   val showCongreso: Boolean = true,
   val showCurso: Boolean = true,
 ) {
-  fun isWorkTypeEnabled(workType: AttendanceWorkType): Boolean = when (workType) {
-    AttendanceWorkType.VIAJE -> showViaje
-    AttendanceWorkType.CONGRESO -> showCongreso
-    AttendanceWorkType.CURSO -> showCurso
-    else -> true
-  }
-
   fun toFirestoreMap(): Map<String, Any> = mapOf(
     "showViaje" to showViaje,
     "showCongreso" to showCongreso,
     "showCurso" to showCurso,
   )
+}
+
+data class AttendanceMarkingSettings(
+  val showViaje: Boolean = true,
+  val showCongreso: Boolean = true,
+  val showCurso: Boolean = true,
+  val userSettings: Map<String, UserAttendanceMarkingSetting> = emptyMap(),
+) {
+  fun forUser(email: String): UserAttendanceMarkingSetting {
+    val clean = email.trim().lowercase(Locale.ROOT)
+    if (clean.isNotBlank()) {
+      userSettings[clean]?.let { return it }
+    }
+    return UserAttendanceMarkingSetting(
+      showViaje = showViaje,
+      showCongreso = showCongreso,
+      showCurso = showCurso,
+    )
+  }
+
+  fun withUserSetting(email: String, setting: UserAttendanceMarkingSetting): AttendanceMarkingSettings {
+    val clean = email.trim().lowercase(Locale.ROOT)
+    if (clean.isBlank()) {
+      return copy(
+        showViaje = setting.showViaje,
+        showCongreso = setting.showCongreso,
+        showCurso = setting.showCurso,
+      )
+    }
+    val next = userSettings.toMutableMap()
+    next[clean] = setting
+    return copy(userSettings = next)
+  }
+
+  fun disabledForAll(emails: Collection<String>): AttendanceMarkingSettings {
+    val allOff = UserAttendanceMarkingSetting(showViaje = false, showCongreso = false, showCurso = false)
+    val next = userSettings.toMutableMap()
+    next.keys.forEach { k -> next[k] = allOff }
+    emails.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.forEach { em ->
+      next[em] = allOff
+    }
+    return copy(
+      showViaje = false,
+      showCongreso = false,
+      showCurso = false,
+      userSettings = next,
+    )
+  }
+
+  fun isWorkTypeEnabled(workType: AttendanceWorkType, userEmail: String = ""): Boolean {
+    val resolved = forUser(userEmail)
+    return when (workType) {
+      AttendanceWorkType.VIAJE -> resolved.showViaje
+      AttendanceWorkType.CONGRESO -> resolved.showCongreso
+      AttendanceWorkType.CURSO -> resolved.showCurso
+      else -> true
+    }
+  }
+
+  fun toFirestoreMap(): Map<String, Any> = buildMap {
+    put("showViaje", showViaje)
+    put("showCongreso", showCongreso)
+    put("showCurso", showCurso)
+    if (userSettings.isNotEmpty()) {
+      put("userSettings", userSettings.mapValues { (_, v) -> v.toFirestoreMap() })
+    }
+  }
 }
 
 enum class AttendanceWorkType(
@@ -781,18 +841,26 @@ enum class AttendanceWorkType(
       isBodegueroSolo: Boolean,
       includeProyecto: Boolean = true,
       markingSettings: AttendanceMarkingSettings = AttendanceMarkingSettings(),
+      userEmail: String = "",
     ): List<AttendanceWorkType> =
       when {
         isCorporateSolo -> corporateSoloTypes
         isBodegueroSolo -> bodegueroSoloTypes
         includeProyecto -> listOf(PROYECTO, BODEGA, VIAJE, CURSO, CONGRESO)
         else -> todaySelectableFixedTypes
-      }.filter { markingSettings.isWorkTypeEnabled(it) }
+      }.filter { markingSettings.isWorkTypeEnabled(it, userEmail) }
 
     fun pastSelectableTypesFor(
       markingSettings: AttendanceMarkingSettings = AttendanceMarkingSettings(),
+      userEmail: String = "",
+      isCorporateSolo: Boolean = false,
+      isBodegueroSolo: Boolean = false,
     ): List<AttendanceWorkType> =
-      pastSelectableTypes.filter { markingSettings.isWorkTypeEnabled(it) }
+      when {
+        isCorporateSolo -> corporateSoloTypes
+        isBodegueroSolo -> bodegueroSoloTypes
+        else -> pastSelectableTypes
+      }.filter { markingSettings.isWorkTypeEnabled(it, userEmail) }
 
     fun fromRaw(raw: String): AttendanceWorkType =
       entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: PROYECTO
@@ -1004,9 +1072,9 @@ enum class ApprovalRequestType(
   val label: String,
   val requiresAdminOnly: Boolean,
 ) {
-  ENTRY("Registro de ingreso", requiresAdminOnly = false),
-  MANUAL_ENTRY("Hora de ingreso manual", requiresAdminOnly = false),
-  PAST_DATE("Registro de fecha anterior", requiresAdminOnly = false),
+  ENTRY("Registro de ingreso", requiresAdminOnly = true),
+  MANUAL_ENTRY("Hora de ingreso manual", requiresAdminOnly = true),
+  PAST_DATE("Registro de fecha anterior", requiresAdminOnly = true),
   EDIT_ATTENDANCE("Edición de asistencia marcada", requiresAdminOnly = true),
   DELETE_ATTENDANCE("Eliminación de asistencia marcada", requiresAdminOnly = true);
 
@@ -1446,6 +1514,7 @@ data class CalendarDayEntry(
   val overtime50Minutes: Int,
   val overtime100Minutes: Int,
   val standbyMinutes: Int = 0,
+  val hasMissingExit: Boolean = false,
   val records: List<AttendanceRecord>,
 )
 
@@ -2587,6 +2656,10 @@ fun computeUserMonthlyProfileStats(
       else -> CalendarDayCategory.FUTURE
     }
 
+    val hasMissingExit = workedRecs.any {
+      it.resolvedWorkType != AttendanceWorkType.CASA && it.entryTime.isNotBlank()
+    } && workedRecs.none { it.exitTime.isNotBlank() }
+
     CalendarDayEntry(
       dayOfMonth = day,
       dateKey = dateKey,
@@ -2598,6 +2671,7 @@ fun computeUserMonthlyProfileStats(
       overtime50Minutes = extra50Mins,
       overtime100Minutes = extra100Mins,
       standbyMinutes = standbyMins,
+      hasMissingExit = hasMissingExit,
       records = filledByDate[dateKey].orEmpty(),
     )
   }
@@ -4971,8 +5045,47 @@ data class GeneralCalendarMemberStatus(
   val exitTime: String = "",
   val placeLabel: String = "",
   val statusLabel: String = "",
+  val assignedProjectId: String = "",
   val profile: WorkerProfile? = null,
 )
+
+fun resolveAssignedProjectForAttendanceMember(
+  memberEmail: String,
+  preferredProjectId: String = "",
+  activeProjects: List<Project>,
+  workerProfiles: List<WorkerProfile> = emptyList(),
+): String {
+  val clean = memberEmail.trim().lowercase(Locale.ROOT)
+  val liveProjects = activeProjects.filter { !it.deleted }
+  val profile = resolveWorkerProfileForIdentity(workerProfiles, clean)
+  if (profile?.resolvedRole == CollaboratorRole.ADMIN && AdminTier.fromRaw(profile.adminTier) == AdminTier.CORPORATE) {
+    return STANDALONE_OFICINA_PROJECT_ID
+  }
+  val preferred = preferredProjectId.trim()
+  if (preferred.isNotBlank() && (isStandaloneAttendanceProjectId(preferred) || liveProjects.any { it.id == preferred })) {
+    return preferred
+  }
+  val assignedFromProfile = profile?.projectAssignments.orEmpty()
+    .map { it.projectId.trim() }
+    .firstOrNull { pid -> liveProjects.any { it.id == pid } }
+  if (!assignedFromProfile.isNullOrBlank()) return assignedFromProfile
+  if (clean.isNotBlank()) {
+    val memberProject = liveProjects.firstOrNull { p ->
+      p.ownerEmail.equals(clean, ignoreCase = true) ||
+        p.adminEmails.any { it.equals(clean, ignoreCase = true) } ||
+        p.supervisorEmails.any { it.equals(clean, ignoreCase = true) } ||
+        p.bodegueroEmails.any { it.equals(clean, ignoreCase = true) } ||
+        p.editorEmails.any { it.equals(clean, ignoreCase = true) } ||
+        p.memberEmails.any { it.equals(clean, ignoreCase = true) } ||
+        p.crewRoster.any { it.normalizedEmail == clean }
+    }
+    if (memberProject != null) return memberProject.id
+  }
+  if (profile?.resolvedRole == CollaboratorRole.BODEGUERO && !profile.temporaryWarehouseKeeper) {
+    return STANDALONE_BODEGA_PROJECT_ID
+  }
+  return liveProjects.firstOrNull()?.id.orEmpty()
+}
 
 data class GeneralAttendanceDayOverview(
   val dateKey: String,
@@ -5095,6 +5208,12 @@ fun buildGeneralAttendanceDayOverview(
         entry.isNotBlank() -> "En turno · Ingreso $entry"
         else -> wt.excelLabel
       }
+      val assignedProjId = resolveAssignedProjectForAttendanceMember(
+        memberEmail = email,
+        preferredProjectId = leadRec?.projectId?.ifBlank { leadReq?.projectId.orEmpty() } ?: leadReq?.projectId.orEmpty(),
+        activeProjects = activeProjects,
+        workerProfiles = eligibleProfiles,
+      )
       markingList.add(
         GeneralCalendarMemberStatus(
           email = email,
@@ -5111,10 +5230,17 @@ fun buildGeneralAttendanceDayOverview(
           exitTime = exit,
           placeLabel = place,
           statusLabel = statusLabel,
+          assignedProjectId = assignedProjId,
           profile = profile,
         )
       )
     } else if (!isExempt) {
+      val assignedProjId = resolveAssignedProjectForAttendanceMember(
+        memberEmail = email,
+        preferredProjectId = "",
+        activeProjects = activeProjects,
+        workerProfiles = eligibleProfiles,
+      )
       unmarkedList.add(
         GeneralCalendarMemberStatus(
           email = email,
@@ -5123,6 +5249,7 @@ fun buildGeneralAttendanceDayOverview(
           userCode = profile.normalizedUserCode,
           isMarking = false,
           statusLabel = "Sin registro",
+          assignedProjectId = assignedProjId,
           profile = profile,
         )
       )

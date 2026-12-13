@@ -2,10 +2,13 @@ package com.example.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -19,11 +22,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -32,9 +37,12 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FreeBreakfast
 import androidx.compose.material.icons.rounded.Hotel
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Logout
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Schedule
@@ -70,11 +78,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -94,6 +104,7 @@ import com.example.model.CustomAttendanceActivity
 import com.example.model.OvertimePolicy
 import com.example.model.PersonMonthlyAttendance
 import com.example.model.Project
+import com.example.model.UserAttendanceMarkingSetting
 import com.example.model.WorkerProfile
 import com.example.model.WorkspaceCodeCatalog
 import com.example.model.formatCoordinatesLabel
@@ -113,6 +124,7 @@ import com.example.model.scheduledStartMinutesForDate
 import com.example.model.suggestCrewFromPreviousDay
 import com.example.ui.components.AttendanceCalendarPickerDialog
 import com.example.ui.components.ManualTimePickerDialog
+import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatUtcMillisToDdMmYyyy
 import com.example.ui.components.todayUtcMillis
 import com.example.ui.theme.BodegaAccentDark
@@ -172,6 +184,221 @@ fun workTypeVisualColors(workType: AttendanceWorkType, isDark: Boolean): Pair<Co
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+fun AttendanceStatusLegendBar(modifier: Modifier = Modifier) {
+  val isDark = LocalIsDarkTheme.current
+  val greenColor = if (isDark) CompleteGreenDark else CompleteGreenLight
+  val yellowColor = if (isDark) SafetyAmberDark else SafetyAmber
+  val grayColor = MaterialTheme.colorScheme.outline
+  Surface(
+    color = MaterialTheme.colorScheme.surface,
+    shape = RoundedCornerShape(14.dp),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = modifier
+      .fillMaxWidth()
+      .testTag("attendance_status_legend_bar"),
+  ) {
+    FlowRow(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 8.dp),
+      horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      LegendDotItem(label = "Marcó", color = greenColor)
+      LegendDotItem(label = "Solo ingreso", color = yellowColor)
+      LegendDotItem(label = "Sin marcar", color = grayColor)
+    }
+  }
+}
+
+private fun formatTodayHeadlineEs(date: Date = Date()): String {
+  val es = Locale("es", "ES")
+  val raw = SimpleDateFormat("EEEE d 'de' MMMM", es).format(date)
+  val cap = raw.replaceFirstChar { if (it.isLowerCase()) it.titlecase(es) else it.toString() }
+  return "Hoy: $cap"
+}
+
+@Composable
+private fun LegendDotItem(label: String, color: Color) {
+  Row(
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
+  ) {
+    Box(
+      modifier = Modifier
+        .size(10.dp)
+        .clip(CircleShape)
+        .background(color),
+    )
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+      color = MaterialTheme.colorScheme.onSurface,
+    )
+  }
+}
+
+@Composable
+fun HighlightedTimePill(
+  label: String,
+  time: String,
+  isEntry: Boolean,
+  modifier: Modifier = Modifier,
+) {
+  val isDark = LocalIsDarkTheme.current
+  val accent = if (isEntry) {
+    if (isDark) CompleteGreenDark else CompleteGreenLight
+  } else {
+    if (isDark) SafetyAmberDark else SafetyAmber
+  }
+  val hasTime = time.isNotBlank() && time != "—" && time != "--:--"
+  Surface(
+    color = accent.copy(alpha = if (hasTime) 0.14f else 0.05f),
+    shape = RoundedCornerShape(8.dp),
+    border = BorderStroke(1.dp, accent.copy(alpha = if (hasTime) 0.42f else 0.2f)),
+    modifier = modifier,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      Icon(
+        imageVector = if (isEntry) Icons.Rounded.Login else Icons.Rounded.Logout,
+        contentDescription = null,
+        tint = if (hasTime) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(13.dp),
+      )
+      Text(
+        text = "$label ${time.ifBlank { "—" }}",
+        style = MonoMetricStyle.copy(
+          fontSize = 11.5.sp,
+          fontWeight = FontWeight.Bold,
+          color = if (hasTime) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
+        maxLines = 1,
+      )
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun HighlightedEntryExitRow(
+  entryTime: String,
+  exitTime: String,
+  lunchTime: String = "",
+  modifier: Modifier = Modifier,
+) {
+  FlowRow(
+    modifier = modifier,
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
+    verticalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    HighlightedTimePill(label = "Ing", time = entryTime, isEntry = true)
+    HighlightedTimePill(label = "Sal", time = exitTime, isEntry = false)
+    if (lunchTime.isNotBlank()) {
+      Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.FreeBreakfast,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(13.dp),
+          )
+          Text(
+            text = formatLunchWindow(lunchTime),
+            style = MonoMetricStyle.copy(
+              fontSize = 11.5.sp,
+              fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            ),
+            maxLines = 1,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ModalTimeTile(
+  label: String,
+  timeText: String,
+  isEntry: Boolean,
+  subtitle: String = "",
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val isDark = LocalIsDarkTheme.current
+  val accent = if (isEntry) {
+    if (isDark) CompleteGreenDark else CompleteGreenLight
+  } else {
+    if (isDark) SafetyAmberDark else SafetyAmber
+  }
+  val hasTime = timeText.isNotBlank() && timeText != "—"
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(14.dp),
+    color = accent.copy(alpha = if (hasTime) 0.14f else 0.06f),
+    border = BorderStroke(1.25.dp, accent.copy(alpha = if (hasTime) 0.65f else 0.28f)),
+    modifier = modifier.heightIn(min = 64.dp),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        Icon(
+          imageVector = if (isEntry) Icons.Rounded.Login else Icons.Rounded.Logout,
+          contentDescription = null,
+          tint = accent,
+          modifier = Modifier.size(15.dp),
+        )
+        Text(
+          text = label,
+          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+          color = accent,
+          maxLines = 1,
+        )
+      }
+      Text(
+        text = timeText.ifBlank { "—" },
+        style = MonoMetricStyle.copy(
+          fontSize = 19.sp,
+          fontWeight = FontWeight.Bold,
+          color = if (hasTime) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
+        maxLines = 1,
+      )
+      if (subtitle.isNotBlank()) {
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 fun TodayClockCard(
   projects: List<Project>,
   selectedProject: Project,
@@ -185,6 +412,7 @@ fun TodayClockCard(
   isCorporateSolo: Boolean = false,
   isBodegueroSolo: Boolean = false,
   isAttendanceExempt: Boolean = false,
+  currentUserEmail: String = "",
   markingSettings: AttendanceMarkingSettings = AttendanceMarkingSettings(),
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
   onSelectProject: (Project) -> Unit,
@@ -200,19 +428,20 @@ fun TodayClockCard(
 ) {
   val isDark = LocalIsDarkTheme.current
   val isSoloRestricted = isCorporateSolo || isBodegueroSolo
-  val selectableTypes = remember(isCorporateSolo, isBodegueroSolo, markingSettings) {
+  val selectableTypes = remember(isCorporateSolo, isBodegueroSolo, markingSettings, currentUserEmail) {
     AttendanceWorkType.selectableTypesFor(
       isCorporateSolo = isCorporateSolo,
       isBodegueroSolo = isBodegueroSolo,
       includeProyecto = false,
       markingSettings = markingSettings,
+      userEmail = currentUserEmail,
     )
   }
   val completeColor = if (isDark) CompleteGreenDark else CompleteGreenLight
   val exitColor = if (isDark) SafetyAmberDark else SafetyAmber
   val standbyBg = if (isDark) StandbyBgDark else StandbyBgLight
   val standbyAccent = if (isDark) StandbyAccentDark else StandbyAccentLight
-  val todayDisplay = remember { SimpleDateFormat("dd/MM/yyyy", Locale.US).format(Calendar.getInstance().time) }
+  val todayHeadline = remember { formatTodayHeadlineEs() }
 
   val scopedRecords = remember(todayRecordsForProject, selectedWorkType, selectedCustomActivityId) {
     todayRecordsForProject.filter {
@@ -241,29 +470,25 @@ fun TodayClockCard(
   val markedLunches = scopedRecords.filter { it.lunchTime.isNotBlank() }
   val markedExits = scopedRecords.filter { it.exitTime.isNotBlank() }
   val canMarkExit = selectedWorkType == AttendanceWorkType.CASA || markedEntries.isNotEmpty() || scopedPendingEntries.isNotEmpty()
-  val entryLabelText = when {
+  val activitySubLower = codeCatalog.labelFor(selectedWorkType, selectedCustomActivityId).lowercase(Locale.ROOT)
+  val entrySubtitleText = when {
     markedEntries.isNotEmpty() -> "${markedEntries.size} reg. · ${markedEntries.last().entryTime}"
     scopedPendingEntries.isNotEmpty() -> "Pend. · ${scopedPendingEntries.first().entryTime}"
-    else -> "Marcar ahora"
+    selectedWorkType == AttendanceWorkType.PROYECTO -> "Ingreso parque"
+    else -> "Inicio $activitySubLower"
   }
-  val exitLabelText = when {
+  val exitSubtitleText = when {
     markedExits.isNotEmpty() -> "${markedExits.size} reg. · ${markedExits.last().exitTime}"
     scopedPendingExits.isNotEmpty() -> "Pend. · ${scopedPendingExits.first().exitTime}"
-    !canMarkExit -> "Marca ingreso primero"
-    else -> "Marcar ahora"
-  }
-  val activeDestinationTitle = if (!isSoloRestricted && selectedWorkType == AttendanceWorkType.PROYECTO) {
-    val codePrefix = selectedProject.code.trim().takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
-    "$codePrefix${selectedProject.name}"
-  } else {
-    codeCatalog.pillLabelFor(selectedWorkType, selectedCustomActivityId)
+    selectedWorkType == AttendanceWorkType.PROYECTO -> "Salida parque"
+    else -> "Fin $activitySubLower"
   }
 
   Card(
     modifier = Modifier
       .fillMaxWidth()
       .testTag("today_clock_card"),
-    shape = RoundedCornerShape(20.dp),
+    shape = RoundedCornerShape(22.dp),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
   ) {
@@ -273,51 +498,58 @@ fun TodayClockCard(
         .padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Column(modifier = Modifier.fillMaxWidth()) {
-        Text(
-          text = "Marcar asistencia de hoy",
-          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-        )
-        Text(
-          text = "$todayDisplay · $activeDestinationTitle",
-          style = MonoMetricStyle.copy(
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.primary,
-          ),
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        if (isAttendanceExempt && !isSoloRestricted && selectedWorkType == AttendanceWorkType.PROYECTO) {
-          Spacer(modifier = Modifier.height(4.dp))
-          Surface(
-            color = standbyBg,
-            shape = RoundedCornerShape(6.dp),
-          ) {
-            Text(
-              text = "Exento de asistencia en este proyecto (solo gestión)",
-              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-              color = standbyAccent,
-              modifier = Modifier
-                .padding(horizontal = 8.dp, vertical = 2.dp)
-                .testTag("attendance_exempt_notice"),
-            )
+      if ((isAttendanceExempt && !isSoloRestricted && selectedWorkType == AttendanceWorkType.PROYECTO) || pendingUploadCountToday > 0) {
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          if (isAttendanceExempt && !isSoloRestricted && selectedWorkType == AttendanceWorkType.PROYECTO) {
+            Surface(
+              color = standbyBg,
+              shape = RoundedCornerShape(8.dp),
+              border = BorderStroke(1.dp, standbyAccent.copy(alpha = 0.35f)),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                  .padding(horizontal = 10.dp, vertical = 4.dp)
+                  .testTag("attendance_exempt_notice"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Info,
+                  contentDescription = null,
+                  tint = standbyAccent,
+                  modifier = Modifier.size(14.dp),
+                )
+                Text(
+                  text = "Solo Gestión",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                  color = standbyAccent,
+                )
+              }
+            }
           }
-        }
-        if (pendingUploadCountToday > 0) {
-          Spacer(modifier = Modifier.height(4.dp))
-          Surface(
-            color = exitColor.copy(alpha = 0.16f),
-            shape = RoundedCornerShape(6.dp),
-          ) {
-            Text(
-              text = "$pendingUploadCountToday pendiente(s) de carga · Auto-sync",
-              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-              color = exitColor,
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            )
+          if (pendingUploadCountToday > 0) {
+            Surface(
+              color = exitColor.copy(alpha = 0.16f),
+              shape = RoundedCornerShape(8.dp),
+            ) {
+              Text(
+                text = "$pendingUploadCountToday · Auto-sync",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = exitColor,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              )
+            }
           }
         }
       }
+
+      Text(
+        text = todayHeadline,
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+      )
 
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           // Project Pills (hidden for Bodeguero & Corporativo solo) + Fixed Code Activity Pills
@@ -410,59 +642,108 @@ fun TodayClockCard(
             }
           }
 
-          // Modality Selector: Normal vs Standby (solo disponible con En proyecto, oculto para Bodeguero/Corporativo)
+          // Modality Selector: Normal vs Standby (segmented pill container)
           if (!isSoloRestricted && selectedWorkType == AttendanceWorkType.PROYECTO) {
-            Row(
+            Column(
               modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
               Text(
                 text = "Modalidad:",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
-              FilterChip(
-                selected = selectedModality == AttendanceModality.NORMAL,
-                onClick = { onSelectModality(AttendanceModality.NORMAL) },
-                label = { Text("Normal") },
-                modifier = Modifier.testTag("today_modality_normal_chip"),
-              )
-              FilterChip(
-                selected = selectedModality == AttendanceModality.STANDBY,
-                onClick = { onSelectModality(AttendanceModality.STANDBY) },
-                leadingIcon = {
-                  Icon(Icons.Rounded.Hotel, contentDescription = null, modifier = Modifier.size(16.dp))
-                },
-                colors = FilterChipDefaults.filterChipColors(
-                  selectedContainerColor = standbyBg,
-                  selectedLabelColor = standbyAccent,
-                  selectedLeadingIconColor = standbyAccent,
-                ),
-                label = { Text("Standby") },
-                modifier = Modifier.testTag("today_modality_standby_chip"),
-              )
+              Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(4.dp),
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  val isNormalSel = selectedModality == AttendanceModality.NORMAL
+                  val isStandbySel = selectedModality == AttendanceModality.STANDBY
+                  Surface(
+                    onClick = { onSelectModality(AttendanceModality.NORMAL) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isNormalSel) MaterialTheme.colorScheme.surface else Color.Transparent,
+                    border = if (isNormalSel) BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null,
+                    modifier = Modifier
+                      .weight(1f)
+                      .height(48.dp)
+                      .testTag("today_modality_normal_chip"),
+                  ) {
+                    Row(
+                      modifier = Modifier.fillMaxSize(),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.Bolt,
+                        contentDescription = null,
+                        tint = if (isNormalSel) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                      )
+                      Text(
+                        text = "Normal",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                          fontWeight = if (isNormalSel) FontWeight.Bold else FontWeight.Medium,
+                        ),
+                        color = if (isNormalSel) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
+                  }
+                  Surface(
+                    onClick = { onSelectModality(AttendanceModality.STANDBY) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isStandbySel) standbyBg else Color.Transparent,
+                    border = if (isStandbySel) BorderStroke(1.dp, standbyAccent.copy(alpha = 0.7f)) else null,
+                    modifier = Modifier
+                      .weight(1f)
+                      .height(48.dp)
+                      .testTag("today_modality_standby_chip"),
+                  ) {
+                    Row(
+                      modifier = Modifier.fillMaxSize(),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.Hotel,
+                        contentDescription = null,
+                        tint = if (isStandbySel) standbyAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                      )
+                      Text(
+                        text = "Standby",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                          fontWeight = if (isStandbySel) FontWeight.Bold else FontWeight.Medium,
+                        ),
+                        color = if (isStandbySel) standbyAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
+                  }
+                }
+              }
             }
           }
 
-          // Entry / Exit Clock Buttons
+          // Entry / Exit Prominent Clock Tiles
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            val activityNameLower = codeCatalog.labelFor(selectedWorkType, selectedCustomActivityId).lowercase(Locale.ROOT)
-            val entryTitle = when (selectedWorkType) {
-              AttendanceWorkType.PROYECTO -> "Ingreso parque"
-              else -> "Inicio $activityNameLower"
-            }
-            val exitTitle = when (selectedWorkType) {
-              AttendanceWorkType.PROYECTO -> "Salida parque"
-              else -> "Fin $activityNameLower"
-            }
+            val entryTitle = if (selectedWorkType == AttendanceWorkType.PROYECTO) "Entrada" else "Inicio"
+            val exitTitle = if (selectedWorkType == AttendanceWorkType.PROYECTO) "Salida" else "Fin"
             ClockMarkButton(
               label = entryTitle,
-              timeText = entryLabelText,
+              timeText = entrySubtitleText,
               isMarked = markedEntries.isNotEmpty() || scopedPendingEntries.isNotEmpty(),
+              emphasizePrimary = true,
               icon = Icons.Rounded.Login,
               accentColor = completeColor,
               enabled = !isMutating,
@@ -474,9 +755,10 @@ fun TodayClockCard(
             )
             ClockMarkButton(
               label = exitTitle,
-              timeText = exitLabelText,
+              timeText = exitSubtitleText,
               isMarked = markedExits.isNotEmpty() || scopedPendingExits.isNotEmpty(),
               isBlocked = !canMarkExit,
+              emphasizePrimary = false,
               icon = Icons.Rounded.Logout,
               accentColor = exitColor,
               enabled = !isMutating,
@@ -488,38 +770,62 @@ fun TodayClockCard(
             )
           }
 
-          // 1-Hour Lunch Break button
+          // 2-Column Compact Row: Almuerzo (1h) + Fecha anterior
           val lunchActive = markedLunches.isNotEmpty()
           val lunchText = if (lunchActive) {
-            "Almuerzo: ${markedLunches.last().lunchTime} (1h)"
+            "Almuerzo · ${markedLunches.last().lunchTime}"
           } else {
-            "Hora de almuerzo (1h)"
+            "Almuerzo (1h)"
           }
-          OutlinedButton(
-            onClick = onTapLunch,
-            enabled = !isMutating,
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(
-              width = if (lunchActive) 1.5.dp else 1.dp,
-              color = if (lunchActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-            ),
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(48.dp)
-              .testTag("mark_today_lunch_button"),
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            Icon(
-              imageVector = Icons.Rounded.FreeBreakfast,
-              contentDescription = "Marcar hora de almuerzo",
-              modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-              text = lunchText,
-              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
+            OutlinedButton(
+              onClick = onTapLunch,
+              enabled = !isMutating,
+              shape = RoundedCornerShape(14.dp),
+              border = BorderStroke(
+                width = if (lunchActive) 1.5.dp else 1.dp,
+                color = if (lunchActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+              ),
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("mark_today_lunch_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.FreeBreakfast,
+                contentDescription = "Almuerzo",
+                modifier = Modifier.size(16.dp),
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = lunchText,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+
+            OutlinedButton(
+              onClick = onOpenPastDialog,
+              shape = RoundedCornerShape(14.dp),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("add_past_attendance_button"),
+            ) {
+              Icon(Icons.Rounded.CalendarMonth, contentDescription = "Fecha anterior", modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = "Fecha anterior",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
           }
 
           if (scopedRecords.isNotEmpty()) {
@@ -535,19 +841,6 @@ fun TodayClockCard(
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
-          }
-
-          OutlinedButton(
-            onClick = onOpenPastDialog,
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(48.dp)
-              .testTag("add_past_attendance_button"),
-            shape = RoundedCornerShape(12.dp),
-          ) {
-            Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Registrar fecha anterior")
           }
         }
     }
@@ -739,64 +1032,95 @@ fun CrewConfirmAndShareDialog(
           Surface(
             color = MaterialTheme.colorScheme.errorContainer,
             shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
             modifier = Modifier
               .fillMaxWidth()
               .testTag("missing_entry_for_exit_warning"),
           ) {
-            Text(
-              text = "Sin ingreso previo: ${membersWithoutEntry.joinToString(", ") { it.bestLabel() }}. Deben marcar ingreso antes de poder marcar la salida.",
-              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-              color = MaterialTheme.colorScheme.onErrorContainer,
+            Row(
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            )
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Info,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                text = "Sin ingreso: ${membersWithoutEntry.joinToString(", ") { it.bestLabel() }}",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onErrorContainer,
+              )
+            }
           }
         } else if (usingPendingEntryNotice) {
           Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.68f),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
             shape = RoundedCornerShape(10.dp),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
             modifier = Modifier
               .fillMaxWidth()
               .testTag("pending_entry_exit_attach_notice"),
           ) {
-            Text(
-              text = "Tu ingreso de hoy sigue pendiente de confirmación o sincronización. La salida se guardará adjunta a esa misma solicitud.",
-              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
+            Row(
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            )
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Schedule,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                text = "Se adjuntará al ingreso pendiente",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+            }
           }
         }
 
-        // Predefined project members + "Añadir" (solo ficha creada)
+        // Crew chips or solo person badge
         val effectiveSoloConfirm = isSoloRestricted || !workType.allowsCrewSelection
         if (effectiveSoloConfirm) {
           Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            val soloReason = if (!workType.allowsCrewSelection) {
-              "Registro individual (${codeCatalog.labelFor(workType, customActivityId)})"
-            } else {
-              "Registro individual"
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Person,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                text = activeCrew.firstOrNull()?.bestLabel().orEmpty(),
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
             }
-            Text(
-              text = "$soloReason: ${activeCrew.firstOrNull()?.bestLabel().orEmpty()}",
-              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-              color = MaterialTheme.colorScheme.onSurface,
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            )
           }
         } else {
           Text(
-            text = "Integrantes predefinidos (${activeCrew.size})",
+            text = "Equipo (${activeCrew.size})",
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
           )
           if (predefinedMembers.isEmpty()) {
             Text(
-              text = "Sin integrantes predefinidos en el proyecto. Usa Añadir para seleccionar una ficha.",
+              text = "Sin integrantes · usa Añadir",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -866,7 +1190,7 @@ fun CrewConfirmAndShareDialog(
                   leadingIcon = {
                     Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(15.dp))
                   },
-                  label = { Text("Solo con ingreso hoy", maxLines = 1) },
+                  label = { Text("Solo con ingreso", maxLines = 1) },
                   modifier = Modifier.testTag("solo_entered_exit_chip"),
                 )
               }
@@ -874,61 +1198,56 @@ fun CrewConfirmAndShareDialog(
           }
         }
 
-        // Below members: button to set time manually
+        // Tactile green/amber time tile
         if (workType != AttendanceWorkType.CASA) {
-          OutlinedButton(
+          ModalTimeTile(
+            label = if (isEntry) "Hora de ingreso" else "Hora de salida",
+            timeText = timeHhMm,
+            isEntry = isEntry,
+            subtitle = if (isManualTimeSelected) "Manual · $todayDisplay" else "Actual · $todayDisplay · tocar para editar",
             onClick = { showTimePicker = true },
             modifier = Modifier
               .fillMaxWidth()
-              .height(48.dp)
               .testTag("crew_dialog_time_button"),
-          ) {
-            Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-              text = if (isManualTimeSelected) {
-                "Hora manual: $timeHhMm · $todayDisplay (cambiar)"
-              } else {
-                "Colocar hora manualmente ($timeHhMm)"
-              },
-            )
-          }
+          )
         }
 
-        // Manual time authorization notice (Supervisor / Admin)
+        // Crisp 1-line manual time authorization chip
         if (isManualTimeSelected) {
           Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
             shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
             modifier = Modifier
               .fillMaxWidth()
               .testTag("manual_time_approval_notice"),
           ) {
-            Text(
-              text = if (!isApproverUser) {
-                "Aviso: Un Administrador o Supervisor debe autorizar este registro con hora manual ($timeHhMm). Al autorizarse, se notificará automáticamente por Telegram."
-              } else {
-                "Aviso: Registro con hora manual ($timeHhMm). Requiere autorización de Administrador o Supervisor; al confirmar con tu cargo quedará autorizado y se enviará a Telegram."
-              },
-              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            )
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                imageVector = if (isApproverUser) Icons.Rounded.Check else Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(15.dp),
+              )
+              Text(
+                text = if (!isApproverUser) "Hora manual · requiere autorización" else "Hora manual · aprobación directa",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+            }
           }
         }
 
         // If >10 minutes after scheduled start time on entry, allow leaving a comment
         if (isLateOver10Min) {
-          Text(
-            text = "Ingreso mayor a 10 min del horario ($scheduledStartLabel). Puedes dejar un comentario:",
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = MaterialTheme.colorScheme.tertiary,
-          )
           OutlinedTextField(
             value = lateComment,
             onValueChange = { if (it.length <= 150) lateComment = it },
-            label = { Text("Comentario (opcional)") },
+            label = { Text("Motivo atraso (>$scheduledStartLabel)") },
             singleLine = true,
             modifier = Modifier
               .fillMaxWidth()
@@ -1003,6 +1322,7 @@ private fun ClockMarkButton(
   timeText: String,
   isMarked: Boolean,
   isBlocked: Boolean = false,
+  emphasizePrimary: Boolean = false,
   icon: ImageVector,
   accentColor: Color,
   enabled: Boolean,
@@ -1010,64 +1330,66 @@ private fun ClockMarkButton(
   onLongClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val contentAlpha = if (isBlocked && !isMarked) 0.55f else 1f
+  val contentAlpha = if (isBlocked && !isMarked && !emphasizePrimary) 0.58f else 1f
+  val showTintedSurface = isMarked || emphasizePrimary
   Surface(
     modifier = modifier
-      .height(64.dp)
+      .heightIn(min = 112.dp)
       .combinedClickable(
         enabled = enabled,
         onClick = onClick,
         onLongClick = onLongClick,
       ),
-    shape = RoundedCornerShape(14.dp),
+    shape = RoundedCornerShape(18.dp),
     color = when {
-      isMarked -> accentColor.copy(alpha = 0.14f)
+      isMarked -> accentColor.copy(alpha = 0.22f)
+      emphasizePrimary -> accentColor.copy(alpha = 0.16f)
       isBlocked -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-      else -> MaterialTheme.colorScheme.surfaceVariant
+      else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
     },
     border = BorderStroke(
-      width = if (isMarked) 1.5.dp else 1.dp,
+      width = if (showTintedSurface) 1.5.dp else 1.dp,
       color = when {
-        isMarked -> accentColor
-        isBlocked -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+        showTintedSurface -> accentColor.copy(alpha = if (isMarked) 1f else 0.78f)
+        isBlocked -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
         else -> MaterialTheme.colorScheme.outlineVariant
       },
     ),
   ) {
-    Row(
+    Column(
       modifier = Modifier
-        .fillMaxSize()
-        .padding(horizontal = 12.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+        .fillMaxWidth()
+        .padding(horizontal = 10.dp, vertical = 14.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
     ) {
       Icon(
         imageVector = icon,
         contentDescription = label,
-        tint = if (isMarked) accentColor else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
-        modifier = Modifier.size(20.dp),
+        tint = if (showTintedSurface) accentColor else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
+        modifier = Modifier.size(28.dp),
       )
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = label,
-          style = MaterialTheme.typography.labelMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
-          maxLines = 1,
-        )
-        Text(
-          text = timeText,
-          style = if (isMarked) {
-            MonoMetricStyle.copy(fontSize = 14.sp, color = accentColor)
-          } else {
-            MaterialTheme.typography.titleSmall.copy(
-              fontWeight = if (isBlocked) FontWeight.Normal else FontWeight.SemiBold,
-              color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
-            )
-          },
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
+      Text(
+        text = label,
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        textAlign = TextAlign.Center,
+      )
+      Text(
+        text = timeText,
+        style = if (isMarked) {
+          MonoMetricStyle.copy(fontSize = 12.sp, color = accentColor)
+        } else {
+          MaterialTheme.typography.labelSmall.copy(
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
+          )
+        },
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        textAlign = TextAlign.Center,
+      )
     }
   }
 }
@@ -1082,6 +1404,7 @@ fun PersonAttendanceDetailsCard(
   policyByProject: Map<String, OvertimePolicy> = emptyMap(),
   overtimeByRecordKey: Map<String, AttendanceOvertimeBreakdown>,
   initiallyExpanded: Boolean = isCurrentUser,
+  showLocationSummary: Boolean = false,
   workerProfiles: List<WorkerProfile> = emptyList(),
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
   onOpenProfileStats: () -> Unit = {},
@@ -1269,19 +1592,24 @@ fun PersonAttendanceDetailsCard(
                   horizontalArrangement = Arrangement.SpaceBetween,
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
-                  val lunchSegment = if (rec.lunchTime.isNotBlank()) " · Alm: ${rec.lunchTime} (1h)" else ""
-                  Text(
-                    text = if (workType == AttendanceWorkType.CASA) {
-                      "Código 001 · En casa"
-                    } else {
-                      "Ing: ${rec.entryTime.ifBlank { "—" }}$lunchSegment · Sal: ${rec.exitTime.ifBlank { "—" }}"
-                    },
-                    style = MonoMetricStyle.copy(
-                      fontSize = 11.sp,
-                      color = if (workType != AttendanceWorkType.PROYECTO) wtFg else MaterialTheme.colorScheme.onSurfaceVariant,
-                    ),
-                    modifier = Modifier.weight(1f),
-                  )
+                  if (workType == AttendanceWorkType.CASA) {
+                    Text(
+                      text = "001 · En casa",
+                      style = MonoMetricStyle.copy(
+                        fontSize = 11.5.sp,
+                        color = casaColor,
+                      ),
+                      modifier = Modifier.weight(1f),
+                    )
+                  } else {
+                    HighlightedEntryExitRow(
+                      entryTime = rec.entryTime,
+                      exitTime = rec.exitTime,
+                      lunchTime = rec.lunchTime,
+                      modifier = Modifier.weight(1f),
+                    )
+                  }
+                  Spacer(modifier = Modifier.width(6.dp))
                   Surface(
                     color = rateBadgeColor.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(6.dp),
@@ -1297,21 +1625,21 @@ fun PersonAttendanceDetailsCard(
                 if (markerLabel != null || auditTime != null) {
                   Text(
                     text = buildString {
-                      if (markerLabel != null) append("Registrado por $markerLabel")
+                      if (markerLabel != null) append(markerLabel)
                       if (auditTime != null) {
                         if (isNotEmpty()) append(" · ")
                         append(auditTime)
                       }
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )
                 }
-                if (locationSummary.isNotBlank()) {
+                if (showLocationSummary && locationSummary.isNotBlank()) {
                   Text(
                     text = "GPS: $locationSummary",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.primary,
                   )
                 }
               }
@@ -1354,6 +1682,8 @@ fun AddPastAttendanceDialog(
   isSoloRestricted: Boolean = false,
   initialDateKey: String? = null,
   initialSelectedMembers: List<CrewMember>? = null,
+  initialExistingRecord: AttendanceRecord? = null,
+  isModifyMode: Boolean = false,
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
   approvalNoticeForProject: (Project, Boolean) -> String? = { _, _ -> null },
   hasLocationPermission: Boolean = true,
@@ -1400,6 +1730,9 @@ fun AddPastAttendanceDialog(
   }
 
   val effectivePastSolo = isSoloRestricted || !workType.allowsCrewSelection
+  val lockedSoloMember = remember(initialSelectedMembers, defaultSelf) {
+    initialSelectedMembers?.firstOrNull() ?: defaultSelf
+  }
   val resolvedInitialUtcMillis = remember(initialDateKey) {
     val clean = initialDateKey?.trim().orEmpty()
     val parts = clean.split("-")
@@ -1430,7 +1763,7 @@ fun AddPastAttendanceDialog(
   var selectedMembers by remember {
     mutableStateOf(
       when {
-        effectivePastSolo -> listOf(defaultSelf)
+        effectivePastSolo -> listOf(lockedSoloMember)
         !initialSelectedMembers.isNullOrEmpty() -> initialSelectedMembers
         else -> predefinedMembers.ifEmpty { listOf(defaultSelf) }
       }
@@ -1449,12 +1782,26 @@ fun AddPastAttendanceDialog(
       .toSet()
   }
 
-  val existingForDate = remember(allRecords, project.id, selectedDateKey) {
-    allRecords.filter { it.projectId == project.id && it.dateKey == selectedDateKey }
+  val existingForDate = remember(allRecords, project.id, selectedDateKey, initialExistingRecord) {
+    val matches = allRecords.filter {
+      it.projectId == project.id &&
+        it.dateKey == selectedDateKey &&
+        !it.id.startsWith("auto_")
+    }
+    if (matches.isNotEmpty()) {
+      matches
+    } else if (initialExistingRecord != null &&
+      initialExistingRecord.dateKey == selectedDateKey &&
+      !initialExistingRecord.id.startsWith("auto_")
+    ) {
+      listOf(initialExistingRecord)
+    } else {
+      emptyList()
+    }
   }
 
   // Load saved entry/exit/members when selecting a registered date while preserving initial preselection if provided
-  LaunchedEffect(project.id, selectedDateKey, effectivePastSolo) {
+  LaunchedEffect(project.id, selectedDateKey, effectivePastSolo, initialExistingRecord?.id) {
     val preserveInitial = !appliedInitialMembers &&
       !effectivePastSolo &&
       !initialSelectedMembers.isNullOrEmpty() &&
@@ -1463,11 +1810,16 @@ fun AddPastAttendanceDialog(
       appliedInitialMembers = true
     }
     if (existingForDate.isNotEmpty()) {
-      entryTime = existingForDate.firstOrNull { it.entryTime.isNotBlank() }?.entryTime ?: "08:00"
-      exitTime = existingForDate.firstOrNull { it.exitTime.isNotBlank() }?.exitTime.orEmpty()
-      preservedLunchTime = existingForDate.firstOrNull { it.lunchTime.isNotBlank() }?.lunchTime.orEmpty()
+      val preferred = existingForDate.firstOrNull { initialExistingRecord != null && it.id == initialExistingRecord.id }
+      entryTime = preferred?.entryTime?.takeIf { it.isNotBlank() }
+        ?: existingForDate.firstOrNull { it.entryTime.isNotBlank() }?.entryTime
+        ?: "08:00"
+      exitTime = preferred?.exitTime?.takeIf { it.isNotBlank() }
+        ?: existingForDate.firstOrNull { it.exitTime.isNotBlank() }?.exitTime.orEmpty()
+      preservedLunchTime = preferred?.lunchTime?.takeIf { it.isNotBlank() }
+        ?: existingForDate.firstOrNull { it.lunchTime.isNotBlank() }?.lunchTime.orEmpty()
       selectedMembers = when {
-        effectivePastSolo -> listOf(defaultSelf)
+        effectivePastSolo -> listOf(lockedSoloMember)
         preserveInitial -> initialSelectedMembers.orEmpty()
         else -> existingForDate
           .distinctBy { it.normalizedEmail.ifBlank { it.userId } }
@@ -1483,18 +1835,22 @@ fun AddPastAttendanceDialog(
       exitTime = "18:00"
       preservedLunchTime = ""
       selectedMembers = when {
-        effectivePastSolo -> listOf(defaultSelf)
+        effectivePastSolo -> listOf(lockedSoloMember)
         preserveInitial -> initialSelectedMembers.orEmpty()
         else -> predefinedMembers.ifEmpty { listOf(defaultSelf) }
       }
     }
   }
 
-  val existingEntrySnapshot = existingForDate.firstOrNull { it.entryTime.isNotBlank() }?.entryTime.orEmpty()
-  val existingExitSnapshot = existingForDate.firstOrNull { it.exitTime.isNotBlank() }?.exitTime.orEmpty()
-  val existingWorkTypeSnapshot = existingForDate.firstOrNull()?.resolvedWorkType ?: AttendanceWorkType.PROYECTO
-  val existingCustomIdSnapshot = existingForDate.firstOrNull()?.customActivityId.orEmpty()
-  val existingModalitySnapshot = existingForDate.firstOrNull()?.resolvedModality ?: AttendanceModality.NORMAL
+  val preferredExisting = existingForDate.firstOrNull { initialExistingRecord != null && it.id == initialExistingRecord.id }
+    ?: existingForDate.firstOrNull()
+  val existingEntrySnapshot = preferredExisting?.entryTime?.takeIf { it.isNotBlank() }
+    ?: existingForDate.firstOrNull { it.entryTime.isNotBlank() }?.entryTime.orEmpty()
+  val existingExitSnapshot = preferredExisting?.exitTime?.takeIf { it.isNotBlank() }
+    ?: existingForDate.firstOrNull { it.exitTime.isNotBlank() }?.exitTime.orEmpty()
+  val existingWorkTypeSnapshot = preferredExisting?.resolvedWorkType ?: AttendanceWorkType.PROYECTO
+  val existingCustomIdSnapshot = preferredExisting?.customActivityId.orEmpty()
+  val existingModalitySnapshot = preferredExisting?.resolvedModality ?: AttendanceModality.NORMAL
   val existingMemberEmails = existingForDate.map { it.normalizedEmail.ifBlank { it.userId } }.toSet()
   val selectedMemberEmails = selectedMembers.map { it.normalizedEmail }.toSet()
   val isAlreadyRegistered = existingForDate.isNotEmpty()
@@ -1547,7 +1903,7 @@ fun AddPastAttendanceDialog(
     title = {
       Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(
-          text = "Registrar fecha anterior",
+          text = if (isModifyMode || isAlreadyRegistered) "Modificar fecha" else "Registrar fecha anterior",
           style = MaterialTheme.typography.titleLarge,
         )
         Text(
@@ -1569,63 +1925,93 @@ fun AddPastAttendanceDialog(
         val pastNotice = approvalNoticeForProject(project, isAlreadyRegistered)
         if (!pastNotice.isNullOrBlank()) {
           Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
             shape = RoundedCornerShape(10.dp),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            Text(
-              text = pastNotice,
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            )
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(15.dp),
+              )
+              Text(
+                text = "Requiere autorización Gold/Platinum",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+            }
           }
         }
 
         if (isAlreadyRegistered) {
           Surface(
-            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
             shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            Text(
-              text = "Fecha ya registrada (${existingEntrySnapshot.ifBlank { "—" }} a ${existingExitSnapshot.ifBlank { "—" }}).",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onPrimaryContainer,
+            Column(
               modifier = Modifier.padding(10.dp),
-            )
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text(
+                text = "Registrada anteriormente",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+              )
+              if (workType != AttendanceWorkType.CASA) {
+                HighlightedEntryExitRow(
+                  entryTime = existingEntrySnapshot,
+                  exitTime = existingExitSnapshot,
+                )
+              }
+            }
           }
         }
 
-        // 1. Integrantes predefinidos + botón Añadir (ficha creada)
+        // 1. Integrantes o registro individual
         if (effectivePastSolo) {
           Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            val pastSoloReason = if (!workType.allowsCrewSelection) {
-              "Registro individual (${codeCatalog.labelFor(workType, customActivityId)})"
-            } else {
-              "Registro individual"
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Person,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                text = lockedSoloMember.bestLabel(),
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
             }
-            Text(
-              text = "$pastSoloReason: ${defaultSelf.bestLabel()}",
-              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-              color = MaterialTheme.colorScheme.onSurface,
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            )
           }
         } else {
           Text(
-            text = "Integrantes predefinidos (${selectedMembers.size})",
+            text = "Equipo (${selectedMembers.size})",
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
           )
           if (chipMembers.isEmpty()) {
             Text(
-              text = "Sin integrantes predefinidos. Usa Añadir para seleccionar una ficha.",
+              text = "Sin integrantes · usa Añadir",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1669,48 +2055,37 @@ fun AddPastAttendanceDialog(
           }
         }
 
-        // 2. Dos botones para marcar Ingreso y Salida
+        // 2. Dos tarjetas táctiles (verde Ingreso / ámbar Salida)
         if (workType != AttendanceWorkType.CASA) {
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            OutlinedButton(
+            ModalTimeTile(
+              label = "Ingreso",
+              timeText = entryTime,
+              isEntry = true,
               onClick = { showEntryPicker = true },
               modifier = Modifier
                 .weight(1f)
-                .height(48.dp)
                 .testTag("past_entry_time_button"),
-            ) {
-              Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(modifier = Modifier.width(4.dp))
-              Text(
-                text = "Ingreso: $entryTime",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-            OutlinedButton(
+            )
+            ModalTimeTile(
+              label = "Salida",
+              timeText = exitTime,
+              isEntry = false,
               onClick = { showExitPicker = true },
               modifier = Modifier
                 .weight(1f)
-                .height(48.dp)
                 .testTag("past_exit_time_button"),
-            ) {
-              Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(modifier = Modifier.width(4.dp))
-              Text(
-                text = "Salida: ${exitTime.ifBlank { "—" }}",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
+            )
           }
         }
 
-        // 3. Debajo: Botón para abrir el calendario y marcar la fecha
+        // 3. Fecha
         OutlinedButton(
           onClick = { showDatePicker = true },
+          shape = RoundedCornerShape(14.dp),
           modifier = Modifier
             .fillMaxWidth()
             .height(48.dp)
@@ -1718,7 +2093,10 @@ fun AddPastAttendanceDialog(
         ) {
           Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(modifier = Modifier.width(8.dp))
-          Text("Fecha: $displayDate")
+          Text(
+            text = displayDate,
+            style = MonoMetricStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.Bold),
+          )
         }
 
       }
@@ -1759,7 +2137,7 @@ fun AddPastAttendanceDialog(
           when {
             pendingAutoSave -> "Confirmando…"
             isExactDuplicate -> "Ya registrada"
-            isAlreadyRegistered -> "Actualizar fecha"
+            isModifyMode || isAlreadyRegistered -> "Modificar fecha"
             else -> "Confirmar"
           }
         )
@@ -2204,14 +2582,21 @@ fun GeneralAttendanceSettingsDialog(
   policiesByProject: Map<String, OvertimePolicy>,
   fallbackPolicy: OvertimePolicy,
   initialMarkingSettings: AttendanceMarkingSettings,
+  workerProfiles: List<WorkerProfile> = emptyList(),
   onDismiss: () -> Unit,
   onSaveMarkingSettings: (AttendanceMarkingSettings) -> Unit,
   onSaveForProject: (Project, OvertimePolicy) -> Unit,
 ) {
   var selectedTab by remember { mutableIntStateOf(0) }
-  var draftShowViaje by remember(initialMarkingSettings) { mutableStateOf(initialMarkingSettings.showViaje) }
-  var draftShowCongreso by remember(initialMarkingSettings) { mutableStateOf(initialMarkingSettings.showCongreso) }
-  var draftShowCurso by remember(initialMarkingSettings) { mutableStateOf(initialMarkingSettings.showCurso) }
+  var draftSettings by remember(initialMarkingSettings) { mutableStateOf(initialMarkingSettings) }
+  var selectedMarkingTargetEmail by remember { mutableStateOf<String?>(null) }
+
+  val profileTargets = remember(workerProfiles) {
+    workerProfiles
+      .filter { it.normalizedEmail.contains("@") }
+      .distinctBy { it.normalizedEmail }
+      .sortedBy { it.bestDisplayName().lowercase(Locale.ROOT) }
+  }
 
   var editingProjectId by remember(initialProject?.id, projects) {
     mutableStateOf(initialProject?.id ?: projects.firstOrNull()?.id.orEmpty())
@@ -2297,6 +2682,43 @@ fun GeneralAttendanceSettingsDialog(
     holiday100 = false,
   )
 
+  val selectedUserProfile = remember(selectedMarkingTargetEmail, profileTargets) {
+    val em = selectedMarkingTargetEmail ?: return@remember null
+    profileTargets.firstOrNull { it.normalizedEmail == em }
+  }
+  val activeSettingForTarget = remember(draftSettings, selectedMarkingTargetEmail) {
+    val em = selectedMarkingTargetEmail
+    if (em.isNullOrBlank()) {
+      UserAttendanceMarkingSetting(
+        showViaje = draftSettings.showViaje,
+        showCongreso = draftSettings.showCongreso,
+        showCurso = draftSettings.showCurso,
+      )
+    } else {
+      draftSettings.forUser(em)
+    }
+  }
+  fun updateActiveTargetSetting(transform: (UserAttendanceMarkingSetting) -> UserAttendanceMarkingSetting) {
+    val em = selectedMarkingTargetEmail
+    if (em.isNullOrBlank()) {
+      val updated = transform(
+        UserAttendanceMarkingSetting(
+          showViaje = draftSettings.showViaje,
+          showCongreso = draftSettings.showCongreso,
+          showCurso = draftSettings.showCurso,
+        )
+      )
+      draftSettings = draftSettings.copy(
+        showViaje = updated.showViaje,
+        showCongreso = updated.showCongreso,
+        showCurso = updated.showCurso,
+      )
+    } else {
+      val current = draftSettings.forUser(em)
+      draftSettings = draftSettings.withUserSetting(em, transform(current))
+    }
+  }
+
   AlertDialog(
     onDismissRequest = onDismiss,
     title = {
@@ -2304,9 +2726,9 @@ fun GeneralAttendanceSettingsDialog(
         Text("Ajustes generales asistencias")
         Text(
           text = if (selectedTab == 0) {
-            "Actividades visibles al marcar asistencia"
+            selectedUserProfile?.bestDisplayName() ?: "Todos"
           } else {
-            editingProject?.let { "Horario independiente: ${it.name}" } ?: "Horario laboral"
+            editingProject?.name ?: "Horario"
           },
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.primary,
@@ -2326,44 +2748,166 @@ fun GeneralAttendanceSettingsDialog(
           Tab(
             selected = selectedTab == 0,
             onClick = { selectedTab = 0 },
-            text = { Text("Ajustes de marcado", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = { Text("Marcado", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             modifier = Modifier.testTag("settings_tab_marking"),
           )
           Tab(
             selected = selectedTab == 1,
             onClick = { selectedTab = 1 },
-            text = { Text("Horario laboral", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = { Text("Horario", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             modifier = Modifier.testTag("settings_tab_schedule"),
           )
         }
 
         if (selectedTab == 0) {
-          Text(
-            text = "Activa o desactiva si a los usuarios les aparece la opción de marcar estas actividades en asistencia:",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            val isAllSelected = selectedMarkingTargetEmail == null
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(3.dp),
+              modifier = Modifier
+                .width(64.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { selectedMarkingTargetEmail = null }
+                .padding(vertical = 4.dp, horizontal = 2.dp)
+                .testTag("marking_profile_all"),
+            ) {
+              Surface(
+                shape = CircleShape,
+                color = if (isAllSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(
+                  width = if (isAllSelected) 2.dp else 1.dp,
+                  color = if (isAllSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                ),
+                modifier = Modifier.size(44.dp),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Text(
+                    text = "Todos",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = if (isAllSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              }
+              Text(
+                text = "Global",
+                style = MaterialTheme.typography.labelSmall.copy(
+                  fontWeight = if (isAllSelected) FontWeight.Bold else FontWeight.Medium,
+                ),
+                color = if (isAllSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+
+            profileTargets.forEach { wp ->
+              val em = wp.normalizedEmail
+              val isSel = selectedMarkingTargetEmail == em
+              val eff = draftSettings.forUser(em)
+              val hasAnyDisabled = !eff.showViaje || !eff.showCongreso || !eff.showCurso
+              val isAllOff = !eff.showViaje && !eff.showCongreso && !eff.showCurso
+              val dotColor = when {
+                isAllOff -> MaterialTheme.colorScheme.error
+                hasAnyDisabled -> MaterialTheme.colorScheme.tertiary
+                else -> MaterialTheme.colorScheme.primary
+              }
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                  .width(64.dp)
+                  .clip(RoundedCornerShape(12.dp))
+                  .clickable { selectedMarkingTargetEmail = em }
+                  .padding(vertical = 4.dp, horizontal = 2.dp)
+                  .testTag("marking_profile_$em"),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(48.dp)
+                    .then(
+                      if (isSel) {
+                        Modifier.border(2.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                      } else Modifier
+                    ),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  UserAvatar(
+                    photoUrl = wp.photoUrl,
+                    displayName = wp.bestDisplayName(),
+                    email = em,
+                    size = 42.dp,
+                  )
+                  Box(
+                    modifier = Modifier
+                      .align(Alignment.BottomEnd)
+                      .size(12.dp)
+                      .clip(CircleShape)
+                      .background(dotColor)
+                      .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape),
+                  )
+                }
+                Text(
+                  text = wp.bestDisplayName().substringBefore(" ").ifBlank { em.substringBefore("@") },
+                  style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                  ),
+                  color = if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  textAlign = TextAlign.Center,
+                )
+              }
+            }
+          }
+
+          val isDark = LocalIsDarkTheme.current
           MarkingSettingSwitchRow(
-            title = "Viaje (Cód. 003)",
-            subtitle = "Permite seleccionar Viaje al registrar asistencia",
-            checked = draftShowViaje,
-            onCheckedChange = { draftShowViaje = it },
+            code = "003",
+            title = "Viaje",
+            workType = AttendanceWorkType.VIAJE,
+            isDark = isDark,
+            checked = activeSettingForTarget.showViaje,
+            onCheckedChange = { checked -> updateActiveTargetSetting { it.copy(showViaje = checked) } },
             testTag = "toggle_marking_viaje",
           )
           MarkingSettingSwitchRow(
-            title = "Congreso (Cód. 006)",
-            subtitle = "Permite seleccionar Congreso al registrar asistencia",
-            checked = draftShowCongreso,
-            onCheckedChange = { draftShowCongreso = it },
+            code = "006",
+            title = "Congreso",
+            workType = AttendanceWorkType.CONGRESO,
+            isDark = isDark,
+            checked = activeSettingForTarget.showCongreso,
+            onCheckedChange = { checked -> updateActiveTargetSetting { it.copy(showCongreso = checked) } },
             testTag = "toggle_marking_congreso",
           )
           MarkingSettingSwitchRow(
-            title = "Curso (Cód. 004)",
-            subtitle = "Permite seleccionar Curso al registrar asistencia",
-            checked = draftShowCurso,
-            onCheckedChange = { draftShowCurso = it },
+            code = "004",
+            title = "Curso",
+            workType = AttendanceWorkType.CURSO,
+            isDark = isDark,
+            checked = activeSettingForTarget.showCurso,
+            onCheckedChange = { checked -> updateActiveTargetSetting { it.copy(showCurso = checked) } },
             testTag = "toggle_marking_curso",
           )
+
+          OutlinedButton(
+            onClick = {
+              draftSettings = draftSettings.disabledForAll(profileTargets.map { it.normalizedEmail })
+            },
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("disable_marking_for_all_button"),
+          ) {
+            Text("Desactivar para todos")
+          }
         } else {
           if (projects.size > 1) {
             Row(
@@ -2515,13 +3059,7 @@ fun GeneralAttendanceSettingsDialog(
       if (selectedTab == 0) {
         Button(
           onClick = {
-            onSaveMarkingSettings(
-              AttendanceMarkingSettings(
-                showViaje = draftShowViaje,
-                showCongreso = draftShowCongreso,
-                showCurso = draftShowCurso,
-              )
-            )
+            onSaveMarkingSettings(draftSettings)
           },
           modifier = Modifier.testTag("save_marking_settings_button"),
         ) {
@@ -2589,44 +3127,50 @@ fun GeneralAttendanceSettingsDialog(
 
 @Composable
 private fun MarkingSettingSwitchRow(
+  code: String,
   title: String,
-  subtitle: String,
+  workType: AttendanceWorkType,
+  isDark: Boolean,
   checked: Boolean,
   onCheckedChange: (Boolean) -> Unit,
   testTag: String,
 ) {
+  val (wtBg, wtFg) = workTypeVisualColors(workType, isDark)
   Surface(
-    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-    shape = RoundedCornerShape(12.dp),
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    color = if (checked) wtBg.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+    shape = RoundedCornerShape(14.dp),
+    border = BorderStroke(1.dp, if (checked) wtFg.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant),
     modifier = Modifier
       .fillMaxWidth()
+      .heightIn(min = 54.dp)
       .clickable { onCheckedChange(!checked) }
       .testTag(testTag),
   ) {
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 10.dp),
+        .padding(horizontal = 12.dp, vertical = 8.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.SpaceBetween,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      Column(
-        modifier = Modifier
-          .weight(1f)
-          .padding(end = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+      Surface(
+        color = wtBg,
+        shape = RoundedCornerShape(8.dp),
       ) {
         Text(
-          text = title,
-          style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-        )
-        Text(
-          text = subtitle,
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          text = code,
+          style = MonoMetricStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+          color = wtFg,
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
       }
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+        modifier = Modifier.weight(1f),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
       Switch(
         checked = checked,
         onCheckedChange = onCheckedChange,

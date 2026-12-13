@@ -777,8 +777,7 @@ service cloud.firestore {
                          (
                            !('markedByEmail' in incoming()) ||
                            incoming().markedByEmail == userEmail() ||
-                           isProjectAdmin(incoming()) ||
-                           isProjectSupervisor(incoming())
+                           isProjectApproverAdmin(projectId, incoming())
                          );
 
         allow update: if isValidId(projectId) &&
@@ -927,14 +926,7 @@ service cloud.firestore {
                              request.resource.data.status in ['APPROVED', 'REJECTED'] &&
                              hasVerifiedEmail() &&
                              request.resource.data.resolvedByEmail == userEmail() &&
-                             (
-                               isProjectApproverAdmin(projectId, resource.data) ||
-                               (
-                                 resource.data.requestType in ['ENTRY', 'MANUAL_ENTRY', 'PAST_DATE'] &&
-                                 isProjectSupervisor(resource.data) &&
-                                 !isProjectAdmin(resource.data)
-                               )
-                             )
+                             isProjectApproverAdmin(projectId, resource.data)
                            ) ||
                            (
                              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
@@ -1308,6 +1300,7 @@ service cloud.firestore {
              (!('showViaje' in data) || data.showViaje is bool) &&
              (!('showCongreso' in data) || data.showCongreso is bool) &&
              (!('showCurso' in data) || data.showCurso is bool) &&
+             (!('userSettings' in data) || (data.userSettings is map && data.userSettings.size() <= 200)) &&
              (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120));
     }
 
@@ -1357,7 +1350,7 @@ service cloud.firestore {
                          (
                            configId == 'attendanceSettings' &&
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'userSettings', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidWorkspaceAttendanceSettings(incoming())
                          )
                        );
@@ -1400,7 +1393,7 @@ service cloud.firestore {
                          ) ||
                          (
                            configId == 'attendanceSettings' &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'userSettings', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidWorkspaceAttendanceSettings(incoming())
                          )
                        );

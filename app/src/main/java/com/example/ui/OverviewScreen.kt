@@ -168,7 +168,7 @@ fun OverviewScreen(
             Column {
               Text(
                 text = stringResource(R.string.app_name),
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
               )
               Text(
                 text = stringResource(R.string.overview_title),
@@ -408,7 +408,7 @@ fun OverviewScreen(
       onDismissRequest = { projectToTrash = null },
       title = { Text("Mover a la papelera") },
       text = {
-        Text("\"${project.name}\" se moverá a la papelera. Podrás restaurarlo en cualquier momento desde la pestaña Papelera.")
+        Text("¿Mover \"${project.name}\" a la papelera?")
       },
       confirmButton = {
         TextButton(
@@ -844,7 +844,7 @@ private fun EmptyProjectsCard(
       )
       Text(
         text = if (!hasAnyProjects && !canCreateProjects) {
-          "Solo el Administrativo Platinum puede crear proyectos nuevos. Cuando te asignen a un proyecto aparecerá aquí."
+          "Aparecerán cuando un Admin Platinum te asigne."
         } else {
           stringResource(R.string.overview_empty_subtitle)
         },
@@ -944,7 +944,7 @@ private fun RenameProjectDialog(
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
               )
               Text(
-                text = "Los días sin marcación contarán como este proyecto con 0:00.",
+                text = "Días sin marca = proyecto (0:00)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -958,66 +958,76 @@ private fun RenameProjectDialog(
         }
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
           Text(
-            text = "Vigencia del proyecto (opcional)",
+            text = "Vigencia (opcional)",
             style = MaterialTheme.typography.labelLarge,
           )
           Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            OutlinedButton(
-              onClick = { pickingDateTarget = "START" },
-              modifier = Modifier
-                .weight(1f)
-                .height(48.dp)
-                .testTag("edit_project_start_date_button"),
+            Row(
+              modifier = Modifier.weight(1f),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-              Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(
-                if (startDate.isBlank()) "Fecha inicio"
-                else "Inicio: ${formatIsoDateShortDisplay(startDate)}"
-              )
-            }
-            if (startDate.isNotBlank()) {
-              IconButton(
-                onClick = { startDate = "" },
+              OutlinedButton(
+                onClick = { pickingDateTarget = "START" },
+                contentPadding = PaddingValues(horizontal = 10.dp),
                 modifier = Modifier
-                  .size(48.dp)
-                  .testTag("clear_edit_project_start_date_button"),
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("edit_project_start_date_button"),
               ) {
-                Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha inicio")
+                Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                  text = if (startDate.isBlank()) "Inicio" else formatIsoDateShortDisplay(startDate),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              if (startDate.isNotBlank()) {
+                IconButton(
+                  onClick = { startDate = "" },
+                  modifier = Modifier
+                    .size(40.dp)
+                    .testTag("clear_edit_project_start_date_button"),
+                ) {
+                  Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha inicio", modifier = Modifier.size(18.dp))
+                }
               }
             }
-          }
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            OutlinedButton(
-              onClick = { pickingDateTarget = "END" },
-              modifier = Modifier
-                .weight(1f)
-                .height(48.dp)
-                .testTag("edit_project_end_date_button"),
+            Row(
+              modifier = Modifier.weight(1f),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-              Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(
-                if (endDate.isBlank()) "Fecha fin"
-                else "Fin: ${formatIsoDateShortDisplay(endDate)}"
-              )
-            }
-            if (endDate.isNotBlank()) {
-              IconButton(
-                onClick = { endDate = "" },
+              OutlinedButton(
+                onClick = { pickingDateTarget = "END" },
+                contentPadding = PaddingValues(horizontal = 10.dp),
                 modifier = Modifier
-                  .size(48.dp)
-                  .testTag("clear_edit_project_end_date_button"),
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("edit_project_end_date_button"),
               ) {
-                Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha fin")
+                Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                  text = if (endDate.isBlank()) "Fin" else formatIsoDateShortDisplay(endDate),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              if (endDate.isNotBlank()) {
+                IconButton(
+                  onClick = { endDate = "" },
+                  modifier = Modifier
+                    .size(40.dp)
+                    .testTag("clear_edit_project_end_date_button"),
+                ) {
+                  Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha fin", modifier = Modifier.size(18.dp))
+                }
               }
             }
           }

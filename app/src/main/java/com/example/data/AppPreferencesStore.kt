@@ -16,12 +16,14 @@ import com.example.model.AttendanceReminderConfig
 import com.example.model.CustomAttendanceActivity
 import com.example.model.HoistReportDefaults
 import com.example.model.OvertimePolicy
+import com.example.model.UserAttendanceMarkingSetting
 import com.example.model.WorkspaceCodeCatalog
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 private val Context.appPreferencesDataStore: DataStore<Preferences> by preferencesDataStore(
   name = "avance_wtg_prefs"
@@ -143,6 +145,7 @@ class AppPreferencesStore(context: Context) {
       showViaje = prefs[KEY_ATT_SHOW_VIAJE] ?: true,
       showCongreso = prefs[KEY_ATT_SHOW_CONGRESO] ?: true,
       showCurso = prefs[KEY_ATT_SHOW_CURSO] ?: true,
+      userSettings = parseAttendanceUserSettingsJson(prefs[KEY_ATT_USER_SETTINGS_JSON]),
     )
   }
 
@@ -363,6 +366,7 @@ class AppPreferencesStore(context: Context) {
       prefs[KEY_ATT_SHOW_VIAJE] = settings.showViaje
       prefs[KEY_ATT_SHOW_CONGRESO] = settings.showCongreso
       prefs[KEY_ATT_SHOW_CURSO] = settings.showCurso
+      prefs[KEY_ATT_USER_SETTINGS_JSON] = encodeAttendanceUserSettingsJson(settings.userSettings)
     }
   }
 
@@ -588,6 +592,47 @@ class AppPreferencesStore(context: Context) {
     return root.toString()
   }
 
+  private fun parseAttendanceUserSettingsJson(raw: String?): Map<String, UserAttendanceMarkingSetting> {
+    if (raw.isNullOrBlank()) return emptyMap()
+    return try {
+      val obj = JSONObject(raw)
+      val out = LinkedHashMap<String, UserAttendanceMarkingSetting>()
+      val keys = obj.keys()
+      while (keys.hasNext()) {
+        val rawKey = keys.next()
+        val email = rawKey.trim().lowercase(Locale.ROOT)
+        if (email.isBlank()) continue
+        val entry = obj.optJSONObject(rawKey) ?: continue
+        out[email] = UserAttendanceMarkingSetting(
+          showViaje = entry.optBoolean("showViaje", true),
+          showCongreso = entry.optBoolean("showCongreso", true),
+          showCurso = entry.optBoolean("showCurso", true),
+        )
+      }
+      out
+    } catch (_: Exception) {
+      emptyMap()
+    }
+  }
+
+  private fun encodeAttendanceUserSettingsJson(map: Map<String, UserAttendanceMarkingSetting>): String {
+    val root = JSONObject()
+    map.forEach { (rawEmail, s) ->
+      val email = rawEmail.trim().lowercase(Locale.ROOT)
+      if (email.isNotBlank()) {
+        root.put(
+          email,
+          JSONObject().apply {
+            put("showViaje", s.showViaje)
+            put("showCongreso", s.showCongreso)
+            put("showCurso", s.showCurso)
+          }
+        )
+      }
+    }
+    return root.toString()
+  }
+
   private fun parseProceduresJson(raw: String?): List<String> {
     if (raw == null) return DEFAULT_REPORT_PROCEDURES
     return try {
@@ -756,6 +801,7 @@ class AppPreferencesStore(context: Context) {
     val KEY_ATT_SHOW_VIAJE = booleanPreferencesKey("attendance_show_viaje")
     val KEY_ATT_SHOW_CONGRESO = booleanPreferencesKey("attendance_show_congreso")
     val KEY_ATT_SHOW_CURSO = booleanPreferencesKey("attendance_show_curso")
+    val KEY_ATT_USER_SETTINGS_JSON = stringPreferencesKey("attendance_user_settings_json")
     val KEY_LAST_TELEGRAM_DAILY_DATE_KEY = stringPreferencesKey("last_telegram_daily_date_key")
     val KEY_PENDING_TELEGRAM_QUEUE_JSON = stringPreferencesKey("pending_telegram_queue_json")
     val KEY_REMINDER_ENABLED = booleanPreferencesKey("attendance_reminder_enabled")

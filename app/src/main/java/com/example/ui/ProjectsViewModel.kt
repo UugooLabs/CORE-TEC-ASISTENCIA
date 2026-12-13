@@ -913,14 +913,20 @@ class ProjectsViewModel(
         ?.value
         ?.let { AdminTier.fromRaw(it) }
     }
+    val isOwnerAnywhere = adminProjects.any {
+      it.ownerId == currentUserId || it.ownerEmail.equals(currentUserEmail, ignoreCase = true)
+    }
+    if (isOwnerAnywhere || explicitProjectTiers.any { it == AdminTier.PLATINUM }) {
+      return AdminTier.PLATINUM
+    }
+    if (selfProfileTier == AdminTier.CORPORATE) {
+      return AdminTier.CORPORATE
+    }
     if (explicitProjectTiers.isNotEmpty()) {
       return explicitProjectTiers.maxBy { it.priorityRank }
     }
     if (selfProfileTier != null) return selfProfileTier
-    val isOwnerAnywhere = adminProjects.any {
-      it.ownerId == currentUserId || it.ownerEmail.equals(currentUserEmail, ignoreCase = true)
-    }
-    return if (isOwnerAnywhere) AdminTier.PLATINUM else AdminTier.NORMAL
+    return AdminTier.NORMAL
   }
 
   fun setRolePreview(option: RolePreviewOption?) {
@@ -2578,18 +2584,12 @@ class ProjectsViewModel(
       _feedbackMessage.value = "Proyecto de la solicitud no disponible"
       return
     }
-    val canApprove = if (request.resolvedType.requiresAdminOnly) {
-      effectiveIsApproverAdmin(project)
-    } else {
-      effectiveIsApproverAdmin(project) || effectiveIsSupervisor(project)
-    }
+    val canApprove = effectiveIsApproverAdmin(project)
     if (!canApprove) {
       _feedbackMessage.value = if (effectiveIsAdmin(project)) {
         "El Administrativo Corporativo no aprueba solicitudes; solo recibe confirmaciones de las suyas"
-      } else if (request.resolvedType.requiresAdminOnly) {
-        "Solo un Administrativo autorizado puede aprobar ediciones o eliminaciones"
       } else {
-        "Solo un Supervisor o Administrativo autorizado puede aprobar esta solicitud"
+        "Solo un Administrativo Gold o Platinum autorizado puede aprobar esta solicitud"
       }
       return
     }
@@ -2681,16 +2681,12 @@ class ProjectsViewModel(
       _feedbackMessage.value = "Proyecto de la solicitud no disponible"
       return
     }
-    val canReject = if (request.resolvedType.requiresAdminOnly) {
-      effectiveIsApproverAdmin(project)
-    } else {
-      effectiveIsApproverAdmin(project) || effectiveIsSupervisor(project)
-    }
+    val canReject = effectiveIsApproverAdmin(project)
     if (!canReject) {
       _feedbackMessage.value = if (effectiveIsAdmin(project)) {
         "El Administrativo Corporativo no rechaza solicitudes; solo recibe confirmaciones de las suyas"
       } else {
-        "No tienes permisos para rechazar esta solicitud"
+        "Solo un Administrativo Gold o Platinum autorizado puede rechazar esta solicitud"
       }
       return
     }
@@ -2888,7 +2884,6 @@ class ProjectsViewModel(
     val resolvedModality = clampModalityForWorkType(workType, modality)
     val cleanNote = note.trim().take(150)
     val isAdmin = effectiveIsApproverAdmin(project)
-    val isSupervisor = effectiveIsSupervisor(project)
 
     if (!isAdmin) {
       val alreadyMarkedMembers = effectiveMembers.filter { m ->
@@ -2919,7 +2914,7 @@ class ProjectsViewModel(
             note = cleanNote.ifBlank { ex?.note.orEmpty() },
             targetRecordId = ex?.id.orEmpty(),
             originalSummary = "Ingreso previo: ${ex?.entryTime?.ifBlank { "--:--" } ?: "--:--"}",
-            successMessage = "Ya existía registro hoy: solicitud de edición enviada a Administrativo",
+            successMessage = "Ya existía registro hoy: solicitud de edición enviada a Administrativo Gold o Platinum",
             customActivityId = customActivityId,
             manualTime = isManualClock,
           )
@@ -2927,49 +2922,25 @@ class ProjectsViewModel(
         if (unmarkedMembers.isEmpty()) return
       }
 
-      if (!isSupervisor) {
-        val reqType = if (isManualClock) ApprovalRequestType.MANUAL_ENTRY else ApprovalRequestType.ENTRY
-        val label = if (isManualClock) "hora manual" else "ingreso"
-        submitApprovalRequestsBatch(
-          project = project,
-          requestType = reqType,
-          members = unmarkedMembers,
-          workType = workType,
-          modality = resolvedModality,
-          dateKey = dateKey,
-          displayDate = displayDate,
-          monthKey = monthKey,
-          entryTime = time,
-          lunchTime = lunchTime.orEmpty(),
-          holiday = effectiveHoliday ?: false,
-          latitude = latitude,
-          longitude = longitude,
-          note = cleanNote,
-          successMessage = "Solicitud de $label enviada para autorización de Supervisor o Administrativo",
-          customActivityId = customActivityId,
-          manualTime = isManualClock,
-        )
-        return
-      }
-
-      // Supervisor registering unmarked members today -> direct write & Telegram
-      saveAttendanceBatchEntryExit(
+      val reqType = if (isManualClock) ApprovalRequestType.MANUAL_ENTRY else ApprovalRequestType.ENTRY
+      val label = if (isManualClock) "hora manual" else "ingreso"
+      submitApprovalRequestsBatch(
         project = project,
+        requestType = reqType,
         members = unmarkedMembers,
+        workType = workType,
+        modality = resolvedModality,
         dateKey = dateKey,
         displayDate = displayDate,
         monthKey = monthKey,
         entryTime = time,
-        exitTime = null,
-        lunchTime = lunchTime,
-        workType = workType,
-        modality = resolvedModality,
+        lunchTime = lunchTime.orEmpty(),
+        holiday = effectiveHoliday ?: false,
         latitude = latitude,
         longitude = longitude,
-        holiday = effectiveHoliday,
-        note = cleanNote.takeIf { it.isNotBlank() },
+        note = cleanNote,
+        successMessage = "Solicitud de $label enviada para autorización de Administrativo Gold o Platinum",
         customActivityId = customActivityId,
-        notifyTelegram = true,
         manualTime = isManualClock,
       )
       return
@@ -3063,7 +3034,6 @@ class ProjectsViewModel(
     val resolvedModality = clampModalityForWorkType(workType, modality)
     val cleanNote = note.trim().take(150)
     val isAdmin = effectiveIsApproverAdmin(project)
-    val isSupervisor = effectiveIsSupervisor(project)
 
     if (!isAdmin) {
       val closedMembers = effectiveMembers.filter { m ->
@@ -3091,7 +3061,7 @@ class ProjectsViewModel(
             note = cleanNote.ifBlank { ex.note },
             targetRecordId = ex.id,
             originalSummary = "Salida previa: ${ex.exitTime}",
-            successMessage = "Salida ya marcada: solicitud de edición enviada a Administrativo",
+            successMessage = "Salida ya marcada: solicitud de edición enviada a Administrativo Gold o Platinum",
             customActivityId = customActivityId,
             manualTime = isManualClock,
           )
@@ -3139,7 +3109,7 @@ class ProjectsViewModel(
         ex != null && ex.entryTime.isNotBlank() && ex.exitTime.isBlank()
       }
       if (openShiftMembers.isNotEmpty()) {
-        if (!isSupervisor && isManualClock) {
+        if (isManualClock) {
           openShiftMembers.forEach { member ->
             val ex = findExistingRecordForMember(project.id, dateKey, member)!!
             submitApprovalRequestsBatch(
@@ -3160,7 +3130,7 @@ class ProjectsViewModel(
               note = cleanNote.ifBlank { ex.note },
               targetRecordId = ex.id,
               originalSummary = "Salida con hora manual: $time",
-              successMessage = "Solicitud de salida manual enviada para autorización de Supervisor o Administrativo",
+              successMessage = "Solicitud de salida manual enviada para autorización de Administrativo Gold o Platinum",
               customActivityId = customActivityId,
               manualTime = true,
             )
@@ -3782,7 +3752,6 @@ class ProjectsViewModel(
     val resolvedHoliday = false
 
     val isAdmin = effectiveIsApproverAdmin(project)
-    val isSupervisor = effectiveIsSupervisor(project)
 
     if (!isAdmin) {
       val alreadyMarkedMembers = effectiveMembers.filter { m ->
@@ -3813,7 +3782,7 @@ class ProjectsViewModel(
             note = note.trim(),
             targetRecordId = ex.id,
             originalSummary = "Previo: ${ex.entryTime.ifBlank { "--:--" }} - ${ex.exitTime.ifBlank { "--:--" }}",
-            successMessage = "Fecha ya marcada ($displayDate): solicitud de edición enviada a Administrativo",
+            successMessage = "Fecha ya marcada ($displayDate): solicitud de edición enviada a Administrativo Gold o Platinum",
             customActivityId = customActivityId,
           )
         }
@@ -3823,47 +3792,24 @@ class ProjectsViewModel(
         }
       }
 
-      if (!isSupervisor) {
-        submitApprovalRequestsBatch(
-          project = project,
-          requestType = ApprovalRequestType.PAST_DATE,
-          members = unmarkedMembers,
-          workType = workType,
-          modality = resolvedModality,
-          dateKey = dateKey,
-          displayDate = displayDate,
-          monthKey = monthKey,
-          entryTime = cleanEntry,
-          lunchTime = cleanLunch,
-          exitTime = cleanExit,
-          holiday = resolvedHoliday,
-          latitude = latitude,
-          longitude = longitude,
-          note = note.trim(),
-          successMessage = "Solicitud de fecha anterior ($displayDate) enviada para aprobación",
-          customActivityId = customActivityId,
-        )
-        _selectedAttendanceMonth.value = monthKey
-        return
-      }
-
-      saveAttendanceBatchEntryExit(
+      submitApprovalRequestsBatch(
         project = project,
+        requestType = ApprovalRequestType.PAST_DATE,
         members = unmarkedMembers,
+        workType = workType,
+        modality = resolvedModality,
         dateKey = dateKey,
         displayDate = displayDate,
         monthKey = monthKey,
         entryTime = cleanEntry,
-        exitTime = cleanExit,
         lunchTime = cleanLunch,
-        workType = workType,
-        modality = resolvedModality,
+        exitTime = cleanExit,
+        holiday = resolvedHoliday,
         latitude = latitude,
         longitude = longitude,
-        holiday = resolvedHoliday,
         note = note.trim(),
+        successMessage = "Solicitud de fecha anterior ($displayDate) enviada para aprobación de Administrativo Gold o Platinum",
         customActivityId = customActivityId,
-        notifyTelegram = true,
       )
       _selectedAttendanceMonth.value = monthKey
       return

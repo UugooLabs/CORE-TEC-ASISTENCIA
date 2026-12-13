@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -126,6 +127,7 @@ import com.example.model.groupAttendanceRecordsForHistory
 import com.example.model.isOfficialBodegueroMember
 import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.parseDateKeyCalendar
+import com.example.model.resolveAssignedProjectForAttendanceMember
 import com.example.model.resolveProfileDisplayName
 import com.example.model.resolveWorkerProfileForIdentity
 import com.example.ui.components.ManualTimePickerDialog
@@ -263,12 +265,13 @@ fun AttendanceScreen(
   var selectedTodayCustomActivityId by remember { mutableStateOf("") }
   var selectedTodayModality by remember { mutableStateOf(AttendanceModality.NORMAL) }
 
-  LaunchedEffect(isCorporateSolo, isBodegueroSolo, attendanceMarkingSettings) {
+  LaunchedEffect(isCorporateSolo, isBodegueroSolo, attendanceMarkingSettings, currentUserEmail) {
     val allowed = AttendanceWorkType.selectableTypesFor(
       isCorporateSolo = isCorporateSolo,
       isBodegueroSolo = isBodegueroSolo,
       includeProyecto = !isSoloRestricted,
       markingSettings = attendanceMarkingSettings,
+      userEmail = currentUserEmail,
     )
     if (selectedTodayWorkType != AttendanceWorkType.CUSTOM && selectedTodayWorkType !in allowed) {
       selectedTodayWorkType = allowed.firstOrNull() ?: AttendanceWorkType.PROYECTO
@@ -277,11 +280,18 @@ fun AttendanceScreen(
       selectedTodayModality = AttendanceModality.NORMAL
     }
   }
+  val lazyListState = rememberLazyListState()
   var showTodayLunchDialog by remember { mutableStateOf(false) }
   var showCustomTodayLunchPicker by remember { mutableStateOf(false) }
   var showPastAttendanceDialog by remember { mutableStateOf(false) }
   var pastDialogInitialDateKey by remember { mutableStateOf<String?>(null) }
   var pastDialogInitialMembers by remember { mutableStateOf<List<CrewMember>?>(null) }
+  var pastDialogTargetProject by remember { mutableStateOf<Project?>(null) }
+  var pastDialogWorkTypeOverride by remember { mutableStateOf<AttendanceWorkType?>(null) }
+  var pastDialogCustomActivityIdOverride by remember { mutableStateOf<String?>(null) }
+  var pastDialogModalityOverride by remember { mutableStateOf<AttendanceModality?>(null) }
+  var pastDialogExistingRecord by remember { mutableStateOf<AttendanceRecord?>(null) }
+  var pastDialogIsModifyMode by remember { mutableStateOf(false) }
   var showAddFichaMemberDialog by remember { mutableStateOf(false) }
   var showOvertimeConfigDialog by remember { mutableStateOf(false) }
   var exportedExcelFile by remember { mutableStateOf<File?>(null) }
@@ -540,17 +550,10 @@ fun AttendanceScreen(
     topBar = {
       TopAppBar(
         title = {
-          Column {
-            Text(
-              text = "Asistencia a Proyectos",
-              style = MaterialTheme.typography.titleLarge,
-            )
-            Text(
-              text = "Cuadrillas · Ingreso y salida de parque · Cómputo mensual",
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
+          Text(
+            text = "Asistencia",
+            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+          )
         },
         colors = TopAppBarDefaults.topAppBarColors(
           containerColor = MaterialTheme.colorScheme.background,
@@ -564,7 +567,22 @@ fun AttendanceScreen(
         .padding(innerPadding),
       contentAlignment = Alignment.TopCenter,
     ) {
+      val headerDestText = remember(
+        isSoloRestricted,
+        selectedTodayWorkType,
+        selectedTodayCustomActivityId,
+        selectedProject,
+        workspaceCodeCatalog,
+      ) {
+        if (!isSoloRestricted && selectedTodayWorkType == AttendanceWorkType.PROYECTO && selectedProject != null) {
+          if (selectedProject.code.isNotBlank()) "${selectedProject.name} · ${selectedProject.code}" else selectedProject.name
+        } else {
+          workspaceCodeCatalog.pillLabelFor(selectedTodayWorkType, selectedTodayCustomActivityId)
+        }
+      }
+
       LazyColumn(
+        state = lazyListState,
         modifier = Modifier
           .widthIn(max = 760.dp)
           .fillMaxSize(),
@@ -584,6 +602,26 @@ fun AttendanceScreen(
           }
         }
 
+        if (effectiveClockProject != null) {
+          item {
+            Surface(
+              shape = RoundedCornerShape(50.dp),
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+              modifier = Modifier.testTag("active_destination_pill"),
+            ) {
+              Text(
+                text = headerDestText,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+              )
+            }
+          }
+        }
+
         // 1. Marcar asistencia de hoy (estático, siempre visible arriba)
         item {
           if (effectiveClockProject == null) {
@@ -596,7 +634,7 @@ fun AttendanceScreen(
               border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
               Text(
-                text = "Tu perfil ya está activo. Cuando te asignen o crees un proyecto podrás registrar asistencia diaria aquí.",
+                text = "Sin proyectos asignados.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(18.dp),
@@ -616,6 +654,7 @@ fun AttendanceScreen(
               isCorporateSolo = isCorporateSolo,
               isBodegueroSolo = isBodegueroSolo,
               isAttendanceExempt = !isSoloRestricted && effectiveClockProject.isAttendanceExempt(currentUserEmail),
+              currentUserEmail = currentUserEmail,
               markingSettings = attendanceMarkingSettings,
               codeCatalog = workspaceCodeCatalog,
               onSelectProject = { proj ->
@@ -777,6 +816,12 @@ fun AttendanceScreen(
                 } else {
                   pastDialogInitialDateKey = null
                   pastDialogInitialMembers = null
+                  pastDialogTargetProject = null
+                  pastDialogWorkTypeOverride = null
+                  pastDialogCustomActivityIdOverride = null
+                  pastDialogModalityOverride = null
+                  pastDialogExistingRecord = null
+                  pastDialogIsModifyMode = false
                   requestOrRefreshLocation()
                   showPastAttendanceDialog = true
                 }
@@ -808,18 +853,8 @@ fun AttendanceScreen(
                   style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                 )
                 myPendingApprovalRequests.take(5).forEach { req ->
-                  val statusLabel = if (req.hasPendingWrites) {
-                    "Pendiente de carga · Auto-sync"
-                  } else {
-                    "Esperando aprobación"
-                  }
-                  val hoursText = buildString {
-                    if (req.entryTime.isNotBlank()) append("Ing ${req.entryTime}")
-                    if (req.exitTime.isNotBlank()) {
-                      if (isNotEmpty()) append(" · ")
-                      append("Sal ${req.exitTime}")
-                    }
-                  }.ifBlank { req.resolvedWorkType.label }
+                  val isSyncPending = req.hasPendingWrites
+                  val statusLabel = if (isSyncPending) "Auto-sync" else "Pendiente"
                   Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -832,7 +867,10 @@ fun AttendanceScreen(
                       verticalAlignment = Alignment.CenterVertically,
                       horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                      Column(modifier = Modifier.weight(1f)) {
+                      Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                      ) {
                         Text(
                           text = "${req.displayDate.ifBlank { req.dateKey }} · ${req.targetUserName.ifBlank { req.targetUserEmail }}",
                           style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
@@ -840,12 +878,24 @@ fun AttendanceScreen(
                           overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                          text = "${req.projectName} · $hoursText",
+                          text = req.projectName,
                           style = MaterialTheme.typography.labelSmall,
                           color = MaterialTheme.colorScheme.onSurfaceVariant,
                           maxLines = 1,
                           overflow = TextOverflow.Ellipsis,
                         )
+                        if (req.entryTime.isNotBlank() || req.exitTime.isNotBlank()) {
+                          HighlightedEntryExitRow(
+                            entryTime = req.entryTime,
+                            exitTime = req.exitTime,
+                          )
+                        } else {
+                          Text(
+                            text = req.resolvedWorkType.label,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                          )
+                        }
                       }
                       Spacer(modifier = Modifier.width(8.dp))
                       Surface(
@@ -867,54 +917,36 @@ fun AttendanceScreen(
           }
         }
 
-        // 2. Solo Administrativo Platinum y Gold: Reporte general Excel + Configuración de jornada laboral
+        // 2. Solo Administrativo Platinum y Gold: Reporte Excel + Calendario General
         if (isAdminPlatinumOrGold) {
           item {
-            val exportMonthsCount = remember(allRecords) {
-              allRecords
-                .filter {
-                  it.monthKey.isNotBlank() &&
-                    (it.entryTime.isNotBlank() || it.exitTime.isNotBlank() || it.resolvedWorkType == AttendanceWorkType.CASA)
-                }
-                .map { it.monthKey }
-                .distinct()
-                .size
-            }
             Card(
               modifier = Modifier.fillMaxWidth(),
-              shape = RoundedCornerShape(16.dp),
+              shape = RoundedCornerShape(18.dp),
               colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
               border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
               Row(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .padding(14.dp),
+                  .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
               ) {
                 Icon(
                   imageVector = Icons.Rounded.Description,
                   contentDescription = null,
-                  tint = MaterialTheme.colorScheme.primary,
-                  modifier = Modifier.size(28.dp),
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.size(26.dp),
                 )
-                Column(modifier = Modifier.weight(1f)) {
-                  Text(
-                    text = "Reporte general en Excel (.xlsx)",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                  )
-                  Text(
-                    text = if (exportMonthsCount > 0) {
-                      "$exportMonthsCount ${if (exportMonthsCount == 1) "hoja mensual" else "hojas mensuales"} · Registros, GPS y días en casa"
-                    } else {
-                      "Genera libro por mes con registros, fichas y calendario"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
-                Button(
+                Text(
+                  text = "Reporte Mensual (Excel)",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                  modifier = Modifier.weight(1f),
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                OutlinedButton(
                   onClick = {
                     runCatching {
                       AttendanceExcelExporter.writeWorkbookToCache(
@@ -944,57 +976,77 @@ fun AttendanceScreen(
                 ) {
                   Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                   Spacer(modifier = Modifier.width(6.dp))
-                  Text("Excel")
+                  Text("Descargar")
                 }
               }
             }
           }
 
           item {
-            val prefixProj = selectedProject?.name?.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
-            val hiddenLabels = listOfNotNull(
-              if (!attendanceMarkingSettings.showViaje) "Viaje" else null,
-              if (!attendanceMarkingSettings.showCongreso) "Congreso" else null,
-              if (!attendanceMarkingSettings.showCurso) "Curso" else null,
-            )
-            val markingSummary = if (hiddenLabels.isEmpty()) {
-              "Ajustes de marcado activos"
-            } else {
-              "Ocultos: ${hiddenLabels.joinToString(", ")}"
-            }
-            OutlinedButton(
-              onClick = { showOvertimeConfigDialog = true },
-              enabled = true,
-              shape = RoundedCornerShape(14.dp),
-              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("general_attendance_settings_button"),
-              contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.Tune,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-              )
-              Spacer(modifier = Modifier.width(10.dp))
-              Column(modifier = Modifier.weight(1f)) {
-                Text(
-                  text = "Ajustes generales asistencias",
-                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                )
-                Text(
-                  text = "$markingSummary · $prefixProj${selectedProjectPolicy.summaryScheduleLabel()}",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
-              }
-            }
+            AttendanceStatusLegendBar()
           }
 
           item {
+            fun handleGeneralCalendarMemberClick(status: GeneralCalendarMemberStatus) {
+              if (generalSelectedDateKey > todayKey) {
+                Toast.makeText(
+                  context,
+                  "No puedes registrar horas en fechas futuras",
+                  Toast.LENGTH_SHORT,
+                ).show()
+                generalMonthKey = todayKey.take(7)
+                generalSelectedDateKey = todayKey
+                return
+              }
+              val targetProjId = status.assignedProjectId.ifBlank {
+                resolveAssignedProjectForAttendanceMember(
+                  memberEmail = status.email,
+                  preferredProjectId = "",
+                  activeProjects = activeProjects,
+                  workerProfiles = workerProfiles,
+                )
+              }
+              val crewMember = CrewMember(
+                email = status.email,
+                displayName = status.displayName,
+                userCode = status.userCode,
+              )
+              val resolvedProject: Project? = when (targetProjId) {
+                STANDALONE_OFICINA_PROJECT_ID -> viewModel.standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+                STANDALONE_BODEGA_PROJECT_ID -> viewModel.standaloneScheduleTarget(STANDALONE_BODEGA_PROJECT_ID)
+                else -> projectsById[targetProjId] ?: activeProjects.firstOrNull()
+              }
+              val resolvedWorkType = when (targetProjId) {
+                STANDALONE_OFICINA_PROJECT_ID -> AttendanceWorkType.OFICINA
+                STANDALONE_BODEGA_PROJECT_ID -> AttendanceWorkType.BODEGA
+                else -> AttendanceWorkType.PROYECTO
+              }
+              val existingRec = allRecords.firstOrNull { rec ->
+                !rec.id.startsWith("auto_") &&
+                  rec.dateKey == generalSelectedDateKey &&
+                  rec.belongsToUser("", status.email, status.userCode, workerProfiles) &&
+                  (rec.entryTime.isNotBlank() || rec.exitTime.isNotBlank() || rec.resolvedWorkType == AttendanceWorkType.CASA)
+              }
+              val modalProject = existingRec?.let { rec ->
+                projectsById[rec.projectId]
+                  ?: viewModel.resolveProjectForRecordOrRequest(rec.projectId, rec.adminEmails)
+                  ?: if (isStandaloneAttendanceProjectId(rec.projectId)) {
+                    viewModel.standaloneScheduleTarget(rec.projectId)
+                  } else null
+              } ?: resolvedProject ?: effectiveClockProject ?: activeProjects.firstOrNull()
+
+              pastDialogTargetProject = modalProject
+              pastDialogInitialDateKey = generalSelectedDateKey
+              pastDialogInitialMembers = listOf(crewMember)
+              pastDialogExistingRecord = existingRec
+              pastDialogIsModifyMode = existingRec != null
+              pastDialogWorkTypeOverride = existingRec?.resolvedWorkType ?: resolvedWorkType
+              pastDialogCustomActivityIdOverride = existingRec?.customActivityId ?: ""
+              pastDialogModalityOverride = existingRec?.resolvedModality ?: AttendanceModality.NORMAL
+              requestOrRefreshLocation()
+              showPastAttendanceDialog = true
+            }
+
             GeneralAttendanceCalendarCard(
               monthKey = generalMonthKey,
               selectedDateKey = generalSelectedDateKey,
@@ -1015,107 +1067,228 @@ fun AttendanceScreen(
               onRegisterHoursForSelectedDate = {
                 pastDialogInitialDateKey = generalSelectedDateKey
                 pastDialogInitialMembers = null
+                pastDialogTargetProject = null
+                pastDialogWorkTypeOverride = null
+                pastDialogCustomActivityIdOverride = null
+                pastDialogModalityOverride = null
+                pastDialogExistingRecord = null
+                pastDialogIsModifyMode = false
                 requestOrRefreshLocation()
                 showPastAttendanceDialog = true
               },
-              onClickMarkingMember = { status ->
-                profileStatsTarget = status.email to status.displayName
-              },
-              onClickUnmarkedMember = { status ->
-                if (generalSelectedDateKey <= todayKey) {
-                  pastDialogInitialDateKey = generalSelectedDateKey
-                  pastDialogInitialMembers = listOf(
-                    CrewMember(
-                      email = status.email,
-                      displayName = status.displayName,
-                      userCode = status.userCode,
-                    )
-                  )
-                  requestOrRefreshLocation()
-                  showPastAttendanceDialog = true
-                } else {
-                  profileStatsTarget = status.email to status.displayName
-                }
-              },
+              onClickMarkingMember = { status -> handleGeneralCalendarMemberClick(status) },
+              onClickUnmarkedMember = { status -> handleGeneralCalendarMemberClick(status) },
             )
           }
         }
 
-        // 3. Para todos: Selector de mes + Ver mi ficha y calendario
-        item {
-          Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-          ) {
-            Column(
+        // 3. Para todos: Calendario inline de ficha laboral (usuarios estándar) o acceso rápido (Gold/Platinum)
+        if (!isAdminPlatinumOrGold) {
+          item {
+            val selfMember = remember(workerProfiles, currentUserEmail) {
+              viewModel.defaultSelfCrewMember()
+            }
+            val selfStats = remember(
+              allRecords,
+              selectedMonth,
+              currentUserId,
+              currentUserEmail,
+              overtimePolicy,
+              overtimePolicyByProject,
+              activeProjects,
+              workerProfiles,
+              selfMember,
+            ) {
+              computeUserMonthlyProfileStats(
+                allRecords = allRecords,
+                monthKey = selectedMonth,
+                targetUserId = currentUserId,
+                targetUserEmail = currentUserEmail,
+                targetDisplayName = selfMember.bestLabel(),
+                defaultPolicy = overtimePolicy,
+                policyByProject = overtimePolicyByProject,
+                projects = activeProjects,
+                workerProfiles = workerProfiles,
+                targetUserCode = selfMember.userCode,
+              )
+            }
+            Card(
               modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-              verticalArrangement = Arrangement.spacedBy(10.dp),
+                .testTag("inline_user_calendar_card"),
+              shape = RoundedCornerShape(18.dp),
+              colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-              ) {
-                IconButton(
-                  onClick = { viewModel.shiftAttendanceMonth(-1) },
-                  modifier = Modifier
-                    .size(48.dp)
-                    .testTag("prev_month_button"),
-                ) {
-                  Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = "Mes anterior")
-                }
-                Column(
-                  horizontalAlignment = Alignment.CenterHorizontally,
-                  modifier = Modifier.weight(1f),
-                ) {
-                  Text(
-                    text = formatMonthTitle(selectedMonth),
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                  Text(
-                    text = "${personalSummary.uniqueDaysCount} ${if (personalSummary.uniqueDaysCount == 1) "día marcado" else "días marcados"}",
-                    style = MonoMetricStyle.copy(
-                      fontSize = 12.sp,
-                      color = MaterialTheme.colorScheme.primary,
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                }
-                IconButton(
-                  onClick = { viewModel.shiftAttendanceMonth(1) },
-                  modifier = Modifier
-                    .size(48.dp)
-                    .testTag("next_month_button"),
-                ) {
-                  Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = "Mes siguiente")
-                }
-              }
-
-              Button(
-                onClick = {
-                  val selfMember = viewModel.defaultSelfCrewMember()
-                  profileStatsTarget = selfMember.normalizedEmail to selfMember.bestLabel()
-                },
-                shape = RoundedCornerShape(12.dp),
+              Column(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .height(48.dp)
-                  .testTag("open_my_profile_stats_button"),
+                  .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
               ) {
-                Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                  text = "Ver mi ficha y calendario",
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
+                UserMonthlyProfileContent(
+                  stats = selfStats,
+                  monthTitle = formatMonthTitle(selectedMonth),
+                  onPrevMonth = { viewModel.shiftAttendanceMonth(-1) },
+                  onNextMonth = { viewModel.shiftAttendanceMonth(1) },
+                  showMonthHeader = true,
+                  workerProfiles = workerProfiles,
+                  projects = activeProjects,
+                  todayKey = todayKey,
+                  showLocationSummary = isAdminPlatinumOrGold,
+                  onRegisterHoursForDate = { dk ->
+                    val assignedId = if (isCorporateSolo) {
+                      STANDALONE_OFICINA_PROJECT_ID
+                    } else {
+                      resolveAssignedProjectForAttendanceMember(
+                        memberEmail = currentUserEmail,
+                        preferredProjectId = effectiveClockProject?.id ?: "",
+                        activeProjects = activeProjects,
+                        workerProfiles = workerProfiles,
+                      )
+                    }
+                    val assignedProj = when (assignedId) {
+                      STANDALONE_OFICINA_PROJECT_ID -> viewModel.standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+                      STANDALONE_BODEGA_PROJECT_ID -> viewModel.standaloneScheduleTarget(STANDALONE_BODEGA_PROJECT_ID)
+                      else -> projectsById[assignedId] ?: effectiveClockProject ?: activeProjects.firstOrNull()
+                    }
+                    val assignedWt = when (assignedId) {
+                      STANDALONE_OFICINA_PROJECT_ID -> AttendanceWorkType.OFICINA
+                      STANDALONE_BODEGA_PROJECT_ID -> AttendanceWorkType.BODEGA
+                      else -> if (isCorporateSolo) AttendanceWorkType.OFICINA else AttendanceWorkType.PROYECTO
+                    }
+                    pastDialogTargetProject = assignedProj
+                    pastDialogWorkTypeOverride = assignedWt
+                    pastDialogCustomActivityIdOverride = ""
+                    pastDialogModalityOverride = AttendanceModality.NORMAL
+                    pastDialogExistingRecord = null
+                    pastDialogIsModifyMode = false
+                    pastDialogInitialDateKey = dk
+                    pastDialogInitialMembers = if (currentUserEmail.isNotBlank()) listOf(selfMember) else null
+                    requestOrRefreshLocation()
+                    showPastAttendanceDialog = true
+                  },
+                  onModifyDateHours = { day ->
+                    val existingRec = day.records.firstOrNull {
+                      !it.id.startsWith("auto_") &&
+                        (it.entryTime.isNotBlank() || it.exitTime.isNotBlank() || it.resolvedWorkType == AttendanceWorkType.CASA)
+                    }
+                    if (existingRec != null) {
+                      val clampedToOficina = isCorporateSolo && existingRec.resolvedWorkType == AttendanceWorkType.PROYECTO
+                      val targetProj = if (clampedToOficina) {
+                        standaloneClockProject ?: viewModel.standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+                      } else {
+                        projectsById[existingRec.projectId]
+                          ?: viewModel.resolveProjectForRecordOrRequest(existingRec.projectId, existingRec.adminEmails)
+                          ?: if (isStandaloneAttendanceProjectId(existingRec.projectId)) {
+                            viewModel.standaloneScheduleTarget(existingRec.projectId)
+                          } else null
+                      }
+                      pastDialogTargetProject = targetProj
+                      pastDialogWorkTypeOverride = if (clampedToOficina) AttendanceWorkType.OFICINA else existingRec.resolvedWorkType
+                      pastDialogCustomActivityIdOverride = existingRec.customActivityId
+                      pastDialogModalityOverride = if (clampedToOficina) AttendanceModality.NORMAL else existingRec.resolvedModality
+                      pastDialogExistingRecord = existingRec
+                      pastDialogIsModifyMode = true
+                      pastDialogInitialDateKey = day.dateKey
+                      pastDialogInitialMembers = if (currentUserEmail.isNotBlank()) listOf(selfMember) else null
+                      requestOrRefreshLocation()
+                      showPastAttendanceDialog = true
+                    }
+                  },
                 )
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.End,
+                ) {
+                  TextButton(
+                    onClick = {
+                      profileStatsTarget = selfMember.normalizedEmail to selfMember.bestLabel()
+                    },
+                    modifier = Modifier.testTag("open_my_profile_stats_button"),
+                  ) {
+                    Text("Ver mi ficha completa")
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          item {
+            Card(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(16.dp),
+              colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  IconButton(
+                    onClick = { viewModel.shiftAttendanceMonth(-1) },
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("prev_month_button"),
+                  ) {
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = "Mes anterior")
+                  }
+                  Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.weight(1f),
+                  ) {
+                    Text(
+                      text = formatMonthTitle(selectedMonth),
+                      style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                      text = "${personalSummary.uniqueDaysCount} ${if (personalSummary.uniqueDaysCount == 1) "día" else "días"}",
+                      style = MonoMetricStyle.copy(
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                      ),
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  IconButton(
+                    onClick = { viewModel.shiftAttendanceMonth(1) },
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("next_month_button"),
+                  ) {
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = "Mes siguiente")
+                  }
+                }
+
+                Button(
+                  onClick = {
+                    val selfMember = viewModel.defaultSelfCrewMember()
+                    profileStatsTarget = selfMember.normalizedEmail to selfMember.bestLabel()
+                  },
+                  shape = RoundedCornerShape(12.dp),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("open_my_profile_stats_button"),
+                ) {
+                  Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text(
+                    text = "Ver mi ficha y calendario",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
               }
             }
           }
@@ -1175,7 +1348,7 @@ fun AttendanceScreen(
                 modifier = Modifier.fillMaxWidth(),
               ) {
                 Text(
-                  text = "Sin registros tuyos ni marcados para integrantes en ${formatMonthTitle(selectedMonth)}. Toca Ingreso o Salida arriba, o usa \"Registrar fecha anterior\".",
+                  text = "Sin registros en ${formatMonthTitle(selectedMonth)}.",
                   style = MaterialTheme.typography.bodyMedium,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   modifier = Modifier.padding(16.dp),
@@ -1290,6 +1463,42 @@ fun AttendanceScreen(
                     }
                   },
                   onDeleteRecord = { rec -> recordToDelete = rec },
+                )
+              }
+            }
+          }
+        }
+
+        // 5. Botón Ajustes generales asistencias al último
+        if (isAdminPlatinumOrGold) {
+          item {
+            OutlinedButton(
+              onClick = { showOvertimeConfigDialog = true },
+              enabled = true,
+              shape = RoundedCornerShape(14.dp),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("general_attendance_settings_button"),
+              contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Tune,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+              )
+              Spacer(modifier = Modifier.width(10.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Ajustes generales asistencias",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                )
+                Text(
+                  text = selectedProject?.name?.takeIf { it.isNotBlank() }?.let { "Marcado · Horario · $it" } ?: "Marcado · Horario",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
                 )
               }
             }
@@ -1453,8 +1662,7 @@ fun AttendanceScreen(
         ?.lunchTime
         .orEmpty()
       val isProjApproverAdmin = viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
-      val isProjSupervisor = viewModel.effectiveIsSupervisor(proj, capabilities.activePreview)
-      val isApproverUser = isProjApproverAdmin || isProjSupervisor
+      val isApproverUser = isProjApproverAdmin
       CrewConfirmAndShareDialog(
         isEntry = req.isEntry,
         project = proj,
@@ -1645,33 +1853,57 @@ fun AttendanceScreen(
     }
   }
 
-  // Register Past Date Dialog (inherits main page activity/modality/project; supports calendar pre-fill)
-  val pastDialogProject = effectiveClockProject ?: activeProjects.firstOrNull()
+  // Register Past Date Dialog (inherits main page activity/modality/project; supports calendar pre-fill & Modify mode)
+  val rawPastDialogProject = pastDialogTargetProject ?: effectiveClockProject ?: activeProjects.firstOrNull()
+  val pastDialogProject = if (isCorporateSolo && rawPastDialogProject != null && !isStandaloneAttendanceProjectId(rawPastDialogProject.id)) {
+    standaloneClockProject ?: viewModel.standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+  } else {
+    rawPastDialogProject
+  }
+  val pastDialogPredefinedMembers = remember(pastDialogProject, predefinedMembers, extraMembersMap, workerProfiles, isSoloRestricted) {
+    val proj = pastDialogProject
+    when {
+      proj == null -> emptyList()
+      proj.id == effectiveClockProject?.id -> predefinedMembers
+      isSoloRestricted -> listOf(viewModel.defaultSelfCrewMember())
+      else -> viewModel.predefinedMembersForProject(
+        project = proj,
+        extraMembers = extraMembersMap[proj.id].orEmpty(),
+        workerProfiles = workerProfiles,
+      )
+    }
+  }
   if (showPastAttendanceDialog && pastDialogProject != null) {
+    val rawWorkTypeForPast = pastDialogWorkTypeOverride ?: selectedTodayWorkType
+    val resolvedWorkTypeForPast = if (isCorporateSolo && rawWorkTypeForPast == AttendanceWorkType.PROYECTO) {
+      AttendanceWorkType.OFICINA
+    } else {
+      rawWorkTypeForPast
+    }
+    val resolvedCustomIdForPast = pastDialogCustomActivityIdOverride ?: selectedTodayCustomActivityId
+    val resolvedModalityForPast = if (isSoloRestricted || resolvedWorkTypeForPast != AttendanceWorkType.PROYECTO) {
+      AttendanceModality.NORMAL
+    } else {
+      pastDialogModalityOverride ?: selectedTodayModality
+    }
     AddPastAttendanceDialog(
       project = pastDialogProject,
-      inheritedWorkType = selectedTodayWorkType,
-      inheritedCustomActivityId = selectedTodayCustomActivityId,
-      inheritedModality = if (isSoloRestricted) AttendanceModality.NORMAL else selectedTodayModality,
-      predefinedMembers = predefinedMembers,
+      inheritedWorkType = resolvedWorkTypeForPast,
+      inheritedCustomActivityId = resolvedCustomIdForPast,
+      inheritedModality = resolvedModalityForPast,
+      predefinedMembers = pastDialogPredefinedMembers,
       allRecords = allRecords,
       workerProfiles = workerProfiles,
       defaultSelf = viewModel.defaultSelfCrewMember(),
       isSoloRestricted = isSoloRestricted,
       initialDateKey = pastDialogInitialDateKey,
       initialSelectedMembers = pastDialogInitialMembers,
+      initialExistingRecord = pastDialogExistingRecord,
+      isModifyMode = pastDialogIsModifyMode,
       codeCatalog = workspaceCodeCatalog,
-      approvalNoticeForProject = { chosenProj, alreadyRegistered ->
+      approvalNoticeForProject = { chosenProj, _ ->
         val isProjApproverAdmin = viewModel.effectiveIsApproverAdmin(chosenProj, capabilities.activePreview)
-        val isProjAdminAny = viewModel.effectiveIsAdmin(chosenProj, capabilities.activePreview)
-        val isProjSupervisor = viewModel.effectiveIsSupervisor(chosenProj, capabilities.activePreview)
-        when {
-          isProjApproverAdmin -> null
-          isProjAdminAny -> "Como Administrativo Corporativo registrar o editar fechas anteriores se envía a aprobación."
-          alreadyRegistered -> "Esta fecha ya está marcada: modificarla enviará una solicitud al Administrativo."
-          isProjSupervisor -> "Como Supervisor puedes registrar fechas anteriores nuevas; editar fechas ya marcadas requiere Administrativo."
-          else -> "Registrar una fecha anterior enviará una solicitud para autorización de Supervisor o Administrativo."
-        }
+        if (isProjApproverAdmin) null else "Requiere autorización Gold/Platinum"
       },
       hasLocationPermission = hasLocationPermission,
       isLocatingLocation = isLocatingLocation,
@@ -1685,6 +1917,12 @@ fun AttendanceScreen(
         showPastAttendanceDialog = false
         pastDialogInitialDateKey = null
         pastDialogInitialMembers = null
+        pastDialogTargetProject = null
+        pastDialogWorkTypeOverride = null
+        pastDialogCustomActivityIdOverride = null
+        pastDialogModalityOverride = null
+        pastDialogExistingRecord = null
+        pastDialogIsModifyMode = false
       },
       onSave = { proj, utcMillis, members, entry, exit, lunchTime, _, note, workType, customActivityId, modality, lat, lon ->
         viewModel.savePastAttendance(
@@ -1705,6 +1943,12 @@ fun AttendanceScreen(
         showPastAttendanceDialog = false
         pastDialogInitialDateKey = null
         pastDialogInitialMembers = null
+        pastDialogTargetProject = null
+        pastDialogWorkTypeOverride = null
+        pastDialogCustomActivityIdOverride = null
+        pastDialogModalityOverride = null
+        pastDialogExistingRecord = null
+        pastDialogIsModifyMode = false
       },
     )
   }
@@ -1723,6 +1967,7 @@ fun AttendanceScreen(
       policiesByProject = overtimePolicyByProject,
       fallbackPolicy = overtimePolicy,
       initialMarkingSettings = attendanceMarkingSettings,
+      workerProfiles = workerProfiles,
       onDismiss = { showOvertimeConfigDialog = false },
       onSaveMarkingSettings = { settings ->
         viewModel.saveAttendanceMarkingSettings(settings)
@@ -1777,18 +2022,84 @@ fun AttendanceScreen(
       workerProfiles = workerProfiles,
       projects = activeProjects,
       todayKey = todayKey,
+      showLocationSummary = isAdminPlatinumOrGold,
       onRegisterHoursForDate = { dk ->
         val ficha = resolveWorkerProfileForIdentity(workerProfiles, targetEmail)
+        val isTargetCorporate = ficha?.role.equals("ADMIN", ignoreCase = true) &&
+          ficha?.adminTier.equals("CORPORATE", ignoreCase = true)
         val prefilled = CrewMember(
           email = targetEmail,
           displayName = targetName,
           userCode = ficha?.userCode.orEmpty(),
         )
+        val assignedId = if (isTargetCorporate) {
+          STANDALONE_OFICINA_PROJECT_ID
+        } else {
+          resolveAssignedProjectForAttendanceMember(
+            memberEmail = targetEmail,
+            preferredProjectId = "",
+            activeProjects = activeProjects,
+            workerProfiles = workerProfiles,
+          )
+        }
+        val assignedProj = when (assignedId) {
+          STANDALONE_OFICINA_PROJECT_ID -> viewModel.standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+          STANDALONE_BODEGA_PROJECT_ID -> viewModel.standaloneScheduleTarget(STANDALONE_BODEGA_PROJECT_ID)
+          else -> projectsById[assignedId]
+        }
+        val assignedWt = when (assignedId) {
+          STANDALONE_OFICINA_PROJECT_ID -> AttendanceWorkType.OFICINA
+          STANDALONE_BODEGA_PROJECT_ID -> AttendanceWorkType.BODEGA
+          else -> if (isTargetCorporate) AttendanceWorkType.OFICINA else null
+        }
         profileStatsTarget = null
+        pastDialogTargetProject = assignedProj
+        pastDialogWorkTypeOverride = assignedWt
+        pastDialogCustomActivityIdOverride = null
+        pastDialogModalityOverride = null
+        pastDialogExistingRecord = null
+        pastDialogIsModifyMode = false
         pastDialogInitialDateKey = dk
         pastDialogInitialMembers = if (targetEmail.isNotBlank()) listOf(prefilled) else null
         requestOrRefreshLocation()
         showPastAttendanceDialog = true
+      },
+      onModifyDateHours = { day ->
+        val existingRec = day.records.firstOrNull {
+          !it.id.startsWith("auto_") &&
+            (it.entryTime.isNotBlank() || it.exitTime.isNotBlank() || it.resolvedWorkType == AttendanceWorkType.CASA)
+        }
+        if (existingRec != null) {
+          val ficha = resolveWorkerProfileForIdentity(workerProfiles, targetEmail)
+          val isTargetCorporate = ficha?.role.equals("ADMIN", ignoreCase = true) &&
+            ficha?.adminTier.equals("CORPORATE", ignoreCase = true)
+          val clampedToOficina = isTargetCorporate && existingRec.resolvedWorkType == AttendanceWorkType.PROYECTO
+          val prefilled = CrewMember(
+            email = targetEmail,
+            displayName = targetName,
+            userCode = ficha?.userCode.orEmpty(),
+          )
+          val targetProj = if (clampedToOficina) {
+            viewModel.standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+          } else {
+            projectsById[existingRec.projectId]
+              ?: viewModel.resolveProjectForRecordOrRequest(existingRec.projectId, existingRec.adminEmails)
+              ?: if (isStandaloneAttendanceProjectId(existingRec.projectId)) {
+                viewModel.standaloneScheduleTarget(existingRec.projectId)
+              } else null
+          }
+          profileStatsTarget = null
+          pastDialogTargetProject = targetProj
+          pastDialogWorkTypeOverride = if (clampedToOficina) AttendanceWorkType.OFICINA else existingRec.resolvedWorkType
+          pastDialogCustomActivityIdOverride = existingRec.customActivityId
+          pastDialogModalityOverride = if (clampedToOficina) AttendanceModality.NORMAL else existingRec.resolvedModality
+          pastDialogExistingRecord = existingRec
+          pastDialogIsModifyMode = true
+          pastDialogInitialDateKey = day.dateKey
+          pastDialogInitialMembers = if (targetEmail.isNotBlank()) listOf(prefilled) else null
+          requestOrRefreshLocation()
+          showPastAttendanceDialog = true
+        }
       },
     )
   }
@@ -2155,7 +2466,7 @@ private fun AttendanceHistoryCard(
           if (markerLabel != null || auditTime != null) {
             Text(
               text = buildString {
-                if (markerLabel != null) append("Registrado por $markerLabel")
+                if (markerLabel != null) append(markerLabel)
                 if (auditTime != null) {
                   if (isNotEmpty()) append(" · ")
                   append(auditTime)
@@ -2214,7 +2525,7 @@ private fun AttendanceHistoryCard(
           ) {
             Icon(Icons.Rounded.Home, contentDescription = null, tint = casaColor, modifier = Modifier.size(18.dp))
             Text(
-              text = "Modalidad: En casa",
+              text = "En casa",
               style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
               color = casaColor,
             )
@@ -2248,9 +2559,10 @@ private fun AttendanceHistoryCard(
             ) {
               Icon(Icons.Rounded.Login, contentDescription = null, tint = completeColor, modifier = Modifier.size(16.dp))
               Text(
-                text = "Ingreso: ${record.entryTime.ifBlank { "—" }}",
+                text = "Ing: ${record.entryTime.ifBlank { "—" }}",
                 style = MonoMetricStyle.copy(
                   fontSize = 13.sp,
+                  fontWeight = FontWeight.Bold,
                   color = if (record.entryTime.isNotBlank()) completeColor else MaterialTheme.colorScheme.onSurfaceVariant,
                 ),
               )
@@ -2280,9 +2592,10 @@ private fun AttendanceHistoryCard(
             ) {
               Icon(Icons.Rounded.Logout, contentDescription = null, tint = exitColor, modifier = Modifier.size(16.dp))
               Text(
-                text = "Salida: ${record.exitTime.ifBlank { "—" }}",
+                text = "Sal: ${record.exitTime.ifBlank { "—" }}",
                 style = MonoMetricStyle.copy(
                   fontSize = 13.sp,
+                  fontWeight = FontWeight.Bold,
                   color = if (record.exitTime.isNotBlank()) exitColor else MaterialTheme.colorScheme.onSurfaceVariant,
                 ),
               )
@@ -2318,11 +2631,9 @@ private fun AttendanceHistoryCard(
               )
               Text(
                 text = if (hasLunch) {
-                  "Almuerzo: ${formatLunchWindow(record.lunchTime)}"
-                } else if (canEditTimes) {
-                  "Almuerzo (1h): Marcar"
+                  formatLunchWindow(record.lunchTime)
                 } else {
-                  "Almuerzo: —"
+                  "Almuerzo"
                 },
                 style = MonoMetricStyle.copy(
                   fontSize = 12.sp,
@@ -2439,9 +2750,9 @@ private fun GeneralAttendanceCalendarCard(
           )
           Text(
             text = if (selectedDateKey == todayKey) {
-              "Día actual: ${formatIsoDateShortDisplay(selectedDateKey)}"
+              "Hoy · ${formatIsoDateShortDisplay(selectedDateKey)}"
             } else {
-              "Seleccionado: ${formatIsoDateShortDisplay(selectedDateKey)}"
+              formatIsoDateShortDisplay(selectedDateKey)
             },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.primary,
@@ -2580,7 +2891,7 @@ private fun GeneralAttendanceCalendarCard(
       )
       if (dayOverview.markingMembers.isEmpty()) {
         Text(
-          text = "Nadie ha marcado ni enviado solicitud en ${dayOverview.displayDate}.",
+          text = "Sin marcaciones",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -2593,11 +2904,15 @@ private fun GeneralAttendanceCalendarCard(
           dayOverview.markingMembers.forEach { member ->
             val dotColor = when {
               member.hasPendingRequest && !member.hasRealRecord -> amberColor
+              member.hasRealRecord && member.workType != AttendanceWorkType.CASA &&
+                member.entryTime.isNotBlank() && member.exitTime.isBlank() -> amberColor
               member.workType == AttendanceWorkType.CASA -> casaColor
               else -> greenColor
             }
             val subHint = when {
               member.hasPendingRequest && !member.hasRealRecord -> "Solic."
+              member.hasRealRecord && member.workType != AttendanceWorkType.CASA &&
+                member.entryTime.isNotBlank() && member.exitTime.isBlank() -> "${member.entryTime} (ing)"
               member.entryTime.isNotBlank() -> member.entryTime
               else -> member.workType.excelLabel
             }
@@ -2656,7 +2971,7 @@ private fun GeneralAttendanceCalendarCard(
       )
       if (dayOverview.unmarkedMembers.isEmpty()) {
         Text(
-          text = "Todos los usuarios con ficha activa tienen marca o solicitud este día.",
+          text = "Todos marcados",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -2844,7 +3159,7 @@ private fun GroupedAttendanceHistoryCard(
           )
           if (markerLabel != null) {
             Text(
-              text = "Registrado por $markerLabel",
+              text = markerLabel,
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2881,8 +3196,12 @@ private fun GroupedAttendanceHistoryCard(
             ) {
               Icon(Icons.Rounded.Login, contentDescription = null, tint = completeColor, modifier = Modifier.size(16.dp))
               Text(
-                text = "Ingreso: ${group.entryTime.ifBlank { "—" }}",
-                style = MonoMetricStyle.copy(fontSize = 13.sp, color = if (group.entryTime.isNotBlank()) completeColor else MaterialTheme.colorScheme.onSurfaceVariant),
+                text = "Ing: ${group.entryTime.ifBlank { "—" }}",
+                style = MonoMetricStyle.copy(
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = if (group.entryTime.isNotBlank()) completeColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
               )
             }
           }
@@ -2899,8 +3218,12 @@ private fun GroupedAttendanceHistoryCard(
             ) {
               Icon(Icons.Rounded.Logout, contentDescription = null, tint = exitColor, modifier = Modifier.size(16.dp))
               Text(
-                text = "Salida: ${group.exitTime.ifBlank { "—" }}",
-                style = MonoMetricStyle.copy(fontSize = 13.sp, color = if (group.exitTime.isNotBlank()) exitColor else MaterialTheme.colorScheme.onSurfaceVariant),
+                text = "Sal: ${group.exitTime.ifBlank { "—" }}",
+                style = MonoMetricStyle.copy(
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = if (group.exitTime.isNotBlank()) exitColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
               )
             }
           }
@@ -2967,7 +3290,7 @@ private fun GroupedAttendanceHistoryCard(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
           Icon(Icons.Rounded.Groups, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
           Text(
-            text = if (membersExpanded) "Ocultar edición por integrante" else "Editar / gestionar por integrante",
+            text = if (membersExpanded) "Ocultar integrantes" else "Integrantes (${group.records.size})",
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = MaterialTheme.colorScheme.primary,
           )
@@ -3035,7 +3358,7 @@ private fun GroupedAttendanceHistoryCard(
                   TextButton(onClick = { onLinkEmail(rec) }) {
                     Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Vincular correo Google")
+                    Text("Vincular correo")
                   }
                 }
                 if (canEditAny && rec.resolvedWorkType != AttendanceWorkType.CASA) {
@@ -3046,14 +3369,34 @@ private fun GroupedAttendanceHistoryCard(
                     OutlinedButton(
                       onClick = { onEditEntryTime(rec) },
                       modifier = Modifier.heightIn(min = 48.dp),
+                      colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(
+                        containerColor = completeColor.copy(alpha = if (rec.entryTime.isNotBlank()) 0.14f else 0.04f),
+                        contentColor = if (rec.entryTime.isNotBlank()) completeColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                      ),
+                      border = BorderStroke(1.dp, completeColor.copy(alpha = if (rec.entryTime.isNotBlank()) 0.45f else 0.25f)),
                     ) {
-                      Text("Ing: ${rec.entryTime.ifBlank { "—" }}")
+                      Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(14.dp))
+                      Spacer(modifier = Modifier.width(4.dp))
+                      Text(
+                        text = "Ing: ${rec.entryTime.ifBlank { "—" }}",
+                        style = MonoMetricStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                      )
                     }
                     OutlinedButton(
                       onClick = { onEditExitTime(rec) },
                       modifier = Modifier.heightIn(min = 48.dp),
+                      colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(
+                        containerColor = exitColor.copy(alpha = if (rec.exitTime.isNotBlank()) 0.14f else 0.04f),
+                        contentColor = if (rec.exitTime.isNotBlank()) exitColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                      ),
+                      border = BorderStroke(1.dp, exitColor.copy(alpha = if (rec.exitTime.isNotBlank()) 0.45f else 0.25f)),
                     ) {
-                      Text("Sal: ${rec.exitTime.ifBlank { "—" }}")
+                      Icon(Icons.Rounded.Logout, contentDescription = null, modifier = Modifier.size(14.dp))
+                      Spacer(modifier = Modifier.width(4.dp))
+                      Text(
+                        text = "Sal: ${rec.exitTime.ifBlank { "—" }}",
+                        style = MonoMetricStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                      )
                     }
                     OutlinedButton(
                       onClick = { onEditLunchTime(rec) },

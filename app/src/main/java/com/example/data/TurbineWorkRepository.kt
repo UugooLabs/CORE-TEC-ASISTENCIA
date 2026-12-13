@@ -52,6 +52,7 @@ import com.example.model.ProjectTask
 import com.example.model.ProjectType
 import com.example.model.TaskStage
 import com.example.model.TaskVoiceNote
+import com.example.model.UserAttendanceMarkingSetting
 import com.example.model.WorkerProfile
 import com.example.model.WorkerProjectAssignment
 import com.example.model.WorkspaceAdminsConfig
@@ -4604,10 +4605,28 @@ class TurbineWorkRepository(
           if (!snapshot.exists()) {
             null
           } else {
+            val rawUserSettings = snapshot.get("userSettings") as? Map<*, *>
+            val parsedUserSettings = buildMap<String, UserAttendanceMarkingSetting> {
+              rawUserSettings?.forEach { (k, v) ->
+                val email = (k as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val m = v as? Map<*, *>
+                if (email.isNotBlank() && m != null) {
+                  put(
+                    email,
+                    UserAttendanceMarkingSetting(
+                      showViaje = (m["showViaje"] as? Boolean) ?: true,
+                      showCongreso = (m["showCongreso"] as? Boolean) ?: true,
+                      showCurso = (m["showCurso"] as? Boolean) ?: true,
+                    ),
+                  )
+                }
+              }
+            }
             AttendanceMarkingSettings(
               showViaje = snapshot.getBoolean("showViaje") ?: true,
               showCongreso = snapshot.getBoolean("showCongreso") ?: true,
               showCurso = snapshot.getBoolean("showCurso") ?: true,
+              userSettings = parsedUserSettings,
             )
           }
         }
@@ -4634,6 +4653,13 @@ class TurbineWorkRepository(
         IllegalStateException("Necesitas al menos un proyecto administrado por Platinum/Gold para guardar ajustes de marcado.")
       )
 
+      val cleanUserSettings = settings.userSettings.entries
+        .mapNotNull { (rawEmail, s) ->
+          val clean = rawEmail.trim().lowercase(Locale.ROOT)
+          if (clean.isBlank()) null else clean to s.toFirestoreMap()
+        }
+        .toMap()
+
       val docRef = workspaceConfigCollection().document("attendanceSettings")
       val existing = getDocumentCacheFirstOrNull(docRef)
       if (existing?.exists() != true) {
@@ -4643,6 +4669,7 @@ class TurbineWorkRepository(
           put("showViaje", settings.showViaje)
           put("showCongreso", settings.showCongreso)
           put("showCurso", settings.showCurso)
+          put("userSettings", cleanUserSettings)
           put("updatedByEmail", actorEmail)
           put("createdAt", FieldValue.serverTimestamp())
           put("updatedAt", FieldValue.serverTimestamp())
@@ -4654,6 +4681,7 @@ class TurbineWorkRepository(
           put("showViaje", settings.showViaje)
           put("showCongreso", settings.showCongreso)
           put("showCurso", settings.showCurso)
+          put("userSettings", cleanUserSettings)
           put("updatedByEmail", actorEmail)
           put("updatedAt", FieldValue.serverTimestamp())
         }
@@ -9016,18 +9044,11 @@ class TurbineWorkRepository(
         "El Administrativo Corporativo no aprueba solicitudes; solo recibe confirmaciones de las suyas."
       }
       val isApproverAdmin = isAdmin && !isCorporateAdmin
-      val isSupervisor = project.isSupervisor(actorEmail)
-      if (type.requiresAdminOnly) {
-        require(isApproverAdmin) { "Solo un Administrativo habilitado puede aprobar ediciones o eliminaciones." }
-      } else {
-        require(isApproverAdmin || isSupervisor) { "Solo un Supervisor o Administrativo puede autorizar esta solicitud." }
+      require(isApproverAdmin) {
+        "Solo Administrativo Gold o Platinum puede autorizar esta solicitud."
       }
       require(request.id.isNotBlank()) { "Solicitud inválida." }
-      val resolvedByRole = if (isApproverAdmin) {
-        CollaboratorRole.ADMIN.name
-      } else {
-        CollaboratorRole.SUPERVISOR.name
-      }
+      val resolvedByRole = CollaboratorRole.ADMIN.name
 
       val reqRef = approvalsCollection(project.id).document(request.id)
       val nowMillis = System.currentTimeMillis()
@@ -9343,18 +9364,11 @@ class TurbineWorkRepository(
         "El Administrativo Corporativo no rechaza solicitudes; solo recibe confirmaciones de las suyas."
       }
       val isApproverAdmin = isAdmin && !isCorporateAdmin
-      val isSupervisor = project.isSupervisor(actorEmail)
-      if (type.requiresAdminOnly) {
-        require(isApproverAdmin) { "Solo un Administrativo habilitado puede rechazar ediciones o eliminaciones." }
-      } else {
-        require(isApproverAdmin || isSupervisor) { "Solo un Supervisor o Administrativo puede gestionar esta solicitud." }
+      require(isApproverAdmin) {
+        "Solo Administrativo Gold o Platinum puede gestionar esta solicitud."
       }
       require(request.id.isNotBlank()) { "Solicitud inválida." }
-      val resolvedByRole = if (isApproverAdmin) {
-        CollaboratorRole.ADMIN.name
-      } else {
-        CollaboratorRole.SUPERVISOR.name
-      }
+      val resolvedByRole = CollaboratorRole.ADMIN.name
 
       approvalsCollection(project.id).document(request.id).update(
         mapOf(

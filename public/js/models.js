@@ -188,19 +188,66 @@ export function defaultAttendanceMarkingSettings() {
     showViaje: true,
     showCongreso: true,
     showCurso: true,
+    userSettings: {},
   };
 }
 
 export function normalizeAttendanceMarkingSettings(raw) {
+  const userSettings = {};
+  if (raw?.userSettings && typeof raw.userSettings === 'object') {
+    for (const [k, v] of Object.entries(raw.userSettings)) {
+      const cleanEmail = normalizeEmail(k);
+      if (!cleanEmail || !v || typeof v !== 'object') continue;
+      userSettings[cleanEmail] = {
+        showViaje: v.showViaje !== false,
+        showCongreso: v.showCongreso !== false,
+        showCurso: v.showCurso !== false,
+      };
+    }
+  }
   return {
     showViaje: raw?.showViaje !== false,
     showCongreso: raw?.showCongreso !== false,
     showCurso: raw?.showCurso !== false,
+    userSettings,
   };
 }
 
-export function isWorkTypeEnabledBySettings(workType, markingSettings = defaultAttendanceMarkingSettings()) {
+export function resolveMarkingSettingsForUser(markingSettings = defaultAttendanceMarkingSettings(), userEmail = '') {
   const s = normalizeAttendanceMarkingSettings(markingSettings);
+  const cleanEmail = normalizeEmail(userEmail);
+  if (cleanEmail && s.userSettings?.[cleanEmail]) {
+    return s.userSettings[cleanEmail];
+  }
+  return {
+    showViaje: s.showViaje,
+    showCongreso: s.showCongreso,
+    showCurso: s.showCurso,
+  };
+}
+
+export function disableMarkingSettingsForAll(markingSettings = defaultAttendanceMarkingSettings(), emails = []) {
+  const s = normalizeAttendanceMarkingSettings(markingSettings);
+  const nextUsers = {};
+  const allOff = { showViaje: false, showCongreso: false, showCurso: false };
+  for (const k of Object.keys(s.userSettings || {})) {
+    const clean = normalizeEmail(k);
+    if (clean) nextUsers[clean] = { ...allOff };
+  }
+  for (const em of emails || []) {
+    const clean = normalizeEmail(em);
+    if (clean) nextUsers[clean] = { ...allOff };
+  }
+  return {
+    showViaje: false,
+    showCongreso: false,
+    showCurso: false,
+    userSettings: nextUsers,
+  };
+}
+
+export function isWorkTypeEnabledBySettings(workType, markingSettings = defaultAttendanceMarkingSettings(), userEmail = '') {
+  const s = resolveMarkingSettingsForUser(markingSettings, userEmail);
   const wt = String(workType || 'PROYECTO').trim().toUpperCase();
   if (wt === 'VIAJE') return s.showViaje;
   if (wt === 'CONGRESO') return s.showCongreso;
@@ -212,17 +259,28 @@ export function selectableWorkTypesFor(
   isCorporateSolo = false,
   isBodegueroSolo = false,
   includeProyecto = true,
-  markingSettings = defaultAttendanceMarkingSettings()
+  markingSettings = defaultAttendanceMarkingSettings(),
+  userEmail = ''
 ) {
   let list;
   if (isCorporateSolo) list = [...CORPORATE_SOLO_WORK_TYPES];
   else if (isBodegueroSolo) list = [...BODEGUERO_SOLO_WORK_TYPES];
   else list = includeProyecto ? [...PAST_WORK_TYPES] : [...TODAY_FIXED_WORK_TYPES];
-  return list.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings));
+  return list.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings, userEmail));
 }
 
-export function pastSelectableTypesFor(markingSettings = defaultAttendanceMarkingSettings()) {
-  return PAST_WORK_TYPES.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings));
+export function pastSelectableTypesFor(
+  markingSettings = defaultAttendanceMarkingSettings(),
+  userEmail = '',
+  isCorporateSolo = false,
+  isBodegueroSolo = false
+) {
+  const base = isCorporateSolo
+    ? CORPORATE_SOLO_WORK_TYPES
+    : isBodegueroSolo
+    ? BODEGUERO_SOLO_WORK_TYPES
+    : PAST_WORK_TYPES;
+  return base.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings, userEmail));
 }
 
 export function allowsCrewSelectionForWorkType(workType) {
@@ -286,9 +344,9 @@ export const MODALITIES = {
 };
 
 export const APPROVAL_TYPES = {
-  ENTRY: { id: 'ENTRY', label: 'Registro de ingreso', requiresAdminOnly: false },
-  MANUAL_ENTRY: { id: 'MANUAL_ENTRY', label: 'Hora de ingreso manual', requiresAdminOnly: false },
-  PAST_DATE: { id: 'PAST_DATE', label: 'Registro de fecha anterior', requiresAdminOnly: false },
+  ENTRY: { id: 'ENTRY', label: 'Registro de ingreso', requiresAdminOnly: true },
+  MANUAL_ENTRY: { id: 'MANUAL_ENTRY', label: 'Hora de ingreso manual', requiresAdminOnly: true },
+  PAST_DATE: { id: 'PAST_DATE', label: 'Registro de fecha anterior', requiresAdminOnly: true },
   EDIT_ATTENDANCE: { id: 'EDIT_ATTENDANCE', label: 'Edición de asistencia marcada', requiresAdminOnly: true },
   DELETE_ATTENDANCE: { id: 'DELETE_ATTENDANCE', label: 'Eliminación de asistencia marcada', requiresAdminOnly: true },
 };
@@ -482,6 +540,12 @@ export function computeRealAdminTier(projects, workerProfiles, emailLower, uid) 
     return 'PLATINUM';
   }
   const projectTiers = adminProjs.map((p) => adminTierForEmail(p, emailLower)).filter(Boolean);
+  if (projectTiers.includes('PLATINUM')) {
+    return 'PLATINUM';
+  }
+  if (fichaTier === 'CORPORATE') {
+    return 'CORPORATE';
+  }
   if (projectTiers.length > 0) {
     return projectTiers.sort((a, b) => (ADMIN_TIERS[b]?.rank || 0) - (ADMIN_TIERS[a]?.rank || 0))[0];
   }
@@ -548,7 +612,7 @@ export function computeEffectiveCapabilities(
   const canSeeProjectsTab = hasWorkspaceAccess && effectiveTier !== 'CORPORATE' && !isBodegueroSolo;
   const canApproveAllAttendanceRequests = effectiveAdmin && effectiveTier !== 'CORPORATE';
   const canManageWorkerProfiles = canApproveAllAttendanceRequests;
-  const canApproveSupervisorInbox = canApproveAllAttendanceRequests || effectiveSupervisor;
+  const canApproveSupervisorInbox = canApproveAllAttendanceRequests;
 
   return {
     isWorkspaceLoading,
@@ -1369,6 +1433,10 @@ export function computeUserMonthlyProfileStats({
           : 'CASA';
     }
 
+    const hasMissingExit =
+      workedRecs.some((r) => String(r.workType || '').toUpperCase() !== 'CASA' && !!String(r.entryTime || '').trim()) &&
+      workedRecs.every((r) => !String(r.exitTime || '').trim());
+
     calendarDays.push({
       dayOfMonth: d,
       dateKey: dk,
@@ -1380,6 +1448,7 @@ export function computeUserMonthlyProfileStats({
       overtime50Minutes: extra50Mins,
       overtime100Minutes: extra100Mins,
       standbyMinutes: standbyMins,
+      hasMissingExit,
       records: filledByDate.get(dk) || [],
     });
   }
@@ -3298,6 +3367,45 @@ export function hasPendingEntryApprovalForDate({
   });
 }
 
+export function resolveAssignedProjectForAttendanceMember(
+  memberEmail,
+  preferredProjectId = '',
+  activeProjects = [],
+  workerProfiles = []
+) {
+  const clean = normalizeEmail(memberEmail);
+  const liveProjects = (activeProjects || []).filter((p) => !p.deleted);
+  const prof = resolveWorkerProfileForIdentity(workerProfiles, clean);
+  if (prof?.role === 'ADMIN' && String(prof?.adminTier || '').toUpperCase() === 'CORPORATE') {
+    return STANDALONE_OFICINA_PROJECT_ID;
+  }
+  const preferred = String(preferredProjectId || '').trim();
+  if (preferred && (isStandaloneAttendanceProjectId(preferred) || liveProjects.some((p) => p.id === preferred))) {
+    return preferred;
+  }
+  for (const a of prof?.projectAssignments || []) {
+    const pid = String(a?.projectId || '').trim();
+    if (pid && liveProjects.some((p) => p.id === pid)) return pid;
+  }
+  if (clean) {
+    const found = liveProjects.find(
+      (p) =>
+        normalizeEmail(p.ownerEmail) === clean ||
+        (p.adminEmails || []).some((e) => normalizeEmail(e) === clean) ||
+        (p.supervisorEmails || []).some((e) => normalizeEmail(e) === clean) ||
+        (p.bodegueroEmails || []).some((e) => normalizeEmail(e) === clean) ||
+        (p.editorEmails || []).some((e) => normalizeEmail(e) === clean) ||
+        (p.memberEmails || []).some((e) => normalizeEmail(e) === clean) ||
+        (p.crewRoster || []).some((m) => normalizeEmail(m.email) === clean)
+    );
+    if (found) return found.id;
+  }
+  if (prof?.role === 'BODEGUERO' && !prof?.temporaryWarehouseKeeper) {
+    return STANDALONE_BODEGA_PROJECT_ID;
+  }
+  return liveProjects[0]?.id || '';
+}
+
 export function buildGeneralAttendanceDayOverview({
   dateKey,
   workerProfiles = [],
@@ -3374,6 +3482,13 @@ export function buildGeneralAttendanceDayOverview({
       else if (entryTime && exitTime) statusLabel = `${entryTime} – ${exitTime}`;
       else if (entryTime) statusLabel = `Ingreso ${entryTime}`;
 
+      const assignedProjectId = resolveAssignedProjectForAttendanceMember(
+        email,
+        leadRec?.projectId || leadReq?.projectId || '',
+        activeProjects,
+        eligibleProfiles
+      );
+
       markingMembers.push({
         email,
         displayName,
@@ -3389,9 +3504,16 @@ export function buildGeneralAttendanceDayOverview({
         exitTime,
         placeLabel,
         statusLabel,
+        assignedProjectId,
         profile,
       });
     } else if (!isExempt) {
+      const assignedProjectId = resolveAssignedProjectForAttendanceMember(
+        email,
+        '',
+        activeProjects,
+        eligibleProfiles
+      );
       unmarkedMembers.push({
         email,
         displayName,
@@ -3407,6 +3529,7 @@ export function buildGeneralAttendanceDayOverview({
         exitTime: '',
         placeLabel: '',
         statusLabel: 'Sin registro',
+        assignedProjectId,
         profile,
       });
     }

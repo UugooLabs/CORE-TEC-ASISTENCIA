@@ -1400,7 +1400,7 @@ class WindWorkModelsTest {
     assertEquals(true, normalCap.canSeeProjectsTab)
     assertEquals(true, normalCap.canApproveAllAttendanceRequests)
 
-    // Supervisor can approve basic inbox items, NOT admin-only edit/delete
+    // Only Administrativo Gold and Platinum can approve attendance requests (not Supervisor)
     val supervisorCap = com.example.model.EffectiveUserCapabilities(
       isRealPlatinum = false,
       realAdminTier = null,
@@ -1410,7 +1410,7 @@ class WindWorkModelsTest {
       isAnySupervisorEffective = true,
       effectiveAdminTier = null,
     )
-    assertEquals(true, supervisorCap.canApproveSupervisorInbox)
+    assertEquals(false, supervisorCap.canApproveSupervisorInbox)
     assertEquals(false, supervisorCap.canApproveAllAttendanceRequests)
     assertEquals(
       com.example.model.RolePreviewOption.ADMIN_CORPORATE,
@@ -1424,9 +1424,9 @@ class WindWorkModelsTest {
 
   @Test
   fun approvalRequestTypes_distinguishSupervisorVsAdminOnlyResolution() {
-    assertEquals(false, com.example.model.ApprovalRequestType.ENTRY.requiresAdminOnly)
-    assertEquals(false, com.example.model.ApprovalRequestType.MANUAL_ENTRY.requiresAdminOnly)
-    assertEquals(false, com.example.model.ApprovalRequestType.PAST_DATE.requiresAdminOnly)
+    assertEquals(true, com.example.model.ApprovalRequestType.ENTRY.requiresAdminOnly)
+    assertEquals(true, com.example.model.ApprovalRequestType.MANUAL_ENTRY.requiresAdminOnly)
+    assertEquals(true, com.example.model.ApprovalRequestType.PAST_DATE.requiresAdminOnly)
     assertEquals(true, com.example.model.ApprovalRequestType.EDIT_ATTENDANCE.requiresAdminOnly)
     assertEquals(true, com.example.model.ApprovalRequestType.DELETE_ATTENDANCE.requiresAdminOnly)
 
@@ -4041,5 +4041,150 @@ Lote</t></si>
     assertEquals(3, monthMap["2026-12-01"]?.markingCount)
     assertEquals(1, monthMap["2026-12-01"]?.pendingCount)
     assertEquals(1, monthMap["2026-12-01"]?.unmarkedCount)
+  }
+
+  @Test
+  fun perUserMarkingSettings_disableAll_missingExit_andAssignedProjectResolution() {
+    // 1. Per-user marking settings & "Desactivar para todos"
+    val settings = com.example.model.AttendanceMarkingSettings(
+      showViaje = true,
+      showCongreso = true,
+      showCurso = false,
+      userSettings = mapOf(
+        "juan@acme.com" to com.example.model.UserAttendanceMarkingSetting(
+          showViaje = false,
+          showCongreso = true,
+          showCurso = true,
+        )
+      ),
+    )
+    assertEquals(false, settings.isWorkTypeEnabled(com.example.model.AttendanceWorkType.VIAJE, "juan@acme.com"))
+    assertEquals(true, settings.isWorkTypeEnabled(com.example.model.AttendanceWorkType.CURSO, "juan@acme.com"))
+    assertEquals(true, settings.isWorkTypeEnabled(com.example.model.AttendanceWorkType.VIAJE, "otro@acme.com"))
+    assertEquals(false, settings.isWorkTypeEnabled(com.example.model.AttendanceWorkType.CURSO, "otro@acme.com"))
+
+    val disabled = settings.disabledForAll(listOf("juan@acme.com", "otro@acme.com"))
+    assertEquals(false, disabled.showViaje)
+    assertEquals(false, disabled.showCongreso)
+    assertEquals(false, disabled.showCurso)
+    assertEquals(false, disabled.isWorkTypeEnabled(com.example.model.AttendanceWorkType.VIAJE, "juan@acme.com"))
+    assertEquals(false, disabled.isWorkTypeEnabled(com.example.model.AttendanceWorkType.CURSO, "otro@acme.com"))
+
+    // 2. hasMissingExit when entry exists without exit, cleared when exit is added
+    val p = com.example.model.Project(
+      id = "p_m1",
+      name = "Parque Eolico Norte",
+      memberEmails = listOf("juan@acme.com"),
+      editorEmails = listOf("juan@acme.com"),
+    )
+    val corpProf = com.example.model.WorkerProfile(
+      id = "wp_corp",
+      email = "corp@acme.com",
+      displayName = "Sofia Corp",
+      role = "ADMIN",
+      adminTier = "CORPORATE",
+      userCode = "C-01",
+    )
+    val bodProf = com.example.model.WorkerProfile(
+      id = "wp_bod",
+      email = "bod@acme.com",
+      displayName = "Luis Bod",
+      role = "BODEGUERO",
+      userCode = "B-01",
+    )
+    val juanProf = com.example.model.WorkerProfile(
+      id = "wp_juan",
+      email = "juan@acme.com",
+      displayName = "Juan Tec",
+      role = "EDITOR",
+      userCode = "T-01",
+      projectAssignments = listOf(com.example.model.WorkerProjectAssignment(projectId = "p_m1")),
+    )
+    val recs = listOf(
+      com.example.model.AttendanceRecord(
+        id = "r_no_exit",
+        projectId = "p_m1",
+        projectName = "Parque Eolico Norte",
+        userEmail = "juan@acme.com",
+        userName = "Juan Tec",
+        dateKey = "2026-12-04",
+        displayDate = "04/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "",
+        workType = "PROYECTO",
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r_full",
+        projectId = "p_m1",
+        projectName = "Parque Eolico Norte",
+        userEmail = "juan@acme.com",
+        userName = "Juan Tec",
+        dateKey = "2026-12-05",
+        displayDate = "05/12/2026",
+        monthKey = "2026-12",
+        entryTime = "08:00",
+        exitTime = "18:00",
+        workType = "PROYECTO",
+      ),
+    )
+    val stats = com.example.model.computeUserMonthlyProfileStats(
+      allRecords = recs,
+      monthKey = "2026-12",
+      targetUserEmail = "juan@acme.com",
+      targetDisplayName = "Juan Tec",
+      projects = listOf(p),
+      workerProfiles = listOf(juanProf),
+      asOfDateKey = "2026-12-05",
+    )
+    assertEquals(true, stats.calendarDays.first { it.dayOfMonth == 4 }.hasMissingExit)
+    assertEquals(false, stats.calendarDays.first { it.dayOfMonth == 5 }.hasMissingExit)
+
+    // 3. Assigned project routing for technical, corporate, and bodeguero profiles
+    val allProfs = listOf(juanProf, corpProf, bodProf)
+    assertEquals(
+      "p_m1",
+      com.example.model.resolveAssignedProjectForAttendanceMember("juan@acme.com", "", listOf(p), allProfs),
+    )
+    assertEquals(
+      com.example.model.STANDALONE_OFICINA_PROJECT_ID,
+      com.example.model.resolveAssignedProjectForAttendanceMember("corp@acme.com", "", listOf(p), allProfs),
+    )
+    assertEquals(
+      com.example.model.STANDALONE_BODEGA_PROJECT_ID,
+      com.example.model.resolveAssignedProjectForAttendanceMember("bod@acme.com", "", listOf(p), allProfs),
+    )
+    val projWithCorpMember = p.copy(
+      adminEmails = listOf("corp@acme.com"),
+      memberEmails = listOf("juan@acme.com", "corp@acme.com"),
+    )
+    assertEquals(
+      com.example.model.STANDALONE_OFICINA_PROJECT_ID,
+      com.example.model.resolveAssignedProjectForAttendanceMember("corp@acme.com", "", listOf(projWithCorpMember), allProfs),
+    )
+
+    // 4. Corporate + temporaryWarehouseKeeper never gets PROYECTO and stays routed to OFICINA
+    val corpTempBodProf = corpProf.copy(
+      temporaryWarehouseKeeper = true,
+      projectAssignments = listOf(com.example.model.WorkerProjectAssignment(projectId = "p_m1")),
+    )
+    assertEquals(
+      com.example.model.STANDALONE_OFICINA_PROJECT_ID,
+      com.example.model.resolveAssignedProjectForAttendanceMember(
+        memberEmail = "corp@acme.com",
+        preferredProjectId = "p_m1",
+        activeProjects = listOf(projWithCorpMember),
+        workerProfiles = listOf(juanProf, corpTempBodProf),
+      ),
+    )
+    val pastTypesForCorp = com.example.model.AttendanceWorkType.pastSelectableTypesFor(
+      markingSettings = settings,
+      userEmail = "corp@acme.com",
+      isCorporateSolo = true,
+      isBodegueroSolo = false,
+    )
+    assertEquals(false, com.example.model.AttendanceWorkType.PROYECTO in pastTypesForCorp)
+    assertEquals(true, com.example.model.AttendanceWorkType.OFICINA in pastTypesForCorp)
+    assertEquals(true, com.example.model.AttendanceWorkType.VIAJE in pastTypesForCorp)
   }
 }

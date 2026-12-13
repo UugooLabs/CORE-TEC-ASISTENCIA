@@ -671,7 +671,7 @@ test("WorkerProfiles: only Administrativo can create/edit/delete fichas; Técnic
   await assertSucceeds(aliceDb.collection("workerProfiles").doc("wp_carol").delete());
 });
 
-test("Supervisor and ApprovalRequests inbox: Supervisor approves ENTRY/MANUAL/PAST_DATE; only Admin edits/deletes marked attendance", async () => {
+test("ApprovalRequests inbox: Supervisor cannot approve ENTRY/MANUAL/PAST_DATE; only Platinum/Gold Admin approves requests and edits/deletes marked attendance", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
   const supDb = testEnv.authenticatedContext(SUP_UID, { email: SUP_EMAIL, email_verified: true }).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
@@ -727,7 +727,7 @@ test("Supervisor and ApprovalRequests inbox: Supervisor approves ENTRY/MANUAL/PA
     updatedAt: ts,
   });
 
-  // Bob submits MANUAL_ENTRY & PAST_DATE & EDIT_ATTENDANCE & DELETE_ATTENDANCE
+  // Bob submits MANUAL_ENTRY & EDIT_ATTENDANCE & DELETE_ATTENDANCE
   const reqManualRef = bobDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_manual");
   const reqEditRef = bobDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_edit");
   const reqDeleteRef = bobDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_delete");
@@ -748,8 +748,8 @@ test("Supervisor and ApprovalRequests inbox: Supervisor approves ENTRY/MANUAL/PA
     })
   );
 
-  // Supervisor CAN approve Bob's MANUAL_ENTRY and create the approved attendance record preserving requester markedByEmail
-  await assertSucceeds(
+  // Supervisor CANNOT approve MANUAL_ENTRY or write Bob's attendance record (Platinum/Gold Admin only)
+  await assertFails(
     supDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_manual").update({
       status: "APPROVED",
       resolvedByEmail: SUP_EMAIL,
@@ -760,9 +760,52 @@ test("Supervisor and ApprovalRequests inbox: Supervisor approves ENTRY/MANUAL/PA
       updatedAt: new Date(Date.now() - 1000),
     })
   );
+  await assertFails(
+    supDb.collection("projects").doc("proj_inbox").collection("attendance").doc("bob_at_example_com_2026-12-01").set({
+      ownerId: ALICE_UID,
+      userId: "member_bob_at_example_com",
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      markedByEmail: BOB_EMAIL,
+      markedByName: "Bob",
+      markedAtMillis: Date.now(),
+      projectId: "proj_inbox",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      memberEmails: members,
+      editorEmails: editors,
+      supervisorEmails: supervisors,
+      adminEmails: admins,
+      dateKey: "2026-12-01",
+      displayDate: "01/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "17:00",
+      holiday: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Administrativo Platinum Alice CAN approve Bob's MANUAL_ENTRY and create the approved attendance record preserving requester markedByEmail
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_inbox").collection("approvalRequests").doc("req_manual").update({
+      status: "APPROVED",
+      resolvedByEmail: ALICE_EMAIL,
+      resolvedByName: "Alice",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
   const attDocRef = aliceDb.collection("projects").doc("proj_inbox").collection("attendance").doc("bob_at_example_com_2026-12-01");
   await assertSucceeds(
-    supDb.collection("projects").doc("proj_inbox").collection("attendance").doc("bob_at_example_com_2026-12-01").set({
+    attDocRef.set({
       ownerId: ALICE_UID,
       userId: "member_bob_at_example_com",
       userEmail: BOB_EMAIL,
@@ -3759,18 +3802,24 @@ test("Approval inbox parity: VIEWER/Invitado submits project request matching pa
     })
   );
 
-  // Supervisor reads project pending requests and approves Carol's ENTRY
-  await assertSucceeds(
-    supDb.collection("projects").doc("proj_inbox_par").collection("approvalRequests")
-      .where("memberEmails", "array-contains", SUP_EMAIL)
-      .get()
-  );
-  await assertSucceeds(
+  // Supervisor CANNOT approve Carol's ENTRY (only Gold/Platinum Admin can authorize); Gold Admin Dave CAN approve it
+  await assertFails(
     supDb.collection("projects").doc("proj_inbox_par").collection("approvalRequests").doc("req_carol_ok").update({
       status: "APPROVED",
       resolvedByEmail: SUP_EMAIL,
       resolvedByName: "Sup",
       resolvedByRole: "SUPERVISOR",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(
+    daveDb.collection("projects").doc("proj_inbox_par").collection("approvalRequests").doc("req_carol_ok").update({
+      status: "APPROVED",
+      resolvedByEmail: DAVE_EMAIL,
+      resolvedByName: "Dave",
+      resolvedByRole: "ADMIN",
       resolutionNote: "",
       resolvedAtMillis: Date.now(),
       updatedAt: new Date(Date.now() - 500),
@@ -4225,4 +4274,72 @@ test("Repair calibration and preRepairWorkDays: Platinum/Gold can set pre-repair
     })
   );
 });
+
+test("workspaceConfig/attendanceSettings supports per-user userSettings map restricted to Platinum/Gold Admins", async () => {
+  const CORP_UID = "corp_att_cfg";
+  const CORP_EMAIL = "corp_cfg@example.com";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const goldDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const supDb = testEnv.authenticatedContext(SUP_UID, { email: SUP_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const techDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 3000);
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_att_cfg").set(
+      validSharedProjectPayload(
+        ALICE_UID,
+        ALICE_EMAIL,
+        [ALICE_EMAIL, BOB_EMAIL, SUP_EMAIL, CORP_EMAIL, CAROL_EMAIL],
+        [ALICE_EMAIL, BOB_EMAIL, SUP_EMAIL, CAROL_EMAIL],
+        [ALICE_EMAIL, BOB_EMAIL, CORP_EMAIL],
+        ts,
+        [SUP_EMAIL],
+        { [ALICE_EMAIL]: "PLATINUM", [BOB_EMAIL]: "NORMAL", [CORP_EMAIL]: "CORPORATE" }
+      )
+    )
+  );
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_att_cfg",
+      approverEmails: [ALICE_EMAIL, BOB_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  const payload = {
+    ownerId: ALICE_UID,
+    sourceProjectId: "proj_att_cfg",
+    showViaje: false,
+    showCongreso: true,
+    showCurso: false,
+    userSettings: {
+      [CAROL_EMAIL]: { showViaje: false, showCongreso: false, showCurso: true },
+    },
+    updatedByEmail: ALICE_EMAIL,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  await assertFails(corpDb.collection("workspaceConfig").doc("attendanceSettings").set(payload));
+  await assertFails(supDb.collection("workspaceConfig").doc("attendanceSettings").set(payload));
+  await assertFails(techDb.collection("workspaceConfig").doc("attendanceSettings").set(payload));
+
+  await assertSucceeds(aliceDb.collection("workspaceConfig").doc("attendanceSettings").set(payload));
+  await assertSucceeds(
+    goldDb.collection("workspaceConfig").doc("attendanceSettings").update({
+      userSettings: {
+        [CAROL_EMAIL]: { showViaje: false, showCongreso: false, showCurso: false },
+      },
+      updatedByEmail: BOB_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertSucceeds(techDb.collection("workspaceConfig").doc("attendanceSettings").get());
+});
+
 

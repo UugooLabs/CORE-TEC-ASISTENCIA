@@ -19,6 +19,7 @@ import {
   defaultAttendanceMarkingSettings,
   defaultOvertimePolicy,
   defaultReminderConfig,
+  effectiveIsApproverAdmin,
   evaluateAttendanceRemindersForDay,
   hasPendingEntryApprovalForDate,
   isProjectAdmin,
@@ -785,13 +786,13 @@ function render() {
       !state.acknowledgedApprovalKeys.includes(approvalNotificationKey(r))
   ).length;
   const actionablePendingCount =
-    caps.effectiveAdminTier === 'CORPORATE'
+    caps.effectiveAdminTier === 'CORPORATE' || !caps.canApproveAllAttendanceRequests
       ? 0
       : allApprovals.filter(
           (r) =>
             r.status === 'PENDING' &&
-            (activeProjects.some((p) => p.id === r.projectId) ||
-              (caps.canApproveAllAttendanceRequests && isStandaloneAttendanceProjectId(r.projectId)))
+            (isStandaloneAttendanceProjectId(r.projectId) ||
+              activeProjects.some((p) => p.id === r.projectId && effectiveIsApproverAdmin(p, caps, state.userEmail, state.userUid)))
         ).length;
   const profileBadgeCount =
     unreadConfirmCount + (caps.canApproveSupervisorInbox ? actionablePendingCount : 0);

@@ -473,7 +473,7 @@ test('Standalone WorkerProfile updates UI capabilities with 0 projects AND when 
     { projectsLoaded: true, workerProfilesLoaded: true, backups: [] }
   );
   assert.equal(elevatedSup.isAnySupervisorEffective, true);
-  assert.equal(elevatedSup.canApproveSupervisorInbox, true);
+  assert.equal(elevatedSup.canApproveSupervisorInbox, false);
 
   const elevatedGold = computeEffectiveCapabilities(
     projects,
@@ -1584,7 +1584,7 @@ test('Backups UI and self email migration are strictly gated to Administrativo P
   assert.ok(profJs.includes('const canMigrateSelf = !!state.capabilities?.isPlatinumEffective;'));
   assert.ok(profJs.includes('isOwn && state.capabilities?.isPlatinumEffective'));
   assert.ok(profJs.includes("data-theme-val=\"system\""));
-  assert.ok(profJs.includes('Rotación de Roles (Platinum)'));
+  assert.ok(profJs.includes('⇄ Rotación de Roles'));
   assert.ok(profKt.includes('if (capabilities.isPlatinumEffective) {'));
   assert.ok(profKt.includes('if (isSelfProfile && capabilities.isPlatinumEffective)'));
 });
@@ -2838,7 +2838,7 @@ test('Excel exporters emit Desktop OOXML metadata, non-zero DOS ZIP headers, sty
   assert.deepEqual(parsedBundle.projects[0].attendanceExemptEmails, ['plat@acme.com']);
 
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(sw.includes("avance-wtg-pwa-v41"));
+  assert.ok(sw.includes("avance-wtg-pwa-v45"));
 });
 
 test('Repair Excel emits 1 row per date, enforces monotonic per-date calibrated percents, omits Generado timestamp, and keeps Desktop OOXML', async () => {
@@ -3331,7 +3331,7 @@ test('General calendar, marking settings toggles, PROJECT_CASA_SPLIT, official b
 
   // 1. Marking settings toggles control VIAJE, CONGRESO, CURSO visibility
   const defSettings = defaultAttendanceMarkingSettings();
-  assert.deepEqual(defSettings, { showViaje: true, showCongreso: true, showCurso: true });
+  assert.deepEqual(defSettings, { showViaje: true, showCongreso: true, showCurso: true, userSettings: {} });
   const hiddenSettings = { showViaje: false, showCongreso: false, showCurso: false };
   assert.deepEqual(
     selectableWorkTypesFor(false, false, true, hiddenSettings),
@@ -3491,19 +3491,228 @@ test('General calendar, marking settings toggles, PROJECT_CASA_SPLIT, official b
   const attSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-attendance.js'), 'utf8');
   assert.equal(attSrc.includes('Detalle por integrante'), false);
   assert.ok(attSrc.includes('Ajustes generales asistencias'));
-  assert.ok(attSrc.includes('Calendario general de asistencia'));
+  assert.ok(attSrc.includes('Calendario general ·'));
   assert.ok(attSrc.includes('open-general-settings'));
   assert.ok(attSrc.includes('toggle-group-record-expand'));
 
   const profSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
   assert.equal(profSrc.includes('kpi-grid'), false);
+  assert.equal(profSrc.includes('Bandeja del Supervisor'), false);
   assert.ok(profSrc.includes('set-inbox-filter'));
   assert.ok(profSrc.includes('cal-register-hours'));
+  assert.ok(profSrc.includes('cal-modify-hours'));
+  assert.ok(profSrc.includes('cal-missing-exit'));
   assert.ok(profSrc.includes('PROJECT_CASA_SPLIT'));
 
   const appSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
   assert.ok(appSrc.includes('hasPendingEntryApprovalForDate'));
   assert.ok(appSrc.includes('observeWorkspaceAttendanceSettings'));
+
+  assert.equal(attSrc.includes('Bandeja del Supervisor'), false);
+  assert.ok(attSrc.includes('att-color-legend'));
+  assert.ok(attSrc.includes('select-general-member'));
+  assert.ok(attSrc.includes('gs-disable-all-btn'));
+});
+
+test('Per-user marking settings, disable-all, calendar hasMissingExit, and assigned project routing', async () => {
+  const {
+    STANDALONE_BODEGA_PROJECT_ID,
+    STANDALONE_OFICINA_PROJECT_ID,
+    APPROVAL_TYPES,
+    buildGeneralAttendanceDayOverview,
+    computeUserMonthlyProfileStats,
+    disableMarkingSettingsForAll,
+    isWorkTypeEnabledBySettings,
+    pastSelectableTypesFor,
+    resolveAssignedProjectForAttendanceMember,
+  } = await import('./public/js/models.js');
+
+  // 1. Only Gold/Platinum approve all attendance types
+  for (const key of Object.keys(APPROVAL_TYPES)) {
+    assert.equal(APPROVAL_TYPES[key].requiresAdminOnly, true);
+  }
+
+  // 2. Per-user marking settings & disable-all
+  const settings = {
+    showViaje: true,
+    showCongreso: true,
+    showCurso: false,
+    userSettings: {
+      'juan@acme.com': { showViaje: false, showCongreso: true, showCurso: true },
+    },
+  };
+  assert.equal(isWorkTypeEnabledBySettings('VIAJE', settings, 'juan@acme.com'), false);
+  assert.equal(isWorkTypeEnabledBySettings('CURSO', settings, 'juan@acme.com'), true);
+  assert.equal(isWorkTypeEnabledBySettings('VIAJE', settings, 'otro@acme.com'), true);
+  assert.equal(pastSelectableTypesFor(settings, 'juan@acme.com').includes('VIAJE'), false);
+  assert.equal(pastSelectableTypesFor(settings, 'juan@acme.com').includes('CURSO'), true);
+
+  const disabled = disableMarkingSettingsForAll(settings, ['juan@acme.com', 'otro@acme.com']);
+  assert.equal(disabled.showViaje, false);
+  assert.equal(disabled.showCongreso, false);
+  assert.equal(disabled.showCurso, false);
+  assert.equal(isWorkTypeEnabledBySettings('VIAJE', disabled, 'juan@acme.com'), false);
+  assert.equal(isWorkTypeEnabledBySettings('CURSO', disabled, 'otro@acme.com'), false);
+
+  // 3. Calendar hasMissingExit & general day entry-only detection + assigned project routing
+  const proj = {
+    id: 'p_route',
+    name: 'Parque Central',
+    code: '110',
+    memberEmails: ['juan@acme.com'],
+    editorEmails: ['juan@acme.com'],
+    deleted: false,
+  };
+  const profiles = [
+    {
+      email: 'juan@acme.com',
+      displayName: 'Juan Tec',
+      role: 'EDITOR',
+      userCode: 'T-01',
+      projectAssignments: [{ projectId: 'p_route' }],
+    },
+    {
+      email: 'corp@acme.com',
+      displayName: 'Sofia Corp',
+      role: 'ADMIN',
+      adminTier: 'CORPORATE',
+      userCode: 'C-01',
+    },
+    {
+      email: 'bod@acme.com',
+      displayName: 'Luis Bod',
+      role: 'BODEGUERO',
+      userCode: 'B-01',
+    },
+  ];
+  const records = [
+    {
+      id: 'rec_entry_only',
+      projectId: 'p_route',
+      projectName: 'Parque Central',
+      userEmail: 'juan@acme.com',
+      userName: 'Juan Tec',
+      dateKey: '2026-12-04',
+      displayDate: '04/12/2026',
+      monthKey: '2026-12',
+      entryTime: '08:00',
+      exitTime: null,
+      workType: 'PROYECTO',
+    },
+    {
+      id: 'rec_complete',
+      projectId: 'p_route',
+      projectName: 'Parque Central',
+      userEmail: 'juan@acme.com',
+      userName: 'Juan Tec',
+      dateKey: '2026-12-05',
+      displayDate: '05/12/2026',
+      monthKey: '2026-12',
+      entryTime: '08:00',
+      exitTime: '18:00',
+      workType: 'PROYECTO',
+    },
+  ];
+  const calStats = computeUserMonthlyProfileStats({
+    allRecords: records,
+    monthKey: '2026-12',
+    targetUserEmail: 'juan@acme.com',
+    targetDisplayName: 'Juan Tec',
+    projects: [proj],
+    workerProfiles: profiles,
+    asOfDateKey: '2026-12-05',
+  });
+  assert.equal(calStats.calendarDays.find((d) => d.dayOfMonth === 4).hasMissingExit, true);
+  assert.equal(calStats.calendarDays.find((d) => d.dayOfMonth === 5).hasMissingExit, false);
+
+  const dayOverview = buildGeneralAttendanceDayOverview({
+    dateKey: '2026-12-04',
+    workerProfiles: profiles,
+    projects: [proj],
+    allRecords: records,
+    allApprovalRequests: [],
+  });
+  const juanOverview = dayOverview.markingMembers.find((m) => m.email === 'juan@acme.com');
+  assert.equal(juanOverview.isCompleted, false);
+  assert.equal(juanOverview.assignedProjectId, 'p_route');
+
+  assert.equal(
+    resolveAssignedProjectForAttendanceMember('juan@acme.com', '', [proj], profiles),
+    'p_route'
+  );
+  assert.equal(
+    resolveAssignedProjectForAttendanceMember('corp@acme.com', '', [proj], profiles),
+    STANDALONE_OFICINA_PROJECT_ID
+  );
+  assert.equal(
+    resolveAssignedProjectForAttendanceMember('bod@acme.com', '', [proj], profiles),
+    STANDALONE_BODEGA_PROJECT_ID
+  );
+
+  // Corporate profile listed inside field project's adminEmails/memberEmails still routes to OFICINA
+  const projWithCorpMember = {
+    ...proj,
+    adminEmails: ['corp@acme.com'],
+    memberEmails: ['juan@acme.com', 'corp@acme.com'],
+  };
+  assert.equal(
+    resolveAssignedProjectForAttendanceMember('corp@acme.com', '', [projWithCorpMember], profiles),
+    STANDALONE_OFICINA_PROJECT_ID
+  );
+
+  // 4. Verify streamlined attendance UI, highlighted Ing/Sal pills, GPS gating, & Corporate + temporaryWarehouseKeeper clamping
+  const fs = (await import('node:fs')).default;
+  const path = (await import('node:path')).default;
+  const { computeEffectiveCapabilities } = await import('./public/js/models.js');
+  const corpTempBodProfiles = [
+    {
+      email: 'corp@acme.com',
+      displayName: 'Sofia Corp',
+      role: 'ADMIN',
+      adminTier: 'CORPORATE',
+      temporaryWarehouseKeeper: true,
+      userCode: 'C-01',
+      projectAssignments: [{ projectId: 'p_route' }],
+    },
+  ];
+  const corpTempCaps = computeEffectiveCapabilities(
+    [projWithCorpMember],
+    corpTempBodProfiles,
+    'corp@acme.com',
+    'corp_uid',
+    null
+  );
+  assert.equal(corpTempCaps.effectiveAdminTier, 'CORPORATE');
+  assert.equal(corpTempCaps.isCorporateSolo, true);
+  assert.equal(corpTempCaps.canApproveAllAttendanceRequests, false);
+  assert.equal(
+    resolveAssignedProjectForAttendanceMember('corp@acme.com', 'p_route', [projWithCorpMember], corpTempBodProfiles),
+    STANDALONE_OFICINA_PROJECT_ID
+  );
+  const corpPastTypes = pastSelectableTypesFor(settings, 'corp@acme.com', true, false);
+  assert.equal(corpPastTypes.includes('PROYECTO'), false);
+  assert.equal(corpPastTypes.includes('OFICINA'), true);
+
+  const attSrc2 = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-attendance.js'), 'utf8');
+  assert.ok(attSrc2.includes('Reporte Mensual (Excel)'));
+  assert.ok(attSrc2.includes('Fecha anterior'));
+  assert.ok(attSrc2.includes('renderProfileCalendarBlockHtml'));
+  assert.ok(attSrc2.includes('renderTimePillsHtml'));
+  assert.ok(attSrc2.includes('att-modal-time-card'));
+  assert.ok(attSrc2.includes('gs-switch-row'));
+  assert.ok(attSrc2.includes('select-att-cal-day'));
+  assert.ok(attSrc2.includes('lockedSoloEmail'));
+  assert.equal(attSrc2.includes("action === 'select-general-member' && rawTargetDate >= todayKey"), false);
+
+  const profSrc2 = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-profiles.js'), 'utf8');
+  assert.ok(profSrc2.includes('renderTimePillsHtml'));
+  assert.ok(profSrc2.includes('att-time-pill is-entry'));
+  assert.ok(profSrc2.includes('att-time-pill is-exit'));
+  assert.ok(profSrc2.includes('const canSeeLocation = !!state?.capabilities?.canApproveAllAttendanceRequests'));
+  assert.ok(profSrc2.includes('forceCorporateOficina'));
+
+  const swSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
+  assert.ok(swSrc.includes('avance-wtg-pwa-v45'));
 });
 
 

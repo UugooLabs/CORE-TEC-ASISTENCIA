@@ -429,110 +429,50 @@ fun ProjectDetailScreen(
                 )
               }
 
-              if (!canEdit) {
+              if (!canEdit || isSupervisor || !isAdmin || !isPlatinum) {
                 item {
-                  Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(12.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                      Icon(
-                        imageVector = Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp),
-                      )
-                      Text(
-                        text = "Modo Invitado: solo puedes ver los avances y registrar tu asistencia.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      )
-                    }
+                  val (pillLabel, pillContainer, pillContent) = when {
+                    !canEdit -> Triple(
+                      "Invitado · Solo lectura",
+                      MaterialTheme.colorScheme.surfaceVariant,
+                      MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    isSupervisor -> Triple(
+                      "Supervisor · Aprueba ingresos",
+                      MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+                      MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                    !isAdmin -> Triple(
+                      "Técnico · Marca avances",
+                      MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                      MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                    else -> Triple(
+                      "Admin Gold · Sin crear/borrar",
+                      MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                      MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
                   }
-                }
-              } else if (isSupervisor) {
-                item {
                   Surface(
-                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
-                    shape = RoundedCornerShape(14.dp),
+                    color = pillContainer,
+                    shape = RoundedCornerShape(999.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
                   ) {
                     Row(
-                      modifier = Modifier.padding(12.dp),
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                       verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(10.dp),
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                       Icon(
                         imageVector = Icons.Rounded.Lock,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.size(18.dp),
+                        tint = pillContent,
+                        modifier = Modifier.size(14.dp),
                       )
                       Text(
-                        text = "Rango Supervisor: puedes avanzar tareas y autorizar ingresos en tu bandeja; editar o borrar fechas marcadas requiere Administrativo.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                      )
-                    }
-                  }
-                }
-              } else if (!isAdmin) {
-                item {
-                  Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(12.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                      Icon(
-                        imageVector = Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.size(18.dp),
-                      )
-                      Text(
-                        text = "Rango Técnico: puedes marcar avances en elementos existentes. Solo Administrativo Platinum puede agregar o borrar turbinas/palas/etapas.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                      )
-                    }
-                  }
-                }
-              } else if (!isPlatinum) {
-                item {
-                  Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(12.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                      Icon(
-                        imageVector = Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.size(18.dp),
-                      )
-                      Text(
-                        text = "Rango Administrativo Gold: puedes gestionar equipo, reportes y avances. Agregar o borrar elementos requiere Platinum.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        text = pillLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = pillContent,
                       )
                     }
                   }
@@ -652,14 +592,6 @@ fun ProjectDetailScreen(
                           modifier = Modifier.testTag("sort_hoist_second_date_chip"),
                         )
                       }
-                    }
-
-                    if (type == ProjectType.POLIPASTO) {
-                      Text(
-                        text = "Tip: Mantén presionada Fecha 1ª o 2ª parte para fecha manual.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      )
                     }
                   }
                 }
@@ -1015,7 +947,7 @@ fun ProjectDetailScreen(
       onDismissRequest = { taskToTrash = null },
       title = { Text("Mover ${task.title} a la papelera") },
       text = {
-        Text("Se recalculará el avance del proyecto. Si lo borraste por accidente, podrás restaurarlo desde la Papelera.")
+        Text("Podrás restaurarlo desde la Papelera.")
       },
       confirmButton = {
         TextButton(
@@ -1941,10 +1873,9 @@ private fun EmptyTasksCard(
       )
       Text(
         text = when {
-          hasAnyTasks -> "Prueba limpiando el filtro, búsqueda o activando \"Mostrar turbinas certificadas\"."
-          type == ProjectType.POLIPASTO -> "Agrega rangos rápidos (ej. WTG 01 a WTG 23 y WTG A02 a WTG A12) para marcar la 1ª parte (50%) y 2ª parte (Certificado / No certificado) con fecha automática o manual."
-          type == ProjectType.REPARACION -> "Agrega cada pala con sus etapas de reparación. El avance del proyecto se calcula sobre el total global de etapas."
-          else -> "Agrega las turbinas y sus partes a limpiar. El avance del proyecto se calcula sobre el total global de partes."
+          hasAnyTasks -> "Prueba limpiando filtros."
+          type == ProjectType.REPARACION -> "Agrega palas para comenzar."
+          else -> "Agrega turbinas para comenzar."
         },
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,

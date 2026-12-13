@@ -11,13 +11,14 @@ import {
   buildGeneralCalendarMonthMap,
   clampModalityForWorkType,
   codeForWorkType,
+  computeUserMonthlyProfileStats,
   createStandaloneAttendanceProject,
   currentTimeHhMm,
   currentTodayDateKey,
   defaultAttendanceMarkingSettings,
   defaultOvertimePolicy,
+  disableMarkingSettingsForAll,
   effectiveIsApproverAdmin,
-  effectiveIsSupervisor,
   effectiveRoleForProject,
   filterMyAndMarkedAttendanceRecords,
   formatDisplayDate,
@@ -43,6 +44,8 @@ import {
   pillLabelForWorkType,
   predefinedProjectCrewMembers,
   recordBelongsToUser,
+  resolveAssignedProjectForAttendanceMember,
+  resolveMarkingSettingsForUser,
   resolveProfileDisplayName,
   resolveWorkerProfileForIdentity,
   scheduledStartMinutesForDate,
@@ -68,13 +71,34 @@ import {
   showToast,
 } from './ui-helpers.js';
 import { isIosSafari, isIosStandalone } from './firebase-config.js';
-import { openWorkerFichaDetailModal } from './views-profiles.js';
+import {
+  launchRegisterHoursFromCalendar,
+  openWorkerFichaDetailModal,
+  renderProfileCalendarBlockHtml,
+  renderTimePillsHtml,
+} from './views-profiles.js';
 import { downloadExcelWorkbook } from './xlsx-exporter.js';
 
 const MONTHS_ES = [
   'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
   'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
 ];
+
+const WEEKDAYS_ES = [
+  'Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado',
+];
+
+function formatTodayHeadlineEs(dateKey) {
+  const [yStr, mStr, dStr] = String(dateKey || currentTodayDateKey()).split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!y || !m || !d) return `Hoy: ${formatDisplayDate(dateKey)}`;
+  const dt = new Date(y, m - 1, d);
+  const wd = WEEKDAYS_ES[dt.getDay()] || '';
+  const mo = (MONTHS_ES[m - 1] || '').toLowerCase();
+  return `Hoy: ${wd} ${d} de ${mo}`;
+}
 
 async function canAutoWarmGpsOnModalOpen() {
   if (typeof navigator === 'undefined') return false;
@@ -253,11 +277,12 @@ export function renderAttendanceTab(state) {
     isCorporateSolo,
     isBodegueroSolo,
     !!selectedProject,
-    markingSettings
+    markingSettings,
+    state.userEmail
   );
   const visibleTodayFixedTypes = isSoloRestricted
     ? allowedWorkTypes
-    : TODAY_FIXED_WORK_TYPES.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings));
+    : TODAY_FIXED_WORK_TYPES.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings, state.userEmail));
   const fallbackWt = isCorporateSolo ? 'OFICINA' : isBodegueroSolo ? 'BODEGA' : 'PROYECTO';
   const selectedCustomId =
     state.attWorkType === 'CUSTOM' && customActivities.some((a) => a.id === state.attCustomActivityId)
@@ -379,11 +404,6 @@ export function renderAttendanceTab(state) {
     : clockProject
     ? effectiveIsApproverAdmin(clockProject, state.capabilities, state.userEmail, state.userUid)
     : isAdminPlatinumOrGold;
-  const isSupervisor = isSoloRestricted
-    ? false
-    : clockProject
-    ? effectiveIsSupervisor(clockProject, state.capabilities, state.userEmail)
-    : false;
 
   const myOwnWorkedRecs = allRecords.filter(
     (r) =>
@@ -426,8 +446,33 @@ export function renderAttendanceTab(state) {
     .map((r) => resolveProfileDisplayName(r.userEmail, r.userName, state.workerProfiles, activeProjects));
   const todayExtraCount = Math.max(0, todayRecordsForScope.length - 4);
 
+  const todayHeadlineEs = formatTodayHeadlineEs(todayKey);
+  const headerDestinationLabel =
+    !isSoloRestricted && workType === 'PROYECTO' && selectedProject
+      ? `${selectedProject.name}${selectedProject.code ? ` · ${selectedProject.code}` : ''}`
+      : pillLabelForWorkType(codeCatalog, workType, selectedCustomId);
+
+  const selfStats = !isAdminPlatinumOrGold
+    ? computeUserMonthlyProfileStats({
+        allRecords,
+        monthKey,
+        targetUserEmail: state.userEmail,
+        targetDisplayName: state.userDisplayName || state.userEmail.split('@')[0],
+        defaultPolicy: defaultOvertimePolicy(),
+        policyByProject,
+        projects: activeProjects,
+        workerProfiles: state.workerProfiles,
+        asOfDateKey: todayKey,
+      })
+    : null;
+
   return `
     <div class="list-stack">
+      <div class="att-page-header">
+        <div class="att-page-title">Asistencia</div>
+        ${clockProject ? `<div class="att-project-pill">${esc(headerDestinationLabel)}</div>` : ''}
+      </div>
+
       ${
         myRecentConfirmed.length > 0
           ? renderResolutionBanner(myRecentConfirmed[0], myRecentConfirmed.length)
@@ -437,37 +482,28 @@ export function renderAttendanceTab(state) {
       ${
         !clockProject
           ? `<div class="card" style="text-align:center;padding:24px 16px;">
-              <div style="font-weight:800;font-size:16px;margin-bottom:6px;">Sin proyectos asignados</div>
-              <div class="muted">Cuando un Administrativo te agregue a un proyecto o crees uno, podrás marcar asistencia diaria aquí.</div>
+              <div style="font-weight:800;font-size:15px;">Sin proyectos asignados.</div>
             </div>`
-          : `<div class="card">
-              <div style="margin-bottom:10px;">
-                <div class="section-title">Marcar asistencia de hoy</div>
-                <div class="att-clock-sub">${esc(displayDate)} · ${esc(activeDestinationTitle)}</div>
-                <div class="att-role-hint">
-                  ${
-                    isCorporateSolo
-                      ? 'Oficina / Corporativo · Registro individual'
-                      : isBodegueroSolo
-                      ? 'Bodega · Registro individual'
-                      : isApprover
-                      ? 'Registro directo (Administrativo)'
-                      : isSupervisor
-                      ? 'Supervisor · Ingreso directo'
-                      : 'Requiere autorización de Supervisor o Administrativo'
-                  }
-                </div>
-                ${
-                  !isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)
-                    ? `<div style="margin-top:4px;"><span class="badge badge-standby">Exento de asistencia en este proyecto (solo gestión)</span></div>`
-                    : ''
-                }
-                ${
-                  pendingTodayCount > 0
-                    ? `<div style="margin-top:4px;"><span class="badge badge-standby">${pendingTodayCount} pendiente(s) de carga · Auto-sync</span></div>`
-                    : ''
-                }
-              </div>
+          : `<div class="card" id="today-clock-card">
+              ${
+                (!isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)) ||
+                pendingTodayCount > 0
+                  ? `<div class="chips-row" style="margin-bottom:10px;">
+                      ${
+                        !isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)
+                          ? `<span class="att-solo-gestion-pill">ⓘ Solo Gestión</span>`
+                          : ''
+                      }
+                      ${
+                        pendingTodayCount > 0
+                          ? `<span class="badge badge-standby">${pendingTodayCount} · Auto-sync</span>`
+                          : ''
+                      }
+                    </div>`
+                  : ''
+              }
+
+              <div class="att-today-headline">${esc(todayHeadlineEs)}</div>
 
               ${
                 !isSoloRestricted
@@ -500,49 +536,47 @@ export function renderAttendanceTab(state) {
 
               ${
                 !isSoloRestricted && workType === 'PROYECTO'
-                  ? `<div class="att-modality-bar" style="margin-bottom:10px;">
-                      <span class="att-modality-label">Modalidad:</span>
-                      <div class="att-modality-pills">
-                        <button class="chip ${modality === 'NORMAL' ? 'selected' : ''}" data-action="select-att-modality" data-mod="NORMAL">Normal</button>
-                        <button class="chip chip-standby ${modality === 'STANDBY' ? 'selected' : ''}" data-action="select-att-modality" data-mod="STANDBY">🏨 Standby</button>
+                  ? `<div class="att-modality-stack" style="margin-bottom:12px;">
+                      <div class="att-modality-label">Modalidad:</div>
+                      <div class="att-modality-track">
+                        <button type="button" class="att-modality-seg ${modality === 'NORMAL' ? 'selected' : ''}" data-action="select-att-modality" data-mod="NORMAL">⚡ Normal</button>
+                        <button type="button" class="att-modality-seg ${modality === 'STANDBY' ? 'selected is-standby' : ''}" data-action="select-att-modality" data-mod="STANDBY">🛏️ Standby</button>
                       </div>
                     </div>`
-                  : `<div class="muted" style="margin-bottom:10px;font-size:11.5px;">Modalidad: <strong>Normal</strong>${isSoloAttendanceLocked ? ' · Marcaje individual' : ''}</div>`
+                  : ''
               }
 
-              <div class="att-clock-grid" style="margin-bottom:8px;">
-                <button class="clock-tile ${markedEntries.length > 0 || pendingEntriesToday.length > 0 ? 'is-marked-entry' : ''}" data-action="mark-entry">
-                  <span class="clock-tile-icon">🟢</span>
-                  <div class="clock-tile-text">
-                    <div class="clock-tile-label">${esc(entryTileLabel)}</div>
-                    <div class="clock-tile-time">${esc(entryTimeSub)}</div>
-                  </div>
+              <div class="att-clock-grid" style="margin-bottom:10px;">
+                <button class="clock-tile is-primary-entry ${markedEntries.length > 0 || pendingEntriesToday.length > 0 ? 'is-marked-entry' : ''}" data-action="mark-entry">
+                  <span class="clock-tile-icon">↪</span>
+                  <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Entrada' : 'Inicio')}</div>
+                  <div class="clock-tile-sub">${esc(markedEntries.length > 0 || pendingEntriesToday.length > 0 ? entryTimeSub : entryTileLabel)}</div>
                 </button>
                 <button class="clock-tile ${markedExits.length > 0 || pendingExitsToday.length > 0 ? 'is-marked-exit' : !canMarkExit ? 'is-blocked' : ''}" data-action="mark-exit">
-                  <span class="clock-tile-icon">🟠</span>
-                  <div class="clock-tile-text">
-                    <div class="clock-tile-label">${esc(exitTileLabel)}</div>
-                    <div class="clock-tile-time">${esc(exitTimeSub)}</div>
-                  </div>
+                  <span class="clock-tile-icon">↩</span>
+                  <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Salida' : 'Fin')}</div>
+                  <div class="clock-tile-sub">${esc(markedExits.length > 0 || pendingExitsToday.length > 0 ? exitTimeSub : exitTileLabel)}</div>
                 </button>
               </div>
 
-              <div style="margin-bottom:8px;">
-                <button class="att-lunch-btn ${markedLunches.length > 0 ? 'is-active' : ''}" style="width:100%;" data-action="mark-lunch">
+              <div class="att-clock-grid">
+                <button class="att-lunch-btn ${markedLunches.length > 0 ? 'is-active' : ''}" data-action="mark-lunch">
                   <span>☕</span>
-                  <span>${esc(lunchBtnLabel)}</span>
+                  <span>${esc(markedLunches.length > 0 ? `Almuerzo · ${markedLunches[markedLunches.length - 1].lunchTime}` : 'Almuerzo (1h)')}</span>
+                </button>
+                <button class="att-lunch-btn" data-action="open-past-date">
+                  <span>📅</span>
+                  <span>Fecha anterior</span>
                 </button>
               </div>
 
               ${
                 todayRecordsForScope.length > 0
-                  ? `<div style="font-size:11.5px;color:var(--primary);font-weight:600;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  ? `<div style="font-size:11.5px;color:var(--primary);font-weight:600;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
                       Hoy (${todayRecordsForScope.length}): ${esc(todaySummaryNames.join(', '))}${todayExtraCount > 0 ? ` +${todayExtraCount} más` : ''}
                     </div>`
                   : ''
               }
-
-              <button class="btn btn-secondary btn-block" data-action="open-past-date">📅 Registrar fecha anterior</button>
             </div>`
       }
 
@@ -556,10 +590,11 @@ export function renderAttendanceTab(state) {
                 ${myPendingApprovals
                   .slice(0, 5)
                   .map(
-                    (req) => `<div class="card-subtle row-between">
+                    (req) => `<div class="card-subtle row-between" style="align-items:flex-start;">
                       <div style="min-width:0;flex:1;">
                         <div style="font-size:13px;font-weight:700;">${esc(req.displayDate || req.dateKey)} · ${esc(req.targetUserName || req.targetUserEmail)}</div>
-                        <div class="muted">${esc(req.projectName)}${req.entryTime ? ` · Ing ${esc(req.entryTime)}` : ''}${req.exitTime ? ` · Sal ${esc(req.exitTime)}` : ''}</div>
+                        <div class="muted">${esc(req.projectName)}</div>
+                        ${req.entryTime || req.exitTime ? renderTimePillsHtml({ entryTime: req.entryTime, exitTime: req.exitTime }) : ''}
                       </div>
                       <span class="badge badge-standby">${req._hasPendingWrites ? 'Auto-sync' : 'Pendiente'}</span>
                     </div>`
@@ -573,36 +608,58 @@ export function renderAttendanceTab(state) {
       ${
         isAdminPlatinumOrGold
           ? `<div class="card">
-              <div class="row-between" style="gap:10px;margin-bottom:10px;">
-                <div style="flex:1;min-width:0;">
-                  <div class="section-title">Reporte general en Excel (.xlsx)</div>
-                  <div class="muted">${exportMonthsCount > 0 ? `${exportMonthsCount} ${exportMonthsCount === 1 ? 'hoja mensual' : 'hojas mensuales'} · Registros, GPS y días en casa` : 'Genera libro por mes con registros, fichas y calendario'}</div>
+              <div class="row-between" style="gap:12px;">
+                <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;">
+                  <span style="font-size:22px;line-height:1;">📄</span>
+                  <div class="section-title" style="line-height:1.25;">Reporte Mensual (Excel)</div>
                 </div>
-                <button class="btn btn-primary btn-sm" data-action="export-excel">Excel</button>
+                <button class="btn btn-secondary btn-sm" data-action="export-excel" style="min-height:44px;padding:0 14px;">⬇ Descargar</button>
               </div>
-              <button class="btn btn-secondary btn-block" data-action="open-general-settings" style="justify-content:flex-start;text-align:left;padding:10px 12px;height:auto;">
-                <div style="min-width:0;width:100%;">
-                  <div style="font-weight:700;font-size:13.5px;">⚙️ Ajustes generales asistencias</div>
-                  <div class="muted" style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(summarizeAttendanceSettings(markingSettings))} · ${esc(summarizeScheduleLabel(selectedProject ? selectedPolicy : policyByProject[STANDALONE_OFICINA_PROJECT_ID]))}</div>
-                </div>
-              </button>
+            </div>
+            <div class="att-color-legend" role="region" aria-label="Códigos de colores de asistencia">
+              <span class="att-legend-item"><span class="att-legend-dot" style="background:#15803d;"></span>Marcó</span>
+              <span class="att-legend-item"><span class="att-legend-dot" style="background:#d97706;"></span>Solo ingreso</span>
+              <span class="att-legend-item"><span class="att-legend-dot" style="background:#64748b;"></span>Sin marcar</span>
             </div>
             ${renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, allApprovals, codeCatalog)}`
           : ''
       }
 
-      <div class="card">
-        <div class="att-month-bar" style="margin-bottom:10px;">
-          <button class="att-month-nav-btn" data-action="prev-att-month" aria-label="Mes anterior">◀</button>
-          <div class="att-month-trigger">
-            <div class="att-month-title">${esc(monthTitle)}</div>
-            <div class="att-month-metrics">${myOwnWorkedDays} ${myOwnWorkedDays === 1 ? 'día marcado' : 'días marcados'}</div>
-            <input type="month" class="att-month-native" id="att-month-picker" value="${esc(monthKey)}" aria-label="Seleccionar mes" />
-          </div>
-          <button class="att-month-nav-btn" data-action="next-att-month" aria-label="Mes siguiente">▶</button>
-        </div>
-        <button class="btn btn-primary btn-block" data-action="open-my-ficha">📅 Ver mi ficha y calendario</button>
-      </div>
+      ${
+        !isAdminPlatinumOrGold && selfStats
+          ? `<div class="card">
+              <div class="att-month-bar" style="margin-bottom:10px;">
+                <button class="att-month-nav-btn" data-action="prev-att-month" aria-label="Mes anterior">◀</button>
+                <div class="att-month-trigger">
+                  <div class="att-month-title">${esc(monthTitle)}</div>
+                  <div class="att-month-metrics">${myOwnWorkedDays} ${myOwnWorkedDays === 1 ? 'día marcado' : 'días marcados'}</div>
+                  <input type="month" class="att-month-native" id="att-month-picker" value="${esc(monthKey)}" aria-label="Seleccionar mes" />
+                </div>
+                <button class="att-month-nav-btn" data-action="next-att-month" aria-label="Mes siguiente">▶</button>
+              </div>
+              ${renderProfileCalendarBlockHtml(selfStats, state, activeProjects, {
+                calAction: 'select-att-cal-day',
+                selectedDateKey: state.attInlineCalSelectedDateKey || '',
+                detailId: 'att-cal-day-detail',
+                targetEmail: state.userEmail,
+              })}
+              <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+                <button type="button" class="btn btn-tonal btn-sm" data-action="open-my-ficha">Ver mi ficha completa</button>
+              </div>
+            </div>`
+          : `<div class="card">
+              <div class="att-month-bar" style="margin-bottom:10px;">
+                <button class="att-month-nav-btn" data-action="prev-att-month" aria-label="Mes anterior">◀</button>
+                <div class="att-month-trigger">
+                  <div class="att-month-title">${esc(monthTitle)}</div>
+                  <div class="att-month-metrics">${myOwnWorkedDays} ${myOwnWorkedDays === 1 ? 'día' : 'días'}</div>
+                  <input type="month" class="att-month-native" id="att-month-picker" value="${esc(monthKey)}" aria-label="Seleccionar mes" />
+                </div>
+                <button class="att-month-nav-btn" data-action="next-att-month" aria-label="Mes siguiente">▶</button>
+              </div>
+              <button class="btn btn-primary btn-block" data-action="open-my-ficha">📅 Ver mi ficha y calendario</button>
+            </div>`
+      }
 
       <div class="att-section-toggle" data-action="toggle-records-section">
         <div class="section-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🕒 Mis registros de ${esc(monthTitle)} (${myAndMarkedRecs.length})</div>
@@ -612,7 +669,7 @@ export function renderAttendanceTab(state) {
         recordsCollapsed
           ? ''
           : groupedHistory.length === 0
-            ? `<div class="card muted" style="text-align:center;padding:16px;">Sin registros tuyos ni marcados para integrantes en ${esc(monthTitle)}. Toca Ingreso o Salida arriba, o usa "Registrar fecha anterior".</div>`
+            ? `<div class="card muted" style="text-align:center;padding:16px;">Sin registros en ${esc(monthTitle)}.</div>`
             : `<div class="list-stack">
                 ${groupedHistory
                   .map((group) =>
@@ -623,21 +680,21 @@ export function renderAttendanceTab(state) {
                   .join('')}
               </div>`
       }
+
+      ${
+        isAdminPlatinumOrGold
+          ? `<div class="card">
+              <button class="btn btn-secondary btn-block" data-action="open-general-settings" style="justify-content:flex-start;text-align:left;padding:10px 12px;height:auto;">
+                <div style="min-width:0;width:100%;">
+                  <div style="font-weight:700;font-size:13.5px;">⚙️ Ajustes generales asistencias</div>
+                  <div class="muted" style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(selectedProject ? `Marcado · Horario · ${selectedProject.name}` : 'Marcado · Horario')}</div>
+                </div>
+              </button>
+            </div>`
+          : ''
+      }
     </div>
   `;
-}
-
-function summarizeAttendanceSettings(markingSettings) {
-  const s = normalizeAttendanceMarkingSettings(markingSettings);
-  const enabled = [];
-  if (s.showViaje) enabled.push('Viaje');
-  if (s.showCongreso) enabled.push('Congreso');
-  if (s.showCurso) enabled.push('Curso');
-  return enabled.length === 3
-    ? 'Viaje, Congreso y Curso visibles'
-    : enabled.length === 0
-    ? 'Viaje, Congreso y Curso ocultos'
-    : `Visibles: ${enabled.join(', ')}`;
 }
 
 function renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, allApprovals, codeCatalog) {
@@ -679,8 +736,7 @@ function renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, 
     <div class="card">
       <div class="row-between" style="gap:8px;margin-bottom:8px;">
         <div style="min-width:0;flex:1;">
-          <div class="section-title">Calendario general de asistencia</div>
-          <div class="section-subtitle">Control diario de quienes marcan y quienes faltan</div>
+          <div class="section-title">Calendario general · ${esc(formatMonthTitleEs(genMonthKey))}</div>
         </div>
         ${
           genSelectedDateKey !== todayKey || genMonthKey !== todayKey.slice(0, 7)
@@ -693,12 +749,6 @@ function renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, 
         <button type="button" class="att-month-nav-btn" data-action="general-cal-prev" aria-label="Mes anterior">◀</button>
         <div class="att-month-title" style="font-size:15px;">${esc(formatMonthTitleEs(genMonthKey))}</div>
         <button type="button" class="att-month-nav-btn" data-action="general-cal-next" aria-label="Mes siguiente">▶</button>
-      </div>
-
-      <div class="chips-row" style="margin-bottom:8px;font-size:11px;">
-        <span class="badge badge-green">● Marcando</span>
-        <span class="badge badge-standby">● Solicitud</span>
-        <span class="badge badge-red">● Sin marcar</span>
       </div>
 
       <div class="gen-cal-grid" style="margin-bottom:10px;">
@@ -722,7 +772,7 @@ function renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, 
       </div>
 
       <div class="row-between" style="gap:8px;margin-bottom:10px;padding-top:8px;border-top:1px solid var(--outline-variant);">
-        <div style="font-weight:800;font-size:13.5px;">Día ${esc(overview.displayDate)}${genSelectedDateKey === todayKey ? ' (Hoy)' : ''}</div>
+        <div style="font-weight:800;font-size:13.5px;">${esc(overview.displayDate)}${genSelectedDateKey === todayKey ? ' (Hoy)' : ''}</div>
         ${
           canRegisterSelected
             ? `<button type="button" class="btn btn-tonal btn-sm" data-action="general-register-hours" data-cal-date="${esc(genSelectedDateKey)}">Registrar horas</button>`
@@ -731,17 +781,18 @@ function renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, 
       </div>
 
       <div style="margin-bottom:10px;">
-        <div style="font-size:12.5px;font-weight:800;color:var(--primary);margin-bottom:6px;">
-          Marcando asistencia (${overview.markingMembers.length})
+        <div style="font-size:12.5px;font-weight:800;color:#15803d;margin-bottom:6px;">
+          Marcando (${overview.markingMembers.length})
         </div>
         ${
           overview.markingMembers.length === 0
-            ? `<div class="muted" style="font-size:12px;">Ningún colaborador marcó ni tiene solicitud en esta fecha.</div>`
+            ? `<div class="muted" style="font-size:12px;">Sin marcaciones</div>`
             : `<div class="gen-cal-avatars">
                 ${overview.markingMembers
                   .map((m) => {
-                    const dotClass = m.hasPendingRequest && !m.hasRealRecord ? 'is-pending' : 'is-marked';
-                    return `<button type="button" class="gen-cal-avatar-btn" data-action="open-person-ficha" data-email="${esc(m.email)}" title="${esc(`${m.displayName} · ${m.statusLabel}`)}">
+                    const isEntryOnly = m.hasRealRecord && m.workType !== 'CASA' && !!m.entryTime && !m.exitTime;
+                    const dotClass = (m.hasPendingRequest && !m.hasRealRecord) || isEntryOnly ? 'is-pending' : 'is-marked';
+                    return `<button type="button" class="gen-cal-avatar-btn" data-action="select-general-member" data-email="${esc(m.email)}" data-project-id="${esc(m.assignedProjectId || '')}" data-cal-date="${esc(genSelectedDateKey)}" data-has-record="${m.hasRealRecord ? '1' : '0'}" data-work-type="${esc(m.workType || '')}" title="${esc(`${m.displayName} · ${m.statusLabel}`)}">
                       <span class="gen-cal-avatar-wrap">
                         <span class="gen-cal-avatar-img">${renderAvatar(m.photoUrl, m.displayName, false)}</span>
                         <span class="gen-cal-status-dot ${dotClass}"></span>
@@ -756,22 +807,22 @@ function renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, 
       </div>
 
       <div>
-        <div style="font-size:12.5px;font-weight:800;color:var(--error);margin-bottom:6px;">
+        <div style="font-size:12.5px;font-weight:800;color:var(--text-muted);margin-bottom:6px;">
           Sin marcar (${overview.unmarkedMembers.length})
         </div>
         ${
           overview.unmarkedMembers.length === 0
-            ? `<div class="muted" style="font-size:12px;">Todo el personal activo ha marcado o tiene solicitud este día.</div>`
+            ? `<div class="muted" style="font-size:12px;">Todos marcados</div>`
             : `<div class="gen-cal-avatars">
                 ${overview.unmarkedMembers
                   .map(
-                    (m) => `<button type="button" class="gen-cal-avatar-btn" data-action="open-unmarked-past-date" data-email="${esc(m.email)}" data-cal-date="${esc(genSelectedDateKey)}" title="${esc(`Registrar horas para ${m.displayName}`)}">
+                    (m) => `<button type="button" class="gen-cal-avatar-btn" data-action="select-general-member" data-email="${esc(m.email)}" data-project-id="${esc(m.assignedProjectId || '')}" data-cal-date="${esc(genSelectedDateKey)}" data-has-record="0" data-work-type="${esc(m.workType || 'PROYECTO')}" title="${esc(m.displayName)}">
                       <span class="gen-cal-avatar-wrap">
                         <span class="gen-cal-avatar-img">${renderAvatar(m.photoUrl, m.displayName, false)}</span>
                         <span class="gen-cal-status-dot is-unmarked"></span>
                       </span>
                       <span class="gen-cal-avatar-name">${esc(m.displayName)}</span>
-                      <span class="gen-cal-avatar-sub">${canRegisterSelected ? 'Marcar' : 'Pendiente'}</span>
+                      <span class="gen-cal-avatar-sub">${canRegisterSelected ? 'Marcar' : 'Falta'}</span>
                     </button>`
                   )
                   .join('')}
@@ -810,10 +861,12 @@ function renderGroupedAttendanceRow(group, state, expandedGroupRecords = {}) {
         </div>
         ${wt === 'CASA' ? `<span class="badge badge-casa">Casa</span>` : mod === 'STANDBY' ? `<span class="badge badge-standby">Standby</span>` : ''}
       </div>
-      <div class="muted" style="font-size:12px;">
-        ${esc(group.displayDate || group.dateKey)}
-        ${wt !== 'CASA' ? ` · Ing ${esc(group.entryTime || '--:--')}${group.lunchTime ? ` · Alm ${esc(formatLunchWindow(group.lunchTime))}` : ''} · Sal ${esc(group.exitTime || '--:--')}` : ' · Código 001 · En casa'}
-      </div>
+      <div style="font-size:12.5px;font-weight:700;margin-top:2px;">${esc(group.displayDate || group.dateKey)}</div>
+      ${
+        wt === 'CASA'
+          ? `<div class="muted" style="font-size:12px;">001 · En casa</div>`
+          : renderTimePillsHtml({ entryTime: group.entryTime, exitTime: group.exitTime, lunchTime: group.lunchTime })
+      }
       <div class="group-members-pills">
         ${group.records
           .map((rec) => {
@@ -826,7 +879,7 @@ function renderGroupedAttendanceRow(group, state, expandedGroupRecords = {}) {
       </div>
       <div style="margin-top:4px;">
         <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-group-record-expand" data-group-key="${esc(group.groupKey)}">
-          ${isExpanded ? 'Ocultar detalle por integrante ▲' : `Editar / gestionar por integrante (${group.records.length}) ▼`}
+          ${isExpanded ? 'Ocultar integrantes ▲' : `Integrantes (${group.records.length}) ▼`}
         </button>
       </div>
       ${
@@ -850,7 +903,7 @@ function renderResolutionBanner(req, count) {
       </div>
       <div style="font-size:13px;">
         <strong>${esc(req.projectName)}</strong> · ${esc(req.displayDate || req.dateKey)} · ${esc(req.targetUserName || req.targetUserEmail)}
-        ${req.resolvedByName ? `<div style="margin-top:2px;">Por: ${esc(req.resolvedByName)} (${req.resolvedByRole === 'SUPERVISOR' ? 'Supervisor' : 'Administrativo'})</div>` : ''}
+        ${req.resolvedByName ? `<div style="margin-top:2px;">Por: ${esc(req.resolvedByName)}</div>` : ''}
         ${req.resolutionNote ? `<div style="margin-top:2px;font-weight:700;">Motivo: ${esc(req.resolutionNote)}</div>` : ''}
       </div>
     </div>
@@ -892,10 +945,12 @@ function renderAttendanceRow(rec, bd, state) {
         </div>
         ${wt === 'CASA' ? `<span class="badge badge-casa">Casa</span>` : mod === 'STANDBY' ? `<span class="badge badge-standby">Standby</span>` : ''}
       </div>
-      <div class="muted" style="font-size:12px;">
-        ${esc(rec.displayDate || rec.dateKey)}
-        ${wt !== 'CASA' ? ` · Ing ${esc(rec.entryTime || '--:--')}${rec.lunchTime ? ` · Alm ${esc(formatLunchWindow(rec.lunchTime))}` : ''} · Sal ${esc(rec.exitTime || '--:--')}` : ' · Código 001 · En casa'}
-      </div>
+      <div style="font-size:12.5px;font-weight:700;margin-top:2px;">${esc(rec.displayDate || rec.dateKey)}</div>
+      ${
+        wt === 'CASA'
+          ? `<div class="muted" style="font-size:12px;">001 · En casa</div>`
+          : renderTimePillsHtml({ entryTime: rec.entryTime, exitTime: rec.exitTime, lunchTime: rec.lunchTime })
+      }
       ${state.capabilities?.canApproveAllAttendanceRequests && loc ? `<div class="muted" style="font-size:11.5px;">📍 ${esc(loc)}</div>` : ''}
       <div style="display:flex;gap:6px;margin-top:4px;">
         <button class="btn btn-secondary btn-sm" data-action="edit-attendance-row" data-project="${esc(rec.projectId)}" data-rec="${esc(rec.id)}">Editar</button>
@@ -979,6 +1034,19 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
       setState({ attGeneralSelectedDateKey: dk, attGeneralMonthKey: dk.slice(0, 7) });
       return;
     }
+    if (action === 'select-att-cal-day') {
+      const dk = btn.dataset.calDate || '';
+      if (!dk) return;
+      const nextSel = state.attInlineCalSelectedDateKey === dk ? '' : dk;
+      setState({ attInlineCalSelectedDateKey: nextSel });
+      return;
+    }
+    if (action === 'cal-register-hours' || action === 'cal-modify-hours') {
+      const dk = btn.dataset.calDate || '';
+      const em = btn.dataset.targetEmail || state.userEmail;
+      launchRegisterHoursFromCalendar(dk, em, state, activeProjects, action === 'cal-modify-hours');
+      return;
+    }
     if (action === 'export-excel') {
       try {
         const policyByProject = buildPolicyByProjectMap(activeProjects, state.workspaceSchedules);
@@ -1005,6 +1073,7 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         workspaceSchedules: state.workspaceSchedules || {},
         workspaceAttendanceSettings: state.workspaceAttendanceSettings,
         codeCatalog,
+        workerProfiles: state.workerProfiles || [],
         canEdit: !!state.capabilities?.canApproveAllAttendanceRequests,
       });
       return;
@@ -1070,7 +1139,7 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
     if (!project) return;
 
     const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
-    const allowedWorkTypes = selectableWorkTypesFor(isCorporateSolo, isBodegueroSolo, !!selectedRealProject, markingSettings);
+    const allowedWorkTypes = selectableWorkTypesFor(isCorporateSolo, isBodegueroSolo, !!selectedRealProject, markingSettings, state.userEmail);
     const fallbackWt = isCorporateSolo ? 'OFICINA' : isBodegueroSolo ? 'BODEGA' : 'PROYECTO';
     const customActivities = codeCatalog.customActivities || [];
     const customActivityId =
@@ -1107,7 +1176,6 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
     const selectedCrewMembers = selectedEmails.map((em) => roster.find((m) => m.email === em) || { email: em, displayName: em.split('@')[0] });
     const modality = isSoloRestricted ? 'NORMAL' : clampModalityForWorkType(workType, state.attModality || 'NORMAL');
     const isApprover = isSoloRestricted ? false : effectiveIsApproverAdmin(project, state.capabilities, state.userEmail, state.userUid);
-    const isSupervisor = isSoloRestricted ? false : effectiveIsSupervisor(project, state.capabilities, state.userEmail);
     const myRole = isSoloRestricted
       ? (isCorporateSolo ? 'ADMIN' : 'BODEGUERO')
       : effectiveRoleForProject(project, state.capabilities, state.userEmail, state.userUid);
@@ -1148,7 +1216,6 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         modality,
         activeSchedulePolicy,
         isApprover,
-        isSupervisor,
         isSoloRestricted,
         myRole,
         codeCatalog,
@@ -1178,13 +1245,61 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         return;
       }
       openPastDateModal(project, selectedCrewMembers, roster, state, isApprover, myRole);
-    } else if (action === 'general-register-hours' || action === 'open-unmarked-past-date') {
-      const targetDate = btn.dataset.calDate || currentTodayDateKey();
+    } else if (action === 'select-general-member' || action === 'general-register-hours' || action === 'open-unmarked-past-date') {
+      const todayKey = currentTodayDateKey();
+      const rawTargetDate = btn.dataset.calDate || todayKey;
       const targetEmail = normalizeEmail(btn.dataset.email || '');
-      if (targetDate > currentTodayDateKey()) {
+      const hintProjectId = btn.dataset.projectId || '';
+      const hasRecordHint = btn.dataset.hasRecord === '1';
+
+      if (rawTargetDate > todayKey) {
         showToast('No puedes registrar horas en fechas futuras');
+        if (action === 'select-general-member') {
+          setState({
+            attGeneralSelectedDateKey: todayKey,
+            attGeneralMonthKey: todayKey.slice(0, 7),
+          });
+        }
         return;
       }
+      const resolvedProjId = targetEmail
+        ? resolveAssignedProjectForAttendanceMember(targetEmail, hintProjectId, activeProjects, state.workerProfiles)
+        : (selectedRealProject?.id || project?.id || '');
+      const isStandaloneTarget = isStandaloneAttendanceProjectId(resolvedProjId);
+      let targetProj = !isStandaloneTarget ? activeProjects.find((p) => p.id === resolvedProjId) : null;
+      if (!targetProj) {
+        if (isStandaloneTarget) {
+          const ctx = resolveStandaloneAdminContext(state, activeProjects);
+          targetProj = createStandaloneAttendanceProject({
+            isCorporate: resolvedProjId === STANDALONE_OFICINA_PROJECT_ID,
+            ownerId: state.userUid,
+            ownerEmail: state.userEmail,
+            adminEmails: ctx.adminEmails,
+            adminTiers: ctx.adminTiers,
+            codeCatalog,
+          });
+        } else {
+          targetProj = selectedRealProject || project;
+        }
+      }
+      const targetWt =
+        resolvedProjId === STANDALONE_OFICINA_PROJECT_ID
+          ? 'OFICINA'
+          : resolvedProjId === STANDALONE_BODEGA_PROJECT_ID
+          ? 'BODEGA'
+          : (btn.dataset.workType && btn.dataset.workType !== 'CASA' ? btn.dataset.workType : 'PROYECTO');
+
+      const nextPatch = {
+        attWorkType: targetWt,
+        attCustomActivityId: '',
+      };
+      if (!isStandaloneTarget && targetProj?.id) {
+        nextPatch.selectedAttendanceProjectId = targetProj.id;
+      }
+      if (targetEmail) {
+        nextPatch.attSelectedMembers = [targetEmail];
+      }
+      setState(nextPatch);
       const targetProf = targetEmail
         ? resolveWorkerProfileForIdentity(state.workerProfiles, targetEmail)
         : null;
@@ -1195,12 +1310,40 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
             userCode: targetProf?.userCode || '',
           }]
         : selectedCrewMembers;
-      const targetProj = (selectedRealProject || project);
-      const targetApprover = effectiveIsApproverAdmin(targetProj, state.capabilities, state.userEmail, state.userUid);
-      const targetRole = effectiveRoleForProject(targetProj, state.capabilities, state.userEmail, state.userUid);
-      openPastDateModal(targetProj, targetMember, roster, state, targetApprover, targetRole, {
-        initialDateKey: targetDate,
+      const targetRoster = isStandaloneTarget
+        ? targetMember
+        : predefinedProjectCrewMembers(
+            targetProj,
+            targetMember,
+            state.workerProfiles,
+            state.userEmail,
+            state.userDisplayName,
+            !!state.workerProfilesLoaded
+          );
+      const existingRec =
+        targetEmail && (hasRecordHint || action === 'select-general-member')
+          ? allRecords.find(
+              (r) =>
+                r.dateKey === rawTargetDate &&
+                !String(r.id || '').startsWith('auto_') &&
+                recordBelongsToUser(r, '', targetEmail, targetProf?.userCode || '', state.workerProfiles) &&
+                (!!String(r.entryTime || '').trim() ||
+                  !!String(r.exitTime || '').trim() ||
+                  String(r.workType || '').toUpperCase() === 'CASA')
+            ) || null
+          : null;
+      const targetApprover = isStandaloneTarget
+        ? !!state.capabilities?.canApproveAllAttendanceRequests
+        : effectiveIsApproverAdmin(targetProj, state.capabilities, state.userEmail, state.userUid);
+      const targetRole = isStandaloneTarget
+        ? (state.capabilities?.isCorporateSolo ? 'ADMIN' : state.capabilities?.isBodegueroSolo ? 'BODEGUERO' : state.capabilities?.canApproveAllAttendanceRequests ? 'ADMIN' : 'EDITOR')
+        : effectiveRoleForProject(targetProj, state.capabilities, state.userEmail, state.userUid);
+      openPastDateModal(targetProj, targetMember, targetRoster, state, targetApprover, targetRole, {
+        initialDateKey: rawTargetDate,
         initialMemberEmails: targetEmail ? [targetEmail] : null,
+        initialWorkType: existingRec?.workType || targetWt,
+        existingRecord: existingRec,
+        isModifyMode: !!existingRec,
       });
     }
     } catch (err) {
@@ -1220,7 +1363,6 @@ function openCrewConfirmModal({
   modality,
   activeSchedulePolicy,
   isApprover,
-  isSupervisor,
   isSoloRestricted,
   myRole,
   codeCatalog,
@@ -1363,7 +1505,7 @@ function openCrewConfirmModal({
   const scheduledStartLabel = `${String(Math.floor(scheduledStartMins / 60)).padStart(2, '0')}:${String(scheduledStartMins % 60).padStart(2, '0')}`;
 
   const modalTitle =
-    workType === 'CASA' ? 'Registrar día en casa' : isEntry ? 'Confirmar ingreso' : 'Confirmar salida';
+    workType === 'CASA' ? 'En casa' : isEntry ? 'Confirmar ingreso' : 'Confirmar salida';
   const placeSubtitle =
     workType === 'PROYECTO'
       ? `${project.code ? `${project.code} · ` : ''}${project.name} · ${modality === 'STANDBY' ? 'Standby' : 'Normal'}`
@@ -1375,11 +1517,12 @@ function openCrewConfirmModal({
       <div id="cc-missing-warning"></div>
       ${
         soloLocked
-          ? `<div class="card-subtle" style="font-size:13px;">
-              <strong>Registro individual:</strong> ${esc(roster[0]?.displayName || state.userDisplayName || state.userEmail)}
+          ? `<div class="att-modal-person-pill">
+              <span>👤</span>
+              <span>${esc(roster[0]?.displayName || state.userDisplayName || state.userEmail)}</span>
             </div>`
           : `<div>
-              <div style="font-size:13px;font-weight:700;margin-bottom:6px;" id="cc-members-heading">Integrantes predefinidos (${chosen.size})</div>
+              <div style="font-size:13px;font-weight:700;margin-bottom:6px;" id="cc-members-heading">Equipo (${chosen.size})</div>
               <div class="chips-row" id="cc-members-chips"></div>
               <div id="cc-quick-exit-actions" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;"></div>
               <div id="cc-ficha-picker-inline" style="display:none;"></div>
@@ -1388,8 +1531,10 @@ function openCrewConfirmModal({
       ${
         workType !== 'CASA'
           ? `<div>
-              <button type="button" class="btn btn-secondary btn-block" id="cc-manual-toggle-btn">
-                🕒 Colocar hora manualmente (${esc(timeHhMm)})
+              <button type="button" class="att-modal-time-card ${isEntry ? 'is-entry' : 'is-exit'}" id="cc-manual-toggle-btn">
+                <span class="att-modal-time-kicker">${isEntry ? '➔ Ingreso' : '⇠ Salida'} · ${esc(displayDate)}</span>
+                <span class="att-modal-time-val" id="cc-time-display">${esc(timeHhMm)}</span>
+                <span style="font-size:11px;opacity:0.85;">Toca para ajustar hora</span>
               </button>
               <div id="cc-manual-time-wrap" style="display:none;margin-top:8px;">
                 <div style="display:flex;gap:8px;align-items:center;">
@@ -1414,6 +1559,7 @@ function openCrewConfirmModal({
       const quickExitEl = body.querySelector('#cc-quick-exit-actions');
       const pickerWrap = body.querySelector('#cc-ficha-picker-inline');
       const manualToggleBtn = body.querySelector('#cc-manual-toggle-btn');
+      const timeDisplayEl = body.querySelector('#cc-time-display');
       const manualTimeWrap = body.querySelector('#cc-manual-time-wrap');
       const timeInput = body.querySelector('#cc-time-input');
       const resetNowBtn = body.querySelector('#cc-reset-now-btn');
@@ -1435,7 +1581,7 @@ function openCrewConfirmModal({
 
       const syncDynamicSections = () => {
         if (headingEl) {
-          headingEl.textContent = `Integrantes predefinidos (${chosen.size})`;
+          headingEl.textContent = `Equipo (${chosen.size})`;
         }
         const missing = getMembersWithoutEntry();
         const hasPendingAttached =
@@ -1449,32 +1595,24 @@ function openCrewConfirmModal({
         if (warningEl) {
           warningEl.innerHTML =
             missing.length > 0
-              ? `<div class="notice-box notice-box-error">
-                  <strong>Sin ingreso previo:</strong> ${esc(missing.map((m) => m.displayName).join(', '))}. Deben marcar ingreso antes de poder marcar la salida (o desmárcalos arriba).
-                </div>`
+              ? `<div class="att-modal-notice is-error">⚠️ Sin ingreso: ${esc(missing.map((m) => m.displayName).join(', '))}</div>`
               : hasPendingAttached
-              ? `<div class="notice-box notice-box-warn">
-                  <strong>Ingreso pendiente de confirmación:</strong> La salida se guardará adjunta a tu misma solicitud pendiente (funciona con o sin conexión).
-                </div>`
+              ? `<div class="att-modal-notice is-warn">⏳ Se adjuntará al ingreso pendiente</div>`
               : '';
         }
-        if (manualToggleBtn) {
-          manualToggleBtn.textContent = isManualTime
-            ? `🕒 Hora manual: ${timeHhMm} · ${displayDate}`
-            : `🕒 Colocar hora manualmente (${timeHhMm})`;
+        if (timeDisplayEl) {
+          timeDisplayEl.textContent = isManualTime ? `${timeHhMm} (manual)` : timeHhMm;
         }
         if (manualTimeWrap) {
           manualTimeWrap.style.display = isManualTime ? 'block' : 'none';
         }
         if (manualNoticeEl) {
           manualNoticeEl.innerHTML = isManualTime
-            ? `<div class="notice-box notice-box-warn">
-                ${
-                  !isApprover && !isSupervisor
-                    ? `<strong>Aviso:</strong> Un Administrador o Supervisor debe autorizar este registro con hora manual (${esc(timeHhMm)}). Al autorizarse, se notificará automáticamente por Telegram.`
-                    : `<strong>Aviso:</strong> Registro con hora manual (${esc(timeHhMm)}). Requiere autorización de Administrador o Supervisor; al confirmar con tu cargo quedará autorizado y se enviará a Telegram.`
-                }
-              </div>`
+            ? `<div class="att-modal-notice is-warn">🔒 ${
+                isApprover
+                  ? `Hora manual (${esc(timeHhMm)}) · autorización directa`
+                  : `Hora manual (${esc(timeHhMm)}) · requiere autorización`
+              }</div>`
             : '';
         }
         const showLate =
@@ -1486,8 +1624,8 @@ function openCrewConfirmModal({
             if (!lateWrap.querySelector('#cc-late-input')) {
               lateWrap.innerHTML = `
                 <div class="field" style="margin:0;">
-                  <label style="color:var(--tertiary);">Ingreso mayor a 10 min del horario (${esc(scheduledStartLabel)}). Puedes dejar un comentario:</label>
-                  <input class="input" id="cc-late-input" placeholder="Comentario (opcional)" maxlength="150" value="${esc(lateComment)}" />
+                  <label style="color:var(--tertiary);">Motivo atraso (&gt;${esc(scheduledStartLabel)})</label>
+                  <input class="input" id="cc-late-input" placeholder="Opcional" maxlength="150" value="${esc(lateComment)}" />
                 </div>`;
               lateWrap.querySelector('#cc-late-input')?.addEventListener('input', (ev) => {
                 lateComment = ev.target.value;
@@ -1775,7 +1913,7 @@ function openCrewConfirmModal({
               setState({});
               return;
             }
-            if (isManualTime && !isSupervisor) {
+            if (isManualTime) {
               await submitAttendanceApprovalRequests({
                 project,
                 requestType: 'MANUAL_ENTRY',
@@ -1798,10 +1936,10 @@ function openCrewConfirmModal({
                 knownWorkerProfiles: state.workerProfiles,
               });
               close();
-              showToast(`Solicitud de hora manual enviada a Supervisor o Administrativo${offlineNote}`);
+              showToast(`Solicitud de hora manual enviada a Administrativo Gold o Platinum${offlineNote}`);
               return;
             }
-            if (!isSupervisor && (isEntry || rest.some((m) => !findMemberRecord(m)?.entryTime))) {
+            if (isEntry || rest.some((m) => !findMemberRecord(m)?.entryTime)) {
               await submitAttendanceApprovalRequests({
                 project,
                 requestType: 'ENTRY',
@@ -1824,7 +1962,7 @@ function openCrewConfirmModal({
                 knownWorkerProfiles: state.workerProfiles,
               });
               close();
-              showToast(`Solicitud enviada para autorización de Supervisor o Administrativo${offlineNote}`);
+              showToast(`Solicitud enviada para autorización de Administrativo Gold o Platinum${offlineNote}`);
               return;
             }
           }
@@ -2066,21 +2204,41 @@ function parseWtChoice(rawVal) {
 }
 
 export function openPastDateModal(project, initialMembers, roster, state, isApprover, myRole, opts = {}) {
+  const existingRecord = opts.existingRecord || null;
+  const isModifyMode = !!opts.isModifyMode || !!existingRecord;
+  const isCorporateSolo = !!state.capabilities?.isCorporateSolo;
+  const isBodegueroSolo = !!state.capabilities?.isBodegueroSolo;
   const isSoloRestricted = !!state.capabilities?.isSoloRestrictedAttendance;
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
   const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
-  const allowedPast = pastSelectableTypesFor(markingSettings);
-  const requestedWt = opts.initialWorkType || state.attWorkType || (isSoloRestricted ? (state.capabilities?.isBodegueroSolo ? 'BODEGA' : 'OFICINA') : 'PROYECTO');
+  const allowedPast = pastSelectableTypesFor(
+    markingSettings,
+    state.userEmail,
+    isCorporateSolo,
+    isBodegueroSolo
+  );
+  const requestedWt =
+    opts.initialWorkType ||
+    existingRecord?.workType ||
+    state.attWorkType ||
+    (isCorporateSolo ? 'OFICINA' : isBodegueroSolo ? 'BODEGA' : 'PROYECTO');
+  const clampedRequestedWt =
+    isCorporateSolo && requestedWt === 'PROYECTO' ? 'OFICINA' : requestedWt;
   const workType =
-    requestedWt === 'CUSTOM'
+    clampedRequestedWt === 'CUSTOM'
       ? 'CUSTOM'
-      : allowedPast.includes(requestedWt)
-      ? requestedWt
-      : isSoloRestricted
-      ? (state.capabilities?.isBodegueroSolo ? 'BODEGA' : 'OFICINA')
+      : allowedPast.includes(clampedRequestedWt)
+      ? clampedRequestedWt
+      : isCorporateSolo
+      ? 'OFICINA'
+      : isBodegueroSolo
+      ? 'BODEGA'
       : 'PROYECTO';
-  const customActivityId = workType === 'CUSTOM' ? (state.attCustomActivityId || '') : '';
-  const modality = isSoloRestricted ? 'NORMAL' : clampModalityForWorkType(workType, state.attModality || 'NORMAL');
+  const customActivityId =
+    workType === 'CUSTOM' ? (existingRecord?.customActivityId || state.attCustomActivityId || '') : '';
+  const modality = isSoloRestricted
+    ? 'NORMAL'
+    : clampModalityForWorkType(workType, existingRecord?.modality || state.attModality || 'NORMAL');
   const placeLabel =
     workType === 'PROYECTO'
       ? `${project.code ? `${project.code} · ` : ''}${project.name}${modality === 'STANDBY' ? ' · Standby' : ' · Normal'}`
@@ -2108,8 +2266,9 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
     }
   });
   const soloLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
+  const lockedSoloEmail = normalizeEmail(forcedEmails[0] || initialMembers?.[0]?.email || state.userEmail);
   const initialChosenList = soloLocked
-    ? [state.userEmail]
+    ? [lockedSoloEmail].filter(Boolean)
     : forcedEmails.length > 0
     ? forcedEmails
     : (initialMembers || []).map((m) => normalizeEmail(m.email)).filter(Boolean);
@@ -2212,35 +2371,65 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
     }
   };
 
+  const initialEntryVal = existingRecord ? (existingRecord.entryTime || '') : '08:00';
+  const initialExitVal = existingRecord ? (existingRecord.exitTime || '') : '18:00';
+  const defaultSubmitLabel = isModifyMode
+    ? isApprover
+      ? 'Guardar cambios'
+      : 'Solicitar modificación'
+    : isApprover
+    ? 'Confirmar'
+    : 'Enviar solicitud';
+
   openModal(
-    'Registrar fecha anterior',
-    `<form id="past-form">
-      <div class="muted" style="font-size:12.5px;font-weight:700;color:var(--primary);margin-bottom:10px;">${esc(placeLabel)}</div>
+    isModifyMode ? 'Modificar fecha' : 'Fecha anterior',
+    `<form id="past-form" class="list-stack">
+      <div style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-4px;">${esc(placeLabel)}</div>
+      ${
+        !isApprover
+          ? `<div class="att-modal-notice is-warn">🔒 Requiere autorización Gold/Platinum</div>`
+          : isModifyMode
+          ? `<div class="att-modal-notice is-warn">✏️ Registrada anteriormente</div>`
+          : ''
+      }
       ${
         !soloLocked
-          ? `<div class="field"><label>Integrantes predefinidos</label>
+          ? `<div class="field" style="margin:0;"><label>Equipo (${chosen.size})</label>
               <div class="chips-row" id="pd-members"></div>
               <div id="pd-ficha-picker-inline" style="display:none;"></div>
             </div>`
-          : `<div class="card-subtle" style="margin-bottom:10px;font-size:12.5px;"><strong>Registro individual:</strong> ${esc(state.userDisplayName || state.userEmail)}</div>`
+          : `<div class="att-modal-person-pill">
+              <span>👤</span>
+              <span>${esc(
+                memberMap.get(lockedSoloEmail)?.displayName ||
+                  resolveProfileDisplayName(lockedSoloEmail, '', state.workerProfiles, state.projects) ||
+                  state.userDisplayName ||
+                  state.userEmail
+              )}</span>
+            </div>`
       }
       ${
         workType !== 'CASA'
-          ? `<div class="grid-2" id="pd-times-wrap">
-              <div class="field"><label>Marcar ingreso</label><input class="input" type="time" id="pd-entry" value="08:00" /></div>
-              <div class="field"><label>Marcar salida</label><input class="input" type="time" id="pd-exit" value="18:00" /></div>
+          ? `<div class="att-modal-time-grid" id="pd-times-wrap">
+              <label class="att-modal-time-card is-entry">
+                <span class="att-modal-time-kicker">➔ Ingreso</span>
+                <input type="time" id="pd-entry" value="${esc(initialEntryVal)}" />
+              </label>
+              <label class="att-modal-time-card is-exit">
+                <span class="att-modal-time-kicker">⇠ Salida</span>
+                <input type="time" id="pd-exit" value="${esc(initialExitVal)}" />
+              </label>
             </div>`
           : ''
       }
-      <div class="field"><label>Abrir calendario y marcar fecha *</label><input class="input" type="date" id="pd-date" value="${esc(initialDateVal)}" max="${esc(todayKeyNow)}" required /></div>
-      <button type="submit" class="btn btn-primary btn-block" id="pd-submit-btn">${isApprover ? 'Confirmar' : 'Enviar solicitud'}</button>
+      <div class="field" style="margin:0;"><label>📅 Fecha *</label><input class="input" type="date" id="pd-date" value="${esc(initialDateVal)}" max="${esc(todayKeyNow)}" required /></div>
+      <button type="submit" class="btn btn-primary btn-block" id="pd-submit-btn">${esc(defaultSubmitLabel)}</button>
     </form>`,
     (body, close, registerOnClose) => {
       if (!soloLocked) {
         renderMemberChips(body.querySelector('#pd-members'));
       }
       const submitBtn = body.querySelector('#pd-submit-btn');
-      const defaultSubmitLabel = isApprover ? 'Confirmar' : 'Enviar solicitud';
       const syncSubmitAndLocation = () => {
         if (submitBtn) {
           submitBtn.disabled = isSubmitting;
@@ -2302,7 +2491,7 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
               displayDate: formatDisplayDate(dk),
               monthKey: dk.slice(0, 7),
               entryTime: entryVal,
-              lunchTime: '',
+              lunchTime: existingRecord?.lunchTime || '',
               exitTime: exitVal,
               holiday: false,
               workType,
@@ -2312,13 +2501,14 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
               latitude: coords.latitude,
               longitude: coords.longitude,
               manualTime: false,
+              existingRecordsForDate: existingRecord ? [existingRecord] : [],
               knownWorkerProfiles: state.workerProfiles,
             });
-            showToast('Fecha anterior guardada');
+            showToast(isModifyMode ? 'Fecha actualizada' : 'Fecha anterior guardada');
           } else {
             await submitAttendanceApprovalRequests({
               project,
-              requestType: 'PAST_DATE',
+              requestType: isModifyMode ? 'EDIT_ATTENDANCE' : 'PAST_DATE',
               members: membersList,
               workType,
               customActivityId,
@@ -2328,16 +2518,22 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
               displayDate: formatDisplayDate(dk),
               monthKey: dk.slice(0, 7),
               entryTime: entryVal,
-              lunchTime: '',
+              lunchTime: existingRecord?.lunchTime || '',
               exitTime: exitVal,
               holiday: false,
               latitude: coords.latitude,
               longitude: coords.longitude,
               manualTime: false,
+              targetRecordId: existingRecord?.id || '',
+              originalSummary: existingRecord ? `${existingRecord.entryTime || '--:--'} - ${existingRecord.exitTime || '--:--'}` : '',
               requesterRole: myRole,
               knownWorkerProfiles: state.workerProfiles,
             });
-            showToast('Solicitud de fecha anterior enviada');
+            showToast(
+              isModifyMode
+                ? 'Solicitud de modificación enviada a Administrativo Gold o Platinum'
+                : 'Solicitud de fecha anterior enviada a Administrativo Gold o Platinum'
+            );
           }
           close();
         } catch (err) {
@@ -2402,11 +2598,12 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
   const isBodStandalone = project.id === STANDALONE_BODEGA_PROJECT_ID;
   const isCorpSolo = isCorpStandalone || !!state.capabilities?.isCorporateSolo;
   const isBodSolo = isBodStandalone || !!state.capabilities?.isBodegueroSolo;
+  const hideProyectoOpt = isStandalone || isCorpSolo || isBodSolo;
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
   const customActivities = codeCatalog.customActivities || [];
   const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
-  const allowedTypes = selectableWorkTypesFor(isCorpSolo, isBodSolo, !isStandalone, markingSettings);
-  const rawWt = rec.workType || 'PROYECTO';
+  const allowedTypes = selectableWorkTypesFor(isCorpSolo, isBodSolo, !hideProyectoOpt, markingSettings, state.userEmail);
+  const rawWt = isCorpSolo && rec.workType === 'PROYECTO' ? 'OFICINA' : (rec.workType || 'PROYECTO');
   const initialChoice =
     rawWt === 'CUSTOM' && customActivities.some((a) => a.id === rec.customActivityId)
       ? `CUSTOM:${rec.customActivityId}`
@@ -2415,9 +2612,9 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
       : allowedTypes[0];
 
   openModal(
-    isApprover ? 'Editar asistencia' : 'Solicitar edición a Administrativo',
-    `<form id="edit-att-form">
-      <div class="field"><label>Actividad</label>
+    isApprover ? 'Editar asistencia' : 'Solicitar edición',
+    `<form id="edit-att-form" class="list-stack">
+      <div class="field" style="margin:0;"><label>Actividad</label>
         <select class="select" id="ea-wt">
           ${allowedTypes.map((k) => `<option value="${k}" ${initialChoice === k ? 'selected' : ''}>${esc(pillLabelForWorkType(codeCatalog, k))}</option>`).join('')}
           ${customActivities.map((act) => {
@@ -2427,8 +2624,8 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
         </select>
       </div>
       ${
-        !isStandalone
-          ? `<div class="field" id="ea-mod-wrap" style="display:${initialChoice === 'PROYECTO' ? 'flex' : 'none'};"><label>Modalidad</label>
+        !hideProyectoOpt
+          ? `<div class="field" id="ea-mod-wrap" style="margin:0;display:${initialChoice === 'PROYECTO' ? 'flex' : 'none'};"><label>Modalidad</label>
               <select class="select" id="ea-mod">
                 <option value="NORMAL" ${rec.modality !== 'STANDBY' ? 'selected' : ''}>Normal</option>
                 <option value="STANDBY" ${rec.modality === 'STANDBY' ? 'selected' : ''}>Standby</option>
@@ -2436,13 +2633,21 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
             </div>`
           : ''
       }
-      <div class="grid-3">
-        <div class="field"><label>Entrada</label><input class="input" type="time" id="ea-entry" value="${esc(rec.entryTime || '')}" /></div>
-        <div class="field"><label>Almuerzo</label><input class="input" type="time" id="ea-lunch" value="${esc(rec.lunchTime || '')}" /></div>
-        <div class="field"><label>Salida</label><input class="input" type="time" id="ea-exit" value="${esc(rec.exitTime || '')}" /></div>
+      <div class="att-modal-time-grid">
+        <label class="att-modal-time-card is-entry">
+          <span class="att-modal-time-kicker">➔ Ingreso</span>
+          <input type="time" id="ea-entry" value="${esc(rec.entryTime || '')}" />
+        </label>
+        <label class="att-modal-time-card is-exit">
+          <span class="att-modal-time-kicker">⇠ Salida</span>
+          <input type="time" id="ea-exit" value="${esc(rec.exitTime || '')}" />
+        </label>
       </div>
-      <div class="field"><label>Observación</label><input class="input" id="ea-note" value="${esc(rec.note || '')}" /></div>
-      <button class="btn btn-primary btn-block" type="submit">${isApprover ? 'Guardar cambios' : 'Enviar solicitud a Administrativo'}</button>
+      <div class="grid-2">
+        <div class="field" style="margin:0;"><label>Almuerzo</label><input class="input" type="time" id="ea-lunch" value="${esc(rec.lunchTime || '')}" /></div>
+        <div class="field" style="margin:0;"><label>Nota</label><input class="input" id="ea-note" value="${esc(rec.note || '')}" /></div>
+      </div>
+      <button class="btn btn-primary btn-block" type="submit">${isApprover ? 'Guardar cambios' : 'Enviar solicitud'}</button>
     </form>`,
     (body, close) => {
       const wtEl = body.querySelector('#ea-wt');
@@ -2524,6 +2729,7 @@ function openGeneralAttendanceSettingsModal({
   workspaceSchedules = {},
   workspaceAttendanceSettings = defaultAttendanceMarkingSettings(),
   codeCatalog = null,
+  workerProfiles = [],
   canEdit = false,
 }) {
   const targets = [
@@ -2544,56 +2750,93 @@ function openGeneralAttendanceSettingsModal({
   let currentProj = targets.find((t) => t.id === initialProject?.id) || targets[0];
   const buildPolicyState = (p) => normalizePolicy(p?.overtimePolicy || defaultOvertimePolicy());
   const initPol = buildPolicyState(currentProj);
-  const initSettings = normalizeAttendanceMarkingSettings(workspaceAttendanceSettings);
+  let workingSettings = normalizeAttendanceMarkingSettings(workspaceAttendanceSettings);
+  let selectedProfileEmail = '__ALL__';
+  const eligibleProfiles = (() => {
+    const seen = new Set();
+    const list = [];
+    for (const wp of workerProfiles || []) {
+      const em = normalizeEmail(wp?.email);
+      if (!em || seen.has(em)) continue;
+      seen.add(em);
+      list.push({
+        email: em,
+        displayName: wp.displayName || em.split('@')[0],
+        photoUrl: wp.photoUrl || '',
+      });
+    }
+    return list.sort((a, b) => a.displayName.localeCompare(b.displayName));
+  })();
   let activeTab = 'marking';
+
+  const statusColorFor = (vals) => {
+    const count = (vals.showViaje ? 1 : 0) + (vals.showCongreso ? 1 : 0) + (vals.showCurso ? 1 : 0);
+    if (count === 3) return '#15803d';
+    if (count === 0) return '#64748b';
+    return '#d97706';
+  };
+  const currentToggleValues = () =>
+    selectedProfileEmail === '__ALL__'
+      ? {
+          showViaje: workingSettings.showViaje,
+          showCongreso: workingSettings.showCongreso,
+          showCurso: workingSettings.showCurso,
+        }
+      : resolveMarkingSettingsForUser(workingSettings, selectedProfileEmail);
 
   openModal(
     'Ajustes generales asistencias',
     `<div>
       <div class="tab-row">
-        <button type="button" class="tab-pill is-active" data-gs-tab="marking">Ajustes de marcado</button>
-        <button type="button" class="tab-pill" data-gs-tab="schedule">Horario laboral</button>
+        <button type="button" class="tab-pill is-active" data-gs-tab="marking">Marcado</button>
+        <button type="button" class="tab-pill" data-gs-tab="schedule">Horario</button>
       </div>
 
       <form id="gs-marking-form" class="list-stack">
-        <div class="muted" style="font-size:12.5px;">Activa o desactiva qué actividades opcionales aparecen disponibles para marcar en asistencia diaria y fechas anteriores.</div>
-        <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
-          <div>
-            <strong style="font-size:13.5px;">${esc(pillLabelForWorkType(codeCatalog, 'VIAJE'))}</strong>
-            <div class="muted">Permitir marcar días en viaje</div>
-          </div>
-          <input type="checkbox" id="gs-show-viaje" ${initSettings.showViaje ? 'checked' : ''} ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
+        <div class="marking-profile-strip" id="gs-profile-strip"></div>
+        <div id="gs-selected-label" style="font-size:13px;font-weight:800;color:var(--primary);"></div>
+        <label class="gs-switch-row ${currentToggleValues().showViaje ? 'is-active' : ''}">
+          <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <span class="gs-code-badge">${esc(codeForWorkType(codeCatalog, 'VIAJE') || '003')}</span>
+            <strong style="font-size:13.5px;">${esc(labelForWorkType(codeCatalog, 'VIAJE'))}</strong>
+          </span>
+          <input type="checkbox" id="gs-show-viaje" ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
         </label>
-        <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
-          <div>
-            <strong style="font-size:13.5px;">${esc(pillLabelForWorkType(codeCatalog, 'CONGRESO'))}</strong>
-            <div class="muted">Permitir marcar asistencia en congreso</div>
-          </div>
-          <input type="checkbox" id="gs-show-congreso" ${initSettings.showCongreso ? 'checked' : ''} ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
+        <label class="gs-switch-row ${currentToggleValues().showCongreso ? 'is-active' : ''}">
+          <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <span class="gs-code-badge">${esc(codeForWorkType(codeCatalog, 'CONGRESO') || '006')}</span>
+            <strong style="font-size:13.5px;">${esc(labelForWorkType(codeCatalog, 'CONGRESO'))}</strong>
+          </span>
+          <input type="checkbox" id="gs-show-congreso" ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
         </label>
-        <label class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
-          <div>
-            <strong style="font-size:13.5px;">${esc(pillLabelForWorkType(codeCatalog, 'CURSO'))}</strong>
-            <div class="muted">Permitir marcar asistencia en curso</div>
-          </div>
-          <input type="checkbox" id="gs-show-curso" ${initSettings.showCurso ? 'checked' : ''} ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
+        <label class="gs-switch-row ${currentToggleValues().showCurso ? 'is-active' : ''}">
+          <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <span class="gs-code-badge">${esc(codeForWorkType(codeCatalog, 'CURSO') || '004')}</span>
+            <strong style="font-size:13.5px;">${esc(labelForWorkType(codeCatalog, 'CURSO'))}</strong>
+          </span>
+          <input type="checkbox" id="gs-show-curso" ${canEdit ? '' : 'disabled'} style="width:20px;height:20px;" />
         </label>
-        ${canEdit ? `<button class="btn btn-primary btn-block" type="submit" id="gs-marking-save">Guardar ajustes de marcado</button>` : `<div class="muted">Solo Administrativo Gold o Platinum puede modificar estos ajustes.</div>`}
+        ${
+          canEdit
+            ? `<button class="btn btn-danger btn-block" type="button" id="gs-disable-all-btn">Desactivar para todos</button>
+               <button class="btn btn-primary btn-block" type="submit" id="gs-marking-save">Guardar</button>`
+            : `<div class="att-modal-notice is-warn">🔒 Solo Gold / Platinum</div>`
+        }
       </form>
 
       <form id="sched-form" style="display:none;">
-        <div class="field"><label>Aplicar horario a</label>
+        <div class="field"><label>Destino</label>
           <select class="select" id="sc-project">
             ${targets.map((p) => `<option value="${esc(p.id)}" ${p.id === currentProj.id ? 'selected' : ''}>${p.code ? `${esc(p.code)} · ` : ''}${esc(p.name)}</option>`).join('')}
           </select>
         </div>
         <div class="grid-2">
-          <div class="field"><label>Lunes a Jueves (ej. 08:00-18:00)</label><input class="input" id="sc-mon" value="${esc(initPol.monWindow || '08:00-18:00')}" /></div>
-          <div class="field"><label>Viernes (ej. 08:00-13:00)</label><input class="input" id="sc-fri" value="${esc(initPol.friWindow || '08:00-13:00')}" /></div>
+          <div class="field"><label>Lunes a Jueves</label><input class="input" id="sc-mon" value="${esc(initPol.monWindow || '08:00-18:00')}" /></div>
+          <div class="field"><label>Viernes</label><input class="input" id="sc-fri" value="${esc(initPol.friWindow || '08:00-13:00')}" /></div>
         </div>
         <div class="grid-2">
-          <div class="field"><label>Sábado (opcional, ej. 08:00-13:00)</label><input class="input" id="sc-sat" value="${esc(!initPol.saturday50 && !initPol.saturday100 ? (initPol.satWindow || '') : '')}" placeholder="Sin horario" /></div>
-          <div class="field"><label>Domingo (opcional, ej. 08:00-13:00)</label><input class="input" id="sc-sun" value="${esc(!initPol.sunday50 && !initPol.sunday100 ? (initPol.sunWindow || '') : '')}" placeholder="Sin horario" /></div>
+          <div class="field"><label>Sábado</label><input class="input" id="sc-sat" value="${esc(!initPol.saturday50 && !initPol.saturday100 ? (initPol.satWindow || '') : '')}" placeholder="Sin horario" /></div>
+          <div class="field"><label>Domingo</label><input class="input" id="sc-sun" value="${esc(!initPol.sunday50 && !initPol.sunday100 ? (initPol.sunWindow || '') : '')}" placeholder="Sin horario" /></div>
         </div>
         <button class="btn btn-primary btn-block" type="submit">Guardar horario</button>
       </form>
@@ -2602,6 +2845,101 @@ function openGeneralAttendanceSettingsModal({
       const markingForm = body.querySelector('#gs-marking-form');
       const schedForm = body.querySelector('#sched-form');
       const tabBtns = body.querySelectorAll('[data-gs-tab]');
+      const stripEl = body.querySelector('#gs-profile-strip');
+      const selectedLabelEl = body.querySelector('#gs-selected-label');
+      const viajeCb = body.querySelector('#gs-show-viaje');
+      const congresoCb = body.querySelector('#gs-show-congreso');
+      const cursoCb = body.querySelector('#gs-show-curso');
+      const disableAllBtn = body.querySelector('#gs-disable-all-btn');
+
+      const syncMarkingUi = () => {
+        if (stripEl) {
+          const allDot = statusColorFor(workingSettings);
+          const allBtnHtml = `<button type="button" class="marking-profile-btn${selectedProfileEmail === '__ALL__' ? ' is-selected' : ''}" data-gs-profile="__ALL__">
+            <span class="marking-profile-dot" style="background:${allDot};"></span>
+            <span class="avatar" style="background:var(--primary);color:var(--on-primary);">👥</span>
+            <span class="marking-profile-name">Todos</span>
+          </button>`;
+          const profHtml = eligibleProfiles
+            .map((p) => {
+              const vals = resolveMarkingSettingsForUser(workingSettings, p.email);
+              const dot = statusColorFor(vals);
+              return `<button type="button" class="marking-profile-btn${selectedProfileEmail === p.email ? ' is-selected' : ''}" data-gs-profile="${esc(p.email)}" title="${esc(p.displayName)}">
+                <span class="marking-profile-dot" style="background:${dot};"></span>
+                ${renderAvatar(p.photoUrl, p.displayName, false)}
+                <span class="marking-profile-name">${esc(p.displayName.split(' ')[0] || p.displayName)}</span>
+              </button>`;
+            })
+            .join('');
+          stripEl.innerHTML = allBtnHtml + profHtml;
+          stripEl.querySelectorAll('[data-gs-profile]').forEach((el) => {
+            el.onclick = () => {
+              selectedProfileEmail = el.dataset.gsProfile || '__ALL__';
+              syncMarkingUi();
+            };
+          });
+        }
+        const vals = currentToggleValues();
+        if (viajeCb) {
+          viajeCb.checked = !!vals.showViaje;
+          viajeCb.closest('.gs-switch-row')?.classList.toggle('is-active', !!vals.showViaje);
+        }
+        if (congresoCb) {
+          congresoCb.checked = !!vals.showCongreso;
+          congresoCb.closest('.gs-switch-row')?.classList.toggle('is-active', !!vals.showCongreso);
+        }
+        if (cursoCb) {
+          cursoCb.checked = !!vals.showCurso;
+          cursoCb.closest('.gs-switch-row')?.classList.toggle('is-active', !!vals.showCurso);
+        }
+        if (selectedLabelEl) {
+          if (selectedProfileEmail === '__ALL__') {
+            selectedLabelEl.textContent = 'Editando: Configuración general (Todos)';
+          } else {
+            const prof = eligibleProfiles.find((p) => p.email === selectedProfileEmail);
+            selectedLabelEl.textContent = `Editando: ${prof?.displayName || selectedProfileEmail}`;
+          }
+        }
+      };
+
+      const applyToggleChange = (field, checked) => {
+        if (!canEdit) return;
+        if (selectedProfileEmail === '__ALL__') {
+          workingSettings = {
+            ...workingSettings,
+            [field]: checked,
+          };
+        } else {
+          const prevUser = resolveMarkingSettingsForUser(workingSettings, selectedProfileEmail);
+          workingSettings = {
+            ...workingSettings,
+            userSettings: {
+              ...(workingSettings.userSettings || {}),
+              [selectedProfileEmail]: {
+                ...prevUser,
+                [field]: checked,
+              },
+            },
+          };
+        }
+        syncMarkingUi();
+      };
+
+      viajeCb?.addEventListener('change', () => applyToggleChange('showViaje', !!viajeCb.checked));
+      congresoCb?.addEventListener('change', () => applyToggleChange('showCongreso', !!congresoCb.checked));
+      cursoCb?.addEventListener('change', () => applyToggleChange('showCurso', !!cursoCb.checked));
+      disableAllBtn?.addEventListener('click', () => {
+        if (!canEdit) return;
+        workingSettings = disableMarkingSettingsForAll(
+          workingSettings,
+          eligibleProfiles.map((p) => p.email)
+        );
+        syncMarkingUi();
+        showToast('Viaje, Congreso y Curso desactivados para todos. Pulsa Guardar.');
+      });
+
+      syncMarkingUi();
+
       const syncTabs = () => {
         tabBtns.forEach((b) => b.classList.toggle('is-active', b.dataset.gsTab === activeTab));
         if (markingForm) markingForm.style.display = activeTab === 'marking' ? 'flex' : 'none';
@@ -2624,14 +2962,7 @@ function openGeneralAttendanceSettingsModal({
             btn.textContent = 'Guardando…';
           }
           try {
-            await updateWorkspaceAttendanceSettings(
-              {
-                showViaje: !!body.querySelector('#gs-show-viaje')?.checked,
-                showCongreso: !!body.querySelector('#gs-show-congreso')?.checked,
-                showCurso: !!body.querySelector('#gs-show-curso')?.checked,
-              },
-              allProjects
-            );
+            await updateWorkspaceAttendanceSettings(workingSettings, allProjects);
             close();
             showToast('Ajustes de marcado guardados');
           } catch (err) {

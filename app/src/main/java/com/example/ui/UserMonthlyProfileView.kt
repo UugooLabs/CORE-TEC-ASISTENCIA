@@ -118,7 +118,9 @@ fun UserMonthlyProfileDialog(
   workerProfiles: List<WorkerProfile> = emptyList(),
   projects: List<Project> = emptyList(),
   todayKey: String = currentTodayDateKey(),
+  showLocationSummary: Boolean = false,
   onRegisterHoursForDate: ((String) -> Unit)? = null,
+  onModifyDateHours: ((CalendarDayEntry) -> Unit)? = null,
 ) {
   Dialog(
     onDismissRequest = onDismiss,
@@ -195,7 +197,9 @@ fun UserMonthlyProfileDialog(
               workerProfiles = workerProfiles,
               projects = projects,
               todayKey = todayKey,
+              showLocationSummary = showLocationSummary,
               onRegisterHoursForDate = onRegisterHoursForDate,
+              onModifyDateHours = onModifyDateHours,
             )
           }
 
@@ -227,7 +231,9 @@ fun UserMonthlyProfileContent(
   workerProfiles: List<WorkerProfile> = emptyList(),
   projects: List<Project> = emptyList(),
   todayKey: String = currentTodayDateKey(),
+  showLocationSummary: Boolean = false,
   onRegisterHoursForDate: ((String) -> Unit)? = null,
+  onModifyDateHours: ((CalendarDayEntry) -> Unit)? = null,
 ) {
   val isDark = LocalIsDarkTheme.current
   val projColor = if (isDark) CompleteGreenDark else CompleteGreenLight
@@ -296,9 +302,12 @@ fun UserMonthlyProfileContent(
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         Text(
-          text = "Calendario del mes (toca un día para ver detalle)",
+          text = "Calendario",
           style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
         )
+
+        val missingExitBg = MaterialTheme.colorScheme.error.copy(alpha = 0.62f)
+        val missingExitAccent = MaterialTheme.colorScheme.error
 
         FlowRow(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -306,6 +315,7 @@ fun UserMonthlyProfileContent(
         ) {
           CalendarLegendDot("Proyecto", projBg, projColor)
           CalendarLegendSplitDot("Proy. s/hrs", projBg, casaBg, projColor)
+          CalendarLegendSplitDot("Falta salida", projBg, missingExitBg, missingExitAccent)
           CalendarLegendDot("Oficina", oficinaBg, oficinaColor)
           CalendarLegendDot("Bodega", bodBg, bodColor)
           CalendarLegendDot("Viaje", viajeBg, viajeColor)
@@ -380,8 +390,12 @@ fun UserMonthlyProfileContent(
                   shape = RoundedCornerShape(10.dp),
                   color = bg,
                   border = BorderStroke(
-                    width = if (isSelected) 2.dp else 0.75.dp,
-                    color = if (isSelected) MaterialTheme.colorScheme.primary else fg.copy(alpha = 0.35f),
+                    width = if (isSelected) 2.dp else if (day.hasMissingExit) 1.25.dp else 0.75.dp,
+                    color = when {
+                      isSelected -> MaterialTheme.colorScheme.primary
+                      day.hasMissingExit -> missingExitAccent.copy(alpha = 0.8f)
+                      else -> fg.copy(alpha = 0.35f)
+                    },
                   ),
                 ) {
                   Box(modifier = Modifier.fillMaxSize()) {
@@ -400,7 +414,17 @@ fun UserMonthlyProfileContent(
                           close()
                         }
                         drawPath(topLeft, color = projBg)
-                        drawPath(bottomRight, color = casaBg)
+                        drawPath(bottomRight, color = if (day.hasMissingExit) missingExitBg else casaBg)
+                      }
+                    } else if (day.hasMissingExit) {
+                      Canvas(modifier = Modifier.fillMaxSize()) {
+                        val bottomRight = Path().apply {
+                          moveTo(size.width, 0f)
+                          lineTo(size.width, size.height)
+                          lineTo(0f, size.height)
+                          close()
+                        }
+                        drawPath(bottomRight, color = missingExitBg)
                       }
                     }
                     Column(
@@ -437,7 +461,9 @@ fun UserMonthlyProfileContent(
             workerProfiles = workerProfiles,
             projects = projects,
             todayKey = todayKey,
+            showLocationSummary = showLocationSummary,
             onRegisterHoursForDate = onRegisterHoursForDate,
+            onModifyDateHours = onModifyDateHours,
           )
         }
       }
@@ -451,9 +477,17 @@ private fun SelectedCalendarDayDetail(
   workerProfiles: List<WorkerProfile> = emptyList(),
   projects: List<Project> = emptyList(),
   todayKey: String = currentTodayDateKey(),
+  showLocationSummary: Boolean = false,
   onRegisterHoursForDate: ((String) -> Unit)? = null,
+  onModifyDateHours: ((CalendarDayEntry) -> Unit)? = null,
 ) {
   val auditFmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US) }
+  val hasRealRegistered = remember(day) {
+    day.records.any { rec ->
+      !rec.id.startsWith("auto_") &&
+        (rec.entryTime.isNotBlank() || rec.exitTime.isNotBlank() || rec.resolvedWorkType == AttendanceWorkType.CASA)
+    }
+  }
   Surface(
     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
     shape = RoundedCornerShape(12.dp),
@@ -468,12 +502,26 @@ private fun SelectedCalendarDayDetail(
         text = "${day.displayDate} · ${day.category.label}",
         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
       )
+      if (day.hasMissingExit) {
+        Surface(
+          color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+          shape = RoundedCornerShape(8.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(
+            text = "Falta salida",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+          )
+        }
+      }
       if (day.records.isEmpty()) {
         Text(
           text = when (day.category) {
-            CalendarDayCategory.FUTURE -> "Día futuro sin marcación aún."
-            CalendarDayCategory.PROJECT_CASA_SPLIT -> "Desplazamiento en proyecto sin horas registradas aún."
-            else -> "Día en casa sin ingreso."
+            CalendarDayCategory.FUTURE -> "Sin registro"
+            CalendarDayCategory.PROJECT_CASA_SPLIT -> "Sin horas"
+            else -> "En casa"
           },
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -486,7 +534,7 @@ private fun SelectedCalendarDayDetail(
           val placeLabel = rec.resolvedPlaceName(projectsById)
           val place = if (code.isNotBlank()) "[$code] $placeLabel" else placeLabel
           val marker = if (rec.markedByEmail.equals("sistema", ignoreCase = true)) {
-            rec.markedByName.ifBlank { "Automático (sin ingreso)" }
+            rec.markedByName.ifBlank { "Automático" }
           } else if (rec.markedByEmail.isNotBlank() || rec.markedByName.isNotBlank()) {
             resolveProfileDisplayName(
               email = rec.markedByEmail,
@@ -498,31 +546,44 @@ private fun SelectedCalendarDayDetail(
             ""
           }
           val timeStamp = rec.resolvedMarkedAtMillis.takeIf { it > 0L }?.let { auditFmt.format(Date(it)) }
-          val lunchSegment = if (rec.lunchTime.isNotBlank() && rec.resolvedWorkType != AttendanceWorkType.CASA) {
-            " · Almuerzo ${formatLunchWindow(rec.lunchTime)}"
-          } else {
-            ""
-          }
           val modalitySegment = if (rec.resolvedModality == AttendanceModality.STANDBY && rec.resolvedWorkType == AttendanceWorkType.PROYECTO) {
-            " [Standby]"
+            " · Standby"
           } else {
             ""
           }
-          Text(
-            text = when {
-              rec.resolvedWorkType == AttendanceWorkType.CASA ->
-                "$place · ${rec.note.ifBlank { "Sin marca de ingreso" }}"
-              rec.id.startsWith("auto_desplazado_") || (rec.entryTime.isBlank() && rec.exitTime.isBlank()) ->
-                "$place · ${rec.note.ifBlank { "Sin horas registradas" }}"
-              else ->
-                "$place$modalitySegment · ${rec.entryTime.ifBlank { "—" }} a ${rec.exitTime.ifBlank { "—" }}$lunchSegment"
-            },
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-          )
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = "$place$modalitySegment",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            )
+            when {
+              rec.resolvedWorkType == AttendanceWorkType.CASA -> {
+                Text(
+                  text = rec.note.ifBlank { "En casa" },
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              rec.id.startsWith("auto_desplazado_") || (rec.entryTime.isBlank() && rec.exitTime.isBlank()) -> {
+                Text(
+                  text = rec.note.ifBlank { "Sin horas" },
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              else -> {
+                HighlightedEntryExitRow(
+                  entryTime = rec.entryTime,
+                  exitTime = rec.exitTime,
+                  lunchTime = rec.lunchTime,
+                )
+              }
+            }
+          }
           if (marker.isNotBlank() || timeStamp != null) {
             Text(
               text = buildString {
-                if (marker.isNotBlank()) append("Registrado por $marker")
+                if (marker.isNotBlank()) append(marker)
                 if (timeStamp != null) {
                   if (isNotEmpty()) append(" · ")
                   append(timeStamp)
@@ -532,7 +593,7 @@ private fun SelectedCalendarDayDetail(
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-          if (locSummary.isNotBlank()) {
+          if (showLocationSummary && locSummary.isNotBlank()) {
             Row(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -553,7 +614,7 @@ private fun SelectedCalendarDayDetail(
         }
       }
 
-      if (onRegisterHoursForDate != null && day.dateKey <= todayKey) {
+      if (!hasRealRegistered && onRegisterHoursForDate != null && day.dateKey <= todayKey) {
         OutlinedButton(
           onClick = { onRegisterHoursForDate(day.dateKey) },
           modifier = Modifier
@@ -567,7 +628,23 @@ private fun SelectedCalendarDayDetail(
             modifier = Modifier.size(16.dp),
           )
           Spacer(modifier = Modifier.width(6.dp))
-          Text("Registrar horas en esta fecha")
+          Text("Registrar horas")
+        }
+      } else if (hasRealRegistered && onModifyDateHours != null && day.dateKey <= todayKey) {
+        OutlinedButton(
+          onClick = { onModifyDateHours(day) },
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("calendar_modify_hours_${day.dateKey}"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.EditCalendar,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Modificar fecha")
         }
       }
     }

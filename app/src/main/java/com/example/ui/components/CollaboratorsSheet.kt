@@ -104,15 +104,31 @@ fun CollaboratorsSheet(
           style = MaterialTheme.typography.titleMedium,
           color = MaterialTheme.colorScheme.primary,
         )
-        Text(
-          text = if (isAdmin) {
-            "Asigna un rango por proyecto: Administrativo (Platinum, Gold o Corporativo), Supervisor (autoriza ingresos y horas), Técnico, Bodeguero o Invitado."
-          } else {
-            "Este proyecto es compartido. Solo el creador o un Administrativo puede modificar los rangos del equipo."
-          },
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (!isAdmin) {
+          Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
+              )
+              Text(
+                text = "Solo lectura",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
       }
 
       if (isAdmin) {
@@ -519,16 +535,16 @@ private fun AdminTierSelector(
 
 private fun roleDescription(role: CollaboratorRole, tier: AdminTier): String = when (role) {
   CollaboratorRole.OWNER, CollaboratorRole.ADMIN -> when (tier) {
-    AdminTier.PLATINUM -> "Administrativo Platinum: acceso total y puede rotar entre todos los roles para probar la app."
-    AdminTier.CORPORATE -> "Administrativo Corporativo: bandeja, fichas y asistencia sin acceso a la pestaña Proyectos."
-    AdminTier.NORMAL -> "Administrativo Gold: acceso total a proyectos, bandeja, fichas y aprobación de ediciones/eliminaciones."
+    AdminTier.PLATINUM -> "Platinum · Control total y rotación de roles"
+    AdminTier.CORPORATE -> "Corporativo · Bandeja y asistencia (sin Proyectos)"
+    AdminTier.NORMAL -> "Gold · Gestión de equipo, avances y aprobaciones"
   }
   CollaboratorRole.SUPERVISOR ->
-    "Supervisor: avanza tareas y aprueba ingresos/horas de su proyecto; editar o borrar fechas marcadas requiere Administrativo."
+    "Supervisor · Avances y aprobación de ingresos"
   CollaboratorRole.EDITOR ->
-    "Técnico: marca avances de turbinas/etapas; sus ingresos, horas manuales y cambios pasan por aprobación."
+    "Técnico · Marca avances en unidades"
   CollaboratorRole.BODEGUERO ->
-    "Bodeguero: gestiona avances y registros operativos de bodega; sus ingresos y cambios pasan por aprobación."
+    "Bodeguero · Inventario y bodega"
   CollaboratorRole.VIEWER ->
-    "Invitado: solo lectura de proyectos; sus marcaciones de asistencia se envían para aprobación."
+    "Invitado · Solo lectura"
 }

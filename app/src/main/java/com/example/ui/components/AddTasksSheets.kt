@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -59,6 +60,7 @@ import androidx.compose.ui.platform.testTag
 import kotlinx.coroutines.delay
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.ProjectTask
 import com.example.model.TaskStage
@@ -123,12 +125,7 @@ fun CreateProjectSheet(
     ) {
       Text(
         text = "Nuevo Proyecto",
-        style = MaterialTheme.typography.headlineMedium,
-      )
-      Text(
-        text = "Cada tipo de proyecto calcula su propio porcentaje de avance por separado.",
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
       )
 
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -148,7 +145,7 @@ fun CreateProjectSheet(
             ),
           ) {
             Row(
-              modifier = Modifier.padding(14.dp),
+              modifier = Modifier.padding(12.dp),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -187,7 +184,6 @@ fun CreateProjectSheet(
         onValueChange = { if (it.length <= 30) code = it },
         label = { Text("Código del proyecto *") },
         placeholder = { Text("Ej. 005, WTG-2026") },
-        supportingText = { Text("Obligatorio para identificar el proyecto en asistencia y Excel.") },
         singleLine = true,
         modifier = Modifier
           .fillMaxWidth()
@@ -244,12 +240,12 @@ fun CreateProjectSheet(
         ) {
           Column(modifier = Modifier.weight(1f)) {
             Text(
-              text = "Proyecto desplazado (fuera de casa)",
+              text = "Desplazado (fuera de casa)",
               style = MaterialTheme.typography.titleSmall,
               color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
-              text = "Los días sin marcación contarán automáticamente como proyecto con 0:00.",
+              text = "Días sin marca = proyecto (0:00)",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -264,66 +260,76 @@ fun CreateProjectSheet(
 
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-          text = "Vigencia del proyecto (opcional · inicio y fin para asistencia)",
+          text = "Vigencia (opcional)",
           style = MaterialTheme.typography.labelLarge,
         )
         Row(
           modifier = Modifier.fillMaxWidth(),
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          OutlinedButton(
-            onClick = { pickingDateTarget = "START" },
-            modifier = Modifier
-              .weight(1f)
-              .height(48.dp)
-              .testTag("create_project_start_date_button"),
+          Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
           ) {
-            Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-              if (startDate.isBlank()) "Fecha inicio (opcional)"
-              else "Inicio: ${formatIsoDateShortDisplay(startDate)}"
-            )
-          }
-          if (startDate.isNotBlank()) {
-            IconButton(
-              onClick = { startDate = "" },
+            OutlinedButton(
+              onClick = { pickingDateTarget = "START" },
+              contentPadding = PaddingValues(horizontal = 10.dp),
               modifier = Modifier
-                .size(48.dp)
-                .testTag("clear_create_project_start_date_button"),
+                .weight(1f)
+                .height(48.dp)
+                .testTag("create_project_start_date_button"),
             ) {
-              Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha de inicio")
+              Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text(
+                text = if (startDate.isBlank()) "Inicio" else formatIsoDateShortDisplay(startDate),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            if (startDate.isNotBlank()) {
+              IconButton(
+                onClick = { startDate = "" },
+                modifier = Modifier
+                  .size(40.dp)
+                  .testTag("clear_create_project_start_date_button"),
+              ) {
+                Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha de inicio", modifier = Modifier.size(18.dp))
+              }
             }
           }
-        }
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          OutlinedButton(
-            onClick = { pickingDateTarget = "END" },
-            modifier = Modifier
-              .weight(1f)
-              .height(48.dp)
-              .testTag("create_project_end_date_button"),
+          Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
           ) {
-            Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-              if (endDate.isBlank()) "Fecha fin (opcional)"
-              else "Fin: ${formatIsoDateShortDisplay(endDate)}"
-            )
-          }
-          if (endDate.isNotBlank()) {
-            IconButton(
-              onClick = { endDate = "" },
+            OutlinedButton(
+              onClick = { pickingDateTarget = "END" },
+              contentPadding = PaddingValues(horizontal = 10.dp),
               modifier = Modifier
-                .size(48.dp)
-                .testTag("clear_create_project_end_date_button"),
+                .weight(1f)
+                .height(48.dp)
+                .testTag("create_project_end_date_button"),
             ) {
-              Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha de fin")
+              Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text(
+                text = if (endDate.isBlank()) "Fin" else formatIsoDateShortDisplay(endDate),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            if (endDate.isNotBlank()) {
+              IconButton(
+                onClick = { endDate = "" },
+                modifier = Modifier
+                  .size(40.dp)
+                  .testTag("clear_create_project_end_date_button"),
+              ) {
+                Icon(Icons.Rounded.Close, contentDescription = "Limpiar fecha de fin", modifier = Modifier.size(18.dp))
+              }
             }
           }
         }
@@ -556,7 +562,7 @@ fun AddTurbinesSheet(
           onValueChange = { manualInput = it },
           label = { Text("Nombre(s) de turbina") },
           placeholder = { Text("Ej. WTG 01, WTG A02, WTG B15") },
-          supportingText = { Text("Separa por coma o salto de línea para agregar varias.") },
+          supportingText = { Text("Separa con coma o línea") },
           minLines = 2,
           maxLines = 4,
           modifier = Modifier

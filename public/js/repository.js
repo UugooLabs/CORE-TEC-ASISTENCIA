@@ -739,6 +739,7 @@ export async function updateWorkspaceAttendanceSettings(settings, adminProjects)
         showViaje: clean.showViaje,
         showCongreso: clean.showCongreso,
         showCurso: clean.showCurso,
+        userSettings: clean.userSettings || {},
         updatedByEmail: email,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -751,6 +752,7 @@ export async function updateWorkspaceAttendanceSettings(settings, adminProjects)
         showViaje: clean.showViaje,
         showCongreso: clean.showCongreso,
         showCurso: clean.showCurso,
+        userSettings: clean.userSettings || {},
         updatedByEmail: email,
         updatedAt: serverTimestamp(),
       })
@@ -2455,17 +2457,12 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
     throw new Error('El Administrativo Corporativo no aprueba solicitudes; solo recibe confirmaciones de las suyas.');
   }
   const isApproverAdmin = isAdmin && !isCorp;
-  const isSupervisor = isProjectSupervisor(project, actorEmail);
-  const reqTypeMeta = APPROVAL_TYPES[request.requestType];
-  if (reqTypeMeta?.requiresAdminOnly && !isApproverAdmin) {
-    throw new Error('Solo un Administrativo habilitado puede aprobar ediciones o eliminaciones.');
-  }
-  if (!isApproverAdmin && !isSupervisor) {
-    throw new Error('Solo un Supervisor o Administrativo puede autorizar esta solicitud.');
+  if (!isApproverAdmin) {
+    throw new Error('Solo Administrativo Gold o Platinum puede autorizar esta solicitud.');
   }
 
   const actorName = resolveActorName(actorEmail, project, knownWorkerProfiles);
-  const resolvedByRole = isApproverAdmin ? 'ADMIN' : 'SUPERVISOR';
+  const resolvedByRole = 'ADMIN';
   const nowMillis = Date.now();
   const isStandalone = isStandaloneAttendanceProjectId(project.id);
   const reqRef = isStandalone
@@ -2613,17 +2610,12 @@ export async function rejectAttendanceRequest(project, request, reason = '', kno
     throw new Error('El Administrativo Corporativo no rechaza solicitudes; solo recibe confirmaciones de las suyas.');
   }
   const isApproverAdmin = isAdmin && !isCorp;
-  const isSupervisor = isProjectSupervisor(project, actorEmail);
-  const reqTypeMeta = APPROVAL_TYPES[request.requestType];
-  if (reqTypeMeta?.requiresAdminOnly && !isApproverAdmin) {
-    throw new Error('Solo un Administrativo habilitado puede rechazar ediciones o eliminaciones.');
-  }
-  if (!isApproverAdmin && !isSupervisor) {
-    throw new Error('Solo un Supervisor o Administrativo puede gestionar esta solicitud.');
+  if (!isApproverAdmin) {
+    throw new Error('Solo Administrativo Gold o Platinum puede gestionar esta solicitud.');
   }
 
   const actorName = resolveActorName(actorEmail, project, knownWorkerProfiles);
-  const resolvedByRole = isApproverAdmin ? 'ADMIN' : 'SUPERVISOR';
+  const resolvedByRole = 'ADMIN';
   const reqRef = isStandaloneAttendanceProjectId(project.id)
     ? doc(db, 'standaloneApprovals', request.id)
     : doc(db, 'projects', project.id, 'approvalRequests', request.id);

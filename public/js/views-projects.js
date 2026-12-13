@@ -420,8 +420,8 @@ export function renderProjectsTab(state, actions) {
               <div style="font-weight:800;font-size:16px;margin-bottom:6px;">${activeProjects.length > 0 ? 'Sin proyectos en esta categoría' : 'Sin proyectos visibles'}</div>
               <div class="muted">${
                 !activeProjects.length && !isPlatinum
-                  ? 'Solo el Administrativo Platinum puede crear proyectos nuevos. Cuando te asignen a un proyecto aparecerá aquí.'
-                  : 'Crea un proyecto con su código obligatorio para comenzar a registrar turbinas y asistencias.'
+                  ? 'Aparecerán cuando un Admin Platinum te asigne.'
+                  : 'Crea un proyecto para comenzar.'
               }</div>
               ${
                 isPlatinum
@@ -527,10 +527,10 @@ function buildFilteredTasksMarkup(project, tasks, canEdit, isPlatinum, state) {
         <div class="muted">
           ${
             tasks.length > 0
-              ? 'Prueba limpiando la búsqueda o cambiando el filtro de estado.'
+              ? 'Prueba limpiando filtros.'
               : pType === 'REPARACION'
-              ? 'Agrega cada pala con sus etapas de reparación para controlar el avance global.'
-              : 'Agrega turbinas (por rango o manual) para comenzar a marcar avances.'
+              ? 'Agrega palas para comenzar.'
+              : 'Agrega turbinas para comenzar.'
           }
         </div>
         ${
@@ -591,13 +591,13 @@ function renderProjectDetail(state, project, actions) {
   })();
 
   const roleLockNote = !canEdit
-    ? '🔒 Modo Invitado: solo puedes ver los avances y registrar tu asistencia.'
+    ? '🔒 Invitado · Solo lectura'
     : isSupervisor
-    ? '🔒 Rango Supervisor: puedes avanzar tareas y autorizar ingresos; agregar o borrar estructura requiere Platinum.'
+    ? '🔒 Supervisor · Aprueba ingresos'
     : !isAdmin
-    ? '🔒 Rango Técnico: puedes marcar avances en elementos existentes. Agregar o borrar estructura requiere Platinum.'
+    ? '🔒 Técnico · Marca avances'
     : !isPlatinum
-    ? '🔒 Rango Administrativo Gold: gestionas equipo, reportes y avances. Agregar o borrar estructura requiere Platinum.'
+    ? '🔒 Admin Gold · Sin crear/borrar'
     : '';
 
   const fabLabel = pType === 'REPARACION' ? '＋ Agregar Pala' : '＋ Agregar Turbinas';
@@ -652,7 +652,7 @@ function renderProjectDetail(state, project, actions) {
         }
       </div>
 
-      ${roleLockNote ? `<div class="notice-box notice-box-warn">${esc(roleLockNote)}</div>` : ''}
+      ${roleLockNote ? `<div class="role-lock-pill">${esc(roleLockNote)}</div>` : ''}
 
       ${
         tasks.length > 0
@@ -674,7 +674,6 @@ function renderProjectDetail(state, project, actions) {
                     : ''
                 }
               </div>
-              ${isHoist ? `<div class="muted" style="font-size:11.5px;padding-left:2px;">Tip: Toca 1ª o 2ª parte para marcar hoy, o 📅 para elegir fecha manual.</div>` : ''}
             </div>`
           : ''
       }
@@ -1225,7 +1224,7 @@ export function bindProjectEvents(root, state, { setState }) {
       if (p) {
         openModal(
           `Mover ${t?.title || 'unidad'} a la papelera`,
-          `<p class="muted">Se recalculará el avance del proyecto. Si lo borraste por accidente, podrás restaurarlo desde la Papelera de unidades.</p>
+          `<p class="muted">Podrás restaurarlo desde la Papelera de unidades.</p>
            <div class="modal-actions-2">
              <button type="button" class="btn btn-secondary" id="tt-cancel">Cancelar</button>
              <button type="button" class="btn btn-danger" id="tt-confirm">Mover a papelera</button>
@@ -1312,7 +1311,7 @@ export function openTrashProjectsModal(state) {
 function openTrashProjectConfirmModal(projectId, setState) {
   openModal(
     'Mover a la papelera',
-    `<p class="muted">Este proyecto se moverá a la papelera. Podrás restaurarlo en cualquier momento desde Papelera.</p>
+    `<p class="muted">¿Mover este proyecto a la papelera?</p>
      <div class="modal-actions-2">
        <button type="button" class="btn btn-secondary" id="tp-cancel">Cancelar</button>
        <button type="button" class="btn btn-danger" id="confirm-trash-proj">Mover a papelera</button>
@@ -1460,8 +1459,8 @@ function openNewProjectModal() {
       <label class="card-subtle" style="display:flex;align-items:flex-start;gap:10px;margin-bottom:12px;cursor:pointer;">
         <input type="checkbox" id="np-displaced" style="margin-top:3px;" />
         <div>
-          <strong style="font-size:13px;">Proyecto desplazado (fuera de casa)</strong>
-          <div class="muted">Autocompleta los días sin marca como proyecto (0:00) en lugar de En casa.</div>
+          <strong style="font-size:13px;">Desplazado (fuera de casa)</strong>
+          <div class="muted">Días sin marca = proyecto (0:00)</div>
         </div>
       </label>
       <button class="btn btn-primary btn-block" type="submit">Crear proyecto</button>
@@ -1503,8 +1502,8 @@ function openEditProjectModal(project) {
       <label class="card-subtle" style="display:flex;align-items:flex-start;gap:10px;margin-bottom:12px;cursor:pointer;">
         <input type="checkbox" id="ep-displaced" ${project.displaced ? 'checked' : ''} style="margin-top:3px;" />
         <div>
-          <strong style="font-size:13px;">Proyecto desplazado (fuera de casa)</strong>
-          <div class="muted">Autocompleta los días sin marca como proyecto (0:00) en lugar de En casa.</div>
+          <strong style="font-size:13px;">Desplazado (fuera de casa)</strong>
+          <div class="muted">Días sin marca = proyecto (0:00)</div>
         </div>
       </label>
       <button class="btn btn-primary btn-block" type="submit">Guardar cambios</button>
@@ -1582,7 +1581,7 @@ function openTeamModal(project, state) {
               </div>
               <button class="btn btn-primary btn-sm btn-block" type="submit">Guardar integrante</button>
             </form>`
-          : ''
+          : `<div class="role-lock-pill">🔒 Solo lectura</div>`
       }
       ${members
         .map(
@@ -1781,7 +1780,7 @@ function openEditHoistObservationModal(project, task) {
   openModal(
     `Observación · ${task.title}`,
     `<form id="hoist-obs-form">
-      <div class="field"><label>Observación (aparece automáticamente en el correo diario)</label><textarea class="textarea" id="ho-obs" maxlength="150">${esc(task.observation || '')}</textarea></div>
+      <div class="field"><label>Observación</label><textarea class="textarea" id="ho-obs" maxlength="150">${esc(task.observation || '')}</textarea></div>
       <button class="btn btn-primary btn-block" type="submit">Guardar</button>
     </form>`,
     (body, close) => {
@@ -1924,7 +1923,7 @@ function openEditStageObservationModal(project, task) {
   openModal(
     `Observación · ${task.title}`,
     `<form id="stage-obs-form">
-      <div class="field"><label>Observación (aparece automáticamente en el correo diario)</label><textarea class="textarea" id="so-obs" maxlength="150">${esc(task.observation || '')}</textarea></div>
+      <div class="field"><label>Observación</label><textarea class="textarea" id="so-obs" maxlength="150">${esc(task.observation || '')}</textarea></div>
       <button class="btn btn-primary btn-block" type="submit">Guardar</button>
     </form>`,
     (body, close) => {
@@ -3234,64 +3233,41 @@ function openRepairProgressExcelModal(project, tasks) {
     `
       <div class="list-stack" style="gap:10px;">
         <div class="card" style="padding:10px;background:var(--surface-variant);">
-          <div style="font-weight:700;font-size:13px;margin-bottom:4px;">Estructura del libro Excel (hasta 3 hojas)</div>
-          <div class="muted" style="font-size:12px;">• <strong>Checklist</strong> (Fija): matriz comparativa (procedimientos en filas × palas en columnas), avance acumulado a la fecha y % oficial (${doneStages}/${totalStages}).</div>
-          <div class="muted" style="font-size:12px;">• <strong>Cronograma Gantt</strong> (Opcional): diagrama por fechas con días trabajados y cierres.</div>
-          <div class="muted" style="font-size:12px;">• <strong>Bitácora Diaria</strong> (Opcional): registro cronológico de ${workedDaysCount} días registrados.</div>
+          <div style="font-size:12px;font-weight:700;">Checklist (${doneStages}/${totalStages}) · Bitácora (${workedDaysCount}d)${futureCount > 0 ? ` · ${futureCount} fut.` : ''}</div>
         </div>
         <div class="card" style="padding:10px;">
           <div class="row-between" style="gap:10px;">
-            <div>
-              <div style="font-weight:700;font-size:13px;">Incluir hoja Cronograma Gantt</div>
-              <div class="muted" style="font-size:11.5px;">Agrega pestaña con barras temporales por fechas y secuencia de etapas.</div>
-            </div>
+            <div style="font-weight:700;font-size:13px;">Incluir hoja Cronograma Gantt</div>
             <input type="checkbox" id="re-gantt-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
           </div>
         </div>
         <div class="card" style="padding:10px;">
           <div class="row-between" style="gap:10px;">
-            <div>
-              <div style="font-weight:700;font-size:13px;">Incluir hoja Bitácora Diaria</div>
-              <div class="muted" style="font-size:11.5px;">Agrega pestaña cronológica día por día.</div>
-            </div>
+            <div style="font-weight:700;font-size:13px;">Incluir hoja Bitácora Diaria</div>
             <input type="checkbox" id="re-calendar-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
           </div>
         </div>
         <div class="card" style="padding:10px;">
           <div class="row-between" style="gap:10px;">
-            <div>
-              <div style="font-weight:700;font-size:13px;">Incluir trabajos previos a la reparación</div>
-              <div class="muted" style="font-size:11.5px;">Opcional: incluye actividades previas a la primera reparación en Checklist, Gantt y Bitácora.</div>
-            </div>
+            <div style="font-weight:700;font-size:13px;">Incluir trabajos previos a la reparación</div>
             <input type="checkbox" id="re-prerepair-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
           </div>
         </div>
         <div class="card" style="padding:10px;">
           <div class="row-between" style="gap:10px;">
-            <div>
-              <div style="font-weight:700;font-size:13px;">Incluir observaciones</div>
-              <div class="muted" style="font-size:11.5px;">Opcional: muestra la columna de observaciones y notas en las hojas seleccionadas.</div>
-            </div>
+            <div style="font-weight:700;font-size:13px;">Incluir observaciones</div>
             <input type="checkbox" id="re-observations-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
           </div>
         </div>
         <div class="card" style="padding:10px;">
           <div class="row-between" style="gap:10px;">
-            <div>
-              <div style="font-weight:700;font-size:13px;">Incluir procedimientos siguientes</div>
-              <div class="muted" style="font-size:11.5px;">Opcional: muestra los pasos siguientes a completar en Checklist y Gantt.</div>
-            </div>
+            <div style="font-weight:700;font-size:13px;">Incluir procedimientos siguientes</div>
             <input type="checkbox" id="re-next-steps-switch" checked style="width:20px;height:20px;accent-color:var(--primary);" />
           </div>
         </div>
         <div class="card" style="padding:10px;">
           <div class="row-between" style="gap:10px;">
-            <div>
-              <div style="font-weight:700;font-size:13px;">Incluir fechas tentativas de procedimientos futuros</div>
-              <div class="muted" style="font-size:11.5px;">
-                ${futureCount > 0 ? `Hay ${futureCount} etapas futuras con fecha tentativa.` : 'Opcional: proyecta fechas futuras asignadas sin comprometer el avance real.'}
-              </div>
-            </div>
+            <div style="font-weight:700;font-size:13px;">Incluir fechas tentativas de procedimientos futuros</div>
             <input type="checkbox" id="re-future-switch" style="width:20px;height:20px;accent-color:var(--primary);" />
           </div>
         </div>

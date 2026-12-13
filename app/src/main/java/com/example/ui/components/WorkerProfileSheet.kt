@@ -99,6 +99,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.model.AdminTier
 import com.example.model.AttendanceRecord
+import com.example.model.CalendarDayEntry
 import com.example.model.CollaboratorDirectoryEntry
 import com.example.model.CollaboratorRole
 import com.example.model.OvertimePolicy
@@ -527,31 +528,31 @@ fun CollaboratorFichaDetailCard(
             }
           }
         }
-      } else {
-        Text(
-          text = "Certificaciones: sin registros",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
       }
 
       // Proyectos asignados
       if (participatedProjects.isEmpty()) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(5.dp),
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+          shape = RoundedCornerShape(8.dp),
         ) {
-          Icon(
-            imageVector = Icons.Rounded.WorkOutline,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(14.dp),
-          )
-          Text(
-            text = "Solo ficha (sin proyecto asignado)",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+          Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.WorkOutline,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(12.dp),
+            )
+            Text(
+              text = "Sin proyecto",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
         }
       } else {
         FlowRow(
@@ -623,6 +624,7 @@ fun WorkerProfileDetailDialog(
   isAnyAdmin: Boolean,
   isSelf: Boolean = false,
   showMonthlyStats: Boolean = isSelf || isAnyAdmin,
+  showLocationSummary: Boolean = isAnyAdmin,
   googlePhotoFallback: String = "",
   isMutating: Boolean,
   onPrevMonth: () -> Unit,
@@ -634,6 +636,7 @@ fun WorkerProfileDetailDialog(
   onDelete: () -> Unit,
   onDismiss: () -> Unit,
   onRegisterHoursForDate: ((String) -> Unit)? = null,
+  onModifyDateHours: ((CalendarDayEntry) -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val isDark = LocalIsDarkTheme.current
@@ -771,9 +774,9 @@ fun WorkerProfileDetailDialog(
                   )
                   Text(
                     text = if (effectiveRole.isAdminRole) {
-                      "FICHA DE PERSONAL · ADMIN (${profile.resolvedAdminTier.shortLabel.uppercase(Locale.ROOT)})"
+                      "ADMIN · ${profile.resolvedAdminTier.shortLabel.uppercase(Locale.ROOT)}"
                     } else {
-                      "FICHA DE PERSONAL · ${effectiveRole.shortLabel.uppercase(Locale.ROOT)}"
+                      effectiveRole.shortLabel.uppercase(Locale.ROOT)
                     },
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                     color = roleColors.accent,
@@ -994,7 +997,7 @@ fun WorkerProfileDetailDialog(
                 modifier = Modifier.fillMaxWidth(),
               ) {
                 Text(
-                  text = "Perfil activo sin proyecto asignado. Puedes asignarlo a un proyecto desde Editar ficha o Compartir cuando sea necesario.",
+                  text = "Sin proyecto asignado",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   modifier = Modifier.padding(12.dp),
@@ -1171,7 +1174,9 @@ fun WorkerProfileDetailDialog(
               showMonthHeader = false,
               workerProfiles = allWorkerProfiles,
               projects = allProjects,
+              showLocationSummary = showLocationSummary,
               onRegisterHoursForDate = onRegisterHoursForDate,
+              onModifyDateHours = onModifyDateHours,
             )
             }
           }
@@ -1423,18 +1428,13 @@ fun EditWorkerProfileDialog(
                   Text("Restaurar foto de Google")
                 }
               }
-              Text(
-                text = when {
-                  photoUrl.isNotBlank() && !photoUrl.startsWith("data:", ignoreCase = true) ->
-                    "Foto de Google vinculada automáticamente."
-                  knownGooglePhotoForEmail.isNotBlank() ->
-                    "Foto de Google detectada; se vinculará al guardar."
-                  else ->
-                    "Su foto de Google aparecerá automáticamente apenas inicie sesión con este correo."
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
+              if (photoUrl.isNotBlank() || knownGooglePhotoForEmail.isNotBlank()) {
+                Text(
+                  text = "Foto vinculada",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+              }
             }
           }
 
@@ -1573,11 +1573,6 @@ fun EditWorkerProfileDialog(
                   )
                 }
               }
-              Text(
-                text = adminTier.description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
             }
             Surface(
               shape = RoundedCornerShape(12.dp),
@@ -1601,7 +1596,7 @@ fun EditWorkerProfileDialog(
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                   )
                   Text(
-                    text = "Sin cambiar su cargo ni su tipo de asistencia, otorga facultades completas de Bodega.",
+                    text = "Otorga permisos de Bodega",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )
@@ -1618,7 +1613,7 @@ fun EditWorkerProfileDialog(
           if (activeAdminProjects.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
               Text(
-                text = "Proyectos asignados (opcional · su perfil se activa solo con la ficha)",
+                text = "Proyectos asignados (opcional)",
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
               )
               FlowRow(
@@ -1651,7 +1646,7 @@ fun EditWorkerProfileDialog(
               val assignedProjects = activeAdminProjects.filter { it.id in selectedProjectIds }
               if (assignedProjects.isNotEmpty()) {
                 Text(
-                  text = "Fechas por proyecto asignado (opcional · inicio/término del colaborador)",
+                  text = "Vigencia en proyecto (opcional)",
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -2149,17 +2144,11 @@ fun EditSelfCertificationsDialog(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
           ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = "Mis Certificaciones y Licencia",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-              )
-              Text(
-                text = "Actualiza tus datos de IRATA, GWO y licencia de conducir",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
+            Text(
+              text = "Mis Certificaciones y Licencia",
+              style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+              modifier = Modifier.weight(1f),
+            )
             IconButton(
               onClick = onDismiss,
               modifier = Modifier.size(48.dp),
