@@ -50,13 +50,13 @@ object DeviceLocationHelper {
   @SuppressLint("MissingPermission")
   suspend fun fetchBestCurrentLocation(
     context: Context,
-    timeoutMs: Long = 10_000L,
+    timeoutMs: Long = 4_500L,
   ): DeviceCoordinates? {
     if (!hasLocationPermission(context)) return null
     val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
     val lastKnown = getBestLastKnownLocation(lm)
-    val twoMinutesMs = 2L * 60L * 1000L
-    if (lastKnown != null && (System.currentTimeMillis() - lastKnown.time) <= twoMinutesMs) {
+    val fiveMinutesMs = 5L * 60L * 1000L
+    if (lastKnown != null && (System.currentTimeMillis() - lastKnown.time) <= fiveMinutesMs) {
       return lastKnown.toDeviceCoordinates()
     }
 

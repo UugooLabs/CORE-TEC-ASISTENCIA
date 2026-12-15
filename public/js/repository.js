@@ -97,7 +97,7 @@ function isOfflineFirestoreError(err) {
   );
 }
 
-async function getDocCacheFirst(ref, timeoutMs = 2500) {
+async function getDocCacheFirst(ref, timeoutMs = 1500) {
   try {
     const cached = await getDocFromCache(ref);
     if (cached && cached.exists()) return cached;
@@ -116,7 +116,7 @@ async function getDocCacheFirst(ref, timeoutMs = 2500) {
   }
 }
 
-async function getDocsCacheFirst(q, timeoutMs = 2500) {
+async function getDocsCacheFirst(q, timeoutMs = 1500) {
   let cachedSnap = null;
   try {
     cachedSnap = await getDocsFromCache(q);
@@ -140,7 +140,7 @@ async function getDocsCacheFirst(q, timeoutMs = 2500) {
   }
 }
 
-async function commitWriteQueued(promise, timeoutMs = 2500) {
+async function commitWriteQueued(promise, timeoutMs = 1200) {
   if (!isDeviceOnline()) {
     await Promise.race([
       promise.catch((err) => {
@@ -158,7 +158,7 @@ async function commitWriteQueued(promise, timeoutMs = 2500) {
   ]);
 }
 
-async function runTransactionWithTimeout(updateFn, timeoutMs = 6000) {
+async function runTransactionWithTimeout(updateFn, timeoutMs = 3500) {
   let timer = null;
   try {
     return await Promise.race([
@@ -1225,10 +1225,10 @@ async function commitTeamChange(project, {
       .map(normalizeEmail)
       .filter(Boolean)
       .filter((e, i, arr) => arr.indexOf(e) === i)
-      .slice(0, 30);
+      .slice(0, 100);
   }
   if (Array.isArray(crewRoster)) {
-    projUpdate.crewRoster = crewRoster.slice(0, 60);
+    projUpdate.crewRoster = crewRoster.slice(0, 100);
   }
 
   const teamSync = {
@@ -1299,7 +1299,7 @@ async function commitTeamChange(project, {
           ...adminEmails.map(normalizeEmail),
           ...actorAdminProjects.filter((p) => p.id !== project.id).flatMap((p) => resolvedAdminEmails(p)),
         ].filter(Boolean)),
-      ].slice(0, 30);
+      ].slice(0, 100);
       const validAdminProjIds = new Set([...actorAdminProjects.map((p) => p.id), project.id]);
 
       const managedSnap = await getDocs(
@@ -1342,7 +1342,7 @@ export async function inviteCollaborator(project, targetEmail, role = 'EDITOR', 
   if (!clean || !clean.includes('@')) throw new Error('Ingresa un correo de Google válido.');
   if (clean === normalizeEmail(project.ownerEmail)) throw new Error('El creador ya pertenece al proyecto.');
 
-  const members = [...new Set([...(project.memberEmails || []), clean])].slice(0, 30);
+  const members = [...new Set([...(project.memberEmails || []), clean])].slice(0, 100);
   let editors = (project.editorEmails || []).filter((e) => normalizeEmail(e) !== clean);
   let bodegueros = (project.bodegueroEmails || []).filter((e) => normalizeEmail(e) !== clean);
   let supervisors = (project.supervisorEmails || []).filter((e) => normalizeEmail(e) !== clean);
@@ -1466,7 +1466,7 @@ export async function setCollaboratorAttendanceExempt(project, targetEmail, exem
     .map(normalizeEmail)
     .filter((e) => e && e !== clean)
     .filter((e, i, arr) => arr.indexOf(e) === i);
-  const updated = exempt ? [...base, clean].slice(0, 30) : base.slice(0, 30);
+  const updated = exempt ? [...base, clean].slice(0, 100) : base.slice(0, 100);
 
   await commitWriteQueued(
     updateDoc(doc(db, 'projects', project.id), {
@@ -1771,7 +1771,7 @@ export async function addCrewMembersToProjectRoster(project, newMembers, knownWo
   for (const m of newMembers || []) putMember(m);
   await commitWriteQueued(
     updateDoc(doc(db, 'projects', project.id), {
-      crewRoster: [...map.values()].slice(0, 60),
+      crewRoster: [...map.values()].slice(0, 100),
       updatedAt: serverTimestamp(),
     })
   );
@@ -1814,7 +1814,7 @@ export async function saveAttendanceCrew(project, crewName, members, knownWorker
     name: cleanName,
     memberEmails: project.memberEmails || [project.ownerEmail],
     editorEmails: project.editorEmails || [project.ownerEmail],
-    members: cleanMembers.slice(0, 30),
+    members: cleanMembers.slice(0, 100),
     createdByEmail: email,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1845,7 +1845,7 @@ async function writeAttendanceEventsBestEffort({
     : collection(db, 'projects', project.id, 'attendanceEvents');
   const validLat = typeof latitude === 'number' && Number.isFinite(latitude) ? latitude : null;
   const validLon = typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : null;
-  const effectiveAdmins = (project.adminEmails || []).map(normalizeEmail).filter(Boolean).slice(0, 30);
+  const effectiveAdmins = (project.adminEmails || []).map(normalizeEmail).filter(Boolean).slice(0, 100);
 
   for (const rec of records) {
     try {
@@ -1867,7 +1867,7 @@ async function writeAttendanceEventsBestEffort({
       )
         .filter(Boolean)
         .filter((v, idx, arr) => arr.indexOf(v) === idx)
-        .slice(0, 30);
+        .slice(0, 100);
       const payload = {
         ownerId: isStandalone ? actorUid : project.ownerId || actorUid,
         projectId: project.id,
@@ -1977,11 +1977,6 @@ export async function upsertAttendanceBatch({
     const docExists = !!snapExists;
     const existingEntry = String(existingData.entryTime || '').trim();
     const existingExit = String(existingData.exitTime || '').trim();
-    const effectiveEntry =
-      entryTime != null && (!docExists || isApproverAdmin || !existingEntry) ? cleanEntry : (existingEntry || cleanEntry);
-    if (wtKey !== 'CASA' && cleanExit && !effectiveEntry) {
-      throw new Error(`No se puede marcar salida sin un ingreso previo (${resolvedName}).`);
-    }
     const targetUid =
       targetEmail === actorEmail ? uid : (existingData.userId || existing?.userId || attendanceMemberKeyId(targetEmail));
     const effectiveMembers = project.memberEmails?.length ? project.memberEmails : [targetEmail];
@@ -2035,11 +2030,11 @@ export async function upsertAttendanceBatch({
       if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
         payload.adminTiers = project.adminTiers;
       }
-      if ((entryTime != null || memberWtKey === 'CASA') && validLat != null && validLon != null) {
+      if ((cleanEntry !== '' || memberWtKey === 'CASA') && validLat != null && validLon != null) {
         payload.entryLat = validLat;
         payload.entryLon = validLon;
       }
-      if (exitTime != null && memberWtKey !== 'CASA' && validLat != null && validLon != null) {
+      if (cleanExit !== '' && memberWtKey !== 'CASA' && validLat != null && validLon != null) {
         payload.exitLat = validLat;
         payload.exitLon = validLon;
       }
@@ -2050,6 +2045,10 @@ export async function upsertAttendanceBatch({
       throw new Error(`La jornada de ${resolvedName} (${displayDate}) ya está cerrada; envía una solicitud de edición.`);
     }
     const isOpenShiftUpdateOnly = !isApproverAdmin && existingExit === '';
+    const effectiveExistingWt = String(existingData.workType || memberWtKey).toUpperCase();
+    const clampedUpdateModality = isOpenShiftUpdateOnly
+      ? (isStandalone ? 'NORMAL' : clampModalityForWorkType(effectiveExistingWt, memberModality))
+      : memberModality;
     const updates = {
       userName: resolvedName,
       markedByEmail: actorEmail,
@@ -2057,7 +2056,7 @@ export async function upsertAttendanceBatch({
       markedAtMillis,
       projectCode: memberCode,
       projectName: memberPlace,
-      modality: memberModality,
+      modality: clampedUpdateModality,
       displayDate: String(displayDate || '').slice(0, 20),
       monthKey,
       updatedAt: serverTimestamp(),
@@ -2084,10 +2083,10 @@ export async function upsertAttendanceBatch({
         updates.manualTime = false;
       }
       if (validLat != null && validLon != null) {
-        if (exitTime != null) {
+        if (cleanExit !== '' || exitTime != null) {
           updates.exitLat = validLat;
           updates.exitLon = validLon;
-        } else {
+        } else if (cleanEntry !== '' || entryTime != null || memberWtKey === 'CASA') {
           updates.entryLat = validLat;
           updates.entryLon = validLon;
         }
@@ -2117,6 +2116,7 @@ export async function upsertAttendanceBatch({
   };
 
   const savedRecords = [];
+  const fallbackPendingMembers = [];
   let firstError = null;
   let usedOfflineFallback = !isDeviceOnline();
 
@@ -2157,7 +2157,7 @@ export async function upsertAttendanceBatch({
             tx.update(attRef, mutation.updates);
           }
           return mutation.record;
-        }, 6000);
+        }, 3500);
         savedRecords.push(rec);
         handledViaTx = true;
       } catch (err) {
@@ -2174,6 +2174,18 @@ export async function upsertAttendanceBatch({
       try {
         const cachedSnap = await getDocCacheFirst(attRef);
         const snapExists = cachedSnap?.exists?.() === true || !!existing;
+        // Offline / Lie-Fi guard: if recording exit or lunch without a cached morning doc,
+        // never blindly set() attendance/{docId} (it could collide with an online entry's createdAt).
+        // Route safely through random-ID approvalRequests so it syncs cleanly when signal returns.
+        if (
+          !snapExists &&
+          wtKey !== 'CASA' &&
+          cleanEntry === '' &&
+          (cleanExit !== '' || cleanLunch !== '')
+        ) {
+          fallbackPendingMembers.push(m);
+          continue;
+        }
         const mutation = buildMutation(
           m,
           docId,
@@ -2193,7 +2205,37 @@ export async function upsertAttendanceBatch({
     }
   }
 
-  if (savedRecords.length === 0) {
+  let submittedFallbackCount = 0;
+  if (fallbackPendingMembers.length > 0) {
+    try {
+      submittedFallbackCount = await submitAttendanceApprovalRequests({
+        project,
+        requestType: 'ENTRY',
+        members: fallbackPendingMembers,
+        workType: wtKey,
+        customActivityId: cleanCustomId,
+        codeCatalog,
+        modality: resolvedModality,
+        dateKey,
+        displayDate,
+        monthKey,
+        entryTime: '',
+        lunchTime: cleanLunch,
+        exitTime: cleanExit,
+        holiday: !!holiday,
+        manualTime: !!manualTime,
+        latitude: validLat,
+        longitude: validLon,
+        note: String(note || ''),
+        requesterRole: isApproverAdmin ? 'ADMIN' : 'EDITOR',
+        knownWorkerProfiles,
+      });
+    } catch (err) {
+      if (!firstError) firstError = err;
+    }
+  }
+
+  if (savedRecords.length === 0 && submittedFallbackCount === 0 && fallbackPendingMembers.length === 0) {
     throw firstError || new Error('No se pudo registrar la asistencia.');
   }
 
@@ -2207,18 +2249,20 @@ export async function upsertAttendanceBatch({
       : exitTime != null
       ? 'EXIT'
       : 'LUNCH';
-  await writeAttendanceEventsBestEffort({
-    project,
-    records: savedRecords,
-    action: eventAction,
-    source: usedOfflineFallback ? 'OFFLINE_QUEUE' : 'DIRECT',
-    actorEmail,
-    actorName,
-    actorUid: uid,
-    latitude: validLat,
-    longitude: validLon,
-    note,
-  });
+  if (savedRecords.length > 0) {
+    await writeAttendanceEventsBestEffort({
+      project,
+      records: savedRecords,
+      action: eventAction,
+      source: usedOfflineFallback ? 'OFFLINE_QUEUE' : 'DIRECT',
+      actorEmail,
+      actorName,
+      actorUid: uid,
+      latitude: validLat,
+      longitude: validLon,
+      note,
+    });
+  }
 
   const known = new Set([
     ...(project.memberEmails || []).map(normalizeEmail),
@@ -2232,7 +2276,7 @@ export async function upsertAttendanceBatch({
       // ignore non-critical roster sync failure
     }
   }
-  return savedRecords.length;
+  return savedRecords.length + submittedFallbackCount;
 }
 
 export async function deleteAttendanceRecord(projectId, recordId) {
@@ -2307,8 +2351,9 @@ export async function submitAttendanceApprovalRequests({
   const cleanLunch = wtKey === 'CASA' ? '' : normalizeTimeHhMm(lunchTime);
   const cleanExit = wtKey === 'CASA' ? '' : normalizeTimeHhMm(exitTime);
 
-  // Deduplicate concurrent PENDING ENTRY/MANUAL_ENTRY requests for same target/date/workType
+  // Deduplicate / safely attach exit or lunch onto concurrent PENDING ENTRY/MANUAL_ENTRY requests
   let membersToSubmit = cleanMembers;
+  let attachedToPendingCount = 0;
   if (requestType === 'ENTRY' || requestType === 'MANUAL_ENTRY') {
     try {
       const colRef = isStandalone
@@ -2318,24 +2363,26 @@ export async function submitAttendanceApprovalRequests({
         query(colRef, where('dateKey', '==', dateKey), where('status', '==', 'PENDING'))
       );
       const existingPending = (existingSnap?.docs || [])
-        .map((d) => (typeof d.data === 'function' ? d.data() : d))
-        .filter(
-          (req) => {
-            const reqWt = req.workType || 'PROYECTO';
-            const matchesActivity =
-              reqWt === wtKey || (!isStandalone && wtKey === 'PROYECTO' && reqWt === 'BODEGA');
-            return (
-              (req.requestType === 'ENTRY' || req.requestType === 'MANUAL_ENTRY') &&
-              matchesActivity &&
-              (wtKey !== 'CUSTOM' || (req.customActivityId || '') === cleanCustomId)
-            );
-          }
-        );
+        .map((d) => ({
+          id: d.id || '',
+          ...(typeof d.data === 'function' ? d.data() : d),
+        }))
+        .filter((req) => {
+          const reqWt = req.workType || 'PROYECTO';
+          const matchesActivity =
+            reqWt === wtKey || (!isStandalone && wtKey === 'PROYECTO' && reqWt === 'BODEGA');
+          return (
+            (req.requestType === 'ENTRY' || req.requestType === 'MANUAL_ENTRY') &&
+            matchesActivity &&
+            (wtKey !== 'CUSTOM' || (req.customActivityId || '') === cleanCustomId)
+          );
+        });
       if (existingPending.length > 0) {
-        membersToSubmit = cleanMembers.filter((m) => {
+        const nextSubmit = [];
+        for (const m of cleanMembers) {
           const mEmail = normalizeEmail(m.email);
           const mCode = normalizeUserCode(m.userCode);
-          return !existingPending.some((req) => {
+          const matchingReq = existingPending.find((req) => {
             const reqEmail = normalizeEmail(req.targetUserEmail);
             const reqCode = normalizeUserCode(req.targetUserCode || req.userCode || '');
             if (mEmail && reqEmail === mEmail) return true;
@@ -2346,25 +2393,63 @@ export async function submitAttendanceApprovalRequests({
               ((mEmail && normalizeEmail(wp.email) === mEmail) || (mCode && normalizeUserCode(wp.userCode) === mCode))
             );
           });
-        });
+          if (!matchingReq) {
+            nextSubmit.push(m);
+            continue;
+          }
+          const reqEntry = normalizeTimeHhMm(matchingReq.entryTime);
+          const reqExit = normalizeTimeHhMm(matchingReq.exitTime);
+          const reqLunch = normalizeTimeHhMm(matchingReq.lunchTime);
+          const canAttachToExisting =
+            !!matchingReq.id &&
+            cleanEntry === '' &&
+            ((cleanExit !== '' && reqExit === '') || (cleanLunch !== '' && reqLunch === ''));
+          if (canAttachToExisting) {
+            try {
+              await attachExitToPendingApprovalRequest({
+                project,
+                request: matchingReq,
+                exitTime: cleanExit,
+                lunchTime: cleanLunch,
+                holiday,
+                manualTime,
+                latitude,
+                longitude,
+                note,
+              });
+              attachedToPendingCount += 1;
+              continue;
+            } catch {
+              // If rules reject attaching (e.g., 3rd-party lunch-only), fall through to submit separately
+            }
+          }
+          const isExactDuplicate =
+            reqEntry === cleanEntry &&
+            reqExit === cleanExit &&
+            (cleanLunch === '' || reqLunch === cleanLunch);
+          if (!isExactDuplicate && (cleanExit !== '' || cleanLunch !== '')) {
+            nextSubmit.push(m);
+          }
+        }
+        membersToSubmit = nextSubmit;
       }
     } catch {
       // Fall back to submitting all cleanMembers if deduplication read fails
     }
   }
   if (membersToSubmit.length === 0) {
-    return 0;
+    return attachedToPendingCount;
   }
 
   const effectiveAdmins = (project.adminEmails || [])
     .map(normalizeEmail)
     .filter(Boolean)
-    .slice(0, 30);
+    .slice(0, 100);
   const effectiveMembers = isStandalone
-    ? [...new Set([actorEmail, ...effectiveAdmins].filter(Boolean))].slice(0, 30)
+    ? [...new Set([actorEmail, ...effectiveAdmins].filter(Boolean))].slice(0, 100)
     : (project.memberEmails?.length ? project.memberEmails : [actorEmail]);
   const effectiveEditors = isStandalone
-    ? [...new Set([...(project.editorEmails || []), actorEmail].filter(Boolean))].slice(0, 30)
+    ? [...new Set([...(project.editorEmails || []), actorEmail].filter(Boolean))].slice(0, 100)
     : (project.editorEmails?.length ? project.editorEmails : [actorEmail]);
 
   const batch = writeBatch(db);
@@ -2428,20 +2513,20 @@ export async function submitAttendanceApprovalRequests({
     if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
       payload.adminTiers = project.adminTiers;
     }
-    if (typeof latitude === 'number' && typeof longitude === 'number') {
+    if (typeof latitude === 'number' && Number.isFinite(latitude) && typeof longitude === 'number' && Number.isFinite(longitude)) {
       payload.latitude = latitude;
       payload.longitude = longitude;
     }
     batch.set(reqRef, payload);
   }
   await commitWriteQueued(batch.commit());
-  return membersToSubmit.length;
+  return membersToSubmit.length + attachedToPendingCount;
 }
 
 export async function attachExitToPendingApprovalRequest({
   project,
   request,
-  exitTime,
+  exitTime = '',
   lunchTime = '',
   holiday = null,
   manualTime = false,
@@ -2453,15 +2538,17 @@ export async function attachExitToPendingApprovalRequest({
   if (!project?.id || !request?.id) {
     throw new Error('Solicitud pendiente inválida.');
   }
-  const cleanExit = normalizeTimeHhMm(exitTime);
-  if (!cleanExit) {
-    throw new Error('Hora de salida inválida.');
+  const cleanExitInput = normalizeTimeHhMm(exitTime);
+  const cleanLunchInput = normalizeTimeHhMm(lunchTime);
+  if (!cleanExitInput && !cleanLunchInput) {
+    throw new Error('Hora de salida o colación inválida.');
   }
   const isStandalone = isStandaloneAttendanceProjectId(project.id);
   const reqRef = isStandalone
     ? doc(db, 'standaloneApprovals', request.id)
     : doc(db, 'projects', project.id, 'approvalRequests', request.id);
-  const cleanLunch = normalizeTimeHhMm(lunchTime) || normalizeTimeHhMm(request.lunchTime);
+  const cleanExit = cleanExitInput || normalizeTimeHhMm(request.exitTime);
+  const cleanLunch = cleanLunchInput || normalizeTimeHhMm(request.lunchTime);
   const effectiveHoliday = holiday === null || holiday === undefined ? !!request.holiday : !!holiday;
   const effectiveManual = !!request.manualTime || !!manualTime;
   const effectiveNote = String(note || '').trim().slice(0, 200) || String(request.note || '').trim().slice(0, 200);
@@ -2590,9 +2677,15 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
     if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
       attPayload.adminTiers = project.adminTiers;
     }
-    if (typeof request.latitude === 'number' && typeof request.longitude === 'number') {
-      attPayload.entryLat = request.latitude;
-      attPayload.entryLon = request.longitude;
+    if (typeof request.latitude === 'number' && Number.isFinite(request.latitude) && typeof request.longitude === 'number' && Number.isFinite(request.longitude)) {
+      if (cleanEntry || wt === 'CASA') {
+        attPayload.entryLat = request.latitude;
+        attPayload.entryLon = request.longitude;
+      }
+      if (cleanExit && wt !== 'CASA') {
+        attPayload.exitLat = request.latitude;
+        attPayload.exitLon = request.longitude;
+      }
     }
     batch.set(attRef, attPayload);
   } else {
@@ -2625,6 +2718,15 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
       if (cleanLunch) attUpdates.lunchTime = cleanLunch;
       if (cleanExit) attUpdates.exitTime = cleanExit;
       if (request.manualTime || request.requestType === 'MANUAL_ENTRY') attUpdates.manualTime = true;
+    }
+    if (typeof request.latitude === 'number' && Number.isFinite(request.latitude) && typeof request.longitude === 'number' && Number.isFinite(request.longitude)) {
+      if (cleanExit && wt !== 'CASA') {
+        attUpdates.exitLat = request.latitude;
+        attUpdates.exitLon = request.longitude;
+      } else if (cleanEntry || wt === 'CASA') {
+        attUpdates.entryLat = request.latitude;
+        attUpdates.entryLon = request.longitude;
+      }
     }
     if (request.note) attUpdates.note = String(request.note).trim().slice(0, 150);
     batch.update(attRef, attUpdates);
@@ -2663,7 +2765,7 @@ export async function rejectAttendanceRequest(project, request, reason = '', kno
   );
 }
 
-function replaceEmailInListJs(list, oldEmail, newEmail, maxLen = 30) {
+function replaceEmailInListJs(list, oldEmail, newEmail, maxLen = 100) {
   return [
     ...new Set(
       (list || [])
@@ -3852,7 +3954,7 @@ export async function syncAdminFichasAccess(adminProjects, currentFichas) {
   if (!currentFichas || currentFichas.length === 0) return;
   const expectedAdmins = [
     ...new Set([actorEmail, ...platinumAdmins, ...eligible.flatMap((p) => resolvedAdminEmails(p))].filter(Boolean)),
-  ].slice(0, 30);
+  ].slice(0, 100);
   const baseViewerEmails = computeViewerEmailsForProfile('', adminProjects, expectedAdmins, []);
   const fallbackProjId = eligible[0].id;
   const adminProjIds = new Set(eligible.map((p) => p.id));
@@ -3872,7 +3974,7 @@ export async function syncAdminFichasAccess(adminProjects, currentFichas) {
     const missingViewer = expectedViewersForWp.some((em) => !currentViewerSet.has(em));
     const validSourceId = adminProjIds.has(wp.sourceProjectId) ? wp.sourceProjectId : fallbackProjId;
     if (!missingAdmin && !missingViewer && validSourceId === wp.sourceProjectId) continue;
-    const mergedAdmins = [...new Set([...currentAdmins, ...expectedAdmins])].slice(0, 30);
+    const mergedAdmins = [...new Set([...currentAdmins, ...expectedAdmins])].slice(0, 100);
     const mergedViewers = [...new Set([...currentViewers, ...expectedViewersForWp])].slice(0, 100);
     try {
       await commitWriteQueued(
@@ -4528,7 +4630,7 @@ export async function restoreBackupBundle(bundle, mode = 'RESTORE_IN_PLACE') {
             memberEmails: members,
             editorEmails: editors,
             adminEmails: admins,
-            members: crew.members.slice(0, 30),
+            members: crew.members.slice(0, 100),
             createdByEmail: email,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),

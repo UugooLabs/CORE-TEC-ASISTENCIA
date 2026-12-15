@@ -163,7 +163,7 @@ class TurbineWorkRepository(
 
   private suspend fun getDocumentCacheFirstOrNull(
     docRef: DocumentReference,
-    serverTimeoutMs: Long = 2500L,
+    serverTimeoutMs: Long = 1500L,
   ): DocumentSnapshot? {
     val cached = runCatching { docRef.get(Source.CACHE).await() }.getOrNull()
     if (cached != null && cached.exists()) return cached
@@ -175,7 +175,7 @@ class TurbineWorkRepository(
 
   private suspend fun getDocumentsCacheFirst(
     query: Query,
-    serverTimeoutMs: Long = 2500L,
+    serverTimeoutMs: Long = 1500L,
   ): List<DocumentSnapshot> {
     if (isDeviceOnline()) {
       val live = runCatching {
@@ -186,7 +186,7 @@ class TurbineWorkRepository(
     return runCatching { query.get(Source.CACHE).await().documents }.getOrDefault(emptyList())
   }
 
-  private suspend fun <T> Task<T>.awaitQueued(timeoutMs: Long = 2500L) {
+  private suspend fun <T> Task<T>.awaitQueued(timeoutMs: Long = 1500L) {
     if (!isDeviceOnline()) {
       try {
         withTimeoutOrNull(250L) { await() }
@@ -7780,7 +7780,7 @@ class TurbineWorkRepository(
         }
         .filter { it.email.isNotBlank() }
         .distinctBy { it.email }
-        .take(30)
+        .take(100)
         .let { list ->
           if (list.isNotEmpty()) {
             list
@@ -7800,7 +7800,7 @@ class TurbineWorkRepository(
         .map { it.trim().lowercase(Locale.ROOT) }
         .filter { it.isNotBlank() }
         .distinct()
-        .take(30)
+        .take(100)
       val isApproverAdmin = project.isAdmin(actorEmail, uid) &&
         project.adminTierForEmail(actorEmail) != AdminTier.CORPORATE
       val cleanEntry = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(entryTime.orEmpty())
@@ -7863,17 +7863,14 @@ class TurbineWorkRepository(
         } else {
           existingEntry.ifBlank { cleanEntry }
         }
-        if (workType != AttendanceWorkType.CASA && cleanExit.isNotEmpty() && effectiveEntry.isBlank()) {
-          throw IllegalStateException("Debes registrar primero el ingreso antes de marcar salida ($resolvedName).")
-        }
 
         val effectiveMembers = if (isStandaloneAtt) {
-          (listOf(actorEmail, targetEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
+          (listOf(actorEmail, targetEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(100)
         } else {
           project.memberEmails.ifEmpty { listOf(targetEmail) }
         }
         val effectiveEditors = if (isStandaloneAtt) {
-          (project.editorEmails + targetEmail).filter { it.isNotBlank() }.distinct().take(30)
+          (project.editorEmails + targetEmail).filter { it.isNotBlank() }.distinct().take(100)
         } else {
           project.editorEmails.ifEmpty { listOf(targetEmail) }
         }
@@ -7906,10 +7903,11 @@ class TurbineWorkRepository(
           val resultingManualTime = if (memberWorkType == AttendanceWorkType.CASA) false else manualTime
           val resultingHoliday = if (memberWorkType == AttendanceWorkType.CASA) false else (holiday ?: false)
           val resultingNote = note?.trim()?.take(150).orEmpty()
-          val resEntryLat = if ((entryTime != null || memberWorkType == AttendanceWorkType.CASA) && validLat != null && validLon != null) validLat else null
-          val resEntryLon = if ((entryTime != null || memberWorkType == AttendanceWorkType.CASA) && validLat != null && validLon != null) validLon else null
-          val resExitLat = if (exitTime != null && memberWorkType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLat else null
-          val resExitLon = if (exitTime != null && memberWorkType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLon else null
+          val hasEntryMarker = (entryTime != null && cleanEntry.isNotBlank()) || memberWorkType == AttendanceWorkType.CASA
+          val resEntryLat = if (hasEntryMarker && validLat != null && validLon != null) validLat else null
+          val resEntryLon = if (hasEntryMarker && validLat != null && validLon != null) validLon else null
+          val resExitLat = if (exitTime != null && cleanExit.isNotBlank() && memberWorkType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLat else null
+          val resExitLon = if (exitTime != null && cleanExit.isNotBlank() && memberWorkType != AttendanceWorkType.CASA && validLat != null && validLon != null) validLon else null
           val payload = buildMap<String, Any> {
             put("ownerId", if (isStandaloneAtt) uid else project.ownerId.ifBlank { uid })
             put("userId", targetUserId)
@@ -8080,7 +8078,12 @@ class TurbineWorkRepository(
                 updates["exitLon"] = validLon
               }
             }
-            if (memberWorkType != AttendanceWorkType.PROYECTO) {
+            val activeModalityWorkType = if (!isOpenShiftUpdateOnly) {
+              memberWorkType.name
+            } else {
+              snap?.getString("workType") ?: existingRec?.workType ?: memberWorkType.name
+            }
+            if (activeModalityWorkType != AttendanceWorkType.PROYECTO.name) {
               resModality = AttendanceModality.NORMAL
               updates["modality"] = AttendanceModality.NORMAL.name
             } else if (modality != null) {
@@ -8144,6 +8147,7 @@ class TurbineWorkRepository(
       }
 
       val resultingRecords = ArrayList<AttendanceRecord>(cleanMembers.size)
+      val fallbackPendingMembers = ArrayList<CrewMember>()
       var firstMemberError: Exception? = null
       var usedOfflineFallback = !isDeviceOnline()
 
@@ -8167,21 +8171,27 @@ class TurbineWorkRepository(
         var handledViaTx = false
         if (isDeviceOnline()) {
           try {
-            val savedRec = db.runTransaction { tx ->
-              val serverSnap = tx.get(docRef)
-              when (val mutation = buildMutationForMember(member, docId, serverSnap, existingRec, trustSnapExistsOnly = true)) {
-                is AttendanceMemberMutation.Create -> {
-                  tx.set(docRef, mutation.payload)
-                  mutation.record
+            val savedRec = withTimeoutOrNull(3500L) {
+              db.runTransaction { tx ->
+                val serverSnap = tx.get(docRef)
+                when (val mutation = buildMutationForMember(member, docId, serverSnap, existingRec, trustSnapExistsOnly = true)) {
+                  is AttendanceMemberMutation.Create -> {
+                    tx.set(docRef, mutation.payload)
+                    mutation.record
+                  }
+                  is AttendanceMemberMutation.Update -> {
+                    tx.update(docRef, mutation.updates)
+                    mutation.record
+                  }
                 }
-                is AttendanceMemberMutation.Update -> {
-                  tx.update(docRef, mutation.updates)
-                  mutation.record
-                }
-              }
-            }.await()
-            resultingRecords += savedRec
-            handledViaTx = true
+              }.await()
+            }
+            if (savedRec != null) {
+              resultingRecords += savedRec
+              handledViaTx = true
+            } else {
+              usedOfflineFallback = true
+            }
           } catch (e: CancellationException) {
             throw e
           } catch (e: Exception) {
@@ -8200,8 +8210,14 @@ class TurbineWorkRepository(
             val mutation = buildMutationForMember(member, docId, cachedSnap, existingRec, trustSnapExistsOnly = false)
             when (mutation) {
               is AttendanceMemberMutation.Create -> {
-                docRef.set(mutation.payload).awaitQueued()
-                resultingRecords += mutation.record
+                if (entryTime == null && (cleanExit.isNotBlank() || cleanLunch.isNotBlank())) {
+                  // Offline/weak-signal exit or lunch without a cached morning record: route safely via random-ID ApprovalRequest
+                  // so reconnecting never collides on createdAt or wipes a server-side morning entry.
+                  fallbackPendingMembers += member
+                } else {
+                  docRef.set(mutation.payload).awaitQueued()
+                  resultingRecords += mutation.record
+                }
               }
               is AttendanceMemberMutation.Update -> {
                 docRef.update(mutation.updates).awaitQueued()
@@ -8216,7 +8232,38 @@ class TurbineWorkRepository(
         }
       }
 
-      if (resultingRecords.isEmpty()) {
+      if (fallbackPendingMembers.isNotEmpty()) {
+        val safeReqType = if (manualTime) ApprovalRequestType.MANUAL_ENTRY else ApprovalRequestType.ENTRY
+        val reqRes = submitAttendanceApprovalRequests(
+          project = project,
+          requestType = safeReqType,
+          members = fallbackPendingMembers,
+          workType = workType,
+          modality = resolvedModality,
+          dateKey = dateKey,
+          displayDate = displayDate,
+          monthKey = monthKey,
+          entryTime = "",
+          lunchTime = cleanLunch,
+          exitTime = cleanExit,
+          holiday = holiday ?: false,
+          latitude = validLat,
+          longitude = validLon,
+          note = note?.trim()?.take(200).orEmpty().ifBlank { "Sin señal ni ingreso local" },
+          requesterRole = if (isApproverAdmin) CollaboratorRole.ADMIN else CollaboratorRole.EDITOR,
+          knownWorkerProfiles = knownWorkerProfiles,
+          customActivityId = cleanCustomId,
+          codeCatalog = codeCatalog,
+          manualTime = manualTime,
+        )
+        reqRes.onFailure { err ->
+          if (firstMemberError == null) {
+            firstMemberError = (err as? Exception) ?: IllegalStateException(err.message)
+          }
+        }
+      }
+
+      if (resultingRecords.isEmpty() && fallbackPendingMembers.isEmpty()) {
         val err = firstMemberError ?: IllegalStateException("No se pudo registrar la asistencia.")
         handleFirestoreError(err, OperationType.WRITE, basePath)
         return Result.failure(err)
@@ -8230,18 +8277,20 @@ class TurbineWorkRepository(
         else -> "LUNCH"
       }
       val eventSource = if (usedOfflineFallback) "OFFLINE_QUEUE" else "DIRECT"
-      writeAttendanceEventsBestEffort(
-        project = project,
-        records = resultingRecords,
-        action = eventAction,
-        source = eventSource,
-        actorEmail = actorEmail,
-        actorName = actorName,
-        actorUid = uid,
-        latitude = validLat,
-        longitude = validLon,
-        note = note,
-      )
+      if (resultingRecords.isNotEmpty()) {
+        writeAttendanceEventsBestEffort(
+          project = project,
+          records = resultingRecords,
+          action = eventAction,
+          source = eventSource,
+          actorEmail = actorEmail,
+          actorName = actorName,
+          actorUid = uid,
+          latitude = validLat,
+          longitude = validLon,
+          note = note,
+        )
+      }
 
       // Best-effort sync of any newly used members into shared project crewRoster
       if (!isStandaloneAttendanceProjectId(project.id)) {
@@ -8825,7 +8874,7 @@ class TurbineWorkRepository(
         }
         .filter { it.email.isNotBlank() }
         .distinctBy { it.email }
-        .take(30)
+        .take(100)
         .let { list ->
           if (list.isNotEmpty()) {
             list
@@ -8844,7 +8893,8 @@ class TurbineWorkRepository(
       val normalizedLunch = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(lunchTime)
       val normalizedExit = if (workType == AttendanceWorkType.CASA) "" else normalizeTimeHhMm(exitTime)
 
-      // Deduplicate concurrent PENDING ENTRY / MANUAL_ENTRY requests for the same target on the same date & activity
+      // Deduplicate/merge concurrent PENDING ENTRY / MANUAL_ENTRY requests for the same target on the same date & activity
+      // CRITICAL: Never silently drop an offline EXIT or LUNCH request when a PENDING ENTRY already exists on the server.
       val existingPendingSameDate = if (requestType == ApprovalRequestType.ENTRY || requestType == ApprovalRequestType.MANUAL_ENTRY) {
         runCatching {
           getDocumentsCacheFirst(
@@ -8853,6 +8903,7 @@ class TurbineWorkRepository(
               .whereEqualTo("status", ApprovalStatus.PENDING.name)
           ).mapNotNull { doc: DocumentSnapshot ->
             doc.toObject(AttendanceApprovalRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+              ?.copy(id = doc.id)
           }.filter { req: AttendanceApprovalRequest ->
             val matchesActivity = req.resolvedWorkType == workType ||
               (!isStandalone && workType == AttendanceWorkType.PROYECTO && req.resolvedWorkType == AttendanceWorkType.BODEGA)
@@ -8865,13 +8916,15 @@ class TurbineWorkRepository(
         emptyList()
       }
 
+      val pendingRequestsToAttach = mutableListOf<AttendanceApprovalRequest>()
+      var alreadyExactMatchCount = 0
       val membersToSubmit = if (existingPendingSameDate.isEmpty()) {
         cleanMembers
       } else {
         cleanMembers.filterNot { member ->
           val targetEmail = member.email
           val targetCode = normalizeUserCode(member.userCode)
-          existingPendingSameDate.any { req ->
+          val matchingReqs = existingPendingSameDate.filter { req ->
             val reqTarget = req.targetUserEmail.trim().lowercase(Locale.ROOT)
             val reqCode = normalizeUserCode(req.userCode)
             (targetEmail.isNotBlank() && reqTarget == targetEmail) ||
@@ -8880,24 +8933,71 @@ class TurbineWorkRepository(
                 wp.normalizedEmail == targetEmail || (targetCode.isNotBlank() && wp.normalizedUserCode == targetCode)
               } == true
           }
+          if (matchingReqs.isEmpty()) {
+            false
+          } else {
+            val openForAttach = matchingReqs.firstOrNull { req ->
+              (normalizedExit.isNotBlank() && req.exitTime.isBlank()) ||
+                (normalizedEntry.isBlank() && normalizedLunch.isNotBlank() && req.lunchTime.isBlank())
+            }
+            val exactDuplicate = matchingReqs.any { req ->
+              req.entryTime.trim() == normalizedEntry &&
+                req.exitTime.trim() == normalizedExit &&
+                req.lunchTime.trim() == normalizedLunch
+            }
+            when {
+              openForAttach != null && openForAttach.id.isNotBlank() -> {
+                pendingRequestsToAttach += openForAttach
+                true
+              }
+              exactDuplicate -> {
+                alreadyExactMatchCount++
+                true
+              }
+              // Incoming submission carries different exit/manual override -> allow submitting rather than dropping
+              normalizedExit.isNotBlank() -> false
+              else -> true
+            }
+          }
         }
       }
+
+      var attachedCount = 0
+      if (pendingRequestsToAttach.isNotEmpty()) {
+        for (req in pendingRequestsToAttach) {
+          val attachRes = attachExitToPendingApprovalRequest(
+            project = project,
+            request = req,
+            exitTime = normalizedExit,
+            lunchTime = normalizedLunch,
+            holiday = holiday,
+            manualTime = manualTime,
+            latitude = validLat,
+            longitude = validLon,
+            note = note,
+          )
+          if (attachRes.isSuccess) {
+            attachedCount++
+          }
+        }
+      }
+
       if (membersToSubmit.isEmpty()) {
-        return Result.success(0)
+        return Result.success(attachedCount)
       }
 
       val effectiveAdmins = project.adminEmails
         .map { it.trim().lowercase(Locale.ROOT) }
         .filter { it.isNotBlank() }
         .distinct()
-        .take(30)
+        .take(100)
       val effectiveMembers = if (isStandalone) {
-        (listOf(actorEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
+        (listOf(actorEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(100)
       } else {
         project.memberEmails.ifEmpty { listOf(actorEmail) }
       }
       val effectiveEditors = if (isStandalone) {
-        (project.editorEmails + actorEmail).filter { it.isNotBlank() }.distinct().take(30)
+        (project.editorEmails + actorEmail).filter { it.isNotBlank() }.distinct().take(100)
       } else {
         project.editorEmails.ifEmpty { listOf(actorEmail) }
       }
@@ -9003,7 +9103,7 @@ class TurbineWorkRepository(
         batch.set(docRef, payload)
       }
       batch.commit().awaitQueued()
-      Result.success(membersToSubmit.size)
+      Result.success(membersToSubmit.size + attachedCount)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -9015,7 +9115,7 @@ class TurbineWorkRepository(
   suspend fun attachExitToPendingApprovalRequest(
     project: Project,
     request: AttendanceApprovalRequest,
-    exitTime: String,
+    exitTime: String = "",
     lunchTime: String = "",
     holiday: Boolean? = null,
     manualTime: Boolean = false,
@@ -9030,16 +9130,19 @@ class TurbineWorkRepository(
       requireUserEmail()
       require(request.id.isNotBlank()) { "Solicitud pendiente inválida." }
       val cleanExit = normalizeTimeHhMm(exitTime)
-      require(cleanExit.isNotBlank()) { "Hora de salida inválida." }
+      val cleanLunchInput = normalizeTimeHhMm(lunchTime)
+      require(cleanExit.isNotBlank() || cleanLunchInput.isNotBlank()) { "Hora de salida o almuerzo inválida." }
       val reqRef = approvalsCollection(project.id).document(request.id)
-      val cleanLunch = normalizeTimeHhMm(lunchTime).ifBlank { normalizeTimeHhMm(request.lunchTime) }
+      val cleanLunch = cleanLunchInput.ifBlank { normalizeTimeHhMm(request.lunchTime) }
       val effectiveHoliday = holiday ?: request.holiday
       val effectiveManual = request.manualTime || manualTime
       val effectiveNote = note.trim().take(200).ifBlank { request.note.trim().take(200) }
       val validLat = latitude?.takeIf { it.isFinite() && it in -90.0..90.0 }
       val validLon = longitude?.takeIf { it.isFinite() && it in -180.0..180.0 }
       val updates = buildMap<String, Any> {
-        put("exitTime", cleanExit)
+        if (cleanExit.isNotBlank()) {
+          put("exitTime", cleanExit)
+        }
         put("lunchTime", cleanLunch)
         put("holiday", effectiveHoliday)
         put("manualTime", effectiveManual)
@@ -9173,14 +9276,14 @@ class TurbineWorkRepository(
             .map { it.trim().lowercase(Locale.ROOT) }
             .filter { it.isNotBlank() }
             .distinct()
-            .take(30)
+            .take(100)
           val effectiveMembers = if (isStandalone) {
-            (listOf(targetEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(30)
+            (listOf(targetEmail) + effectiveAdmins).filter { it.isNotBlank() }.distinct().take(100)
           } else {
             project.memberEmails.ifEmpty { listOf(targetEmail) }
           }
           val effectiveEditors = if (isStandalone) {
-            (project.editorEmails + targetEmail).filter { it.isNotBlank() }.distinct().take(30)
+            (project.editorEmails + targetEmail).filter { it.isNotBlank() }.distinct().take(100)
           } else {
             project.editorEmails.ifEmpty { listOf(targetEmail) }
           }
@@ -9198,10 +9301,16 @@ class TurbineWorkRepository(
             resEntry = cleanEntry
             resLunch = cleanLunch
             resExit = cleanExit
+            val isExitOnlyReq = cleanEntry.isBlank() && cleanExit.isNotBlank() && wt != AttendanceWorkType.CASA
             request.latitude?.let { lat ->
               request.longitude?.let { lon ->
-                resEntryLat = lat
-                resEntryLon = lon
+                if (isExitOnlyReq) {
+                  resExitLat = lat
+                  resExitLon = lon
+                } else {
+                  resEntryLat = lat
+                  resEntryLon = lon
+                }
               }
             }
             val attPayload = buildMap<String, Any> {
@@ -9245,8 +9354,13 @@ class TurbineWorkRepository(
               put("exitTime", cleanExit)
               request.latitude?.let { lat ->
                 request.longitude?.let { lon ->
-                  put("entryLat", lat)
-                  put("entryLon", lon)
+                  if (isExitOnlyReq) {
+                    put("exitLat", lat)
+                    put("exitLon", lon)
+                  } else {
+                    put("entryLat", lat)
+                    put("entryLon", lon)
+                  }
                 }
               }
               put("holiday", resolvedHoliday)

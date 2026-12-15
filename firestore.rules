@@ -56,18 +56,18 @@ service cloud.firestore {
     function isValidOptionalEmailList(data, fieldName) {
       let d = data;
       return !(fieldName in d) ||
-             (d[fieldName] is list && d[fieldName].size() >= 1 && d[fieldName].size() <= 30);
+             (d[fieldName] is list && d[fieldName].size() >= 1 && d[fieldName].size() <= 100);
     }
 
     function isValidOptionalEmailListAllowEmpty(data, fieldName) {
       let d = data;
       return !(fieldName in d) ||
-             (d[fieldName] is list && d[fieldName].size() <= 30);
+             (d[fieldName] is list && d[fieldName].size() <= 100);
     }
 
     function isValidAdminTiersMap(data) {
       return !('adminTiers' in data) ||
-             (data.adminTiers is map && data.adminTiers.size() <= 30);
+             (data.adminTiers is map && data.adminTiers.size() <= 100);
     }
 
     function isValidSharedProjectCore(data) {
@@ -86,9 +86,9 @@ service cloud.firestore {
              data.totalSteps is int && data.totalSteps >= 0 && data.totalSteps <= 10000 &&
              data.completedSteps is int && data.completedSteps >= 0 && data.completedSteps <= 10000 &&
              (data.progressPercent is int || data.progressPercent is float) && data.progressPercent >= 0 && data.progressPercent <= 100 &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
              data.memberEmails[0] is string &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              data.editorEmails[0] is string &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
@@ -108,8 +108,8 @@ service cloud.firestore {
              (!('displaced' in data) || data.displaced is bool) &&
              (!('startDate' in data) || (data.startDate is string && (data.startDate == '' || data.startDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))) &&
              (!('endDate' in data) || (data.endDate is string && (data.endDate == '' || data.endDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))) &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailList(data, 'adminEmails') &&
@@ -128,7 +128,7 @@ service cloud.firestore {
 
     function isValidMemberProfilesList(data) {
       return data.memberProfiles is list &&
-             data.memberProfiles.size() <= 30 &&
+             data.memberProfiles.size() <= 100 &&
              (
                data.memberProfiles.size() == 0 ||
                (
@@ -142,7 +142,7 @@ service cloud.firestore {
       return !('crewRoster' in data) ||
              (
                data.crewRoster is list &&
-               data.crewRoster.size() <= 60 &&
+               data.crewRoster.size() <= 100 &&
                (data.crewRoster.size() == 0 || data.crewRoster[0] is map)
              );
     }
@@ -169,7 +169,7 @@ service cloud.firestore {
     function isValidWorkerProfile(data) {
       return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
              data.sourceProjectId is string && isValidId(data.sourceProjectId) &&
-             data.adminEmails is list && data.adminEmails.size() >= 1 && data.adminEmails.size() <= 30 &&
+             data.adminEmails is list && data.adminEmails.size() >= 1 && data.adminEmails.size() <= 100 &&
              data.adminEmails[0] is string &&
              (!('viewerEmails' in data) || (data.viewerEmails is list && data.viewerEmails.size() <= 100)) &&
              data.email is string && data.email.size() >= 5 && data.email.size() <= 120 && data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$') &&
@@ -254,9 +254,9 @@ service cloud.firestore {
     function isValidSharedTask(d, projectId) {
       return d.ownerId is string && d.ownerId.size() >= 1 && d.ownerId.size() <= 128 &&
              d.projectId is string && d.projectId == projectId &&
-             d.memberEmails is list && d.memberEmails.size() >= 1 && d.memberEmails.size() <= 30 &&
+             d.memberEmails is list && d.memberEmails.size() >= 1 && d.memberEmails.size() <= 100 &&
              d.memberEmails[0] is string &&
-             d.editorEmails is list && d.editorEmails.size() >= 1 && d.editorEmails.size() <= 30 &&
+             d.editorEmails is list && d.editorEmails.size() >= 1 && d.editorEmails.size() <= 100 &&
              d.editorEmails[0] is string &&
              isValidOptionalEmailListAllowEmpty(d, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(d, 'supervisorEmails') &&
@@ -276,8 +276,8 @@ service cloud.firestore {
                (
                  req.diff(res).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
                  isProjectAdmin(res) &&
-                 req.memberEmails is list && req.memberEmails.size() >= 1 && req.memberEmails.size() <= 30 &&
-                 req.editorEmails is list && req.editorEmails.size() >= 1 && req.editorEmails.size() <= 30 &&
+                 req.memberEmails is list && req.memberEmails.size() >= 1 && req.memberEmails.size() <= 100 &&
+                 req.editorEmails is list && req.editorEmails.size() >= 1 && req.editorEmails.size() <= 100 &&
                  isValidOptionalEmailListAllowEmpty(req, 'bodegueroEmails') &&
                  isValidOptionalEmailListAllowEmpty(req, 'supervisorEmails') &&
                  isValidOptionalEmailList(req, 'adminEmails')
@@ -312,9 +312,9 @@ service cloud.firestore {
       return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
              data.projectId is string && data.projectId == projectId &&
              data.taskId is string && data.taskId == taskId &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
              data.memberEmails[0] is string &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              data.editorEmails[0] is string &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
@@ -356,8 +356,8 @@ service cloud.firestore {
                data.modality in ['NORMAL', 'STANDBY'] &&
                (data.modality != 'STANDBY' || ('workType' in data && data.workType == 'PROYECTO'))
              )) &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailList(data, 'adminEmails') &&
@@ -386,8 +386,8 @@ service cloud.firestore {
                data.modality in ['NORMAL', 'STANDBY'] &&
                (data.modality != 'STANDBY' || ('workType' in data && data.workType == 'PROYECTO'))
              )) &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailList(data, 'adminEmails') &&
@@ -425,7 +425,7 @@ service cloud.firestore {
              (!('latitude' in data) || isValidGeoCoord(data.latitude)) &&
              (!('longitude' in data) || isValidGeoCoord(data.longitude)) &&
              (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'adminEmails') &&
              data.createdAtMillis is int && data.createdAtMillis >= 0;
     }
@@ -443,14 +443,14 @@ service cloud.firestore {
       return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
              data.projectId is string && data.projectId == projectId &&
              data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
              data.memberEmails[0] is string &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              data.editorEmails[0] is string &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailList(data, 'adminEmails') &&
-             data.members is list && data.members.size() >= 1 && data.members.size() <= 30 &&
+             data.members is list && data.members.size() >= 1 && data.members.size() <= 100 &&
              isValidCrewMemberEntry(data.members[0]) &&
              data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 120;
     }
@@ -459,8 +459,8 @@ service cloud.firestore {
       return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
              data.projectId == projectId &&
              data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 80 &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailList(data, 'adminEmails') &&
@@ -943,7 +943,11 @@ service cloud.firestore {
                              request.resource.data.status == 'PENDING' &&
                              resource.data.requestType in ['ENTRY', 'MANUAL_ENTRY'] &&
                              hasVerifiedEmail() &&
-                             (resource.data.requesterEmail == userEmail() || resource.data.targetUserEmail == userEmail())
+                             (
+                               resource.data.requesterEmail == userEmail() ||
+                               resource.data.targetUserEmail == userEmail() ||
+                               (isProjectMember(resource.data) && resource.data.exitTime == '' && request.resource.data.exitTime != '')
+                             )
                            )
                          ) &&
                          isValidApprovalRequest(request.resource.data, projectId);
@@ -1448,8 +1452,8 @@ service cloud.firestore {
              (!('turbineNumber' in data) || (data.turbineNumber is string && data.turbineNumber.size() <= 60)) &&
              data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
              (!('draft' in data) || data.draft is bool) &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'adminEmails') &&
@@ -1460,8 +1464,8 @@ service cloud.firestore {
     }
 
     function isValidProjectInventoryTeams(data) {
-      return data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+      return data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'adminEmails');
@@ -1722,8 +1726,8 @@ service cloud.firestore {
              data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 120 &&
              (!('projectCode' in data) || (data.projectCode is string && data.projectCode.size() <= 30)) &&
              (!('turbineNumber' in data) || (data.turbineNumber is string && data.turbineNumber.size() <= 60)) &&
-             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 30 &&
-             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 30 &&
+             data.memberEmails is list && data.memberEmails.size() >= 1 && data.memberEmails.size() <= 100 &&
+             data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'adminEmails') &&
@@ -1950,7 +1954,11 @@ service cloud.firestore {
                            resource.data.status == 'PENDING' &&
                            request.resource.data.status == 'PENDING' &&
                            resource.data.requestType in ['ENTRY', 'MANUAL_ENTRY'] &&
-                           (resource.data.requesterEmail == userEmail() || resource.data.targetUserEmail == userEmail())
+                           (
+                             resource.data.requesterEmail == userEmail() ||
+                             resource.data.targetUserEmail == userEmail() ||
+                             isStandaloneApproverAdmin(resource.data)
+                           )
                          )
                        ) &&
                        isValidApprovalRequest(request.resource.data, request.resource.data.projectId);

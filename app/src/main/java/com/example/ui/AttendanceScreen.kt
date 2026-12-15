@@ -499,9 +499,9 @@ fun AttendanceScreen(
       }
     } ?: emptyList()
   }
-  val pendingUploadCountToday = remember(todayRecordsForSelected, myPendingApprovalRequests, todayKey) {
-    todayRecordsForSelected.count { it.hasPendingWrites } +
-      myPendingApprovalRequests.count { it.dateKey == todayKey && it.hasPendingWrites }
+  val pendingUploadCountToday = remember(allRecords, myPendingApprovalRequests) {
+    allRecords.count { it.hasPendingWrites } +
+      myPendingApprovalRequests.count { it.hasPendingWrites }
   }
 
   val isActivityCrewAllowed = selectedTodayWorkType.allowsCrewSelection
@@ -692,41 +692,15 @@ fun AttendanceScreen(
                   ).show()
                   return@TodayClockCard
                 }
-                val hasEntryToday = selectedTodayWorkType == AttendanceWorkType.CASA ||
-                  todayRecordsForSelected.any {
-                    it.resolvedWorkType == selectedTodayWorkType &&
-                      (selectedTodayWorkType != AttendanceWorkType.CUSTOM || it.customActivityId == selectedTodayCustomActivityId) &&
-                      it.entryTime.isNotBlank()
-                  } ||
-                  todayPendingForSelected.any { req ->
-                    val reqTarget = req.targetUserEmail.ifBlank { req.requesterEmail }.trim().lowercase(Locale.ROOT)
-                    val isOfficialBodUnderProj = !isSoloRestricted &&
-                      selectedTodayWorkType == AttendanceWorkType.PROYECTO &&
-                      !isStandaloneAttendanceProjectId(effectiveClockProject.id) &&
-                      isOfficialBodegueroMember(effectiveClockProject, reqTarget, workerProfiles)
-                    (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
-                      (req.resolvedWorkType == selectedTodayWorkType ||
-                        (isOfficialBodUnderProj && req.resolvedWorkType == AttendanceWorkType.BODEGA)) &&
-                      (selectedTodayWorkType != AttendanceWorkType.CUSTOM || req.customActivityId == selectedTodayCustomActivityId) &&
-                      req.entryTime.isNotBlank()
-                  }
-                if (!hasEntryToday) {
-                  Toast.makeText(
-                    context,
-                    "Debes registrar primero un ingreso antes de marcar la salida",
-                    Toast.LENGTH_SHORT,
-                  ).show()
-                } else {
-                  viewModel.prepareCrewSelectionForExit(
-                    project = effectiveClockProject,
-                    dateKey = todayKey,
-                    workType = selectedTodayWorkType,
-                    customActivityId = selectedTodayCustomActivityId,
-                  )
-                  requestOrRefreshLocation()
-                  val nowStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
-                  crewConfirmRequest = CrewConfirmRequest(isEntry = false, initialTimeHhMm = nowStr)
-                }
+                viewModel.prepareCrewSelectionForExit(
+                  project = effectiveClockProject,
+                  dateKey = todayKey,
+                  workType = selectedTodayWorkType,
+                  customActivityId = selectedTodayCustomActivityId,
+                )
+                requestOrRefreshLocation()
+                val nowStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
+                crewConfirmRequest = CrewConfirmRequest(isEntry = false, initialTimeHhMm = nowStr)
               },
               onLongPressExit = {
                 if (!viewModel.isValidAttendanceActor(workerProfiles)) {
@@ -737,40 +711,14 @@ fun AttendanceScreen(
                   ).show()
                   return@TodayClockCard
                 }
-                val hasEntryToday = selectedTodayWorkType == AttendanceWorkType.CASA ||
-                  todayRecordsForSelected.any {
-                    it.resolvedWorkType == selectedTodayWorkType &&
-                      (selectedTodayWorkType != AttendanceWorkType.CUSTOM || it.customActivityId == selectedTodayCustomActivityId) &&
-                      it.entryTime.isNotBlank()
-                  } ||
-                  todayPendingForSelected.any { req ->
-                    val reqTarget = req.targetUserEmail.ifBlank { req.requesterEmail }.trim().lowercase(Locale.ROOT)
-                    val isOfficialBodUnderProj = !isSoloRestricted &&
-                      selectedTodayWorkType == AttendanceWorkType.PROYECTO &&
-                      !isStandaloneAttendanceProjectId(effectiveClockProject.id) &&
-                      isOfficialBodegueroMember(effectiveClockProject, reqTarget, workerProfiles)
-                    (req.resolvedType == ApprovalRequestType.ENTRY || req.resolvedType == ApprovalRequestType.MANUAL_ENTRY) &&
-                      (req.resolvedWorkType == selectedTodayWorkType ||
-                        (isOfficialBodUnderProj && req.resolvedWorkType == AttendanceWorkType.BODEGA)) &&
-                      (selectedTodayWorkType != AttendanceWorkType.CUSTOM || req.customActivityId == selectedTodayCustomActivityId) &&
-                      req.entryTime.isNotBlank()
-                  }
-                if (!hasEntryToday) {
-                  Toast.makeText(
-                    context,
-                    "Debes registrar primero un ingreso antes de marcar la salida",
-                    Toast.LENGTH_SHORT,
-                  ).show()
-                } else {
-                  viewModel.prepareCrewSelectionForExit(
-                    project = effectiveClockProject,
-                    dateKey = todayKey,
-                    workType = selectedTodayWorkType,
-                    customActivityId = selectedTodayCustomActivityId,
-                  )
-                  requestOrRefreshLocation()
-                  todayManualTarget = TodayClockTarget.EXIT
-                }
+                viewModel.prepareCrewSelectionForExit(
+                  project = effectiveClockProject,
+                  dateKey = todayKey,
+                  workType = selectedTodayWorkType,
+                  customActivityId = selectedTodayCustomActivityId,
+                )
+                requestOrRefreshLocation()
+                todayManualTarget = TodayClockTarget.EXIT
               },
               onOpenPastDialog = {
                 if (!viewModel.isValidAttendanceActor(workerProfiles)) {

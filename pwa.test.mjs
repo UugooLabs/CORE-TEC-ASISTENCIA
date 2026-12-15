@@ -1568,12 +1568,14 @@ test('openCrewConfirmModal has no bare dateKey ReferenceError and GPS uses unobt
   assert.equal(/\bdateKey,\s*$/m.test(crewModalBody), false);
   assert.equal(attSrc.includes('Obteniendo ubicación GPS'), false);
   assert.equal(attKt.includes('Obteniendo ubicación GPS'), false);
-  assert.ok(attSrc.includes('confirmBtn.disabled = isSubmitting || chosen.size === 0 || missing.length > 0'));
+  assert.ok(attSrc.includes('confirmBtn.disabled = isSubmitting || chosen.size === 0;'));
   assert.equal(/\.disabled\s*=[^\n]*gpsState\.coords/.test(attSrc), false);
   assert.ok(attSrc.includes('showLocationRequiredLastResortModal'));
+  assert.ok(attSrc.includes('Marcar sin ubicación'));
   assert.ok(uiSrc.includes('openOverlayAlert'));
   assert.ok(attKt.includes('LocationRequiredLastResortDialog'));
-  assert.ok(attKt.includes('Por favor activa la ubicación para marcar asistencia.'));
+  assert.ok(attKt.includes('Marcar sin ubicación'));
+  assert.ok(attKt.includes('Puedes reintentar el GPS o registrar tu asistencia sin ubicación.'));
 });
 
 test('Backups UI and self email migration are strictly gated to Administrativo Platinum in both Web PWA and Android', async () => {
@@ -2840,7 +2842,7 @@ test('Excel exporters emit Desktop OOXML metadata, non-zero DOS ZIP headers, sty
   assert.deepEqual(parsedBundle.projects[0].attendanceExemptEmails, ['plat@acme.com']);
 
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(sw.includes("avance-wtg-pwa-v46"));
+  assert.ok(sw.includes("avance-wtg-pwa-v47"));
 });
 
 test('Repair Excel emits 1 row per date, enforces monotonic per-date calibrated percents, omits Generado timestamp, and keeps Desktop OOXML', async () => {
@@ -3193,7 +3195,7 @@ test('Attendance exemptions keep remaining group members markable and iOS PWA cl
   assert.ok(repoSrc.includes('await runTransactionWithTimeout(async (tx) => {'));
 
   const uiSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'ui-helpers.js'), 'utf8');
-  assert.ok(uiSrc.includes('timeout: 5500'));
+  assert.ok(uiSrc.includes('timeout: 3000'));
   assert.ok(uiSrc.includes('padding:16px 16px calc(24px + var(--safe-bottom));overflow-y:auto;'));
 
   // 4) requestLiveGpsFix handles permission denial immediately within user gesture without stalling
@@ -3738,8 +3740,60 @@ test('Per-user marking settings, disable-all, calendar hasMissingExit, and assig
   assert.ok(profSrc2.includes('forceCorporateOficina'));
 
   const swSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes('avance-wtg-pwa-v46'));
+  assert.ok(swSrc.includes('avance-wtg-pwa-v47'));
 });
+
+test('5-point attendance reliability hardening keeps parity across Web PWA, Android, and Firestore Rules', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
+
+  const rulesSrc = read('firestore.rules');
+  const pwaRepo = read('public', 'js', 'repository.js');
+  const pwaAtt = read('public', 'js', 'views-attendance.js');
+  const pwaUi = read('public', 'js', 'ui-helpers.js');
+  const ktRepo = read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'TurbineWorkRepository.kt');
+  const ktVm = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectsViewModel.kt');
+  const ktAttComp = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceComponents.kt');
+  const ktAttScr = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceScreen.kt');
+  const ktGps = read('app', 'src', 'main', 'java', 'com', 'example', 'location', 'DeviceLocationHelper.kt');
+
+  // 1. Non-blocking exit & past-date exit-only allowed across PWA and Android
+  assert.equal(pwaRepo.includes('No se puede marcar salida sin un ingreso previo'), false);
+  assert.equal(ktRepo.includes('Debes registrar primero el ingreso'), false);
+  assert.equal(pwaAtt.includes('Marca ingreso primero'), false);
+  assert.ok(pwaAtt.includes('se guardará solo la salida'));
+  assert.ok(pwaAtt.includes('directWithoutEntry'));
+  assert.ok(ktVm.includes('unrecordedExitMembers'));
+
+  // 2. Offline / Lie-Fi resilience & dedup attachment
+  assert.ok(pwaRepo.includes('fallbackPendingMembers'));
+  assert.ok(pwaRepo.includes('attachedToPendingCount'));
+  assert.ok(pwaRepo.includes('clampedUpdateModality'));
+  assert.ok(pwaRepo.includes('runTransactionWithTimeout(updateFn, timeoutMs = 3500)'));
+  assert.ok(ktRepo.includes('fallbackPendingMembers'));
+  assert.ok(ktRepo.includes('var attachedCount = 0'));
+  assert.ok(ktRepo.includes('withTimeoutOrNull(3500L)'));
+  assert.ok(rulesSrc.includes('resource.data.exitTime == \'\' && request.resource.data.exitTime != \'\''));
+
+  // 3. Fast GPS & Marcar sin ubicación + non-blocking Fecha Anterior
+  assert.ok(pwaUi.includes('GPS_CACHE_MAX_AGE_MS = 300_000'));
+  assert.ok(pwaUi.includes('secondaryConfirmLabel'));
+  assert.ok(pwaAtt.includes('onProceedWithoutLocation'));
+  assert.ok(ktGps.includes('timeoutMs: Long = 4_500L'));
+  assert.ok(ktAttComp.includes('last_resort_proceed_without_location_button'));
+
+  // 4. Global auto-sync indicator
+  assert.ok(pwaAtt.includes('id="pending-upload-sync-badge"'));
+  assert.ok(ktAttComp.includes('pending_upload_sync_badge'));
+  assert.ok(ktAttScr.includes('myPendingApprovalRequests.count { it.hasPendingWrites }'));
+
+  // 5. Large crew capacity (up to 100 members)
+  assert.ok(rulesSrc.includes('.size() <= 100'));
+  assert.ok(pwaRepo.includes('crewRoster: [...map.values()].slice(0, 100)'));
+  assert.ok(ktRepo.includes('.take(100)'));
+});
+
 
 
 

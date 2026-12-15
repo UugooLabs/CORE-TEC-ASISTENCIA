@@ -3014,24 +3014,6 @@ class ProjectsViewModel(
     val pendingEntryByEmail = effectiveMembers.associate { m ->
       m.normalizedEmail to findPendingEntryApprovalForMember(project.id, dateKey, m, workType, customActivityId)
     }
-    val missingEntryMembers = if (workType == AttendanceWorkType.CASA) {
-      emptyList()
-    } else {
-      effectiveMembers.filter { m ->
-        val ex = findExistingRecordForMember(project.id, dateKey, m)
-        val pendingEntry = pendingEntryByEmail[m.normalizedEmail]
-        (ex == null || ex.entryTime.isBlank()) && pendingEntry == null
-      }
-    }
-    if (missingEntryMembers.isNotEmpty()) {
-      val who = missingEntryMembers.joinToString(", ") { it.bestLabel() }
-      _feedbackMessage.value = if (missingEntryMembers.size == 1) {
-        "$who debe registrar primero un ingreso antes de marcar la salida"
-      } else {
-        "Deben registrar primero un ingreso antes de marcar la salida ($who)"
-      }
-      return
-    }
 
     val resolvedModality = clampModalityForWorkType(workType, modality)
     val cleanNote = note.trim().take(150)
@@ -3057,7 +3039,7 @@ class ProjectsViewModel(
             entryTime = ex.entryTime,
             lunchTime = lunchTime ?: ex.lunchTime,
             exitTime = time,
-            holiday = effectiveHoliday ?: ex.holiday,
+            holiday = effectiveHoliday,
             latitude = latitude,
             longitude = longitude,
             note = cleanNote.ifBlank { ex.note },
@@ -3126,7 +3108,7 @@ class ProjectsViewModel(
               entryTime = ex.entryTime,
               lunchTime = lunchTime ?: ex.lunchTime,
               exitTime = time,
-              holiday = effectiveHoliday ?: ex.holiday,
+              holiday = effectiveHoliday,
               latitude = latitude,
               longitude = longitude,
               note = cleanNote.ifBlank { ex.note },
@@ -3159,16 +3141,62 @@ class ProjectsViewModel(
           )
         }
       }
+      val unrecordedExitMembers = effectiveMembers - closedMembers.toSet() - pendingOnlyMembers.toSet() - openShiftMembers.toSet()
+      if (unrecordedExitMembers.isNotEmpty()) {
+        if (workType == AttendanceWorkType.CASA) {
+          saveAttendanceBatchEntryExit(
+            project = project,
+            members = unrecordedExitMembers,
+            dateKey = dateKey,
+            displayDate = displayDate,
+            monthKey = monthKey,
+            entryTime = "",
+            exitTime = "",
+            workType = workType,
+            modality = resolvedModality,
+            latitude = latitude,
+            longitude = longitude,
+            holiday = effectiveHoliday,
+            note = cleanNote.takeIf { it.isNotBlank() },
+            customActivityId = customActivityId,
+            notifyTelegram = true,
+            manualTime = false,
+          )
+        } else {
+          submitApprovalRequestsBatch(
+            project = project,
+            requestType = if (isManualClock) ApprovalRequestType.MANUAL_ENTRY else ApprovalRequestType.ENTRY,
+            members = unrecordedExitMembers,
+            workType = workType,
+            modality = resolvedModality,
+            dateKey = dateKey,
+            displayDate = displayDate,
+            monthKey = monthKey,
+            entryTime = "",
+            lunchTime = lunchTime.orEmpty(),
+            exitTime = time,
+            holiday = effectiveHoliday,
+            latitude = latitude,
+            longitude = longitude,
+            note = cleanNote.ifBlank { "Salida marcada sin ingreso local visible" },
+            originalSummary = "Salida sin ingreso local: $time",
+            successMessage = "Salida ($time) guardada para aprobación (sin ingreso local visible)",
+            customActivityId = customActivityId,
+            manualTime = isManualClock,
+          )
+        }
+      }
       return
     }
 
     val directWithExisting = effectiveMembers.filter { m ->
-      val ex = findExistingRecordForMember(project.id, dateKey, m)
-      ex != null && ex.entryTime.isNotBlank()
+      findExistingRecordForMember(project.id, dateKey, m) != null
     }
     val directFromPending = (effectiveMembers - directWithExisting.toSet()).filter { m ->
       pendingEntryByEmail[m.normalizedEmail] != null
     }
+    val directWithoutLocalEntry = effectiveMembers - directWithExisting.toSet() - directFromPending.toSet()
+
     if (directWithExisting.isNotEmpty()) {
       saveAttendanceBatchEntryExit(
         project = project,
@@ -3192,15 +3220,61 @@ class ProjectsViewModel(
     }
     directFromPending.forEach { member ->
       val pendingReq = pendingEntryByEmail[member.normalizedEmail]
+      if (!repository.isDeviceOnlineNow() && pendingReq != null) {
+        viewModelScope.launch {
+          _isMutating.value = true
+          val res = repository.attachExitToPendingApprovalRequest(
+            project = project,
+            request = pendingReq,
+            exitTime = time,
+            lunchTime = lunchTime.orEmpty(),
+            holiday = effectiveHoliday,
+            manualTime = isManualClock,
+            latitude = latitude,
+            longitude = longitude,
+            note = cleanNote,
+          )
+          _isMutating.value = false
+          res
+            .onSuccess {
+              _feedbackMessage.value = "Sin conexión: salida ($time) agregada a solicitud pendiente · Auto-sync"
+            }
+            .onFailure { err ->
+              _feedbackMessage.value = err.localizedMessage ?: "Error al guardar salida offline"
+            }
+        }
+      } else {
+        saveAttendanceBatchEntryExit(
+          project = project,
+          members = listOf(member),
+          dateKey = dateKey,
+          displayDate = displayDate,
+          monthKey = monthKey,
+          entryTime = pendingReq?.entryTime?.takeIf { it.isNotBlank() },
+          exitTime = time,
+          lunchTime = lunchTime ?: pendingReq?.lunchTime?.takeIf { it.isNotBlank() },
+          workType = workType,
+          modality = resolvedModality,
+          latitude = latitude,
+          longitude = longitude,
+          holiday = effectiveHoliday,
+          note = cleanNote.takeIf { it.isNotBlank() },
+          customActivityId = customActivityId,
+          notifyTelegram = true,
+          manualTime = isManualClock,
+        )
+      }
+    }
+    if (directWithoutLocalEntry.isNotEmpty()) {
       saveAttendanceBatchEntryExit(
         project = project,
-        members = listOf(member),
+        members = directWithoutLocalEntry,
         dateKey = dateKey,
         displayDate = displayDate,
         monthKey = monthKey,
-        entryTime = pendingReq?.entryTime?.takeIf { it.isNotBlank() },
+        entryTime = if (workType == AttendanceWorkType.CASA) "" else null,
         exitTime = time,
-        lunchTime = lunchTime ?: pendingReq?.lunchTime?.takeIf { it.isNotBlank() },
+        lunchTime = lunchTime,
         workType = workType,
         modality = resolvedModality,
         latitude = latitude,
@@ -3275,11 +3349,16 @@ class ProjectsViewModel(
             customActivityId = ex.customActivityId,
           )
         }
-        val directOpen = effectiveMembers - needsAdminApproval.toSet()
-        if (directOpen.isEmpty()) return
+      }
+      val remaining = effectiveMembers - needsAdminApproval.toSet()
+      val openRecordMembers = remaining.filter { m ->
+        val ex = findExistingRecordForMember(project.id, dateKey, m)
+        ex != null && ex.lunchTime.isBlank() && ex.exitTime.isBlank()
+      }
+      if (openRecordMembers.isNotEmpty()) {
         saveAttendanceBatchEntryExit(
           project = project,
-          members = directOpen,
+          members = openRecordMembers,
           dateKey = dateKey,
           displayDate = displayDate,
           monthKey = monthKey,
@@ -3290,8 +3369,49 @@ class ProjectsViewModel(
           modality = resolvedModality,
           customActivityId = customActivityId,
         )
-        return
       }
+      val withoutRecordMembers = remaining - openRecordMembers.toSet()
+      val withPending = withoutRecordMembers.mapNotNull { m ->
+        val req = findPendingEntryApprovalForMember(project.id, dateKey, m, workType, customActivityId)
+        if (req != null && lunchTimeHhMm.trim().isNotBlank()) m to req else null
+      }
+      if (withPending.isNotEmpty()) {
+        viewModelScope.launch {
+          _isMutating.value = true
+          withPending.forEach { (_, req) ->
+            repository.attachExitToPendingApprovalRequest(
+              project = project,
+              request = req,
+              exitTime = "",
+              lunchTime = lunchTimeHhMm.trim(),
+            )
+          }
+          _isMutating.value = false
+          _feedbackMessage.value = "Almuerzo agregado a solicitud pendiente (${formatLunchWindow(lunchTimeHhMm.trim())})"
+        }
+      }
+      val trulyUnrecorded = withoutRecordMembers - withPending.map { it.first }.toSet()
+      if (trulyUnrecorded.isNotEmpty() && lunchTimeHhMm.trim().isNotBlank()) {
+        submitApprovalRequestsBatch(
+          project = project,
+          requestType = ApprovalRequestType.ENTRY,
+          members = trulyUnrecorded,
+          workType = workType,
+          modality = resolvedModality,
+          dateKey = dateKey,
+          displayDate = displayDate,
+          monthKey = monthKey,
+          entryTime = "",
+          lunchTime = lunchTimeHhMm.trim(),
+          exitTime = "",
+          holiday = false,
+          note = "Almuerzo marcado sin ingreso local visible",
+          originalSummary = "Almuerzo: ${formatLunchWindow(lunchTimeHhMm.trim())}",
+          successMessage = "Almuerzo (${formatLunchWindow(lunchTimeHhMm.trim())}) guardado para aprobación",
+          customActivityId = customActivityId,
+        )
+      }
+      return
     }
 
     saveAttendanceBatchEntryExit(
@@ -3632,6 +3752,11 @@ class ProjectsViewModel(
       result
         .onSuccess { savedRecords ->
           val count = savedRecords.size
+          if (count == 0) {
+            _feedbackMessage.value =
+              "Sin conexión ni ingreso local: guardado como solicitud pendiente ($displayDate) · Auto-sync"
+            return@onSuccess
+          }
           val who = if (count > 1) "$count integrantes" else members.firstOrNull()?.bestLabel().orEmpty()
           val msg = when {
             workType == AttendanceWorkType.CASA -> "Registrado en casa para $who ($displayDate)"

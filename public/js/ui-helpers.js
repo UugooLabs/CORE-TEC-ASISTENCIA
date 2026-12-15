@@ -84,8 +84,10 @@ export function openOverlayAlert({
   title = 'Aviso',
   message = '',
   confirmLabel = 'Aceptar',
+  secondaryConfirmLabel = '',
   cancelLabel = 'Cerrar',
   onConfirm = null,
+  onSecondaryConfirm = null,
 } = {}) {
   if (typeof document === 'undefined') return;
   let root = document.getElementById('alert-modal-root');
@@ -107,6 +109,11 @@ export function openOverlayAlert({
             <button type="button" class="btn btn-secondary" id="alert-modal-cancel-btn">${esc(cancelLabel)}</button>
             <button type="button" class="btn btn-primary" id="alert-modal-confirm-btn">${esc(confirmLabel)}</button>
           </div>
+          ${
+            secondaryConfirmLabel
+              ? `<button type="button" class="btn btn-secondary btn-block" id="alert-modal-secondary-btn">${esc(secondaryConfirmLabel)}</button>`
+              : ''
+          }
         </div>
       </div>
     </div>
@@ -116,12 +123,14 @@ export function openOverlayAlert({
   };
   const msgEl = root.querySelector('#alert-modal-message');
   const confirmBtn = root.querySelector('#alert-modal-confirm-btn');
+  const secondaryBtn = root.querySelector('#alert-modal-secondary-btn');
   const cancelBtn = root.querySelector('#alert-modal-cancel-btn');
   const setBusy = (busy, nextLabel, nextMessage) => {
     if (confirmBtn) {
       confirmBtn.disabled = !!busy;
       if (nextLabel) confirmBtn.textContent = nextLabel;
     }
+    if (secondaryBtn) secondaryBtn.disabled = !!busy;
     if (cancelBtn) cancelBtn.disabled = !!busy;
     if (nextMessage && msgEl) msgEl.textContent = nextMessage;
   };
@@ -137,6 +146,13 @@ export function openOverlayAlert({
       closeAlert();
     }
   });
+  secondaryBtn?.addEventListener('click', () => {
+    if (onSecondaryConfirm) {
+      onSecondaryConfirm({ closeAlert, setBusy });
+    } else {
+      closeAlert();
+    }
+  });
 }
 
 export function renderAvatar(photoUrl, displayName, large = false) {
@@ -148,7 +164,7 @@ export function renderAvatar(photoUrl, displayName, large = false) {
   return `<div class="${cls}" aria-label="${esc(displayName)}">${esc(initial)}</div>`;
 }
 
-const GPS_CACHE_MAX_AGE_MS = 120_000;
+const GPS_CACHE_MAX_AGE_MS = 300_000;
 let lastKnownGps = null;
 
 export function isValidGpsCoords(lat, lon) {
@@ -274,7 +290,7 @@ export async function requestLiveGpsFix({
   // 1) Synchronous call preserves Safari/iOS user-gesture requirement
   const primary = await tryGetCurrent({
     enableHighAccuracy: true,
-    timeout: 5500,
+    timeout: 3000,
     maximumAge: forceFresh ? 0 : GPS_CACHE_MAX_AGE_MS,
   });
   if (cancelled) return { ok: false, denied: false, coords: null, error: '' };
@@ -299,7 +315,7 @@ export async function requestLiveGpsFix({
   // 2) Offline GPS cold-start fallback: brief coarse check + watchPosition for satellite lock
   const coarsePromise = tryGetCurrent({
     enableHighAccuracy: false,
-    timeout: 4000,
+    timeout: 2500,
     maximumAge: 300000,
   });
 
@@ -320,7 +336,7 @@ export async function requestLiveGpsFix({
             }
             resolve(val);
           };
-          watchTimer = setTimeout(() => finish({ pos: null, err: { code: 3 } }), 4500);
+          watchTimer = setTimeout(() => finish({ pos: null, err: { code: 3 } }), 2800);
           try {
             activeWatchId = geo.watchPosition(
               (pos) => {

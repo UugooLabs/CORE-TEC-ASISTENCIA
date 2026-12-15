@@ -115,11 +115,16 @@ async function canAutoWarmGpsOnModalOpen() {
   return false;
 }
 
-function showLocationRequiredLastResortModal({ errorMessage, onLocationAcquired }) {
+function showLocationRequiredLastResortModal({
+  errorMessage,
+  onLocationAcquired,
+  onProceedWithoutLocation = null,
+}) {
   openOverlayAlert({
     title: 'Activa la ubicación',
-    message: errorMessage || 'Por favor activa la ubicación para marcar asistencia.',
+    message: errorMessage || 'No se pudo obtener la ubicación GPS. Puedes reintentar o marcar sin ubicación.',
     confirmLabel: 'Activar / Reintentar',
+    secondaryConfirmLabel: onProceedWithoutLocation ? 'Marcar sin ubicación' : '',
     cancelLabel: 'Cerrar',
     onConfirm: ({ setBusy, closeAlert }) => {
       setBusy(true, 'Verificando…');
@@ -139,6 +144,12 @@ function showLocationRequiredLastResortModal({ errorMessage, onLocationAcquired 
         },
       });
     },
+    onSecondaryConfirm: onProceedWithoutLocation
+      ? ({ closeAlert }) => {
+          closeAlert();
+          onProceedWithoutLocation();
+        }
+      : null,
   });
 }
 
@@ -227,7 +238,7 @@ function resolveStandaloneAdminContext(state, activeProjects) {
     return rb - ra;
   });
   return {
-    adminEmails: prioritizedAdmins.slice(0, 30),
+    adminEmails: prioritizedAdmins.slice(0, 100),
     adminTiers,
   };
 }
@@ -339,11 +350,9 @@ export function renderAttendanceTab(state) {
     )
     .sort((a, b) => (b.requestedAtMillis || 0) - (a.requestedAtMillis || 0));
 
-  const pendingTodayCount =
-    (clockProject
-      ? allRecords.filter((r) => r.projectId === clockProject.id && r.dateKey === todayKey && r._hasPendingWrites).length
-      : 0) +
-    myPendingApprovals.filter((r) => r.dateKey === todayKey && r._hasPendingWrites).length;
+  const pendingUploadCount =
+    allRecords.filter((r) => r._hasPendingWrites).length +
+    myPendingApprovals.filter((r) => r._hasPendingWrites).length;
 
   const todayRecordsForScope = clockProject
     ? allRecords.filter(
@@ -375,7 +384,6 @@ export function renderAttendanceTab(state) {
   const markedEntries = todayRecordsForScope.filter((r) => !!String(r.entryTime || '').trim());
   const markedLunches = todayRecordsForScope.filter((r) => !!String(r.lunchTime || '').trim());
   const markedExits = todayRecordsForScope.filter((r) => !!String(r.exitTime || '').trim());
-  const canMarkExit = workType === 'CASA' || markedEntries.length > 0 || pendingEntriesToday.length > 0;
 
   const entryTimeSub =
     markedEntries.length > 0
@@ -388,8 +396,6 @@ export function renderAttendanceTab(state) {
       ? `${markedExits.length} reg. · ${markedExits[markedExits.length - 1].exitTime}`
       : pendingExitsToday.length > 0
       ? `Pend. · ${pendingExitsToday[0].exitTime}`
-      : !canMarkExit
-      ? 'Marca ingreso primero'
       : 'Marcar ahora';
 
   const activityLabelLower = labelForWorkType(codeCatalog, workType, selectedCustomId).toLowerCase();
@@ -483,7 +489,7 @@ export function renderAttendanceTab(state) {
           : `<div class="card" id="today-clock-card">
               ${
                 (!isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)) ||
-                pendingTodayCount > 0
+                pendingUploadCount > 0
                   ? `<div class="chips-row" style="margin-bottom:10px;">
                       ${
                         !isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)
@@ -491,8 +497,8 @@ export function renderAttendanceTab(state) {
                           : ''
                       }
                       ${
-                        pendingTodayCount > 0
-                          ? `<span class="badge badge-standby">${pendingTodayCount} · Auto-sync</span>`
+                        pendingUploadCount > 0
+                          ? `<span class="badge badge-standby" id="pending-upload-sync-badge">↻ ${pendingUploadCount} por subir · Auto-sync</span>`
                           : ''
                       }
                     </div>`
@@ -545,7 +551,7 @@ export function renderAttendanceTab(state) {
                   <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Entrada' : 'Inicio')}</div>
                   <div class="clock-tile-sub">${esc(markedEntries.length > 0 || pendingEntriesToday.length > 0 ? entryTimeSub : entryTileLabel)}</div>
                 </button>
-                <button class="clock-tile ${markedExits.length > 0 || pendingExitsToday.length > 0 ? 'is-marked-exit' : !canMarkExit ? 'is-blocked' : ''}" data-action="mark-exit">
+                <button class="clock-tile ${markedExits.length > 0 || pendingExitsToday.length > 0 ? 'is-marked-exit' : ''}" data-action="mark-exit">
                   <span class="clock-tile-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></span>
                   <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Salida' : 'Fin')}</div>
                   <div class="clock-tile-sub">${esc(markedExits.length > 0 || pendingExitsToday.length > 0 ? exitTimeSub : exitTileLabel)}</div>
@@ -1083,7 +1089,7 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
           isCorporate: rec.projectId === STANDALONE_OFICINA_PROJECT_ID,
           ownerId: rec.ownerId || state.userUid,
           ownerEmail: rec.userEmail || state.userEmail,
-          adminEmails: [...new Set([...(rec.adminEmails || []), ...ctx.adminEmails])].slice(0, 30),
+          adminEmails: [...new Set([...(rec.adminEmails || []), ...ctx.adminEmails])].slice(0, 100),
           adminTiers: { ...ctx.adminTiers, ...(rec.adminTiers || {}) },
           codeCatalog,
         });
@@ -1231,6 +1237,9 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         modality,
         codeCatalog,
         allRecords,
+        allApprovals,
+        isApprover,
+        myRole,
         isSoloRestricted,
         state,
       });
@@ -1590,7 +1599,7 @@ function openCrewConfirmModal({
         if (warningEl) {
           warningEl.innerHTML =
             missing.length > 0
-              ? `<div class="att-modal-notice is-error">⚠️ Sin ingreso: ${esc(missing.map((m) => m.displayName).join(', '))}</div>`
+              ? `<div class="att-modal-notice is-warn">ℹ️ Sin ingreso previo visible: ${esc(missing.map((m) => m.displayName).join(', '))} (se guardará solo la salida)</div>`
               : hasPendingAttached
               ? `<div class="att-modal-notice is-warn">⏳ Se adjuntará al ingreso pendiente</div>`
               : '';
@@ -1659,7 +1668,7 @@ function openCrewConfirmModal({
           });
         }
         if (confirmBtn) {
-          confirmBtn.disabled = isSubmitting || chosen.size === 0 || missing.length > 0;
+          confirmBtn.disabled = isSubmitting || chosen.size === 0;
         }
       };
 
@@ -1822,11 +1831,12 @@ function openCrewConfirmModal({
 
       const submitConfirmedAttendance = async (coords) => {
         const chosenList = getChosenMembers();
-        const missing = getMembersWithoutEntry();
-        if (chosenList.length === 0 || missing.length > 0 || isSubmitting) return;
+        if (chosenList.length === 0 || isSubmitting) return;
         isSubmitting = true;
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Guardando…';
+        const validLat = coords && typeof coords.latitude === 'number' && Number.isFinite(coords.latitude) ? coords.latitude : null;
+        const validLon = coords && typeof coords.longitude === 'number' && Number.isFinite(coords.longitude) ? coords.longitude : null;
         const confirmNow = new Date();
         const confirmDateKey = isManualTime ? todayKey : currentTodayDateKey(confirmNow);
         const confirmDisplayDate = formatDisplayDate(confirmDateKey);
@@ -1865,8 +1875,8 @@ function openCrewConfirmModal({
                 exitTime: isEntry ? '' : finalTime,
                 holiday: !!state.attHoliday,
                 manualTime: isManualTime,
-                latitude: coords.latitude,
-                longitude: coords.longitude,
+                latitude: validLat,
+                longitude: validLon,
                 note: noteToSave,
                 requesterRole: myRole,
                 knownWorkerProfiles: state.workerProfiles,
@@ -1882,7 +1892,8 @@ function openCrewConfirmModal({
             const pendingOnlyMembers = !isEntry
               ? restAfterEdit.filter((m) => {
                   const ex = findMemberRecord(m);
-                  return (!ex || !String(ex.entryTime || '').trim()) && !!findMemberPendingEntryRequest(m);
+                  const req = findMemberPendingEntryRequest(m);
+                  return (!ex || !String(ex.entryTime || '').trim()) && !!req && !String(req.exitTime || '').trim();
                 })
               : [];
             if (pendingOnlyMembers.length > 0) {
@@ -1895,8 +1906,8 @@ function openCrewConfirmModal({
                   exitTime: finalTime,
                   holiday: !!state.attHoliday,
                   manualTime: isManualTime,
-                  latitude: coords.latitude,
-                  longitude: coords.longitude,
+                  latitude: validLat,
+                  longitude: validLon,
                   note: noteToSave,
                 });
               }
@@ -1924,8 +1935,8 @@ function openCrewConfirmModal({
                 exitTime: isEntry ? '' : finalTime,
                 holiday: !!state.attHoliday,
                 manualTime: true,
-                latitude: coords.latitude,
-                longitude: coords.longitude,
+                latitude: validLat,
+                longitude: validLon,
                 note: noteToSave,
                 requesterRole: myRole,
                 knownWorkerProfiles: state.workerProfiles,
@@ -1935,29 +1946,61 @@ function openCrewConfirmModal({
               return;
             }
             if (isEntry || rest.some((m) => !findMemberRecord(m)?.entryTime)) {
-              await submitAttendanceApprovalRequests({
-                project,
-                requestType: 'ENTRY',
-                members: rest,
-                workType,
-                customActivityId,
-                codeCatalog,
-                modality,
-                dateKey: confirmDateKey,
-                displayDate: confirmDisplayDate,
-                monthKey: confirmMonthKey,
-                entryTime: isEntry ? finalTime : '',
-                exitTime: isEntry ? '' : finalTime,
-                holiday: !!state.attHoliday,
-                manualTime: isManualTime,
-                latitude: coords.latitude,
-                longitude: coords.longitude,
-                note: noteToSave,
-                requesterRole: myRole,
-                knownWorkerProfiles: state.workerProfiles,
-              });
+              const unrecordedRest = isEntry ? rest : rest.filter((m) => !findMemberRecord(m)?.entryTime);
+              const openEntryRest = isEntry ? [] : rest.filter((m) => !!findMemberRecord(m)?.entryTime);
+              if (unrecordedRest.length > 0) {
+                await submitAttendanceApprovalRequests({
+                  project,
+                  requestType: 'ENTRY',
+                  members: unrecordedRest,
+                  workType,
+                  customActivityId,
+                  codeCatalog,
+                  modality,
+                  dateKey: confirmDateKey,
+                  displayDate: confirmDisplayDate,
+                  monthKey: confirmMonthKey,
+                  entryTime: isEntry ? finalTime : '',
+                  exitTime: isEntry ? '' : finalTime,
+                  holiday: !!state.attHoliday,
+                  manualTime: isManualTime,
+                  latitude: validLat,
+                  longitude: validLon,
+                  note: noteToSave,
+                  requesterRole: myRole,
+                  knownWorkerProfiles: state.workerProfiles,
+                });
+              }
+              if (openEntryRest.length > 0) {
+                await upsertAttendanceBatch({
+                  project,
+                  members: openEntryRest,
+                  dateKey: confirmDateKey,
+                  displayDate: confirmDisplayDate,
+                  monthKey: confirmMonthKey,
+                  entryTime: null,
+                  exitTime: finalTime,
+                  workType,
+                  customActivityId,
+                  codeCatalog,
+                  modality,
+                  latitude: validLat,
+                  longitude: validLon,
+                  holiday: false,
+                  manualTime: isManualTime,
+                  note: noteToSave || null,
+                  existingRecordsForDate: existingForDate,
+                  knownWorkerProfiles: state.workerProfiles,
+                });
+              }
               close();
-              showToast(`Solicitud enviada para autorización de Administrativo Gold o Platinum${offlineNote}`);
+              showToast(
+                isEntry
+                  ? `Solicitud enviada para autorización de Administrativo Gold o Platinum${offlineNote}`
+                  : openEntryRest.length > 0
+                  ? `Salida marcada (${finalTime})${offlineNote}`
+                  : `Salida (${finalTime}) enviada para autorización${offlineNote}`
+              );
               return;
             }
           }
@@ -1975,8 +2018,8 @@ function openCrewConfirmModal({
               customActivityId,
               codeCatalog,
               modality,
-              latitude: coords.latitude,
-              longitude: coords.longitude,
+              latitude: validLat,
+              longitude: validLon,
               holiday: false,
               manualTime: isManualTime,
               note: noteToSave || null,
@@ -1987,6 +2030,9 @@ function openCrewConfirmModal({
             const directWithExisting = chosenList.filter((m) => !!String(findMemberRecord(m)?.entryTime || '').trim());
             const directFromPending = chosenList.filter(
               (m) => !String(findMemberRecord(m)?.entryTime || '').trim() && !!findMemberPendingEntryRequest(m)
+            );
+            const directWithoutEntry = chosenList.filter(
+              (m) => !String(findMemberRecord(m)?.entryTime || '').trim() && !findMemberPendingEntryRequest(m)
             );
             if (directWithExisting.length > 0) {
               await upsertAttendanceBatch({
@@ -2001,8 +2047,8 @@ function openCrewConfirmModal({
                 customActivityId,
                 codeCatalog,
                 modality,
-                latitude: coords.latitude,
-                longitude: coords.longitude,
+                latitude: validLat,
+                longitude: validLon,
                 holiday: false,
                 manualTime: isManualTime,
                 note: noteToSave || null,
@@ -2025,8 +2071,30 @@ function openCrewConfirmModal({
                 customActivityId,
                 codeCatalog,
                 modality,
-                latitude: coords.latitude,
-                longitude: coords.longitude,
+                latitude: validLat,
+                longitude: validLon,
+                holiday: false,
+                manualTime: isManualTime,
+                note: noteToSave || null,
+                existingRecordsForDate: existingForDate,
+                knownWorkerProfiles: state.workerProfiles,
+              });
+            }
+            if (directWithoutEntry.length > 0) {
+              await upsertAttendanceBatch({
+                project,
+                members: directWithoutEntry,
+                dateKey: confirmDateKey,
+                displayDate: confirmDisplayDate,
+                monthKey: confirmMonthKey,
+                entryTime: null,
+                exitTime: finalTime,
+                workType,
+                customActivityId,
+                codeCatalog,
+                modality,
+                latitude: validLat,
+                longitude: validLon,
                 holiday: false,
                 manualTime: isManualTime,
                 note: noteToSave || null,
@@ -2048,8 +2116,7 @@ function openCrewConfirmModal({
       cancelBtn.onclick = close;
       confirmBtn.onclick = async () => {
         const chosenList = getChosenMembers();
-        const missing = getMembersWithoutEntry();
-        if (chosenList.length === 0 || missing.length > 0 || isSubmitting) return;
+        if (chosenList.length === 0 || isSubmitting) return;
         if (gpsState.coords) {
           await submitConfirmedAttendance(gpsState.coords);
           return;
@@ -2079,6 +2146,9 @@ function openCrewConfirmModal({
             gpsState.denied = false;
             submitConfirmedAttendance(coords);
           },
+          onProceedWithoutLocation: () => {
+            submitConfirmedAttendance(null);
+          },
         });
       };
 
@@ -2103,6 +2173,9 @@ function openTodayLunchModal({
   modality,
   codeCatalog,
   allRecords,
+  allApprovals = [],
+  isApprover = false,
+  myRole = 'EDITOR',
   isSoloRestricted,
   state,
 }) {
@@ -2126,22 +2199,161 @@ function openTodayLunchModal({
       return;
     }
     try {
-      await upsertAttendanceBatch({
-        project,
-        members: selectedCrewMembers,
-        dateKey,
-        displayDate,
-        monthKey,
-        entryTime: null,
-        exitTime: null,
-        lunchTime: lunchVal,
-        workType,
-        customActivityId,
-        codeCatalog,
-        modality,
-        existingRecordsForDate: existingForDate,
-        knownWorkerProfiles: state.workerProfiles,
-      });
+      const targetMembers = soloLunchLocked
+        ? [{ email: state.userEmail, displayName: state.userDisplayName || state.userEmail.split('@')[0] }]
+        : selectedCrewMembers;
+      if (!isApprover) {
+        const pendingForDate = (allApprovals || []).filter(
+          (req) =>
+            req.projectId === project.id &&
+            req.dateKey === dateKey &&
+            req.status === 'PENDING' &&
+            (req.requestType === 'ENTRY' || req.requestType === 'MANUAL_ENTRY')
+        );
+        const findMemberRec = (m) => {
+          const uid = normalizeEmail(m.email) === normalizeEmail(state.userEmail) ? state.userUid : '';
+          const matches = existingForDate.filter((r) =>
+            recordBelongsToUser(r, uid, m.email, m.userCode || '', state.workerProfiles)
+          );
+          return matches.find((r) => !!r.entryTime && !r.exitTime) || matches[0] || null;
+        };
+        const findMemberPending = (m) => {
+          const cleanEm = normalizeEmail(m.email);
+          const cleanCode = normalizeUserCode(m.userCode || '');
+          return (
+            pendingForDate.find((r) => {
+              const reqEm = normalizeEmail(r.targetUserEmail || r.requesterEmail);
+              const reqCode = normalizeUserCode(r.targetUserCode || r.userCode || '');
+              return (cleanEm && reqEm === cleanEm) || (cleanCode && reqCode === cleanCode);
+            }) || null
+          );
+        };
+        const needsAdminApproval = [];
+        const openRecordMembers = [];
+        const withPending = [];
+        const trulyUnrecorded = [];
+        for (const m of targetMembers) {
+          const rec = findMemberRec(m);
+          if (rec && !!String(rec.exitTime || '').trim()) {
+            needsAdminApproval.push({ m, rec });
+          } else if (rec) {
+            openRecordMembers.push(m);
+          } else {
+            const pend = findMemberPending(m);
+            if (pend) withPending.push({ m, pend });
+            else trulyUnrecorded.push(m);
+          }
+        }
+        if (needsAdminApproval.length > 0) {
+          for (const { m, rec } of needsAdminApproval) {
+            await submitAttendanceApprovalRequests({
+              project,
+              requestType: 'EDIT_ATTENDANCE',
+              members: [m],
+              workType,
+              customActivityId,
+              codeCatalog,
+              modality,
+              dateKey,
+              displayDate,
+              monthKey,
+              entryTime: rec.entryTime || '',
+              lunchTime: lunchVal,
+              exitTime: rec.exitTime || '',
+              holiday: !!rec.holiday,
+              manualTime: !!rec.manualTime,
+              targetRecordId: rec.id || '',
+              originalSummary: `${rec.entryTime || '--:--'} - ${rec.exitTime || '--:--'}`,
+              requesterRole: myRole,
+              knownWorkerProfiles: state.workerProfiles,
+            });
+          }
+        }
+        if (openRecordMembers.length > 0) {
+          await upsertAttendanceBatch({
+            project,
+            members: openRecordMembers,
+            dateKey,
+            displayDate,
+            monthKey,
+            entryTime: null,
+            exitTime: null,
+            lunchTime: lunchVal,
+            workType,
+            customActivityId,
+            codeCatalog,
+            modality,
+            existingRecordsForDate: existingForDate,
+            knownWorkerProfiles: state.workerProfiles,
+          });
+        }
+        for (const { m, pend } of withPending) {
+          if (lunchVal) {
+            try {
+              await attachExitToPendingApprovalRequest({
+                project,
+                request: pend,
+                exitTime: '',
+                lunchTime: lunchVal,
+              });
+            } catch {
+              await submitAttendanceApprovalRequests({
+                project,
+                requestType: 'ENTRY',
+                members: [m],
+                workType,
+                customActivityId,
+                codeCatalog,
+                modality,
+                dateKey,
+                displayDate,
+                monthKey,
+                entryTime: '',
+                lunchTime: lunchVal,
+                exitTime: '',
+                requesterRole: myRole,
+                knownWorkerProfiles: state.workerProfiles,
+              });
+            }
+          }
+        }
+        if (trulyUnrecorded.length > 0 && lunchVal) {
+          await submitAttendanceApprovalRequests({
+            project,
+            requestType: 'ENTRY',
+            members: trulyUnrecorded,
+            workType,
+            customActivityId,
+            codeCatalog,
+            modality,
+            dateKey,
+            displayDate,
+            monthKey,
+            entryTime: '',
+            lunchTime: lunchVal,
+            exitTime: '',
+            requesterRole: myRole,
+            knownWorkerProfiles: state.workerProfiles,
+          });
+        }
+      } else {
+        await upsertAttendanceBatch({
+          project,
+          members: targetMembers,
+          dateKey,
+          displayDate,
+          monthKey,
+          entryTime: null,
+          exitTime: null,
+          lunchTime: lunchVal,
+          workType,
+          customActivityId,
+          codeCatalog,
+          modality,
+          existingRecordsForDate: existingForDate,
+          knownWorkerProfiles: state.workerProfiles,
+        });
+      }
       close();
       showToast(lunchVal ? `Almuerzo registrado (${formatLunchWindow(lunchVal)})${offlineNote}` : `Almuerzo quitado${offlineNote}`);
     } catch (err) {
@@ -2471,13 +2683,15 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
         if (!dk) return showToast('Selecciona la fecha');
         const entryVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-entry')?.value);
         const exitVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-exit')?.value);
-        if (workType !== 'CASA' && exitVal && !entryVal) {
-          return showToast('Debes ingresar hora de entrada antes de registrar la salida.');
+        if (workType !== 'CASA' && !entryVal && !exitVal) {
+          return showToast('Ingresa al menos hora de entrada o de salida.');
         }
         const membersList = [...chosen].map((em) => memberMap.get(em) || { email: em, displayName: em.split('@')[0] });
         if (!soloLocked && membersList.length === 0) {
           return showToast('Selecciona al menos un integrante con ficha y código.');
         }
+        const validLat = coords && typeof coords.latitude === 'number' && Number.isFinite(coords.latitude) ? coords.latitude : null;
+        const validLon = coords && typeof coords.longitude === 'number' && Number.isFinite(coords.longitude) ? coords.longitude : null;
         isSubmitting = true;
         if (submitBtn) {
           submitBtn.disabled = true;
@@ -2499,8 +2713,8 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
               customActivityId,
               codeCatalog,
               modality,
-              latitude: coords.latitude,
-              longitude: coords.longitude,
+              latitude: validLat,
+              longitude: validLon,
               manualTime: false,
               existingRecordsForDate: existingRecord ? [existingRecord] : [],
               knownWorkerProfiles: state.workerProfiles,
@@ -2522,8 +2736,8 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
               lunchTime: existingRecord?.lunchTime || '',
               exitTime: exitVal,
               holiday: false,
-              latitude: coords.latitude,
-              longitude: coords.longitude,
+              latitude: validLat,
+              longitude: validLon,
               manualTime: false,
               targetRecordId: existingRecord?.id || '',
               originalSummary: existingRecord ? `${existingRecord.entryTime || '--:--'} - ${existingRecord.exitTime || '--:--'}` : '',
@@ -2551,43 +2765,13 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
         if (!dk) return showToast('Selecciona la fecha');
         const entryVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-entry')?.value);
         const exitVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-exit')?.value);
-        if (workType !== 'CASA' && exitVal && !entryVal) {
-          return showToast('Debes ingresar hora de entrada antes de registrar la salida.');
+        if (workType !== 'CASA' && !entryVal && !exitVal) {
+          return showToast('Ingresa al menos hora de entrada o de salida.');
         }
         if (!soloLocked && chosen.size === 0) {
           return showToast('Selecciona al menos un integrante con ficha y código.');
         }
-        if (gpsState.coords) {
-          await submitPastAttendance(gpsState.coords);
-          return;
-        }
-        isSubmitting = true;
-        if (submitBtn) {
-          submitBtn.disabled = true;
-          submitBtn.textContent = 'Confirmando…';
-        }
-        gpsCancelRef.cancel?.();
-        const gpsRes = await requestLiveGpsFix({ forceFresh: !!gpsState.denied, cancelRef: gpsCancelRef });
-        if (gpsRes.ok && gpsRes.coords) {
-          gpsState.coords = gpsRes.coords;
-          gpsState.denied = false;
-          gpsState.error = '';
-          isSubmitting = false;
-          await submitPastAttendance(gpsRes.coords);
-          return;
-        }
-        gpsState.denied = !!gpsRes.denied;
-        gpsState.error = gpsRes.error || '';
-        isSubmitting = false;
-        syncSubmitAndLocation();
-        showLocationRequiredLastResortModal({
-          errorMessage: gpsState.error,
-          onLocationAcquired: (coords) => {
-            gpsState.coords = coords;
-            gpsState.denied = false;
-            submitPastAttendance(coords);
-          },
-        });
+        await submitPastAttendance(gpsState.coords || getCachedGpsCoordinates() || null);
       };
     }
   );
@@ -2664,8 +2848,8 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
         const entryVal = wt === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#ea-entry').value);
         const lunchVal = wt === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#ea-lunch').value);
         const exitVal = wt === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#ea-exit').value);
-        if (wt !== 'CASA' && exitVal && !entryVal) {
-          return showToast('Debes ingresar hora de entrada antes de registrar la salida.');
+        if (wt !== 'CASA' && !entryVal && !exitVal && !lunchVal) {
+          return showToast('Ingresa al menos hora de entrada, salida o colación.');
         }
         const modSel = body.querySelector('#ea-mod');
         const mod = isStandalone ? 'NORMAL' : clampModalityForWorkType(wt, modSel ? modSel.value : 'NORMAL');

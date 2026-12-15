@@ -4342,4 +4342,177 @@ test("workspaceConfig/attendanceSettings supports per-user userSettings map rest
   await assertSucceeds(techDb.collection("workspaceConfig").doc("attendanceSettings").get());
 });
 
+test("Exit-only attendance without GPS, teammate closing PENDING ENTRY request, and >30 member crew resilience", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
 
+  // Build a 35-member project (> old 30 cap)
+  const extraEmails = Array.from({ length: 32 }, (_, i) => `crew${i + 1}@example.com`);
+  const members = [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL, ...extraEmails];
+  const editors = [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL, ...extraEmails];
+  const admins = [ALICE_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_resilient").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, [], adminTiers)
+    )
+  );
+
+  // 1. Exit-only attendance without prior entryTime and without GPS coordinates succeeds on 35-member project
+  const exitOnlyRef = bobDb.collection("projects").doc("proj_resilient").collection("attendance").doc("bob_at_example_com_2026-12-11");
+  await assertSucceeds(
+    exitOnlyRef.set({
+      ownerId: ALICE_UID,
+      userId: BOB_UID,
+      userEmail: BOB_EMAIL,
+      userName: "Bob",
+      userCode: "TEC-02",
+      markedByEmail: BOB_EMAIL,
+      markedByName: "Bob",
+      markedAtMillis: Date.now(),
+      projectId: "proj_resilient",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      dateKey: "2026-12-11",
+      displayDate: "11/12/2026",
+      monthKey: "2026-12",
+      entryTime: "",
+      lunchTime: "",
+      exitTime: "18:15",
+      holiday: false,
+      manualTime: false,
+      note: "Sin ingreso visible y sin GPS",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 2. Team leader Carol creates PENDING ENTRY request for Bob; Bob and/or teammate can attach exitTime cleanly without mutating entryTime
+  const reqRef = carolDb.collection("projects").doc("proj_resilient").collection("approvalRequests").doc("req_team_open");
+  await assertSucceeds(
+    reqRef.set({
+      ownerId: ALICE_UID,
+      projectId: "proj_resilient",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: CAROL_EMAIL,
+      requesterName: "Carol",
+      requesterRole: "EDITOR",
+      targetRecordId: "",
+      targetUserEmail: BOB_EMAIL,
+      targetUserName: "Bob",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      dateKey: "2026-12-12",
+      displayDate: "12/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      originalSummary: "",
+      holiday: false,
+      manualTime: false,
+      note: "",
+      resolvedByEmail: "",
+      resolvedByName: "",
+      resolvedByRole: "",
+      resolutionNote: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Non-member Dave CANNOT attach exit to Bob's request
+  await assertFails(
+    daveDb.collection("projects").doc("proj_resilient").collection("approvalRequests").doc("req_team_open").update({
+      exitTime: "18:00",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Bob CAN attach his exitTime even when Carol created the request
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_resilient").collection("approvalRequests").doc("req_team_open").update({
+      exitTime: "18:05",
+      note: "Salida offline",
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+
+  // Bob CANNOT alter entryTime on that PENDING request
+  await assertFails(
+    bobDb.collection("projects").doc("proj_resilient").collection("approvalRequests").doc("req_team_open").update({
+      entryTime: "07:00",
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+
+  // Non-approver Bob CANNOT approve the request
+  await assertFails(
+    bobDb.collection("projects").doc("proj_resilient").collection("approvalRequests").doc("req_team_open").update({
+      status: "APPROVED",
+      resolvedByEmail: BOB_EMAIL,
+      resolvedByName: "Bob",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 700),
+    })
+  );
+
+  // 3. Exit-only PENDING approvalRequest (entryTime: "", exitTime: "18:20") succeeds
+  const exitOnlyReqRef = bobDb.collection("projects").doc("proj_resilient").collection("approvalRequests").doc("req_exit_only");
+  await assertSucceeds(
+    exitOnlyReqRef.set({
+      ownerId: ALICE_UID,
+      projectId: "proj_resilient",
+      projectName: "San Pedro II - Reparación",
+      projectCode: "PRJ-042",
+      memberEmails: members,
+      editorEmails: editors,
+      adminEmails: admins,
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: BOB_EMAIL,
+      requesterName: "Bob",
+      requesterRole: "EDITOR",
+      targetRecordId: "",
+      targetUserEmail: BOB_EMAIL,
+      targetUserName: "Bob",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      dateKey: "2026-12-13",
+      displayDate: "13/12/2026",
+      monthKey: "2026-12",
+      entryTime: "",
+      lunchTime: "",
+      exitTime: "18:20",
+      originalSummary: "",
+      holiday: false,
+      manualTime: false,
+      note: "Salida offline sin ingreso local",
+      resolvedByEmail: "",
+      resolvedByName: "",
+      resolvedByRole: "",
+      resolutionNote: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+});
