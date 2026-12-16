@@ -60,7 +60,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -93,6 +96,7 @@ import com.example.ui.theme.ThemeMode
 import com.example.update.ApkDownloadState
 import com.example.update.ApkUpdateDownloader
 import com.example.update.formatApkBytesMb
+import com.example.update.readInstalledAppPackageInfo
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -191,15 +195,19 @@ private fun AuthenticatedAppNav(
   )
 
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
   val capabilities by projectsViewModel.effectiveCapabilities.collectAsStateWithLifecycle()
   val allApprovalRequests by projectsViewModel.allApprovalRequestsState.collectAsStateWithLifecycle()
   val notifiedApprovalKeys by projectsViewModel.notifiedApprovalKeys.collectAsStateWithLifecycle()
   val allAttendanceForReminders by projectsViewModel.allAttendanceState.collectAsStateWithLifecycle()
+  val workerProfilesForReminders by projectsViewModel.workerProfilesState.collectAsStateWithLifecycle()
   val policiesForReminders by projectsViewModel.overtimePolicyByProject.collectAsStateWithLifecycle()
   val selectedAttProjForReminders by projectsViewModel.selectedAttendanceProjectId.collectAsStateWithLifecycle()
   val reminderConfig by projectsViewModel.attendanceReminderConfig.collectAsStateWithLifecycle()
   val appReleaseInfo by projectsViewModel.appReleaseInfo.collectAsStateWithLifecycle()
   val dismissedReleaseKey by projectsViewModel.dismissedAppReleaseKey.collectAsStateWithLifecycle()
+  val completedReleaseKey by projectsViewModel.completedAppReleaseKey.collectAsStateWithLifecycle()
+  var installedAppInfo by remember { mutableStateOf(readInstalledAppPackageInfo(context)) }
   val apkDownloadState by ApkUpdateDownloader.state.collectAsStateWithLifecycle()
   val inventoryItems by projectsViewModel.inventoryItemsState.collectAsStateWithLifecycle()
   val showBottomBar = currentRoute in setOf(ROUTE_OVERVIEW, ROUTE_ATTENDANCE, ROUTE_PROFILE) ||
@@ -218,8 +226,26 @@ private fun AuthenticatedAppNav(
     }
   }
 
-  LaunchedEffect(capabilities.canApproveAllAttendanceRequests) {
-    if (capabilities.canApproveAllAttendanceRequests) {
+  DisposableEffect(lifecycleOwner, projectsViewModel, context) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        installedAppInfo = readInstalledAppPackageInfo(context)
+        projectsViewModel.syncInstalledAppUpdateStatus(context)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
+
+  LaunchedEffect(appReleaseInfo) {
+    installedAppInfo = readInstalledAppPackageInfo(context)
+    projectsViewModel.syncInstalledAppUpdateStatus(context)
+  }
+
+  LaunchedEffect(capabilities.isNonCorporateAdmin) {
+    if (capabilities.isNonCorporateAdmin) {
       TelegramDailyDispatcher.scheduleNext22hJob(context)
     }
   }
@@ -227,6 +253,8 @@ private fun AuthenticatedAppNav(
   LaunchedEffect(
     capabilities,
     allAttendanceForReminders,
+    allApprovalRequests,
+    workerProfilesForReminders,
     policiesForReminders,
     selectedAttProjForReminders,
     reminderConfig,
@@ -279,7 +307,7 @@ private fun AuthenticatedAppNav(
       currentRoute in setOf(ROUTE_OVERVIEW, ROUTE_TRASH, ROUTE_PROJECT_DETAIL)
     ) {
       navController.navigate(ROUTE_ATTENDANCE) {
-        popUpTo(ROUTE_OVERVIEW) { inclusive = true }
+        popUpTo(ROUTE_ATTENDANCE) { inclusive = true }
         launchSingleTop = true
       }
     }
@@ -287,14 +315,8 @@ private fun AuthenticatedAppNav(
 
   val navigateTopTab: (String) -> Unit = { route ->
     navController.navigate(route) {
-      if (capabilities.canSeeProjectsTab) {
-        popUpTo(navController.graph.findStartDestination().id) {
-          saveState = true
-        }
-      } else {
-        popUpTo(ROUTE_ATTENDANCE) {
-          saveState = true
-        }
+      popUpTo(navController.graph.findStartDestination().id) {
+        saveState = true
       }
       launchSingleTop = true
       restoreState = true
@@ -406,9 +428,12 @@ private fun AuthenticatedAppNav(
       }
 
       val availableRelease = appReleaseInfo?.takeIf { rel ->
-        val relKey = "${rel.latestVersionCode}|${rel.apkDownloadUrl.trim()}"
-        rel.hasUpdateFor(BuildConfig.VERSION_CODE) &&
-          (rel.mandatory || dismissedReleaseKey != relKey)
+        rel.shouldShowPrompt(
+          installedVersionCode = installedAppInfo.versionCode,
+          installedVersionName = installedAppInfo.versionName,
+          completedReleaseKey = completedReleaseKey,
+          dismissedReleaseKey = dismissedReleaseKey,
+        )
       }
       if (availableRelease != null) {
         Surface(
@@ -460,7 +485,10 @@ private fun AuthenticatedAppNav(
               when (val dl = apkDownloadState) {
                 is ApkDownloadState.Downloading -> {
                   TextButton(
-                    onClick = { ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl) },
+                    onClick = {
+                      projectsViewModel.noteUpdateInstallInitiated(context, availableRelease)
+                      ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl)
+                    },
                     modifier = Modifier.testTag("app_update_downloading_button"),
                   ) {
                     Text(
@@ -471,7 +499,10 @@ private fun AuthenticatedAppNav(
                 }
                 is ApkDownloadState.Completed -> {
                   TextButton(
-                    onClick = { ApkUpdateDownloader.installApk(context, dl.file) },
+                    onClick = {
+                      projectsViewModel.noteUpdateInstallInitiated(context, availableRelease)
+                      ApkUpdateDownloader.installApk(context, dl.file)
+                    },
                     modifier = Modifier.testTag("app_update_install_button"),
                   ) {
                     Text("Instalar", fontWeight = FontWeight.Bold)
@@ -480,10 +511,12 @@ private fun AuthenticatedAppNav(
                 else -> {
                   TextButton(
                     onClick = {
+                      projectsViewModel.noteUpdateInstallInitiated(context, availableRelease)
                       ApkUpdateDownloader.startDownload(
                         context = context,
                         url = availableRelease.apkDownloadUrl,
                         versionName = availableRelease.latestVersionName,
+                        releaseKey = availableRelease.releaseKey(),
                       )
                     },
                     modifier = Modifier.testTag("app_update_download_button"),
@@ -534,25 +567,47 @@ private fun AuthenticatedAppNav(
                 )
               }
               is ApkDownloadState.Completed -> {
+                if (dl.packageMismatch) {
+                  Text(
+                    text = "El APK descargado corresponde a otra app distinta y no coincide con esta instalación.",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.error,
+                  )
+                }
                 Row(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.SpaceBetween,
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   Text(
-                    text = "Descarga completa. Si no se abrió el instalador, toca Instalar.",
+                    text = dl.archiveVersionCode?.let { code ->
+                      val vLabel = dl.archiveVersionName.ifBlank { availableRelease.latestVersionName }
+                      "APK listo (v$vLabel · cód. $code). Toca Instalar o Ya actualicé si ya la instalaste."
+                    } ?: "Descarga completa. Si no se abrió el instalador, toca Instalar.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.weight(1f),
                   )
                   TextButton(
-                    onClick = { ApkUpdateDownloader.openDownloads(context) },
+                    onClick = { projectsViewModel.markAppReleaseCompleted(availableRelease) },
+                    modifier = Modifier.testTag("app_update_mark_installed_button"),
+                  ) {
+                    Text("Ya actualicé")
+                  }
+                  TextButton(
+                    onClick = {
+                      projectsViewModel.noteUpdateInstallInitiated(context, availableRelease)
+                      ApkUpdateDownloader.openDownloads(context)
+                    },
                     modifier = Modifier.testTag("app_update_open_downloads_button"),
                   ) {
                     Text("Descargas")
                   }
                   TextButton(
-                    onClick = { ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl) },
+                    onClick = {
+                      projectsViewModel.noteUpdateInstallInitiated(context, availableRelease)
+                      ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl)
+                    },
                   ) {
                     Text("Enlace")
                   }
@@ -571,7 +626,10 @@ private fun AuthenticatedAppNav(
                     modifier = Modifier.weight(1f),
                   )
                   TextButton(
-                    onClick = { ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl) },
+                    onClick = {
+                      projectsViewModel.noteUpdateInstallInitiated(context, availableRelease)
+                      ApkUpdateDownloader.openInBrowser(context, availableRelease.apkDownloadUrl)
+                    },
                   ) {
                     Text("Navegador")
                   }
@@ -585,7 +643,7 @@ private fun AuthenticatedAppNav(
 
       NavHost(
         navController = navController,
-        startDestination = if (capabilities.canSeeProjectsTab) ROUTE_OVERVIEW else ROUTE_ATTENDANCE,
+        startDestination = ROUTE_ATTENDANCE,
         modifier = Modifier.weight(1f),
       ) {
       composable(ROUTE_OVERVIEW) {

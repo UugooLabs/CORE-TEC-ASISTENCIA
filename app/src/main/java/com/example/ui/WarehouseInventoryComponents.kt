@@ -91,6 +91,8 @@ import com.example.model.InventoryCondition
 import com.example.model.InventoryControlReason
 import com.example.model.InventoryControlType
 import com.example.model.InventoryDestinationType
+import com.example.model.InventoryEgresoReason
+import com.example.model.InventoryIngresoReason
 import com.example.model.InventoryItem
 import com.example.model.InventoryMovement
 import com.example.model.InventoryMovementType
@@ -560,7 +562,10 @@ internal fun WarehouseMovementsSection(
         m.itemCode.lowercase(Locale.ROOT).contains(cleanQ) ||
         m.projectName.lowercase(Locale.ROOT).contains(cleanQ) ||
         m.destinationDetail.lowercase(Locale.ROOT).contains(cleanQ) ||
-        m.performedByName.lowercase(Locale.ROOT).contains(cleanQ)
+        m.performedByName.lowercase(Locale.ROOT).contains(cleanQ) ||
+        m.documentRef.lowercase(Locale.ROOT).contains(cleanQ) ||
+        m.counterparty.lowercase(Locale.ROOT).contains(cleanQ) ||
+        m.resolvedReasonLabel.lowercase(Locale.ROOT).contains(cleanQ)
       typeOk && qOk
     }
   }
@@ -655,13 +660,32 @@ internal fun WarehouseMovementsSection(
               horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              Surface(color = badgeBg, shape = RoundedCornerShape(8.dp)) {
-                Text(
-                  text = movType.label,
-                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                  color = badgeFg,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                )
+              Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+              ) {
+                Surface(color = badgeBg, shape = RoundedCornerShape(8.dp)) {
+                  Text(
+                    text = mov.resolvedReasonLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = badgeFg,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+                if (!mov.affectWarehouseStock) {
+                  Surface(color = Color(0xFFE0F2FE), shape = RoundedCornerShape(8.dp)) {
+                    Text(
+                      text = "No descuenta Central",
+                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                      color = Color(0xFF075985),
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                      maxLines = 1,
+                    )
+                  }
+                }
               }
               Text(
                 text = "${formatInventoryQuantity(mov.quantity)} ${mov.resolvedUnit.shortLabel}",
@@ -680,6 +704,19 @@ internal fun WarehouseMovementsSection(
                 text = "Destino: ${mov.destinationDetail.ifBlank { mov.projectName }}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            if (mov.documentRef.isNotBlank() || mov.counterparty.isNotBlank()) {
+              val refParts = listOfNotNull(
+                mov.documentRef.takeIf { it.isNotBlank() }?.let { "Doc. $it" },
+                mov.counterparty.takeIf { it.isNotBlank() },
+              )
+              Text(
+                text = refParts.joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
             }
             if (mov.resolvedCategory != InventoryCategory.CONSUMIBLES && mov.newCondition.isNotBlank()) {
@@ -1426,9 +1463,19 @@ internal fun WarehouseIngresoDialog(
   item: InventoryItem,
   isMutating: Boolean,
   onDismiss: () -> Unit,
-  onConfirm: (addQty: Double, newCondition: InventoryCondition?, notes: String) -> Unit,
+  onConfirm: (
+    addQty: Double,
+    newCondition: InventoryCondition?,
+    reason: InventoryIngresoReason,
+    documentRef: String,
+    counterparty: String,
+    notes: String,
+  ) -> Unit,
 ) {
   var qtyText by remember { mutableStateOf("1") }
+  var selectedReason by remember { mutableStateOf(InventoryIngresoReason.COMPRA) }
+  var documentRef by remember { mutableStateOf("") }
+  var counterparty by remember { mutableStateOf("") }
   var selectedCondition by remember(item.id) {
     mutableStateOf(item.resolvedCondition ?: InventoryCondition.BUENO)
   }
@@ -1448,6 +1495,22 @@ internal fun WarehouseIngresoDialog(
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Text("Motivo del ingreso", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold))
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          InventoryIngresoReason.entries.forEach { reason ->
+            FilterChip(
+              selected = selectedReason == reason,
+              onClick = { selectedReason = reason },
+              label = { Text(reason.label) },
+              modifier = Modifier.testTag("wh_ingreso_reason_${reason.rawValue.lowercase(Locale.ROOT)}"),
+            )
+          }
+        }
         OutlinedTextField(
           value = qtyText,
           onValueChange = { raw ->
@@ -1461,6 +1524,31 @@ internal fun WarehouseIngresoDialog(
             .fillMaxWidth()
             .testTag("warehouse_ingreso_qty_input"),
         )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedTextField(
+            value = documentRef,
+            onValueChange = { if (it.length <= 60) documentRef = it },
+            label = { Text("N° Guía / Factura") },
+            placeholder = { Text("Ej. FAC-4510") },
+            singleLine = true,
+            modifier = Modifier
+              .weight(1f)
+              .testTag("warehouse_ingreso_doc_input"),
+          )
+          OutlinedTextField(
+            value = counterparty,
+            onValueChange = { if (it.length <= 80) counterparty = it },
+            label = { Text("Proveedor / Origen") },
+            placeholder = { Text("Ej. Sika / Parque") },
+            singleLine = true,
+            modifier = Modifier
+              .weight(1f)
+              .testTag("warehouse_ingreso_counterparty_input"),
+          )
+        }
         if (item.supportsCondition) {
           Text("Estado del material", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold))
           Row(
@@ -1490,7 +1578,14 @@ internal fun WarehouseIngresoDialog(
     confirmButton = {
       Button(
         onClick = {
-          onConfirm(parsedQty, if (item.supportsCondition) selectedCondition else null, notes.trim())
+          onConfirm(
+            parsedQty,
+            if (item.supportsCondition) selectedCondition else null,
+            selectedReason,
+            documentRef.trim(),
+            counterparty.trim(),
+            notes.trim(),
+          )
         },
         enabled = !isMutating && parsedQty > 0.0,
         modifier = Modifier.testTag("warehouse_ingreso_confirm_btn"),
@@ -1508,8 +1603,22 @@ internal fun WarehouseEgresoDialog(
   activeProjects: List<Project>,
   isMutating: Boolean,
   onDismiss: () -> Unit,
-  onConfirm: (project: Project?, destinationType: InventoryDestinationType, detail: String, qty: Double, notes: String) -> Unit,
+  onConfirm: (
+    project: Project?,
+    destinationType: InventoryDestinationType,
+    detail: String,
+    qty: Double,
+    reason: InventoryEgresoReason,
+    documentRef: String,
+    counterparty: String,
+    notes: String,
+  ) -> Unit,
 ) {
+  var selectedReason by remember {
+    mutableStateOf(
+      if (activeProjects.isNotEmpty()) InventoryEgresoReason.DESPACHO_PROYECTO else InventoryEgresoReason.VENTA
+    )
+  }
   var destType by remember {
     mutableStateOf(
       if (activeProjects.isNotEmpty()) InventoryDestinationType.PROYECTO else InventoryDestinationType.OTRO
@@ -1517,6 +1626,8 @@ internal fun WarehouseEgresoDialog(
   }
   var selectedProjectId by remember { mutableStateOf(activeProjects.firstOrNull()?.id.orEmpty()) }
   var detail by remember { mutableStateOf("") }
+  var documentRef by remember { mutableStateOf("") }
+  var counterparty by remember { mutableStateOf("") }
   var qtyText by remember { mutableStateOf("1") }
   var notes by remember { mutableStateOf("") }
   val parsedQty = qtyText.replace(',', '.').toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
@@ -1539,6 +1650,29 @@ internal fun WarehouseEgresoDialog(
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Text("Motivo del egreso", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold))
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          InventoryEgresoReason.entries.forEach { reason ->
+            FilterChip(
+              selected = selectedReason == reason,
+              onClick = {
+                selectedReason = reason
+                destType = if (reason.defaultDestination == InventoryDestinationType.PROYECTO && activeProjects.isNotEmpty()) {
+                  InventoryDestinationType.PROYECTO
+                } else {
+                  InventoryDestinationType.OTRO
+                }
+              },
+              label = { Text(reason.label) },
+              modifier = Modifier.testTag("wh_egreso_reason_${reason.rawValue.lowercase(Locale.ROOT)}"),
+            )
+          }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           FilterChip(
             selected = destType == InventoryDestinationType.PROYECTO,
@@ -1570,7 +1704,7 @@ internal fun WarehouseEgresoDialog(
             value = detail,
             onValueChange = { if (it.length <= 120) detail = it },
             label = { Text("Detalle destino *") },
-            placeholder = { Text("Ej. Taller externo / Mantención") },
+            placeholder = { Text("Ej. Venta cliente / Taller externo") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
           )
@@ -1595,10 +1729,35 @@ internal fun WarehouseEgresoDialog(
             color = MaterialTheme.colorScheme.error,
           )
         }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedTextField(
+            value = documentRef,
+            onValueChange = { if (it.length <= 60) documentRef = it },
+            label = { Text("N° Guía / Doc") },
+            placeholder = { Text("Ej. GD-208") },
+            singleLine = true,
+            modifier = Modifier
+              .weight(1f)
+              .testTag("warehouse_egreso_doc_input"),
+          )
+          OutlinedTextField(
+            value = counterparty,
+            onValueChange = { if (it.length <= 80) counterparty = it },
+            label = { Text("Cliente / Responsable") },
+            placeholder = { Text("Opcional") },
+            singleLine = true,
+            modifier = Modifier
+              .weight(1f)
+              .testTag("warehouse_egreso_counterparty_input"),
+          )
+        }
         OutlinedTextField(
           value = notes,
           onValueChange = { if (it.length <= 200) notes = it },
-          label = { Text("Observación / guía (opcional)") },
+          label = { Text("Observación (opcional)") },
           singleLine = true,
           modifier = Modifier.fillMaxWidth(),
         )
@@ -1606,7 +1765,18 @@ internal fun WarehouseEgresoDialog(
     },
     confirmButton = {
       Button(
-        onClick = { onConfirm(chosenProject, destType, detail.trim(), parsedQty, notes.trim()) },
+        onClick = {
+          onConfirm(
+            chosenProject,
+            destType,
+            detail.trim(),
+            parsedQty,
+            selectedReason,
+            documentRef.trim(),
+            counterparty.trim(),
+            notes.trim(),
+          )
+        },
         enabled = valid,
         modifier = Modifier.testTag("warehouse_egreso_confirm_btn"),
       ) { Text("Registrar egreso") }

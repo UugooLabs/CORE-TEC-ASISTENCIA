@@ -173,9 +173,43 @@ class AppPreferencesStore(context: Context) {
     prefs[KEY_DISMISSED_APP_RELEASE_KEY].orEmpty()
   }
 
+  val completedAppReleaseKey: Flow<String> = dataStore.data.map { prefs ->
+    prefs[KEY_COMPLETED_APP_RELEASE_KEY].orEmpty()
+  }
+
+  val pendingUpdateInstallReleaseKey: Flow<String> = dataStore.data.map { prefs ->
+    prefs[KEY_PENDING_UPDATE_RELEASE_KEY].orEmpty()
+  }
+
+  val pendingUpdateInstallPrevUpdateTime: Flow<Long> = dataStore.data.map { prefs ->
+    prefs[KEY_PENDING_UPDATE_PREV_LAST_UPDATE_MS] ?: 0L
+  }
+
   suspend fun setDismissedAppReleaseKey(key: String) {
     dataStore.edit { prefs ->
       prefs[KEY_DISMISSED_APP_RELEASE_KEY] = key.trim().take(600)
+    }
+  }
+
+  suspend fun setCompletedAppReleaseKey(key: String) {
+    dataStore.edit { prefs ->
+      prefs[KEY_COMPLETED_APP_RELEASE_KEY] = key.trim().take(600)
+      prefs.remove(KEY_PENDING_UPDATE_RELEASE_KEY)
+      prefs.remove(KEY_PENDING_UPDATE_PREV_LAST_UPDATE_MS)
+    }
+  }
+
+  suspend fun setPendingUpdateInstall(releaseKey: String, prevPackageLastUpdateTimeMillis: Long) {
+    dataStore.edit { prefs ->
+      prefs[KEY_PENDING_UPDATE_RELEASE_KEY] = releaseKey.trim().take(600)
+      prefs[KEY_PENDING_UPDATE_PREV_LAST_UPDATE_MS] = prevPackageLastUpdateTimeMillis.coerceAtLeast(0L)
+    }
+  }
+
+  suspend fun clearPendingUpdateInstall() {
+    dataStore.edit { prefs ->
+      prefs.remove(KEY_PENDING_UPDATE_RELEASE_KEY)
+      prefs.remove(KEY_PENDING_UPDATE_PREV_LAST_UPDATE_MS)
     }
   }
 
@@ -812,6 +846,9 @@ class AppPreferencesStore(context: Context) {
     val KEY_REMINDER_EXIT_AFTER_REPEAT_MIN = intPreferencesKey("attendance_reminder_exit_after_repeat_min")
     val KEY_REMINDER_MUTED_PROJECT_IDS = stringSetPreferencesKey("attendance_reminder_muted_project_ids")
     val KEY_DISMISSED_APP_RELEASE_KEY = stringPreferencesKey("dismissed_app_release_key")
+    val KEY_COMPLETED_APP_RELEASE_KEY = stringPreferencesKey("completed_app_release_key")
+    val KEY_PENDING_UPDATE_RELEASE_KEY = stringPreferencesKey("pending_update_release_key")
+    val KEY_PENDING_UPDATE_PREV_LAST_UPDATE_MS = longPreferencesKey("pending_update_prev_last_update_ms")
 
     val DEFAULT_REPORT_PROCEDURES = listOf(
       "Se realiza inducción de parque.",

@@ -1,4 +1,5 @@
 import {
+  BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE,
   INVENTORY_UNITS,
   autoMatchConsumableLineToInventory,
   currentTodayDateKey,
@@ -9,22 +10,29 @@ import {
   inventoryCategoryMeta,
   inventoryUnitMeta,
   normalizeConsumableLineSequence,
+  parseQuickConsumableTextLines,
   resolveInventoryAccessProfile,
   viewableConsumableProjectsForUser,
 } from './models.js';
 import {
   addItemsToConsumableList,
   addManualItemToConsumableList,
+  bulkAddConsumableLines,
   changeConsumableLineUnit,
   createConsumableList,
   deleteConsumableList,
+  deleteConsumableTemplate,
   deleteConsumableUsageLog,
   promoteConsumableListToOriginal,
+  quickAddConsumableLineAndMaybeRecord,
   recordConsumableUsage,
+  recordConsumableUsageBatch,
   removeItemFromConsumableList,
+  saveConsumableTemplate,
   updateConsumableListMeta,
 } from './repository.js';
 import { esc, openModal, showToast } from './ui-helpers.js';
+import { openInventoryExcelExportModal } from './views-inventory-modals.js';
 
 const PROCESS_SUGGESTIONS = [
   'Laminación de Pala',
@@ -35,6 +43,37 @@ const PROCESS_SUGGESTIONS = [
 ];
 
 let selectedConsumableProjectFilter = '';
+let activeDetailTab = 'daily'; // 'daily' | 'history'
+let dailyDateKey = currentTodayDateKey();
+let dailyProcessName = '';
+let dailySearch = '';
+let dailyOnlyWithQty = false;
+const dailyDraftsBySessionKey = new Map();
+const quickAddByListId = new Map();
+
+function getSessionDraftMap(listId, dateKey) {
+  const key = `${listId}_${dateKey}`;
+  if (!dailyDraftsBySessionKey.has(key)) {
+    dailyDraftsBySessionKey.set(key, new Map());
+  }
+  return dailyDraftsBySessionKey.get(key);
+}
+
+function getLineDraft(sessionMap, lineId) {
+  return sessionMap.get(lineId) || { quantity: '', note: '', noteExpanded: false };
+}
+
+function getQuickAddDraft(listId) {
+  if (!quickAddByListId.has(listId)) {
+    quickAddByListId.set(listId, { name: '', unit: 'Unid', qty: '' });
+  }
+  return quickAddByListId.get(listId);
+}
+
+function parsePositiveDraftQty(raw) {
+  const n = Number(String(raw ?? '').replace(',', '.'));
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+}
 
 function isDarkThemeActive() {
   return typeof document !== 'undefined' && document.documentElement?.getAttribute('data-theme') === 'dark';
@@ -88,11 +127,14 @@ function renderConsumablesOverviewHtml(state, viewableProjects, editableProjects
           </div>
           <div class="muted" style="font-size:11px;">${visibleLists.length} lista${visibleLists.length === 1 ? '' : 's'} · ${viewableProjects.length} proyecto${viewableProjects.length === 1 ? '' : 's'}</div>
         </div>
-        ${
-          canCreate
-            ? `<button type="button" class="btn btn-primary btn-sm" data-cl-action="new-list">+ Nueva</button>`
-            : `<span style="width:68px;"></span>`
-        }
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button type="button" class="btn btn-tonal btn-sm" data-cl-action="open-excel-export" title="Exportar Excel" aria-label="Exportar Excel">📊</button>
+          ${
+            canCreate
+              ? `<button type="button" class="btn btn-primary btn-sm" data-cl-action="new-list">+ Nueva</button>`
+              : ''
+          }
+        </div>
       </div>
 
       ${
@@ -125,7 +167,7 @@ function renderConsumablesOverviewHtml(state, viewableProjects, editableProjects
           ? `<div class="card" style="text-align:center;padding:28px 16px;">
               <div style="font-size:34px;margin-bottom:6px;">📋</div>
               <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Sin listas de consumibles</div>
-              <div class="muted" style="margin-bottom:14px;">${canCreate ? 'Crea listas por día o proceso para llevar el control exacto de insumos y descontar automáticamente del inventario de bodega.' : 'Todavía no hay listas registradas en los proyectos visibles.'}</div>
+              <div class="muted" style="margin-bottom:14px;">${canCreate ? 'Crea listas o usa la Planilla del Día con plantillas rápidas para anotar consumos sin fricción.' : 'Todavía no hay listas registradas en los proyectos visibles.'}</div>
               ${canCreate ? `<button type="button" class="btn btn-primary" data-cl-action="new-list">+ Crear primera lista</button>` : ''}
             </div>`
           : filteredLists
@@ -161,11 +203,7 @@ function renderConsumablesOverviewHtml(state, viewableProjects, editableProjects
                       }
                     </div>
                     <div class="chips-row" style="margin-top:8px;">
-                      ${
-                        list.draft
-                          ? `<span class="badge badge-standby">📝 BORRADOR · Sin descuento</span>`
-                          : ''
-                      }
+                      <span class="badge ${list.draft ? 'badge-standby' : 'badge-approved'}">${list.draft ? '📋 Control en terreno' : '📦 Descuenta stock'}</span>
                       ${
                         list.turbineNumber
                           ? `<span class="badge badge-approved">🌀 Turbina ${esc(list.turbineNumber)}</span>`
@@ -201,9 +239,160 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
     : list.projectName || 'Proyecto';
 
   const lines = normalizeConsumableLineSequence(Array.isArray(list.items) ? list.items : []);
+  const totalLogsCount = lines.reduce((acc, ln) => acc + (Array.isArray(ln.logs) ? ln.logs.length : 0), 0);
+  const sessionMap = getSessionDraftMap(list.id, dailyDateKey);
+  const quickDraft = getQuickAddDraft(list.id);
+  const positiveDraftCount = lines.reduce((cnt, ln) => {
+    const q = parsePositiveDraftQty(getLineDraft(sessionMap, ln.id).quantity);
+    return cnt + (q > 0 ? 1 : 0);
+  }, 0);
+
+  const renderDailySheetBody = () => {
+    const qLower = dailySearch.trim().toLowerCase();
+    const filteredDailyLines = lines.filter((ln) => {
+      if (dailyOnlyWithQty && parsePositiveDraftQty(getLineDraft(sessionMap, ln.id).quantity) <= 0) {
+        return false;
+      }
+      if (!qLower) return true;
+      return (
+        String(ln.name || '').toLowerCase().includes(qLower) ||
+        String(ln.code || '').toLowerCase().includes(qLower) ||
+        String(ln.brand || '').toLowerCase().includes(qLower)
+      );
+    });
+
+    return `
+      <div class="card-subtle list-stack" style="gap:8px;padding:10px 12px;">
+        <div class="grid-2" style="gap:8px;">
+          <div class="field" style="margin:0;">
+            <label style="font-size:11px;">Fecha de hoja</label>
+            <input class="input" id="cl-daily-date" type="date" value="${esc(dailyDateKey)}" />
+          </div>
+          <div class="field" style="margin:0;">
+            <label style="font-size:11px;">Proceso / Etapa</label>
+            <input class="input" id="cl-daily-process" maxlength="80" value="${esc(dailyProcessName)}" placeholder="Ej. Laminación" />
+          </div>
+        </div>
+        <div class="chips-scroll">
+          ${PROCESS_SUGGESTIONS.map(
+            (proc) => `<button type="button" class="chip ${dailyProcessName === proc ? 'selected' : ''}" data-cl-action="pick-daily-proc" data-proc="${esc(proc)}">${esc(proc)}</button>`
+          ).join('')}
+        </div>
+        <div class="cl-daily-toolbar">
+          ${
+            canEditList
+              ? `<button type="button" class="btn btn-tonal btn-sm" data-cl-action="open-templates" data-lid="${esc(list.id)}">📋 Plantilla / Pegar</button>
+                 <button type="button" class="btn btn-tonal btn-sm" data-cl-action="add-consumables" data-lid="${esc(list.id)}">+ De Bodega</button>`
+              : ''
+          }
+          <input class="input" id="cl-daily-search" type="search" style="flex:1;min-width:120px;padding:6px 10px;font-size:12.5px;" value="${esc(dailySearch)}" placeholder="Filtrar material..." />
+          <button type="button" class="chip ${dailyOnlyWithQty ? 'selected' : ''}" data-cl-action="toggle-daily-only-qty">Con cant.</button>
+        </div>
+      </div>
+
+      ${
+        filteredDailyLines.length === 0
+          ? `<div class="card" style="text-align:center;padding:24px 14px;">
+              <div style="font-size:30px;margin-bottom:6px;">📝</div>
+              <div style="font-weight:800;font-size:14.5px;margin-bottom:4px;">${lines.length === 0 ? 'Planilla vacía' : 'Sin materiales que coincidan'}</div>
+              <div class="muted" style="margin-bottom:12px;">${lines.length === 0 ? 'Carga la plantilla estándar Core-Tec (37 ítems), pega tu lista o agrega material rápido abajo.' : 'Ajusta la búsqueda o desactiva el filtro "Con cant.".'}</div>
+              ${
+                lines.length === 0 && canEditList
+                  ? `<button type="button" class="btn btn-primary btn-sm" data-cl-action="open-templates" data-lid="${esc(list.id)}">📋 Cargar plantilla / Pegar lista</button>`
+                  : ''
+              }
+            </div>`
+          : `<div class="list-stack" style="gap:6px;">
+              ${filteredDailyLines
+                .map((line, idx) => {
+                  const draft = getLineDraft(sessionMap, line.id);
+                  const draftQtyNum = parsePositiveDraftQty(draft.quantity);
+                  const projInv = projInvById.get(line.inventoryItemId) || null;
+                  const liveInv = invById.get(line.inventoryItemId) || null;
+                  const effectiveInv = projInv || liveInv;
+                  const unitMeta = inventoryUnitMeta(line.unit || effectiveInv?.unit);
+                  const stockQty = effectiveInv ? Math.max(0, Number(effectiveInv.quantity) || 0) : null;
+                  const todayLogged = Math.round(
+                    (line.logs || [])
+                      .filter((l) => l.dateKey === dailyDateKey)
+                      .reduce((s, l) => s + (Number(l.quantity) || 0), 0) * 100
+                  ) / 100;
+                  return `
+                    <div class="cl-daily-row ${draftQtyNum > 0 ? 'has-qty' : ''}" data-daily-line-id="${esc(line.id)}">
+                      <div class="row-between" style="gap:8px;align-items:center;">
+                        <div style="min-width:0;flex:1;">
+                          <div style="font-size:13.5px;font-weight:700;line-height:1.2;">
+                            <span class="muted" style="font-size:11px;margin-right:4px;">#${line.seqOrder || idx + 1}</span>${esc(line.name)}
+                          </div>
+                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px;">
+                            ${
+                              canEditList
+                                ? `<button type="button" class="chip" style="padding:2px 8px;font-size:11px;" data-cl-action="change-unit" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">${esc(unitMeta.shortLabel)} ▾</button>`
+                                : `<span class="badge">${esc(unitMeta.shortLabel)}</span>`
+                            }
+                            ${
+                              stockQty !== null
+                                ? `<span class="muted" style="font-size:11px;">Stock: ${formatInventoryQty(stockQty)}</span>`
+                                : `<span class="muted" style="font-size:11px;">Terreno</span>`
+                            }
+                            ${
+                              todayLogged > 0
+                                ? `<span class="badge badge-approved" style="font-size:10.5px;">Hoy: ${formatInventoryQty(todayLogged)} ${esc(unitMeta.shortLabel)}</span>`
+                                : ''
+                            }
+                            ${
+                              canEditList
+                                ? `<button type="button" class="chip ${draft.noteExpanded || draft.note ? 'selected' : ''}" style="padding:2px 7px;font-size:11px;" data-cl-action="toggle-daily-note" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" title="Comentario">📝</button>`
+                                : ''
+                            }
+                          </div>
+                        </div>
+                        ${
+                          canEditList
+                            ? `<div class="cl-qty-stepper">
+                                <button type="button" class="inv-step-btn" data-cl-action="daily-step" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" data-delta="-1" aria-label="Restar 1">−</button>
+                                <input class="cl-daily-qty-input" type="number" step="0.01" min="0" max="100000" data-daily-qty-line="${esc(line.id)}" value="${esc(draft.quantity)}" placeholder="0" aria-label="Cantidad ${esc(line.name)}" />
+                                <button type="button" class="inv-step-btn" data-cl-action="daily-step" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" data-delta="1" aria-label="Sumar 1">+</button>
+                              </div>`
+                            : ''
+                        }
+                      </div>
+                      ${
+                        canEditList && (draft.noteExpanded || draft.note)
+                          ? `<div style="margin-top:6px;">
+                              <input class="input" style="padding:6px 9px;font-size:12px;" maxlength="160" data-cl-daily-note="${esc(line.id)}" value="${esc(draft.note)}" placeholder="Comentario o detalle de consumo..." />
+                            </div>`
+                          : ''
+                      }
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>`
+      }
+
+      ${
+        canEditList
+          ? `<div class="cl-quick-add-bar">
+              <div class="cl-quick-inputs">
+                <input class="input" id="cl-quick-name" style="flex:2;min-width:120px;padding:7px 9px;font-size:12.5px;" maxlength="80" value="${esc(quickDraft.name)}" placeholder="+ Material rápido (ej. Duko)" />
+                <select class="select" id="cl-quick-unit" style="width:82px;padding:7px 6px;font-size:12px;">
+                  ${INVENTORY_UNITS.map((u) => `<option value="${esc(u.id)}" ${u.id === quickDraft.unit ? 'selected' : ''}>${esc(u.shortLabel)}</option>`).join('')}
+                </select>
+                <input class="input" id="cl-quick-qty" type="number" step="0.01" min="0" style="width:64px;padding:7px 6px;font-size:12.5px;text-align:center;" value="${esc(quickDraft.qty)}" placeholder="Cant." />
+                <button type="button" class="btn btn-tonal btn-sm" id="cl-quick-add-btn" data-cl-action="quick-add-line" data-lid="${esc(list.id)}">+</button>
+              </div>
+              <button type="button" class="btn btn-primary btn-block" id="cl-save-batch-btn" data-cl-action="save-daily-batch" data-lid="${esc(list.id)}" ${positiveDraftCount === 0 ? 'disabled' : ''}>
+                Guardar consumos del día (${positiveDraftCount})
+              </button>
+            </div>`
+          : ''
+      }
+    `;
+  };
 
   return `
-    <div class="list-stack" id="cl-root" style="padding-bottom:74px;">
+    <div class="list-stack" id="cl-root" style="padding-bottom:92px;">
       <div class="row-between" style="gap:8px;">
         <button type="button" class="btn btn-tonal btn-sm" data-cl-action="back-to-lists">← Listas</button>
         <div style="min-width:0;flex:1;text-align:center;">
@@ -214,22 +403,26 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
             ${esc(projTitle)}${list.turbineNumber ? ` · Turbina ${esc(list.turbineNumber)}` : ''}
           </div>
         </div>
-        ${
-          canEditList
-            ? `<button type="button" class="btn btn-tonal btn-sm" data-cl-action="edit-list" data-pid="${esc(list.projectId)}" data-lid="${esc(list.id)}" aria-label="Editar datos de lista">✏️</button>`
-            : `<span style="width:40px;"></span>`
-        }
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button type="button" class="btn btn-tonal btn-sm" data-cl-action="open-excel-export" data-pid="${esc(list.projectId)}" title="Exportar Excel" aria-label="Exportar Excel">📊</button>
+          ${
+            canEditList
+              ? `<button type="button" class="btn btn-tonal btn-sm" data-cl-action="edit-list" data-pid="${esc(list.projectId)}" data-lid="${esc(list.id)}" aria-label="Editar datos de lista">✏️</button>`
+              : ''
+          }
+        </div>
       </div>
 
       ${
         list.draft
-          ? `<div class="notice-box notice-box-warn">
-              <div style="font-weight:800;margin-bottom:4px;">📝 BORRADOR PROVISIONAL · NO DESCUENTA STOCK</div>
-              <div style="font-size:12px;margin-bottom:${canEditList ? '10px' : '0'};">Registra tus consumos e ítems manuales aquí. Cuando cargues los ítems en Bodega, presiona "Pasar a Original" para vincularlos y descontar el inventario acumulado.</div>
+          ? `<div class="notice-box" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <div style="min-width:0;flex:1;font-size:12px;">
+                <strong>📋 Control en terreno</strong> · Registra sin descontar stock hasta que cargues Bodega o vincules.
+              </div>
               ${
                 canEditList
-                  ? `<button type="button" class="btn btn-primary btn-block" data-cl-action="promote-draft" data-lid="${esc(list.id)}">
-                      ✓ Pasar a Original y descontar stock
+                  ? `<button type="button" class="btn btn-primary btn-sm" data-cl-action="promote-draft" data-lid="${esc(list.id)}">
+                      Vincular con stock
                     </button>`
                   : ''
               }
@@ -237,31 +430,36 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
           : ''
       }
 
+      <div class="inv-mode-toggle" role="tablist">
+        <button type="button" class="inv-tab-btn ${activeDetailTab === 'daily' ? 'active' : ''}" data-cl-action="set-detail-tab" data-tab="daily">📝 Planilla del Día</button>
+        <button type="button" class="inv-tab-btn ${activeDetailTab === 'history' ? 'active' : ''}" data-cl-action="set-detail-tab" data-tab="history">📅 Historial (${totalLogsCount})</button>
+      </div>
+
       ${
-        !canEditList
-          ? `<div class="notice-box notice-box-warn">🔒 ${isReadOnlyRole ? 'Vista solo lectura (Bodeguero oficial): solo el personal asignado al proyecto puede registrar consumos o editar esta lista.' : 'Solo los miembros editores asignados a este proyecto pueden modificar esta lista.'}</div>`
-          : `<div class="list-stack" style="gap:8px;">
-              <button type="button" class="btn btn-primary btn-block" data-cl-action="add-consumables" data-lid="${esc(list.id)}">
-                + Agregar consumibles desde Bodega
-              </button>
-              ${
-                list.draft
-                  ? `<button type="button" class="btn btn-tonal btn-block" data-cl-action="add-manual-line" data-lid="${esc(list.id)}">
-                      + Ítem provisional (sin estar en Bodega)
-                    </button>`
-                  : ''
-              }
-            </div>`
+        activeDetailTab === 'daily'
+          ? renderDailySheetBody()
+          : `${
+              !canEditList
+                ? `<div class="notice-box notice-box-warn">🔒 ${isReadOnlyRole ? 'Vista solo lectura (Bodeguero oficial): solo el personal asignado al proyecto puede registrar consumos o editar esta lista.' : 'Solo los miembros editores asignados a este proyecto pueden modificar esta lista.'}</div>`
+                : `<div class="modal-actions-2">
+                    <button type="button" class="btn btn-primary btn-sm" data-cl-action="add-consumables" data-lid="${esc(list.id)}">+ De Bodega</button>
+                    <button type="button" class="btn btn-tonal btn-sm" data-cl-action="open-templates" data-lid="${esc(list.id)}">📋 Plantilla / Pegar</button>
+                  </div>`
+            }
+            ${
+              lines.length === 0
+                ? `<div class="card" style="text-align:center;padding:28px 16px;">
+                    <div style="font-size:32px;margin-bottom:6px;">🧴</div>
+                    <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Lista sin consumibles todavía</div>
+                    <div class="muted">${canEditList ? 'Usa "Plantilla / Pegar" o agrega materiales de Bodega para empezar.' : 'El equipo del proyecto aún no ha agregado consumibles a esta lista.'}</div>
+                  </div>`
+                : ''
+            }`
       }
 
       ${
-        lines.length === 0
-          ? `<div class="card" style="text-align:center;padding:28px 16px;">
-              <div style="font-size:32px;margin-bottom:6px;">🧴</div>
-              <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Lista sin consumibles todavía</div>
-              <div class="muted">${canEditList ? 'Agrega consumibles de Bodega o ítems provisionales en Borrador para comenzar a registrar consumos.' : 'El equipo del proyecto aún no ha agregado consumibles a esta lista.'}</div>
-            </div>`
-          : lines
+        activeDetailTab === 'history' && lines.length > 0
+          ? lines
               .map((line, idx) => {
                 const projInv = projInvById.get(line.inventoryItemId) || null;
                 const liveInv = invById.get(line.inventoryItemId) || null;
@@ -386,6 +584,7 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
                 `;
               })
               .join('')
+          : ''
       }
     </div>
   `;
@@ -476,10 +675,10 @@ function openConsumableListModal(eligibleProjects, existingList = null, { setSta
       ${
         !isEdit
           ? `<div class="field">
-              <label>Modo de lista</label>
+              <label>Modo de control</label>
               <select class="select" id="cl-list-draft">
-                <option value="false">Original (descuenta stock al registrar consumo)</option>
-                <option value="true">Borrador provisional (no descuenta stock hasta pasarla a Original)</option>
+                <option value="false">Descuenta stock (vinculada a inventario)</option>
+                <option value="true">Control en terreno (no descuenta stock hasta vincular)</option>
               </select>
             </div>`
           : ''
@@ -510,7 +709,7 @@ function openConsumableListModal(eligibleProjects, existingList = null, { setSta
             if (setState && newId) {
               setState({ selectedConsumableListId: newId });
             }
-            showToast(draft ? 'Borrador creado (sin descuento de stock)' : 'Lista creada');
+            showToast(draft ? 'Planilla en terreno creada' : 'Lista creada');
           }
         } catch (err) {
           showToast(err.message || 'No se pudo guardar la lista');
@@ -870,9 +1069,9 @@ function openPromoteDraftModal(list, inventoryItems = [], projectInventoryItems 
   }
 
   openModal(
-    'Pasar Borrador a Original',
+    'Vincular planilla con stock',
     `<div class="list-stack">
-      <div class="muted" style="font-size:12.5px;">Vincula cada ítem con su registro real en Bodega / Inventario. Al confirmar, la lista pasará a Original y descontará el consumo acumulado de cada ítem vinculado.</div>
+      <div class="muted" style="font-size:12.5px;">Asocia cada ítem con su registro en Bodega / Inventario para descontar el consumo acumulado.</div>
       <div class="list-stack" style="max-height:330px;overflow-y:auto;">
         ${lines
           .map((line) => {
@@ -924,11 +1123,11 @@ function openPromoteDraftModal(list, inventoryItems = [], projectInventoryItems 
           });
           close();
           showToast(
-            `Lista pasada a Original · ${summary.deductedLinesCount} descontado(s)` +
+            `Planilla vinculada · ${summary.deductedLinesCount} descontado(s)` +
               (summary.unlinkedLinesCount > 0 ? ` · ${summary.unlinkedLinesCount} sin vínculo` : '')
           );
         } catch (err) {
-          showToast(err.message || 'No se pudo convertir la lista');
+          showToast(err.message || 'No se pudo vincular la planilla');
           btn.disabled = false;
           btn.textContent = 'Confirmar y descontar';
         }
@@ -937,9 +1136,230 @@ function openPromoteDraftModal(list, inventoryItems = [], projectInventoryItems 
   );
 }
 
+function openTemplatesAndPasteModal(list, cloudTemplates = [], inventoryItems = []) {
+  const builtin = BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE;
+  const userTemplates = Array.isArray(cloudTemplates) ? cloudTemplates : [];
+
+  openModal(
+    'Plantillas y carga rápida',
+    `<div class="list-stack">
+      <div class="card-subtle" style="padding:10px 12px;">
+        <div class="row-between" style="gap:8px;">
+          <div style="min-width:0;flex:1;">
+            <div style="font-weight:800;font-size:13.5px;">📋 ${esc(builtin.name)}</div>
+            <div class="muted" style="font-size:11.5px;">${esc(builtin.description)}</div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" id="tpl-load-builtin">Cargar (${builtin.items.length})</button>
+        </div>
+      </div>
+
+      ${
+        userTemplates.length > 0
+          ? `<div class="list-stack" style="gap:6px;">
+              <div style="font-size:12px;font-weight:800;">Mis plantillas guardadas (${userTemplates.length})</div>
+              ${userTemplates
+                .map(
+                  (t) => `<div class="card-subtle row-between" style="gap:8px;padding:8px 10px;">
+                    <div style="min-width:0;flex:1;">
+                      <div style="font-weight:700;font-size:13px;">${esc(t.name)}</div>
+                      <div class="muted" style="font-size:11px;">${(t.items || []).length} materiales${t.categoryLabel ? ` · ${esc(t.categoryLabel)}` : ''}</div>
+                    </div>
+                    <div style="display:flex;gap:6px;">
+                      <button type="button" class="btn btn-tonal btn-sm" data-tpl-load="${esc(t.id)}">Cargar</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-tpl-del="${esc(t.id)}" aria-label="Eliminar plantilla">🗑️</button>
+                    </div>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+
+      <div class="field">
+        <label>Pegar listado rápido (uno por línea, opcional "| unidad")</label>
+        <textarea class="input" id="tpl-paste-area" rows="4" placeholder="Peel ply 450mm | MTS&#10;Duko | C/U&#10;Guante Multiflex | PAR"></textarea>
+        <div class="muted" id="tpl-paste-preview" style="font-size:11px;margin-top:4px;">0 materiales detectados</div>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;">
+        <input type="checkbox" id="tpl-save-check" />
+        <span>Guardar listado pegado como plantilla reutilizable</span>
+      </label>
+      <div class="field" id="tpl-save-name-wrap" style="display:none;">
+        <input class="input" id="tpl-save-name" maxlength="100" placeholder="Nombre de la nueva plantilla..." />
+      </div>
+      <button type="button" class="btn btn-primary btn-block" id="tpl-paste-submit" disabled>Agregar a la planilla</button>
+
+      ${
+        (list?.items || []).length > 0
+          ? `<div class="card-subtle list-stack" style="gap:6px;padding:10px;">
+              <div style="font-size:12px;font-weight:800;">Guardar materiales actuales de esta lista como plantilla</div>
+              <div class="row-between" style="gap:6px;">
+                <input class="input" id="tpl-cur-name" style="flex:1;padding:6px 9px;font-size:12.5px;" maxlength="100" placeholder="Nombre plantilla..." value="${esc(list.name || '')}" />
+                <button type="button" class="btn btn-tonal btn-sm" id="tpl-save-current">Guardar</button>
+              </div>
+            </div>`
+          : ''
+      }
+    </div>`,
+    (body, close) => {
+      const pasteArea = body.querySelector('#tpl-paste-area');
+      const previewEl = body.querySelector('#tpl-paste-preview');
+      const saveChk = body.querySelector('#tpl-save-check');
+      const saveWrap = body.querySelector('#tpl-save-name-wrap');
+      const saveNameIn = body.querySelector('#tpl-save-name');
+      const pasteSubmitBtn = body.querySelector('#tpl-paste-submit');
+
+      body.querySelector('#tpl-load-builtin')?.addEventListener('click', async (ev) => {
+        const b = ev.currentTarget;
+        b.disabled = true;
+        b.textContent = 'Cargando...';
+        try {
+          const added = await bulkAddConsumableLines(list, builtin.items, inventoryItems);
+          close();
+          showToast(added > 0 ? `Se agregaron ${added} material(es) de la plantilla` : 'Todos los materiales ya estaban en la planilla');
+        } catch (err) {
+          showToast(err?.message || 'No se pudo cargar la plantilla');
+          b.disabled = false;
+          b.textContent = `Cargar (${builtin.items.length})`;
+        }
+      });
+
+      body.querySelectorAll('[data-tpl-load]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const tpl = userTemplates.find((t) => t.id === btn.dataset.tplLoad);
+          if (!tpl) return;
+          btn.disabled = true;
+          try {
+            const added = await bulkAddConsumableLines(list, tpl.items || [], inventoryItems);
+            close();
+            showToast(added > 0 ? `Se agregaron ${added} material(es)` : 'Todos los materiales ya estaban cargados');
+          } catch (err) {
+            showToast(err?.message || 'Error cargando plantilla');
+            btn.disabled = false;
+          }
+        });
+      });
+
+      body.querySelectorAll('[data-tpl-del]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const tid = btn.dataset.tplDel;
+          try {
+            await deleteConsumableTemplate(tid);
+            btn.closest('.card-subtle')?.remove();
+            showToast('Plantilla eliminada');
+          } catch (err) {
+            showToast(err?.message || 'No se pudo eliminar');
+          }
+        });
+      });
+
+      saveChk?.addEventListener('change', () => {
+        saveWrap.style.display = saveChk.checked ? '' : 'none';
+      });
+
+      pasteArea?.addEventListener('input', () => {
+        const parsed = parseQuickConsumableTextLines(pasteArea.value);
+        previewEl.textContent = `${parsed.length} material${parsed.length === 1 ? '' : 'es'} detectado${parsed.length === 1 ? '' : 's'}`;
+        pasteSubmitBtn.disabled = parsed.length === 0;
+      });
+
+      pasteSubmitBtn?.addEventListener('click', async () => {
+        const parsed = parseQuickConsumableTextLines(pasteArea.value);
+        if (parsed.length === 0) return;
+        pasteSubmitBtn.disabled = true;
+        pasteSubmitBtn.textContent = 'Agregando...';
+        try {
+          const added = await bulkAddConsumableLines(list, parsed, inventoryItems);
+          if (saveChk?.checked) {
+            const tName = String(saveNameIn?.value || '').trim() || `Plantilla ${list.name || 'terreno'}`;
+            await saveConsumableTemplate({ name: tName, items: parsed });
+          }
+          close();
+          showToast(`Se agregaron ${added} material(es) a la planilla`);
+        } catch (err) {
+          showToast(err?.message || 'No se pudo agregar listado');
+          pasteSubmitBtn.disabled = false;
+          pasteSubmitBtn.textContent = 'Agregar a la planilla';
+        }
+      });
+
+      body.querySelector('#tpl-save-current')?.addEventListener('click', async (ev) => {
+        const b = ev.currentTarget;
+        const tName = String(body.querySelector('#tpl-cur-name')?.value || '').trim();
+        if (!tName) {
+          showToast('Ingresa un nombre para la plantilla');
+          return;
+        }
+        b.disabled = true;
+        try {
+          await saveConsumableTemplate({ name: tName, items: list.items || [] });
+          showToast('Plantilla guardada en la nube');
+          b.disabled = false;
+        } catch (err) {
+          showToast(err?.message || 'No se pudo guardar plantilla');
+          b.disabled = false;
+        }
+      });
+    }
+  );
+}
+
 export function bindConsumableListsEvents(root, getState, { setState }) {
   const clRoot = root.querySelector('#cl-root');
   if (!clRoot) return;
+
+  const updateBatchButtonDom = (listId) => {
+    const saveBtn = clRoot.querySelector('#cl-save-batch-btn');
+    if (!saveBtn || !listId) return;
+    const sessionMap = getSessionDraftMap(listId, dailyDateKey);
+    let cnt = 0;
+    for (const v of sessionMap.values()) {
+      if (parsePositiveDraftQty(v.quantity) > 0) cnt++;
+    }
+    saveBtn.disabled = cnt === 0;
+    saveBtn.textContent = `Guardar consumos del día (${cnt})`;
+  };
+
+  clRoot.addEventListener('input', (e) => {
+    const t = e.target;
+    const state = getState();
+    const listId = state.selectedConsumableListId || '';
+    if (t.id === 'cl-daily-process') {
+      dailyProcessName = t.value;
+    } else if (t.id === 'cl-daily-search') {
+      dailySearch = t.value;
+      setState({});
+    } else if (t.dataset?.dailyQtyLine && listId) {
+      const lineId = t.dataset.dailyQtyLine;
+      const sessionMap = getSessionDraftMap(listId, dailyDateKey);
+      const prev = getLineDraft(sessionMap, lineId);
+      sessionMap.set(lineId, { ...prev, quantity: t.value });
+      const rowEl = t.closest('.cl-daily-row');
+      if (rowEl) rowEl.classList.toggle('has-qty', parsePositiveDraftQty(t.value) > 0);
+      updateBatchButtonDom(listId);
+    } else if (t.dataset?.clDailyNote && listId) {
+      const lineId = t.dataset.clDailyNote;
+      const sessionMap = getSessionDraftMap(listId, dailyDateKey);
+      const prev = getLineDraft(sessionMap, lineId);
+      sessionMap.set(lineId, { ...prev, note: t.value });
+    } else if (t.id === 'cl-quick-name' && listId) {
+      getQuickAddDraft(listId).name = t.value;
+    } else if (t.id === 'cl-quick-qty' && listId) {
+      getQuickAddDraft(listId).qty = t.value;
+    }
+  });
+
+  clRoot.addEventListener('change', (e) => {
+    const t = e.target;
+    const state = getState();
+    const listId = state.selectedConsumableListId || '';
+    if (t.id === 'cl-daily-date') {
+      dailyDateKey = t.value || currentTodayDateKey();
+      setState({});
+    } else if (t.id === 'cl-quick-unit' && listId) {
+      getQuickAddDraft(listId).unit = t.value || 'Unid';
+    }
+  });
 
   clRoot.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-cl-action]');
@@ -981,6 +1401,113 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
     } else if (act === 'filter-project') {
       selectedConsumableProjectFilter = btn.dataset.pid || '';
       setState({});
+    } else if (act === 'open-excel-export') {
+      openInventoryExcelExportModal(state, btn.dataset.pid || selectedConsumableProjectFilter || '');
+    } else if (act === 'set-detail-tab') {
+      activeDetailTab = btn.dataset.tab === 'history' ? 'history' : 'daily';
+      setState({});
+    } else if (act === 'pick-daily-proc') {
+      const p = btn.dataset.proc || '';
+      dailyProcessName = dailyProcessName === p ? '' : p;
+      setState({});
+    } else if (act === 'toggle-daily-only-qty') {
+      dailyOnlyWithQty = !dailyOnlyWithQty;
+      setState({});
+    } else if (act === 'toggle-daily-note') {
+      const lid = btn.dataset.lid;
+      const lineId = btn.dataset.lineId;
+      if (!lid || !lineId) return;
+      const sessionMap = getSessionDraftMap(lid, dailyDateKey);
+      const prev = getLineDraft(sessionMap, lineId);
+      sessionMap.set(lineId, { ...prev, noteExpanded: !prev.noteExpanded });
+      setState({});
+    } else if (act === 'daily-step') {
+      const lid = btn.dataset.lid;
+      const lineId = btn.dataset.lineId;
+      const delta = Number(btn.dataset.delta || 0);
+      if (!lid || !lineId || !delta) return;
+      const sessionMap = getSessionDraftMap(lid, dailyDateKey);
+      const prev = getLineDraft(sessionMap, lineId);
+      const cur = parsePositiveDraftQty(prev.quantity);
+      const next = Math.max(0, Math.round((cur + delta) * 100) / 100);
+      sessionMap.set(lineId, { ...prev, quantity: next > 0 ? String(next) : '' });
+      setState({});
+    } else if (act === 'quick-add-line') {
+      const target = allLists.find((l) => l.id === btn.dataset.lid);
+      if (!target || !requireCanEditList(target)) return;
+      const qDraft = getQuickAddDraft(target.id);
+      if (!String(qDraft.name || '').trim()) {
+        showToast('Escribe el nombre del material rápido');
+        return;
+      }
+      const qVal = parsePositiveDraftQty(qDraft.qty);
+      btn.disabled = true;
+      try {
+        await quickAddConsumableLineAndMaybeRecord({
+          list: target,
+          name: qDraft.name,
+          unit: qDraft.unit || 'Unid',
+          initialQuantity: qVal,
+          dateKey: dailyDateKey,
+          displayDate: formatDisplayDate(dailyDateKey),
+          processName: dailyProcessName,
+          actorName: state.userDisplayName || state.userEmail,
+        });
+        quickAddByListId.set(target.id, { name: '', unit: qDraft.unit || 'Unid', qty: '' });
+        showToast(qVal > 0 ? 'Material agregado y consumo anotado' : 'Material agregado a la planilla');
+      } catch (err) {
+        showToast(err?.message || 'No se pudo agregar material rápido');
+      } finally {
+        btn.disabled = false;
+      }
+    } else if (act === 'save-daily-batch') {
+      const target = allLists.find((l) => l.id === btn.dataset.lid);
+      if (!target || !requireCanEditList(target)) return;
+      const sessionMap = getSessionDraftMap(target.id, dailyDateKey);
+      const draftInputs = [];
+      for (const line of target.items || []) {
+        const d = getLineDraft(sessionMap, line.id);
+        const q = parsePositiveDraftQty(d.quantity);
+        if (q > 0) {
+          draftInputs.push({
+            lineItemId: line.id,
+            quantity: q,
+            processName: dailyProcessName,
+            note: d.note || '',
+          });
+        }
+      }
+      if (draftInputs.length === 0) {
+        showToast('Ingresa al menos una cantidad mayor a cero');
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = 'Guardando...';
+      try {
+        const saved = await recordConsumableUsageBatch({
+          list: target,
+          dateKey: dailyDateKey,
+          displayDate: formatDisplayDate(dailyDateKey),
+          defaultProcessName: dailyProcessName,
+          draftInputs,
+          actorName: state.userDisplayName || state.userEmail,
+        });
+        dailyDraftsBySessionKey.delete(`${target.id}_${dailyDateKey}`);
+        showToast(`Se guardaron ${saved} consumo(s) del día`);
+      } catch (err) {
+        showToast(err?.message || 'No se pudieron guardar los consumos');
+        btn.disabled = false;
+        updateBatchButtonDom(target.id);
+      }
+    } else if (act === 'open-templates') {
+      const target = allLists.find((l) => l.id === btn.dataset.lid);
+      if (target && requireCanEditList(target)) {
+        openTemplatesAndPasteModal(
+          target,
+          state.consumableTemplates || [],
+          state.inventoryItems || []
+        );
+      }
     } else if (act === 'new-list') {
       if (isReadOnlyRole || eligibleProjects.length === 0) {
         showToast(
@@ -999,6 +1526,7 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
       }
     } else if (act === 'open-list') {
       if (e.target.closest('button')) return;
+      activeDetailTab = 'daily';
       setState({ selectedConsumableListId: btn.dataset.lid || '' });
     } else if (act === 'delete-list') {
       e.stopPropagation();
@@ -1102,7 +1630,7 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
       openModal(
         'Eliminar registro de consumo',
         `<div class="list-stack">
-          <p style="margin:0;">${shouldRestore ? '¿Eliminar este registro de consumo y devolver la cantidad al stock de Bodega?' : '¿Eliminar este registro de consumo del Borrador?'}</p>
+          <p style="margin:0;">${shouldRestore ? '¿Eliminar este registro de consumo y devolver la cantidad al stock de Bodega?' : '¿Eliminar este registro de consumo de esta planilla?'}</p>
           <div class="row-between" style="gap:10px;">
             <button type="button" class="btn btn-secondary" style="flex:1;" id="cl-dl-cancel">Cancelar</button>
             <button type="button" class="btn btn-danger" style="flex:1;" id="cl-dl-confirm">${shouldRestore ? 'Eliminar y devolver' : 'Eliminar'}</button>

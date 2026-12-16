@@ -3,6 +3,7 @@ import {
   INVENTORY_MOVEMENT_TYPES,
   INVENTORY_REQUEST_STATUSES,
   buildInventoryItemGroups,
+  canDirectProjectEntryOnProject,
   eligibleConsumableProjectsForUser,
   evaluateInventoryItemAlerts,
   formatDisplayDate,
@@ -12,15 +13,18 @@ import {
   inventoryCategorySupportsCondition,
   inventoryConditionMeta,
   inventoryControlTypeMeta,
+  inventoryMovementReasonLabel,
   inventoryRequestStatusMeta,
   inventoryUnitMeta,
   normalizeEmail,
+  projectInventoryOriginMeta,
   resolveInventoryAccessProfile,
   viewableConsumableProjectsForUser,
 } from './models.js';
 import {
   cancelInventoryCartRequest,
   deleteInventoryItem,
+  toggleProjectInventoryReconciled,
 } from './repository.js';
 import { esc, openModal, showToast } from './ui-helpers.js';
 import {
@@ -29,10 +33,12 @@ import {
   renderConsumableListsView,
 } from './views-consumables.js';
 import {
+  openDirectProjectEntryModal,
   openExcelImportFlow,
   openGroupAssignModal,
   openInventoryBackupsModal,
   openInventoryCartModal,
+  openInventoryExcelExportModal,
   openResolveInventoryRequestModal,
   openSuggestNewItemModal,
   openWarehouseDevolucionModal,
@@ -387,12 +393,16 @@ function renderWarehouseMovementsHtml(state) {
     .filter((m) => {
       if (filter !== 'ALL' && m.movementType !== filter) return false;
       if (!cleanSearch) return true;
+      const reasonLbl = inventoryMovementReasonLabel(m.movementReason || m.reason, m.movementType);
       return (
         String(m.itemName || '').toLowerCase().includes(cleanSearch) ||
         String(m.itemCode || '').toLowerCase().includes(cleanSearch) ||
         String(m.brand || '').toLowerCase().includes(cleanSearch) ||
         String(m.projectName || '').toLowerCase().includes(cleanSearch) ||
         String(m.destinationDetail || '').toLowerCase().includes(cleanSearch) ||
+        String(m.documentRef || '').toLowerCase().includes(cleanSearch) ||
+        String(m.counterparty || '').toLowerCase().includes(cleanSearch) ||
+        reasonLbl.toLowerCase().includes(cleanSearch) ||
         String(m.performedByName || '').toLowerCase().includes(cleanSearch) ||
         String(m.notes || '').toLowerCase().includes(cleanSearch)
       );
@@ -408,9 +418,14 @@ function renderWarehouseMovementsHtml(state) {
       }).join('')}
     </div>
 
-    <button type="button" class="btn btn-tonal btn-block" data-inv-action="wh-devolucion-general">
-      ↩️ Registrar devolución desde Proyecto
-    </button>
+    <div class="modal-actions-2">
+      <button type="button" class="btn btn-tonal btn-sm" data-inv-action="wh-devolucion-general">
+        ↩️ Devolución
+      </button>
+      <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-excel-export">
+        📊 Exportar Excel
+      </button>
+    </div>
 
     ${
       movements.length === 0
@@ -423,6 +438,8 @@ function renderWarehouseMovementsHtml(state) {
             .map((m) => {
               const mt = INVENTORY_MOVEMENT_TYPES.find((x) => x.id === m.movementType) || INVENTORY_MOVEMENT_TYPES[0];
               const unitMeta = inventoryUnitMeta(m.unit);
+              const reasonLbl = inventoryMovementReasonLabel(m.movementReason || m.reason, m.movementType);
+              const noDeductCentral = m.affectWarehouseStock === false;
               const badgeCls =
                 m.movementType === 'INGRESO'
                   ? 'badge-approved'
@@ -438,23 +455,37 @@ function renderWarehouseMovementsHtml(state) {
                   ? m.returnToTarget === 'PROYECTO'
                     ? `Queda en Proyecto${m.projectName ? `: ${m.projectName}` : ''}`
                     : `Vuelve a Bodega${m.projectName ? ` (desde ${m.projectName})` : ''}`
+                  : noDeductCentral
+                  ? `Directo a Proyecto${m.projectName ? `: ${m.projectName}` : ''}`
                   : 'Ingreso a Bodega Central';
 
               const showCondChange =
                 inventoryCategorySupportsCondition(m.itemCategory) && (m.previousCondition || m.newCondition);
               const prevCond = showCondChange ? inventoryConditionMeta(m.previousCondition, m.itemCategory) : null;
               const nextCond = showCondChange ? inventoryConditionMeta(m.newCondition, m.itemCategory) : null;
+              const docCounterpartyParts = [
+                m.documentRef ? `Doc: ${m.documentRef}` : '',
+                m.counterparty ? m.counterparty : '',
+              ].filter(Boolean);
 
               return `
                 <article class="inv-mov-card">
-                  <div class="row-between" style="gap:8px;">
-                    <span class="badge ${badgeCls}">${mt.icon} ${esc(mt.label)}</span>
+                  <div class="row-between" style="gap:8px;flex-wrap:wrap;">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <span class="badge ${badgeCls}">${mt.icon} ${esc(reasonLbl)}</span>
+                      ${noDeductCentral ? `<span class="inv-origin-pill">No descuenta Central</span>` : ''}
+                    </div>
                     <strong style="font-size:13.5px;">${formatInventoryQty(m.quantity)} ${esc(unitMeta.shortLabel)}</strong>
                   </div>
                   <div style="font-weight:800;font-size:14px;">
                     ${esc(m.itemName)}${m.itemCode ? ` <span class="muted" style="font-weight:600;font-size:11.5px;">(${esc(m.itemCode)})</span>` : ''}
                   </div>
                   <div class="muted" style="font-size:12px;">${esc(destLabel)}</div>
+                  ${
+                    docCounterpartyParts.length > 0
+                      ? `<div class="muted" style="font-size:11.5px;">🧾 ${esc(docCounterpartyParts.join(' · '))}</div>`
+                      : ''
+                  }
                   ${
                     showCondChange && nextCond
                       ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;">
@@ -587,6 +618,10 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
   const selectedCatId = state.selectedInventoryCategory || null;
   const items = selectedProjectId ? state.projectInventoryByProject?.[selectedProjectId] || [] : [];
   const cartCount = (state.inventoryCart || []).length;
+  const selectedProjObj = (state.projects || []).find((p) => p.id === selectedProjectId && !p.deleted) || null;
+  const canDirectOnProj =
+    !!selectedProjObj &&
+    canDirectProjectEntryOnProject(selectedProjObj, state.capabilities, state.userEmail, state.userUid);
 
   const filtered = items
     .filter((it) => {
@@ -598,6 +633,8 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
         String(it.brand || '').toLowerCase().includes(cleanSearch) ||
         String(it.location || '').toLowerCase().includes(cleanSearch) ||
         String(it.groupName || '').toLowerCase().includes(cleanSearch) ||
+        String(it.documentRef || '').toLowerCase().includes(cleanSearch) ||
+        String(it.supplierName || '').toLowerCase().includes(cleanSearch) ||
         String(it.notes || '').toLowerCase().includes(cleanSearch)
       );
     })
@@ -613,6 +650,13 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
       ? inventoryConditionMeta(item.condition, item.category)
       : null;
     const alerts = evaluateInventoryItemAlerts(item);
+    const originMeta = projectInventoryOriginMeta(item.originType);
+    const docSupplierText = [
+      item.documentRef ? `Doc: ${item.documentRef}` : '',
+      item.supplierName || '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
 
     return `
       <article class="inv-product-card">
@@ -628,7 +672,7 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
         <div class="inv-product-body">
           <div class="inv-product-name" title="${esc(item.name)}">${esc(item.name)}</div>
           <div class="inv-meta-chips">
-            <span class="inv-area-tag">En Proyecto</span>
+            <span class="inv-origin-pill">${esc(originMeta.shortBadge)}</span>
             ${item.location ? `<span class="inv-loc-tag">📍 ${esc(item.location)}</span>` : ''}
             ${item.brand ? `<span class="inv-brand-tag">${esc(item.brand)}</span>` : ''}
             ${
@@ -639,10 +683,18 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
           </div>
           ${renderAlertBadgesForItem(item, alerts)}
           ${
+            originMeta.id !== 'BODEGA_DESPACHO'
+              ? canDirectOnProj
+                ? `<button type="button" class="inv-reconcile-pill ${item.reconciledWithWarehouse ? 'is-done' : ''}" data-inv-action="toggle-proj-reconciled" data-pid="${esc(selectedProjectId)}" data-item-id="${esc(item.id)}" data-reconciled="${item.reconciledWithWarehouse ? 'true' : 'false'}">${item.reconciledWithWarehouse ? '✓ Conciliado' : 'Pendiente conciliar'}</button>`
+                : `<span class="inv-reconcile-pill ${item.reconciledWithWarehouse ? 'is-done' : ''}">${item.reconciledWithWarehouse ? '✓ Conciliado' : 'Pendiente conciliar'}</span>`
+              : ''
+          }
+          ${
             item.code
               ? `<div class="inv-product-code">Cód. ${esc(item.code)}</div>`
               : `<div class="inv-product-code is-muted">${esc(cat.shortLabel)}</div>`
           }
+          ${docSupplierText ? `<div class="inv-product-notes">🧾 ${esc(docSupplierText)}</div>` : ''}
           ${item.notes ? `<div class="inv-product-notes">${esc(item.notes)}</div>` : ''}
         </div>
       </article>
@@ -681,6 +733,18 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
           </div>`
         : ''
     }
+    <div class="${canDirectOnProj ? 'modal-actions-2' : ''}">
+      <button type="button" class="btn btn-tonal btn-sm ${canDirectOnProj ? '' : 'btn-block'}" data-inv-action="open-excel-export" data-proj-id="${esc(selectedProjectId)}">
+        📊 Exportar Excel
+      </button>
+      ${
+        canDirectOnProj
+          ? `<button type="button" class="btn btn-primary btn-sm" data-inv-action="open-direct-entry" data-proj-id="${esc(selectedProjectId)}">
+              + Ingreso directo
+            </button>`
+          : ''
+      }
+    </div>
     <div class="chips-scroll" style="margin-bottom:4px;">
       <button type="button" class="chip ${!selectedCatId ? 'selected' : ''}" data-inv-action="pick-category" data-cat-id="">Todas (${items.length})</button>
       <button type="button" class="chip ${state.inventoryGroupSimilar !== false ? 'selected' : ''}" data-inv-action="toggle-group-similar">🗂️ Agrupados</button>
@@ -695,12 +759,19 @@ function renderProjectInventoryTabHtml(state, selectedProjectId, access) {
         ? `<div class="card" style="text-align:center;padding:28px 16px;">
             <div style="font-size:32px;margin-bottom:6px;">🛠️</div>
             <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">${items.length === 0 ? 'Sin stock asignado al proyecto' : 'Sin coincidencias'}</div>
-            <div class="muted" style="margin-bottom:12px;">${items.length === 0 ? 'Solicita materiales desde la pestaña Bodega o espera el despacho del Bodeguero.' : 'Prueba con otra categoría o término de búsqueda.'}</div>
-            ${
-              access.canRequestViaCart
-                ? `<button type="button" class="btn btn-primary btn-sm" data-inv-action="set-proj-tab" data-tab="warehouse">Ir a Bodega y solicitar</button>`
-                : ''
-            }
+            <div class="muted" style="margin-bottom:12px;">${items.length === 0 ? 'Solicita materiales desde la pestaña Bodega o registra un ingreso directo.' : 'Prueba con otra categoría o término de búsqueda.'}</div>
+            <div class="list-stack" style="gap:8px;max-width:280px;margin:0 auto;">
+              ${
+                canDirectOnProj
+                  ? `<button type="button" class="btn btn-primary btn-sm" data-inv-action="open-direct-entry" data-proj-id="${esc(selectedProjectId)}">+ Ingreso directo (sin descontar Bodega)</button>`
+                  : ''
+              }
+              ${
+                access.canRequestViaCart
+                  ? `<button type="button" class="btn btn-tonal btn-sm" data-inv-action="set-proj-tab" data-tab="warehouse">Ir a Bodega y solicitar</button>`
+                  : ''
+              }
+            </div>
           </div>`
         : `${groupedProjHtml ? `<div class="list-stack">${groupedProjHtml}</div>` : ''}${ungroupedProjHtml ? `<div class="inv-product-grid">${ungroupedProjHtml}</div>` : ''}`
     }
@@ -748,13 +819,24 @@ function renderInventoryDynamicContentHtml(state) {
     }
 
     const alertStrip = renderAlertStripWrapper(items, pendingRequestsCount);
+    const hasDirectPerm = access.canDirectProjectEntry && activeProjects.length > 0;
     const warehouseToolsRow = access.canEditWarehouse
-      ? `<div class="inv-actions-3">
-          <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-excel-import">📊 Cargar Excel</button>
-          <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-inv-backups">🕒 Backups (${(state.inventoryBackups || []).length})</button>
-          <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-group-assign">🗂️ Agrupar</button>
+      ? `<div class="list-stack" style="gap:6px;">
+          <div class="inv-actions-3">
+            <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-excel-import">📊 Cargar Excel</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-inv-backups">🕒 Backups (${(state.inventoryBackups || []).length})</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-group-assign">🗂️ Agrupar</button>
+          </div>
+          <div class="${hasDirectPerm ? 'modal-actions-2' : ''}">
+            <button type="button" class="btn btn-tonal btn-sm ${hasDirectPerm ? '' : 'btn-block'}" data-inv-action="open-excel-export">📤 Exportar Excel</button>
+            ${
+              hasDirectPerm
+                ? `<button type="button" class="btn btn-tonal btn-sm" data-inv-action="open-direct-entry">+ Directo Proyecto</button>`
+                : ''
+            }
+          </div>
         </div>`
-      : '';
+      : `<button type="button" class="btn btn-tonal btn-sm btn-block" data-inv-action="open-excel-export">📤 Exportar Excel</button>`;
 
     if (!selectedCatId && !cleanSearch && stockFilter === 'ALL') {
       return `
@@ -1147,6 +1229,43 @@ export function bindInventoryEvents(root, getState, { setState }) {
         actorName,
         existingItemCount: (state.inventoryItems || []).length,
       });
+    } else if (act === 'open-excel-export') {
+      openInventoryExcelExportModal(state, btn.dataset.projId || '');
+    } else if (act === 'open-direct-entry') {
+      const allowedProjects = activeProjects.filter((p) =>
+        canDirectProjectEntryOnProject(p, state.capabilities, state.userEmail, state.userUid)
+      );
+      if (!access.canDirectProjectEntry || allowedProjects.length === 0) {
+        showToast('Solo Bodeguero, Platinum o Gold en su proyecto pueden registrar ingresos directos.');
+        return;
+      }
+      const targetPid = btn.dataset.projId || state.warehouseSelectedProjectId || '';
+      const initialProj = allowedProjects.find((p) => p.id === targetPid) || allowedProjects[0];
+      openDirectProjectEntryModal({
+        project: initialProj,
+        projects: allowedProjects,
+        catalogItems: state.inventoryItems || [],
+        savedBrands: collectSavedBrandNames(state),
+        actorName,
+      });
+    } else if (act === 'toggle-proj-reconciled') {
+      const pid = btn.dataset.pid || '';
+      const itemId = btn.dataset.itemId || '';
+      const curReconciled = btn.dataset.reconciled === 'true';
+      const targetProj = activeProjects.find((p) => p.id === pid);
+      if (
+        !targetProj ||
+        !canDirectProjectEntryOnProject(targetProj, state.capabilities, state.userEmail, state.userUid)
+      ) {
+        showToast('Solo Bodeguero, Platinum o Gold pueden marcar conciliación.');
+        return;
+      }
+      try {
+        await toggleProjectInventoryReconciled(pid, itemId, !curReconciled);
+        showToast(!curReconciled ? 'Marcado como conciliado con Bodega' : 'Marcado como pendiente de conciliar');
+      } catch (err) {
+        showToast(err?.message || 'No se pudo actualizar conciliación');
+      }
     } else if (act === 'open-inv-backups') {
       if (!access.canEditWarehouse) return;
       openInventoryBackupsModal(state.inventoryBackups || []);

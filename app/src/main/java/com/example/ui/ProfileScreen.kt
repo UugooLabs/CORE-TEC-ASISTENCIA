@@ -98,6 +98,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -116,6 +117,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.auth.signOut
 import com.example.data.BackupBundle
@@ -172,6 +176,7 @@ import com.example.ui.theme.ThemeMode
 import com.example.update.ApkDownloadState
 import com.example.update.ApkUpdateDownloader
 import com.example.update.formatApkBytesMb
+import com.example.update.readInstalledAppPackageInfo
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -223,14 +228,36 @@ fun ProfileScreen(
   val workspaceCodeCatalog by viewModel.workspaceCodeCatalog.collectAsStateWithLifecycle()
   val attendanceReminderConfig by viewModel.attendanceReminderConfig.collectAsStateWithLifecycle()
   val appReleaseInfo by viewModel.appReleaseInfo.collectAsStateWithLifecycle()
+  val dismissedReleaseKey by viewModel.dismissedAppReleaseKey.collectAsStateWithLifecycle()
+  val completedReleaseKey by viewModel.completedAppReleaseKey.collectAsStateWithLifecycle()
   val apkDownloadState by ApkUpdateDownloader.state.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
 
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  var installedAppInfo by remember { mutableStateOf(readInstalledAppPackageInfo(context)) }
   val scope = rememberCoroutineScope()
   val credentialManager = remember(context) { CredentialManager.create(context) }
   val snackbarHostState = remember { SnackbarHostState() }
+
+  DisposableEffect(lifecycleOwner, viewModel, context) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        installedAppInfo = readInstalledAppPackageInfo(context)
+        viewModel.syncInstalledAppUpdateStatus(context)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
+
+  LaunchedEffect(appReleaseInfo) {
+    installedAppInfo = readInstalledAppPackageInfo(context)
+    viewModel.syncInstalledAppUpdateStatus(context)
+  }
 
   var hasNotificationPermission by remember {
     mutableStateOf(AttendanceNotificationHelper.hasNotificationPermission(context))
@@ -660,24 +687,46 @@ fun ProfileScreen(
           }
         }
 
-        val currentUpdate = appReleaseInfo?.takeIf { it.hasUpdateFor(BuildConfig.VERSION_CODE) }
+        val currentUpdate = appReleaseInfo?.takeIf {
+          it.shouldShowPrompt(
+            installedVersionCode = installedAppInfo.versionCode,
+            installedVersionName = installedAppInfo.versionName,
+            completedReleaseKey = completedReleaseKey,
+            dismissedReleaseKey = dismissedReleaseKey,
+            ignoreDismissed = true,
+          )
+        }
         if (currentUpdate != null) {
           item {
             AppUpdateAvailableCard(
               release = currentUpdate,
-              installedVersionName = BuildConfig.VERSION_NAME,
-              installedVersionCode = BuildConfig.VERSION_CODE,
+              installedVersionName = installedAppInfo.versionName,
+              installedVersionCode = installedAppInfo.versionCode,
               downloadState = apkDownloadState,
               onDownload = {
+                viewModel.noteUpdateInstallInitiated(context, currentUpdate)
                 ApkUpdateDownloader.startDownload(
                   context = context,
                   url = currentUpdate.apkDownloadUrl,
                   versionName = currentUpdate.latestVersionName,
+                  releaseKey = currentUpdate.releaseKey(),
                 )
               },
-              onInstallApk = { file -> ApkUpdateDownloader.installApk(context, file) },
-              onOpenDownloads = { ApkUpdateDownloader.openDownloads(context) },
-              onOpenFallbackLink = { ApkUpdateDownloader.openInBrowser(context, currentUpdate.apkDownloadUrl) },
+              onInstallApk = { file ->
+                viewModel.noteUpdateInstallInitiated(context, currentUpdate)
+                ApkUpdateDownloader.installApk(context, file)
+              },
+              onOpenDownloads = {
+                viewModel.noteUpdateInstallInitiated(context, currentUpdate)
+                ApkUpdateDownloader.openDownloads(context)
+              },
+              onOpenFallbackLink = {
+                viewModel.noteUpdateInstallInitiated(context, currentUpdate)
+                ApkUpdateDownloader.openInBrowser(context, currentUpdate.apkDownloadUrl)
+              },
+              onMarkInstalled = {
+                viewModel.markAppReleaseCompleted(currentUpdate)
+              },
             )
           }
         }
@@ -717,7 +766,7 @@ fun ProfileScreen(
               onToggleExpanded = { inboxExpanded = !inboxExpanded },
               historyExpanded = inboxHistoryExpanded,
               onToggleHistory = { inboxHistoryExpanded = !inboxHistoryExpanded },
-              showLocationSummary = capabilities.canApproveAllAttendanceRequests,
+              showLocationSummary = capabilities.isNonCorporateAdmin,
               isMutating = isMutating,
               onApprove = { viewModel.approveAttendanceRequest(it) },
               onReject = { req ->
@@ -763,7 +812,7 @@ fun ProfileScreen(
             workerProfiles = workerProfiles,
             allProjects = allProjects,
             todayKey = todayKey,
-            showLocationSummary = capabilities.canApproveAllAttendanceRequests,
+            showLocationSummary = capabilities.isNonCorporateAdmin,
             onRegisterHoursForDate = { dk ->
               openCalendarRegisterDialog(dk, cleanUserEmail, resolvedSelf.bestDisplayName())
             },
@@ -790,7 +839,7 @@ fun ProfileScreen(
               onToggleExpanded = { inboxExpanded = !inboxExpanded },
               historyExpanded = inboxHistoryExpanded,
               onToggleHistory = { inboxHistoryExpanded = !inboxHistoryExpanded },
-              showLocationSummary = capabilities.canApproveAllAttendanceRequests,
+              showLocationSummary = capabilities.isNonCorporateAdmin,
               isMutating = isMutating,
               onApprove = { viewModel.approveAttendanceRequest(it) },
               onReject = { req ->
@@ -1059,8 +1108,8 @@ fun ProfileScreen(
           item {
             AppReleasePublisherCard(
               currentRelease = appReleaseInfo,
-              installedVersionCode = BuildConfig.VERSION_CODE,
-              installedVersionName = BuildConfig.VERSION_NAME,
+              installedVersionCode = installedAppInfo.versionCode,
+              installedVersionName = installedAppInfo.versionName,
               expanded = releasePublisherExpanded,
               telegramConfigured = TelegramBotClient.isConfigured(),
               onToggle = { releasePublisherExpanded = !releasePublisherExpanded },
@@ -1157,10 +1206,10 @@ fun ProfileScreen(
   if (showPublishReleaseDialog) {
     PublishAppReleaseDialog(
       currentRelease = appReleaseInfo,
-      installedVersionCode = BuildConfig.VERSION_CODE,
+      installedVersionCode = installedAppInfo.versionCode,
       isMutating = isMutating,
       onDismiss = { showPublishReleaseDialog = false },
-      onPublish = { code, name, url, notes, mandatory, notifyTelegram ->
+      onPublish = { code, name, url, notes, mandatory, notifyTelegram, markSelfInstalled ->
         viewModel.publishAppRelease(
           versionCode = code,
           versionName = name,
@@ -1168,6 +1217,7 @@ fun ProfileScreen(
           releaseNotes = notes,
           mandatory = mandatory,
           notifyTelegram = notifyTelegram,
+          markSelfInstalled = markSelfInstalled,
           onSuccess = { showPublishReleaseDialog = false },
         )
       },
@@ -1384,7 +1434,7 @@ fun ProfileScreen(
       isAnyAdmin = isAnyAdmin,
       isSelf = isSelfProfile,
       showMonthlyStats = isSelfProfile || isAnyAdmin,
-      showLocationSummary = capabilities.canApproveAllAttendanceRequests,
+      showLocationSummary = capabilities.isNonCorporateAdmin,
       googlePhotoFallback = if (isSelfProfile) userPhotoUrl.ifBlank { collabPhoto } else collabPhoto,
       isMutating = isMutating,
       onPrevMonth = { viewModel.shiftAttendanceMonth(-1) },
@@ -1454,6 +1504,7 @@ fun ProfileScreen(
       activeAdminProjects = activeAdminProjects,
       signedInUserEmail = userEmail,
       signedInUserPhotoUrl = userPhotoUrl,
+      canEditAttendanceApprover = capabilities.isPlatinumEffective,
       isSaving = isMutating,
       onSave = { updated, assignedIds ->
         viewModel.saveWorkerProfile(
@@ -3881,6 +3932,7 @@ private fun AppUpdateAvailableCard(
   onInstallApk: (File) -> Unit,
   onOpenDownloads: () -> Unit,
   onOpenFallbackLink: () -> Unit,
+  onMarkInstalled: () -> Unit,
 ) {
   Surface(
     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
@@ -3964,8 +4016,18 @@ private fun AppUpdateAvailableCard(
           }
         }
         is ApkDownloadState.Completed -> {
+          if (downloadState.packageMismatch) {
+            Text(
+              text = "El APK descargado corresponde a otro paquete distinto y no coincide con esta aplicación.",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+              color = MaterialTheme.colorScheme.error,
+            )
+          }
           Text(
-            text = "Descarga completa. Si el instalador no se abrió automáticamente, toca Instalar APK.",
+            text = downloadState.archiveVersionCode?.let { code ->
+              val vLabel = downloadState.archiveVersionName.ifBlank { release.latestVersionName }
+              "APK descargado: v$vLabel (código $code). Si el instalador no se abrió, toca Instalar APK."
+            } ?: "Descarga completa. Si el instalador no se abrió automáticamente, toca Instalar APK.",
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
             color = MaterialTheme.colorScheme.onPrimaryContainer,
           )
@@ -4048,6 +4110,17 @@ private fun AppUpdateAvailableCard(
             Text("Descargar APK v${release.latestVersionName}")
           }
         }
+      }
+      TextButton(
+        onClick = onMarkInstalled,
+        modifier = Modifier
+          .align(Alignment.End)
+          .height(48.dp)
+          .testTag("profile_update_mark_installed_button"),
+      ) {
+        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(4.dp))
+        Text("Ya tengo esta versión instalada")
       }
     }
   }
@@ -4202,6 +4275,7 @@ private fun PublishAppReleaseDialog(
     releaseNotes: String,
     mandatory: Boolean,
     notifyTelegram: Boolean,
+    markSelfInstalled: Boolean,
   ) -> Unit,
 ) {
   val suggestedCode = maxOf(
@@ -4218,6 +4292,7 @@ private fun PublishAppReleaseDialog(
   var notesText by remember(currentRelease) { mutableStateOf(currentRelease?.releaseNotes.orEmpty()) }
   var mandatory by remember(currentRelease) { mutableStateOf(currentRelease?.mandatory ?: false) }
   var notifyTelegram by remember { mutableStateOf(true) }
+  var markSelfInstalled by remember { mutableStateOf(false) }
   var validationError by remember { mutableStateOf<String?>(null) }
 
   AlertDialog(
@@ -4312,6 +4387,22 @@ private fun PublishAppReleaseDialog(
           )
           Switch(checked = notifyTelegram, onCheckedChange = { notifyTelegram = it })
         }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text(
+            text = "Ya tengo esta versión instalada en este teléfono",
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            modifier = Modifier.weight(1f),
+          )
+          Switch(
+            checked = markSelfInstalled,
+            onCheckedChange = { markSelfInstalled = it },
+            modifier = Modifier.testTag("release_mark_self_installed_switch"),
+          )
+        }
         validationError?.let { err ->
           Text(
             text = err,
@@ -4335,7 +4426,15 @@ private fun PublishAppReleaseDialog(
               validationError = "Ingresa el nombre de versión (ej. 1.1)."
             cleanUrl.length < 10 || !cleanUrl.startsWith("https://") || cleanUrl.any(Char::isWhitespace) ->
               validationError = "Ingresa una URL HTTPS válida sin espacios."
-            else -> onPublish(code, cleanName, cleanUrl, notesText.trim(), mandatory, notifyTelegram)
+            else -> onPublish(
+              code,
+              cleanName,
+              cleanUrl,
+              notesText.trim(),
+              mandatory,
+              notifyTelegram,
+              markSelfInstalled,
+            )
           }
         },
         modifier = Modifier.testTag("publish_release_confirm_button"),

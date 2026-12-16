@@ -21,10 +21,14 @@ import com.example.model.AttendanceModality
 import com.example.model.AttendanceRecord
 import com.example.model.AttendanceReminderConfig
 import com.example.model.AttendanceWorkType
+import com.example.model.BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE
 import com.example.model.BackupRecord
 import com.example.model.CollaboratorDirectoryEntry
 import com.example.model.CollaboratorRole
+import com.example.model.ConsumableDailyDraftInput
 import com.example.model.ConsumableList
+import com.example.model.ConsumableTemplate
+import com.example.model.ConsumableTemplateItem
 import com.example.model.CrewMember
 import com.example.model.CustomAttendanceActivity
 import com.example.model.DeletedTaskEntry
@@ -34,8 +38,10 @@ import com.example.model.InventoryBrand
 import com.example.model.InventoryCategory
 import com.example.model.InventoryCondition
 import com.example.model.InventoryDestinationType
+import com.example.model.InventoryEgresoReason
 import com.example.model.InventoryExcelImportReport
 import com.example.model.InventoryExcelParseResult
+import com.example.model.InventoryIngresoReason
 import com.example.model.InventoryItem
 import com.example.model.InventoryMovement
 import com.example.model.InventoryRequest
@@ -44,6 +50,7 @@ import com.example.model.InventoryUnit
 import com.example.model.OvertimePolicy
 import com.example.model.Project
 import com.example.model.ProjectInventoryItem
+import com.example.model.ProjectInventoryOrigin
 import com.example.model.ProjectType
 import com.example.model.RolePreviewOption
 import com.example.model.STANDALONE_BODEGA_PROJECT_ID
@@ -54,6 +61,7 @@ import com.example.model.WorkspaceCodeCatalog
 import com.example.model.allowsCrewSelection
 import com.example.model.buildAppReleaseTelegramHtmlMessage
 import com.example.model.buildAttendanceTelegramHtmlMessage
+import com.example.model.canDirectProjectEntryOnProject
 import com.example.model.createStandaloneAttendanceProject
 import com.example.model.deduplicateCrewMembersByEmailAndName
 import com.example.model.eligibleConsumableProjectsForUser
@@ -63,12 +71,16 @@ import com.example.model.isOfficialBodegueroMember
 import com.example.model.isStandaloneAttendanceProjectId
 import com.example.model.normalizeUserCode
 import com.example.model.predefinedProjectCrewMembers
+import com.example.model.resolveAttendanceDayReminderMarkStatus
 import com.example.model.resolveWorkerProfileForIdentity
 import com.example.model.scheduledWindowForPolicyDate
 import com.example.model.suggestCrewFromPreviousDay
 import com.example.notifications.AttendanceReminderManager
 import com.example.telegram.TelegramBotClient
 import com.example.telegram.TelegramDailyDispatcher
+import com.example.update.ApkDownloadState
+import com.example.update.ApkUpdateDownloader
+import com.example.update.readInstalledAppPackageInfo
 import java.lang.ref.WeakReference
 import com.example.ui.theme.ThemeMode
 import com.google.firebase.Firebase
@@ -410,7 +422,8 @@ class ProjectsViewModel(
       rawWorkerProfilesState,
       backupsState,
       _rolePreviewOption,
-    ) { rawProj, rawFichas, backups, preview ->
+      workspaceAdminsConfig,
+    ) { rawProj, rawFichas, backups, preview, adminsCfg ->
       val allProjects = (rawProj as? UiState.Success)?.data ?: emptyList()
       val activeProjects = allProjects.filter { !it.deleted }
       val fichas = (rawFichas as? UiState.Success)?.data ?: emptyList()
@@ -453,6 +466,15 @@ class ProjectsViewModel(
         activePreview != null -> activePreview.simulatedAdminTier
         else -> realTier
       }
+      val realCanApproveAttendance = realIsAdmin &&
+        realTier != AdminTier.CORPORATE &&
+        (selfFicha?.canApproveAttendance != false) &&
+        cleanSelfEmail !in adminsCfg.disabledAttendanceApproverEmails
+      val effectiveCanApproveAttendance = when {
+        activePreview != null ->
+          activePreview.simulatedRole.isAdminRole && activePreview.simulatedAdminTier != AdminTier.CORPORATE
+        else -> realCanApproveAttendance
+      }
       EffectiveUserCapabilities(
         isRealPlatinum = isRealPlatinum,
         realAdminTier = realTier,
@@ -466,6 +488,7 @@ class ProjectsViewModel(
         isBodegueroEffective = effectiveBodeguero,
         isTemporaryBodeguero = effectiveTempBodeguero,
         isOfficialBodeguero = effectiveOfficialBodeguero,
+        canApproveAttendance = effectiveCanApproveAttendance,
       )
     }.stateIn(
       scope = viewModelScope,
@@ -536,6 +559,19 @@ class ProjectsViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = emptyList(),
+      )
+
+  val consumableTemplatesState: StateFlow<List<ConsumableTemplate>> =
+    repository.observeConsumableTemplates()
+      .map { remote -> listOf(BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE) + remote }
+      .catch { error ->
+        Log.w(TAG, "Error observing consumable templates", error)
+        emit(listOf(BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE))
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = listOf(BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE),
       )
 
   val collaboratorDirectory: StateFlow<List<CollaboratorDirectoryEntry>> =
@@ -694,10 +730,80 @@ class ProjectsViewModel(
         initialValue = "",
       )
 
+  val completedAppReleaseKey: StateFlow<String> =
+    preferencesStore.completedAppReleaseKey
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = "",
+      )
+
   fun dismissAppRelease(release: AppReleaseInfo) {
-    val key = "${release.latestVersionCode}|${release.apkDownloadUrl.trim()}"
+    val key = release.releaseKey()
+    if (key.isBlank()) return
     viewModelScope.launch {
       preferencesStore.setDismissedAppReleaseKey(key)
+    }
+  }
+
+  fun noteUpdateInstallInitiated(context: Context, release: AppReleaseInfo) {
+    val appCtx = context.applicationContext
+    appContextRef = WeakReference(appCtx)
+    val installedInfo = readInstalledAppPackageInfo(appCtx)
+    val relKey = release.releaseKey()
+    if (relKey.isBlank()) return
+    viewModelScope.launch {
+      preferencesStore.setPendingUpdateInstall(
+        releaseKey = relKey,
+        prevPackageLastUpdateTimeMillis = installedInfo.lastUpdateTimeMillis,
+      )
+    }
+  }
+
+  fun markAppReleaseCompleted(release: AppReleaseInfo) {
+    val relKey = release.releaseKey()
+    if (relKey.isBlank()) return
+    viewModelScope.launch {
+      preferencesStore.setCompletedAppReleaseKey(relKey)
+      appContextRef?.get()?.let { ApkUpdateDownloader.clearCachedUpdates(it) }
+      ApkUpdateDownloader.reset()
+      _feedbackMessage.value = "Actualización v${release.latestVersionName} marcada como instalada"
+    }
+  }
+
+  fun syncInstalledAppUpdateStatus(context: Context) {
+    val appCtx = context.applicationContext
+    appContextRef = WeakReference(appCtx)
+    val installedInfo = readInstalledAppPackageInfo(appCtx)
+    viewModelScope.launch {
+      val pendingKey = preferencesStore.pendingUpdateInstallReleaseKey.first()
+      val prevUpdateMs = preferencesStore.pendingUpdateInstallPrevUpdateTime.first()
+      val currentRelease = appReleaseInfo.value
+      val pendingMatchesCurrent = currentRelease == null ||
+        pendingKey == currentRelease.releaseKey() ||
+        pendingKey == currentRelease.legacyReleaseKey()
+      if (pendingKey.isNotBlank() &&
+        pendingMatchesCurrent &&
+        prevUpdateMs > 0L &&
+        installedInfo.lastUpdateTimeMillis > prevUpdateMs
+      ) {
+        preferencesStore.setCompletedAppReleaseKey(pendingKey)
+        ApkUpdateDownloader.clearCachedUpdates(appCtx)
+        ApkUpdateDownloader.reset()
+        _feedbackMessage.value = "Aplicación actualizada correctamente"
+      } else if (currentRelease != null &&
+        !currentRelease.hasUpdateFor(installedInfo.versionCode, installedInfo.versionName)
+      ) {
+        if (pendingKey.isNotBlank()) {
+          preferencesStore.clearPendingUpdateInstall()
+        }
+        if (ApkUpdateDownloader.state.value is ApkDownloadState.Completed) {
+          ApkUpdateDownloader.clearCachedUpdates(appCtx)
+          ApkUpdateDownloader.reset()
+        }
+      } else if (pendingKey.isNotBlank() && !pendingMatchesCurrent) {
+        preferencesStore.clearPendingUpdateInstall()
+      }
     }
   }
 
@@ -781,8 +887,33 @@ class ProjectsViewModel(
       }
     }
     viewModelScope.launch {
-      combine(allAttendanceState, allApprovalRequestsState) { records, requests ->
-        records.size to requests.count { it.resolvedStatus == ApprovalStatus.PENDING }
+      combine(
+        allAttendanceState,
+        allApprovalRequestsState,
+        projectsState,
+        workerProfilesState,
+      ) { records, requests, projState, profiles ->
+        val todayKey = todayDateKey()
+        val todayRecordsSig = records
+          .asSequence()
+          .filter { it.dateKey == todayKey }
+          .map { "${it.id}|${it.projectId}|${it.entryTime}|${it.exitTime}|${it.workType}|${it.userId}|${it.userEmail}" }
+          .sorted()
+          .joinToString(";")
+        val todayPendingSig = requests
+          .asSequence()
+          .filter { it.dateKey == todayKey && it.resolvedStatus == ApprovalStatus.PENDING }
+          .map {
+            "${it.id}|${it.projectId}|${it.requestType}|${it.entryTime}|${it.exitTime}|${it.workType}|${it.targetUserEmail}|${it.userCode}|${it.requesterEmail}"
+          }
+          .sorted()
+          .joinToString(";")
+        val projectsSig = ((projState as? UiState.Success)?.data ?: emptyList())
+          .asSequence()
+          .map { "${it.id}|${it.attendanceExemptEmails.joinToString(",")}" }
+          .sorted()
+          .joinToString(";")
+        listOf(todayKey, todayRecordsSig, todayPendingSig, projectsSig, profiles.size.toString())
       }.distinctUntilChanged().collect {
         appContextRef?.get()?.let { ctx ->
           syncAttendanceReminders(ctx)
@@ -985,7 +1116,8 @@ class ProjectsViewModel(
       effectiveCapabilities.value.canApproveAllAttendanceRequests
     } else {
       project.isAdmin(currentUserEmail, currentUserId) &&
-        project.adminTierForEmail(currentUserEmail) != AdminTier.CORPORATE
+        project.adminTierForEmail(currentUserEmail) != AdminTier.CORPORATE &&
+        effectiveCapabilities.value.canApproveAttendance
     }
 
   fun effectiveIsSupervisor(
@@ -1715,7 +1847,7 @@ class ProjectsViewModel(
     viewModelScope.launch {
       preferencesStore.saveOvertimePolicyForProject(project.id, policy)
       if (isStandaloneAttendanceProjectId(project.id)) {
-        if (effectiveCapabilities.value.canApproveAllAttendanceRequests) {
+        if (effectiveCapabilities.value.isNonCorporateAdmin) {
           val result = repository.updateWorkspaceSchedulePolicy(
             targetId = project.id,
             policy = policy,
@@ -1749,7 +1881,7 @@ class ProjectsViewModel(
   }
 
   fun saveWorkspaceCodeCatalog(catalog: WorkspaceCodeCatalog) {
-    if (!effectiveCapabilities.value.canApproveAllAttendanceRequests) {
+    if (!effectiveCapabilities.value.isNonCorporateAdmin) {
       _feedbackMessage.value = "Solo Administrativo Platinum o Gold puede modificar códigos"
       return
     }
@@ -1768,7 +1900,7 @@ class ProjectsViewModel(
   }
 
   fun saveAttendanceMarkingSettings(settings: AttendanceMarkingSettings) {
-    if (!effectiveCapabilities.value.canApproveAllAttendanceRequests) {
+    if (!effectiveCapabilities.value.isNonCorporateAdmin) {
       _feedbackMessage.value = "Solo Administrativo Platinum o Gold puede modificar ajustes de marcado"
       return
     }
@@ -1837,51 +1969,23 @@ class ProjectsViewModel(
     val todayKey = todayDateKey()
     val calTomorrow = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
     val tomorrowKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(calTomorrow.time)
-    val myTodayRecords = allAttendanceState.value.filter { rec ->
-      rec.dateKey == todayKey &&
-        ((currentUserId.isNotBlank() && rec.userId == currentUserId) ||
-          (cleanEmail.isNotBlank() && rec.normalizedEmail == cleanEmail))
-    }
-    val myFichaCode = normalizeUserCode(
-      resolveWorkerProfileForIdentity(workerProfilesState.value, cleanEmail)?.userCode.orEmpty()
+    val markStatus = resolveAttendanceDayReminderMarkStatus(
+      dateKey = todayKey,
+      userId = currentUserId,
+      userEmail = cleanEmail,
+      allRecords = allAttendanceState.value,
+      allApprovalRequests = allApprovalRequestsState.value,
+      workerProfiles = workerProfilesState.value,
     )
-    val myPendingToday = allApprovalRequestsState.value.filter { req ->
-      val reqType = req.resolvedType
-      req.dateKey == todayKey &&
-        req.resolvedStatus == ApprovalStatus.PENDING &&
-        (reqType == ApprovalRequestType.ENTRY ||
-          reqType == ApprovalRequestType.MANUAL_ENTRY ||
-          reqType == ApprovalRequestType.PAST_DATE) &&
-        run {
-          val targetEmail = req.targetUserEmail.trim().lowercase(Locale.ROOT)
-            .ifBlank { req.requesterEmail.trim().lowercase(Locale.ROOT) }
-          val targetCode = normalizeUserCode(req.userCode)
-          (cleanEmail.isNotBlank() && targetEmail == cleanEmail) ||
-            (myFichaCode.isNotBlank() && targetCode.isNotBlank() && targetCode == myFichaCode)
-        }
-    }
-
-    val isHomeToday = myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.CASA } ||
-      myPendingToday.any { it.resolvedWorkType == AttendanceWorkType.CASA }
-    val hasEntry = isHomeToday ||
-      myTodayRecords.any { it.entryTime.isNotBlank() } ||
-      myPendingToday.any { it.entryTime.isNotBlank() }
-    val hasExit = isHomeToday ||
-      myTodayRecords.any { it.exitTime.isNotBlank() } ||
-      myPendingToday.any { it.exitTime.isNotBlank() }
+    val hasEntry = markStatus.hasEntryMarked
+    val hasExit = markStatus.hasExitMarked
 
     val effectivePolicyId = when {
-      caps.isCorporateSolo ||
-        myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.OFICINA } ||
-        myPendingToday.any { it.resolvedWorkType == AttendanceWorkType.OFICINA } ->
-        STANDALONE_OFICINA_PROJECT_ID
-      caps.isBodegueroSolo ||
-        myTodayRecords.any { it.resolvedWorkType == AttendanceWorkType.BODEGA } ||
-        myPendingToday.any { it.resolvedWorkType == AttendanceWorkType.BODEGA } ->
-        STANDALONE_BODEGA_PROJECT_ID
-      else -> myTodayRecords.firstOrNull { it.projectId.isNotBlank() }?.projectId
-        ?: myPendingToday.firstOrNull { it.projectId.isNotBlank() }?.projectId
-        ?: targetProjId
+      caps.isCorporateSolo || markStatus.isOfficeToday -> STANDALONE_OFICINA_PROJECT_ID
+      caps.isBodegueroSolo || markStatus.isWarehouseToday -> STANDALONE_BODEGA_PROJECT_ID
+      else -> markStatus.matchedRecordProjectId.ifBlank {
+        markStatus.matchedPendingProjectId.ifBlank { targetProjId }
+      }
     }
     val matchedProj = activeProjects.firstOrNull { it.id == effectivePolicyId }
     val isSuppressed = effectivePolicyId.isBlank() ||
@@ -4213,6 +4317,7 @@ class ProjectsViewModel(
     releaseNotes: String,
     mandatory: Boolean,
     notifyTelegram: Boolean,
+    markSelfInstalled: Boolean = false,
     onSuccess: () -> Unit = {},
   ) {
     if (!effectiveCapabilities.value.isPlatinumEffective) {
@@ -4246,7 +4351,10 @@ class ProjectsViewModel(
       )
       _isMutating.value = false
       result
-        .onSuccess {
+        .onSuccess { savedRelease ->
+          if (markSelfInstalled) {
+            preferencesStore.setCompletedAppReleaseKey(savedRelease.releaseKey())
+          }
           var telegramDispatched = false
           var telegramQueued = false
           if (notifyTelegram && TelegramBotClient.isConfigured()) {
@@ -4357,6 +4465,9 @@ class ProjectsViewModel(
     item: InventoryItem,
     addQuantity: Double,
     newCondition: InventoryCondition? = null,
+    reason: InventoryIngresoReason = InventoryIngresoReason.COMPRA,
+    documentRef: String = "",
+    counterparty: String = "",
     notes: String = "",
     onSuccess: () -> Unit = {},
   ) {
@@ -4367,13 +4478,16 @@ class ProjectsViewModel(
         item = item,
         addQuantity = addQuantity,
         newCondition = newCondition,
+        reason = reason,
+        documentRef = documentRef,
+        counterparty = counterparty,
         notes = notes,
         actorName = actorName,
       )
       _isMutating.value = false
       result
         .onSuccess {
-          _feedbackMessage.value = "Ingreso registrado en Bodega"
+          _feedbackMessage.value = "Ingreso registrado en Bodega (${reason.label})"
           onSuccess()
         }
         .onFailure { error ->
@@ -4388,6 +4502,9 @@ class ProjectsViewModel(
     destinationType: InventoryDestinationType,
     destinationDetail: String,
     outQuantity: Double,
+    reason: InventoryEgresoReason = if (destinationType == InventoryDestinationType.PROYECTO) InventoryEgresoReason.DESPACHO_PROYECTO else InventoryEgresoReason.OTRO,
+    documentRef: String = "",
+    counterparty: String = "",
     notes: String = "",
     onSuccess: () -> Unit = {},
   ) {
@@ -4400,6 +4517,9 @@ class ProjectsViewModel(
         destinationType = destinationType,
         destinationDetail = destinationDetail,
         outQuantity = outQuantity,
+        reason = reason,
+        documentRef = documentRef,
+        counterparty = counterparty,
         notes = notes,
         actorName = actorName,
       )
@@ -4409,13 +4529,89 @@ class ProjectsViewModel(
           val targetLabel = if (destinationType == InventoryDestinationType.PROYECTO && project != null) {
             " hacia ${project.name}"
           } else {
-            ""
+            " (${reason.label})"
           }
           _feedbackMessage.value = "Egreso registrado$targetLabel"
           onSuccess()
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo registrar el egreso"
+        }
+    }
+  }
+
+  fun registerDirectProjectInventoryEntry(
+    project: Project,
+    catalogItem: InventoryItem? = null,
+    name: String,
+    code: String = "",
+    category: InventoryCategory = InventoryCategory.CONSUMIBLES,
+    quantity: Double,
+    unit: InventoryUnit = InventoryUnit.UNID,
+    brand: String = "",
+    condition: String = "",
+    originType: ProjectInventoryOrigin = ProjectInventoryOrigin.BODEGA_SIN_DESCUENTO,
+    documentRef: String = "",
+    supplierName: String = "",
+    notes: String = "",
+    onSuccess: () -> Unit = {},
+  ) {
+    val caps = effectiveCapabilities.value
+    if (!canDirectProjectEntryOnProject(project, caps, currentUserEmail, currentUserId)) {
+      _feedbackMessage.value = "Solo Bodeguero, Admin Platinum y Admin Gold pueden registrar ingresos directos a proyecto"
+      return
+    }
+    val (actorName, _) = currentActorLabelAndRole()
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.registerDirectProjectInventoryEntry(
+        project = project,
+        catalogItem = catalogItem,
+        name = name,
+        code = code,
+        category = category,
+        quantity = quantity,
+        unit = unit,
+        brand = brand,
+        condition = condition,
+        originType = originType,
+        documentRef = documentRef,
+        supplierName = supplierName,
+        notes = notes,
+        actorName = actorName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val offlineSuffix = if (!repository.isDeviceOnlineNow()) " · En cola offline" else ""
+          _feedbackMessage.value = "Ingreso directo guardado en ${project.name} (${originType.shortBadge})$offlineSuffix"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo registrar el ingreso directo"
+        }
+    }
+  }
+
+  fun toggleProjectInventoryReconciled(
+    projectId: String,
+    inventoryItemId: String,
+    reconciled: Boolean,
+  ) {
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val project = activeProjects.firstOrNull { it.id == projectId }
+    if (!canDirectProjectEntryOnProject(project, effectiveCapabilities.value, currentUserEmail, currentUserId)) {
+      _feedbackMessage.value = "Solo Bodeguero, Platinum o Gold puede conciliar stock en proyecto"
+      return
+    }
+    viewModelScope.launch {
+      val result = repository.toggleProjectInventoryReconciled(projectId, inventoryItemId, reconciled)
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (reconciled) "Marcado como conciliado" else "Marcado como pendiente de conciliar"
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo actualizar estado de conciliación"
         }
     }
   }
@@ -4826,11 +5022,11 @@ class ProjectsViewModel(
       _isMutating.value = false
       result
         .onSuccess {
-          _feedbackMessage.value = "Ítem provisional \"${name.trim()}\" agregado al Borrador"
+          _feedbackMessage.value = "Material \"${name.trim()}\" agregado a la planilla"
           onSuccess()
         }
         .onFailure { error ->
-          _feedbackMessage.value = error.localizedMessage ?: "No se pudo agregar el ítem provisional"
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo agregar el material"
         }
     }
   }
@@ -4842,7 +5038,7 @@ class ProjectsViewModel(
       val result = repository.removeItemFromConsumableList(list, lineItemId)
       _isMutating.value = false
       result
-        .onSuccess { _feedbackMessage.value = "Ítem quitado de la lista" }
+        .onSuccess { _feedbackMessage.value = "Ítem quitado de la planilla" }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo quitar el consumible"
         }
@@ -4896,14 +5092,152 @@ class ProjectsViewModel(
         .onSuccess {
           val offlineSuffix = if (!repository.isDeviceOnlineNow()) " · En cola offline" else ""
           _feedbackMessage.value = if (list.draft) {
-            "Consumo guardado en Borrador (sin descontar stock)$offlineSuffix"
+            "Consumo guardado (solo control en terreno)$offlineSuffix"
           } else {
-            "Consumo registrado y descontado de Bodega$offlineSuffix"
+            "Consumo guardado y descontado de stock$offlineSuffix"
           }
           onSuccess()
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo registrar el consumo"
+        }
+    }
+  }
+
+  fun recordConsumableUsageBatch(
+    list: ConsumableList,
+    dateKey: String,
+    displayDate: String,
+    defaultProcessName: String,
+    draftInputs: List<ConsumableDailyDraftInput>,
+    onSuccess: (Int) -> Unit = {},
+  ) {
+    if (!ensureCanEditConsumableList(list.projectId)) return
+    val (actorName, _) = currentActorLabelAndRole()
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.recordConsumableUsageBatch(
+        list = list,
+        dateKey = dateKey,
+        displayDate = displayDate,
+        defaultProcessName = defaultProcessName,
+        draftInputs = draftInputs,
+        actorName = actorName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess { count ->
+          val offlineSuffix = if (!repository.isDeviceOnlineNow()) " · En cola offline" else ""
+          _feedbackMessage.value = if (list.draft) {
+            "Planilla guardada ($count ítem${if (count == 1) "" else "s"})$offlineSuffix"
+          } else {
+            "$count consumo${if (count == 1) "" else "s"} guardados y descontados$offlineSuffix"
+          }
+          onSuccess(count)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la planilla del día"
+        }
+    }
+  }
+
+  fun bulkAddConsumableLines(
+    list: ConsumableList,
+    templateItems: List<ConsumableTemplateItem>,
+    onSuccess: (Int) -> Unit = {},
+  ) {
+    if (!ensureCanEditConsumableList(list.projectId)) return
+    val catalog = inventoryItemsState.value
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.bulkAddConsumableLines(list, templateItems, catalog)
+      _isMutating.value = false
+      result
+        .onSuccess { added ->
+          _feedbackMessage.value = if (added > 0) {
+            "$added material${if (added == 1) "" else "es"} agregado${if (added == 1) "" else "s"} a la planilla"
+          } else {
+            "Todos los materiales seleccionados ya estaban en la planilla"
+          }
+          onSuccess(added)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudieron cargar los materiales"
+        }
+    }
+  }
+
+  fun quickAddConsumableLineAndMaybeRecord(
+    list: ConsumableList,
+    name: String,
+    unit: InventoryUnit,
+    initialQuantity: Double? = null,
+    dateKey: String = "",
+    displayDate: String = "",
+    processName: String = "",
+    note: String = "",
+    onSuccess: () -> Unit = {},
+  ) {
+    if (!ensureCanEditConsumableList(list.projectId)) return
+    val (actorName, _) = currentActorLabelAndRole()
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.quickAddConsumableLineAndMaybeRecord(
+        list = list,
+        name = name,
+        unit = unit,
+        initialQuantity = initialQuantity,
+        dateKey = dateKey,
+        displayDate = displayDate,
+        processName = processName,
+        note = note,
+        actorName = actorName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val qtySuffix = if ((initialQuantity ?: 0.0) > 0.0) " con consumo del día" else ""
+          _feedbackMessage.value = "\"${name.trim()}\" agregado$qtySuffix"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo agregar el material"
+        }
+    }
+  }
+
+  fun saveConsumableTemplate(
+    templateId: String = "",
+    name: String,
+    description: String = "",
+    categoryLabel: String = "",
+    items: List<ConsumableTemplateItem>,
+    onSuccess: (String) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.saveConsumableTemplate(templateId, name, description, categoryLabel, items)
+      _isMutating.value = false
+      result
+        .onSuccess { id ->
+          _feedbackMessage.value = "Plantilla \"${name.trim()}\" guardada"
+          onSuccess(id)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la plantilla"
+        }
+    }
+  }
+
+  fun deleteConsumableTemplate(templateId: String, templateName: String) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.deleteConsumableTemplate(templateId)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Plantilla \"$templateName\" eliminada" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo eliminar la plantilla"
         }
     }
   }
@@ -4947,9 +5281,9 @@ class ProjectsViewModel(
       result
         .onSuccess { summary ->
           val msg = buildString {
-            append("Lista pasada a Original")
+            append("Planilla vinculada a stock")
             if (summary.deductedLinesCount > 0) {
-              append(" · ${summary.deductedLinesCount} ítem(s) descontados de inventario")
+              append(" · ${summary.deductedLinesCount} ítem(s) descontados")
             }
             if (summary.unlinkedLinesCount > 0) {
               append(" · ${summary.unlinkedLinesCount} sin vínculo")
@@ -4959,7 +5293,7 @@ class ProjectsViewModel(
           onSuccess(summary)
         }
         .onFailure { error ->
-          _feedbackMessage.value = error.localizedMessage ?: "No se pudo convertir el Borrador a Original"
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo vincular la planilla al stock"
         }
     }
   }

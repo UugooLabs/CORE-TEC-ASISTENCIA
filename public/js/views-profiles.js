@@ -596,6 +596,7 @@ function renderCollaboratorFichaCardHtml(ficha, state, activeProjects) {
           <div class="muted" style="font-size:12px;word-break:break-all;">${esc(cleanEmail)}</div>
           <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
             <span class="badge ${ficha.role === 'ADMIN' || ficha.role === 'OWNER' ? 'badge-amber' : 'badge-green'}">${esc(roleShort)}</span>
+            ${(ficha.role === 'ADMIN' || ficha.role === 'OWNER') && (ficha.adminTier || 'NORMAL') !== 'CORPORATE' && ficha.canApproveAttendance === false ? `<span class="badge badge-standby">Sin aprob. asistencia</span>` : ''}
             ${ficha.userCode ? `<span class="badge">Cód. ${esc(ficha.userCode)}</span>` : ''}
             ${ficha.temporaryWarehouseKeeper ? `<span class="badge badge-bodega">Bod. temp</span>` : ''}
           </div>
@@ -1821,7 +1822,7 @@ export function renderCalendarDayDetailHtml(dayEntry, state, activeProjects, tar
   const workerProfiles = state?.workerProfiles || [];
   const catMeta = CAL_CATEGORY_META[dayEntry.category] || { label: dayEntry.category, shortTag: '' };
   const canRegisterDate = dayEntry.dateKey <= currentTodayDateKey();
-  const canSeeLocation = !!state?.capabilities?.canApproveAllAttendanceRequests;
+  const canSeeLocation = !!state?.capabilities?.isNonCorporateAdmin;
   const hasRealRegistered = (dayEntry.records || []).some(
     (r) =>
       !String(r.id || '').startsWith('auto_') &&
@@ -2001,6 +2002,7 @@ export function openWorkerFichaDetailModal(targetEmail, state, activeProjects) {
               ${ficha?.userCode ? `<span class="badge">Cód. ${esc(ficha.userCode)}</span>` : ''}
               <span class="badge badge-green">${esc(COLLABORATOR_ROLES[ficha?.role || 'EDITOR']?.shortLabel || 'Técnico')}</span>
               ${ficha?.role === 'ADMIN' && ficha?.adminTier ? `<span class="badge badge-amber">${esc(ADMIN_TIERS[ficha.adminTier]?.shortLabel || ficha.adminTier)}</span>` : ''}
+              ${(ficha?.role === 'ADMIN' || ficha?.role === 'OWNER') && (ficha?.adminTier || 'NORMAL') !== 'CORPORATE' && ficha?.canApproveAttendance === false ? `<span class="badge badge-standby">Solo solicita (sin aprobación)</span>` : ''}
               ${ficha?.temporaryWarehouseKeeper ? `<span class="badge badge-bodega">Bodeguero temporal</span>` : ''}
             </div>
           </div>
@@ -2230,6 +2232,15 @@ function openEditFichaModal(ficha, state, activeProjects) {
           </select>
         </div>
       </div>
+      <div class="card-subtle" id="ff-can-approve-wrap" style="margin-bottom:10px;padding:10px 12px;display:${(ficha?.role || 'EDITOR') === 'ADMIN' && (ficha?.adminTier || 'NORMAL') !== 'CORPORATE' ? 'block' : 'none'};">
+        <label style="display:flex;align-items:flex-start;gap:10px;cursor:${state.capabilities?.isPlatinumEffective ? 'pointer' : 'default'};margin:0;">
+          <input type="checkbox" id="ff-can-approve" ${ficha?.canApproveAttendance !== false ? 'checked' : ''} ${state.capabilities?.isPlatinumEffective ? '' : 'disabled'} style="margin-top:3px;width:18px;height:18px;" />
+          <span>
+            <strong style="display:block;font-size:13.5px;">Puede aprobar asistencias</strong>
+            <span class="muted" style="font-size:12px;">${state.capabilities?.isPlatinumEffective ? 'Si está desactivado, sus marcas pasan a Pendiente de aprobación.' : 'Solo Administrativo Platinum puede cambiar esta autorización.'}</span>
+          </span>
+        </label>
+      </div>
       <div class="card-subtle" style="margin-bottom:10px;padding:10px 12px;">
         <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;margin:0;">
           <input type="checkbox" id="ff-temp-bod" ${ficha?.temporaryWarehouseKeeper ? 'checked' : ''} style="margin-top:3px;width:18px;height:18px;" />
@@ -2284,8 +2295,19 @@ function openEditFichaModal(ficha, state, activeProjects) {
       const emailInput = body.querySelector('#ff-email');
       const nameInput = body.querySelector('#ff-name');
       const roleSel = body.querySelector('#ff-role');
+      const tierSel = body.querySelector('#ff-tier');
+      const canApproveWrap = body.querySelector('#ff-can-approve-wrap');
       const previewEl = body.querySelector('#ff-avatar-preview');
       const statusEl = body.querySelector('#ff-photo-status');
+
+      const syncCanApproveVisibility = () => {
+        if (!canApproveWrap) return;
+        const showApproverToggle = roleSel.value === 'ADMIN' && tierSel.value !== 'CORPORATE';
+        canApproveWrap.style.display = showApproverToggle ? 'block' : 'none';
+      };
+      roleSel?.addEventListener('change', syncCanApproveVisibility);
+      tierSel?.addEventListener('change', syncCanApproveVisibility);
+      syncCanApproveVisibility();
 
       const refreshPreview = () => {
         const em = normalizeEmail(emailInput.value);
@@ -2305,6 +2327,7 @@ function openEditFichaModal(ficha, state, activeProjects) {
           emailInput.value = picked.email;
           if (!nameInput.value.trim()) nameInput.value = picked.displayName;
           roleSel.value = picked.role === 'OWNER' ? 'ADMIN' : picked.role;
+          syncCanApproveVisibility();
           refreshPreview();
         };
       });
@@ -2349,6 +2372,9 @@ function openEditFichaModal(ficha, state, activeProjects) {
               photoUrl: finalPhoto,
               role: roleSel.value,
               adminTier: body.querySelector('#ff-tier').value,
+              canApproveAttendance: state.capabilities?.isPlatinumEffective
+                ? body.querySelector('#ff-can-approve')?.checked !== false
+                : ficha?.canApproveAttendance !== false,
               temporaryWarehouseKeeper: !!body.querySelector('#ff-temp-bod')?.checked,
               userCode: body.querySelector('#ff-user-code')?.value || '',
               contractEndDate: sanitizeIsoDateKey(body.querySelector('#ff-contract-end')?.value),

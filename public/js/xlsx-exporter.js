@@ -28,7 +28,7 @@ const SPANISH_MONTHS = [
   'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
 ];
 
-function escapeXml(raw) {
+export function escapeXml(raw) {
   let out = '';
   for (const ch of String(raw ?? '')) {
     const cp = ch.codePointAt(0);
@@ -51,7 +51,7 @@ function escapeXml(raw) {
   return out;
 }
 
-function cellRef(col, row) {
+export function cellRef(col, row) {
   let n = col;
   let letters = '';
   while (n > 0) {
@@ -62,28 +62,28 @@ function cellRef(col, row) {
   return `${letters}${row}`;
 }
 
-function inlineStrCell(col, row, value, style = 0) {
+export function inlineStrCell(col, row, value, style = 0) {
   const safeVal = escapeXml(value);
   const spaceAttr = safeVal.length > 0 ? ' xml:space="preserve"' : '';
   return `<c r="${cellRef(col, row)}" s="${style}" t="inlineStr"><is><t${spaceAttr}>${safeVal}</t></is></c>`;
 }
 
-function integerCell(col, row, value, style = 0) {
+export function integerCell(col, row, value, style = 0) {
   const n = Number(value);
   return `<c r="${cellRef(col, row)}" s="${style}"><v>${Number.isFinite(n) ? Math.round(n) : 0}</v></c>`;
 }
 
-function numberCell(col, row, value, style = 3) {
+export function numberCell(col, row, value, style = 3) {
   const n = Number(value);
   return `<c r="${cellRef(col, row)}" s="${style}"><v>${(Number.isFinite(n) ? n : 0).toFixed(2)}</v></c>`;
 }
 
-function formulaIntCell(col, row, formula, cached, style = 5) {
+export function formulaIntCell(col, row, formula, cached, style = 5) {
   const n = Number(cached);
   return `<c r="${cellRef(col, row)}" s="${style}"><f>${escapeXml(formula)}</f><v>${Number.isFinite(n) ? Math.round(n) : 0}</v></c>`;
 }
 
-function formulaNumCell(col, row, formula, cached, style = 4) {
+export function formulaNumCell(col, row, formula, cached, style = 4) {
   const n = Number(cached);
   return `<c r="${cellRef(col, row)}" s="${style}"><f>${escapeXml(formula)}</f><v>${(Number.isFinite(n) ? n : 0).toFixed(2)}</v></c>`;
 }
@@ -102,7 +102,7 @@ function formatSpanishMonthTitle(monthKey) {
   return `${SPANISH_MONTHS[m - 1]} ${y}`;
 }
 
-function uniqueSheetName(raw, usedLower) {
+export function uniqueSheetName(raw, usedLower) {
   const cleaned = String(raw || 'Hoja')
     .replace(/[:\\/?*[\]]/g, ' ')
     .replace(/\s+/g, ' ')

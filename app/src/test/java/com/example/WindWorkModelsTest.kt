@@ -4203,4 +4203,396 @@ Lote</t></si>
     assertEquals(true, com.example.model.AttendanceWorkType.OFICINA in pastTypesForCorp)
     assertEquals(true, com.example.model.AttendanceWorkType.VIAJE in pastTypesForCorp)
   }
+
+  @Test
+  fun configurableAttendanceApprover_gatesPlatinumSelfAndGoldWhilePreservingAdminManagement() {
+    val platProfile = com.example.model.WorkerProfile(
+      id = "wp_plat",
+      email = "plat@acme.com",
+      displayName = "Carlos Platinum",
+      role = com.example.model.CollaboratorRole.ADMIN.name,
+      adminTier = com.example.model.AdminTier.PLATINUM.name,
+      canApproveAttendance = false,
+    )
+    val goldEnabled = com.example.model.WorkerProfile(
+      id = "wp_gold1",
+      email = "gold1@acme.com",
+      displayName = "Ana Gold",
+      role = com.example.model.CollaboratorRole.ADMIN.name,
+      adminTier = com.example.model.AdminTier.NORMAL.name,
+      canApproveAttendance = true,
+    )
+    val techProfile = com.example.model.WorkerProfile(
+      id = "wp_tech",
+      email = "tec@acme.com",
+      displayName = "Pedro Tec",
+      role = com.example.model.CollaboratorRole.EDITOR.name,
+      canApproveAttendance = true,
+    )
+
+    assertEquals(true, platProfile.isEligibleAttendanceApprover)
+    assertEquals(false, platProfile.resolvedCanApproveAttendance)
+    assertEquals(true, goldEnabled.isEligibleAttendanceApprover)
+    assertEquals(true, goldEnabled.resolvedCanApproveAttendance)
+    assertEquals(false, techProfile.isEligibleAttendanceApprover)
+    assertEquals(false, techProfile.resolvedCanApproveAttendance)
+
+    val project = com.example.model.Project(
+      id = "p_app_cfg",
+      ownerId = "u_plat",
+      ownerEmail = "plat@acme.com",
+      adminEmails = listOf("plat@acme.com", "gold1@acme.com"),
+      adminTiers = mapOf("plat@acme.com" to "PLATINUM", "gold1@acme.com" to "NORMAL"),
+      memberEmails = listOf("plat@acme.com", "gold1@acme.com", "tec@acme.com"),
+    )
+
+    // When Platinum disables attendance approval on themselves, they keep Perfiles/Admin status but cannot approve attendance
+    val platDisabledCaps = com.example.model.EffectiveUserCapabilities(
+      realAdminTier = com.example.model.AdminTier.PLATINUM,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      effectiveAdminTier = com.example.model.AdminTier.PLATINUM,
+      canApproveAttendance = false,
+    )
+    assertEquals(true, platDisabledCaps.isPlatinumEffective)
+    assertEquals(true, platDisabledCaps.isNonCorporateAdmin)
+    assertEquals(true, platDisabledCaps.canManageWorkerProfiles)
+    assertEquals(false, platDisabledCaps.canApproveAllAttendanceRequests)
+    assertEquals(false, platDisabledCaps.canApproveSupervisorInbox)
+    assertEquals(true, project.isAdmin("plat@acme.com", "u_plat") && project.adminTierForEmail("plat@acme.com") != com.example.model.AdminTier.CORPORATE)
+    assertEquals(false, project.isAdmin("plat@acme.com", "u_plat") && project.adminTierForEmail("plat@acme.com") != com.example.model.AdminTier.CORPORATE && platDisabledCaps.canApproveAttendance)
+
+    // Gold with attendance approval enabled retains full approval rights
+    val goldEnabledCaps = com.example.model.EffectiveUserCapabilities(
+      realAdminTier = com.example.model.AdminTier.NORMAL,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      effectiveAdminTier = com.example.model.AdminTier.NORMAL,
+      canApproveAttendance = true,
+    )
+    assertEquals(true, goldEnabledCaps.isNonCorporateAdmin)
+    assertEquals(true, goldEnabledCaps.canApproveAllAttendanceRequests)
+    assertEquals(true, project.isAdmin("gold1@acme.com", "u_gold") && project.adminTierForEmail("gold1@acme.com") != com.example.model.AdminTier.CORPORATE && goldEnabledCaps.canApproveAttendance)
+  }
+
+  @Test
+  fun pendingPeerOrEditApprovalsSuppressShiftRemindersAndCompletedReleasesHidePrompt() {
+    val profiles = listOf(
+      com.example.model.WorkerProfile(
+        id = "wp_luis",
+        email = "luis@acme.com",
+        displayName = "Luis Rojas",
+        userCode = "TEC-42",
+      ),
+    )
+
+    // 1. Companion submits PENDING ENTRY in the morning, user later submits PENDING EDIT_ATTENDANCE with exitTime
+    val peerPendingEntry = com.example.model.AttendanceApprovalRequest(
+      id = "req_entry_1",
+      projectId = "p_norte",
+      requesterEmail = "capataz@acme.com",
+      targetUserEmail = "luis@acme.com",
+      userCode = "TEC-42",
+      dateKey = "2026-12-15",
+      entryTime = "08:00",
+      exitTime = "",
+      workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+      requestType = com.example.model.ApprovalRequestType.ENTRY.name,
+      status = com.example.model.ApprovalStatus.PENDING.name,
+    )
+    val pendingEditWithExit = com.example.model.AttendanceApprovalRequest(
+      id = "req_edit_1",
+      projectId = "p_norte",
+      requesterEmail = "luis@acme.com",
+      targetUserEmail = "luis@acme.com",
+      dateKey = "2026-12-15",
+      entryTime = "08:00",
+      exitTime = "18:05",
+      workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+      requestType = com.example.model.ApprovalRequestType.EDIT_ATTENDANCE.name,
+      status = com.example.model.ApprovalStatus.PENDING.name,
+    )
+
+    val statusBothPending = com.example.model.resolveAttendanceDayReminderMarkStatus(
+      dateKey = "2026-12-15",
+      userId = "u_luis",
+      userEmail = "luis@acme.com",
+      allRecords = emptyList(),
+      allApprovalRequests = listOf(peerPendingEntry, pendingEditWithExit),
+      workerProfiles = profiles,
+    )
+    assertEquals(true, statusBothPending.hasEntryMarked)
+    assertEquals(true, statusBothPending.hasExitMarked)
+    assertEquals("p_norte", statusBothPending.matchedPendingProjectId)
+
+    val reminderEval = com.example.model.evaluateAttendanceRemindersForDay(
+      dateKey = "2026-12-15",
+      nowMinuteOfDay = 18 * 60 + 20,
+      scheduledWindow = (8 * 60) to (18 * 60),
+      hasEntryMarked = statusBothPending.hasEntryMarked,
+      hasExitMarked = statusBothPending.hasExitMarked,
+      config = com.example.model.AttendanceReminderConfig(),
+      firedOccurrenceKeys = emptySet(),
+    )
+    assertEquals(true, reminderEval.dueNotifications.isEmpty())
+
+    // 2. Peer-submitted pending request matched solely by userCode still suppresses entry/exit reminders
+    val peerCodeOnlyExit = com.example.model.AttendanceApprovalRequest(
+      id = "req_code_only",
+      projectId = "p_sur",
+      requesterEmail = "capataz@acme.com",
+      targetUserEmail = "",
+      userCode = "TEC-42",
+      dateKey = "2026-12-15",
+      entryTime = "08:15",
+      exitTime = "17:45",
+      workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+      requestType = com.example.model.ApprovalRequestType.PAST_DATE.name,
+      status = com.example.model.ApprovalStatus.PENDING.name,
+    )
+    val statusCodeMatched = com.example.model.resolveAttendanceDayReminderMarkStatus(
+      dateKey = "2026-12-15",
+      userId = "u_luis",
+      userEmail = "luis@acme.com",
+      allRecords = emptyList(),
+      allApprovalRequests = listOf(peerCodeOnlyExit),
+      workerProfiles = profiles,
+    )
+    assertEquals(true, statusCodeMatched.hasEntryMarked)
+    assertEquals(true, statusCodeMatched.hasExitMarked)
+    assertEquals("p_sur", statusCodeMatched.matchedPendingProjectId)
+
+    // 3. AppReleaseInfo.shouldShowPrompt hides already-installed / completed mandatory or optional releases,
+    //    and handles semantic version names when versionCode matches
+    val release = com.example.model.AppReleaseInfo(
+      latestVersionCode = 5,
+      latestVersionName = "1.4",
+      apkDownloadUrl = "https://github.com/org/repo/releases/download/v1.4/app.apk",
+      mandatory = true,
+      publishedAtMillis = 1765800000000L,
+    )
+    assertEquals(
+      true,
+      release.shouldShowPrompt(installedVersionCode = 4, installedVersionName = "1.3"),
+    )
+    assertEquals(
+      false,
+      release.shouldShowPrompt(installedVersionCode = 5, installedVersionName = "1.4"),
+    )
+    assertEquals(
+      false,
+      release.shouldShowPrompt(
+        installedVersionCode = 4,
+        installedVersionName = "1.3",
+        completedReleaseKey = release.releaseKey(),
+      ),
+    )
+    val sameCodePointRelease = release.copy(latestVersionCode = 5, latestVersionName = "1.5")
+    assertEquals(
+      true,
+      sameCodePointRelease.shouldShowPrompt(installedVersionCode = 5, installedVersionName = "1.4"),
+    )
+  }
+
+  @Test
+  fun inventoryOverhaul_roleGates_dailySheetParsing_andCustomizableExcelChecklist() {
+    val projGold = com.example.model.Project(
+      id = "p_gold",
+      name = "Parque Chiloé",
+      code = "PC-01",
+      ownerId = "u_plat",
+      ownerEmail = "plat@acme.com",
+      adminEmails = listOf("plat@acme.com", "gold@acme.com", "corp@acme.com"),
+      adminTiers = mapOf(
+        "plat@acme.com" to "PLATINUM",
+        "gold@acme.com" to "NORMAL",
+        "corp@acme.com" to "CORPORATE",
+      ),
+      bodegueroEmails = listOf("bod@acme.com"),
+      supervisorEmails = listOf("sup@acme.com"),
+      editorEmails = listOf("tec@acme.com"),
+      memberEmails = listOf(
+        "plat@acme.com",
+        "gold@acme.com",
+        "corp@acme.com",
+        "bod@acme.com",
+        "sup@acme.com",
+        "tec@acme.com",
+        "view@acme.com",
+      ),
+    )
+    val projOther = com.example.model.Project(
+      id = "p_other",
+      name = "Parque Otro",
+      code = "PO-02",
+      ownerId = "u_plat",
+      ownerEmail = "plat@acme.com",
+      adminEmails = listOf("plat@acme.com"),
+      adminTiers = mapOf("plat@acme.com" to "PLATINUM"),
+      memberEmails = listOf("plat@acme.com", "tec@acme.com"),
+    )
+    val allProjs = listOf(projGold, projOther)
+
+    // 1. Direct project entry ONLY for Bodeguero, Platinum, and Gold (in Gold's own projects)
+    val platCaps = com.example.model.EffectiveUserCapabilities(
+      realAdminTier = com.example.model.AdminTier.PLATINUM,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      effectiveAdminTier = com.example.model.AdminTier.PLATINUM,
+    )
+    val bodCaps = com.example.model.EffectiveUserCapabilities(
+      isBodegueroEffective = true,
+      isOfficialBodeguero = true,
+    )
+    val goldCaps = com.example.model.EffectiveUserCapabilities(
+      realAdminTier = com.example.model.AdminTier.NORMAL,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      effectiveAdminTier = com.example.model.AdminTier.NORMAL,
+    )
+    val corpCaps = com.example.model.EffectiveUserCapabilities(
+      realAdminTier = com.example.model.AdminTier.CORPORATE,
+      isAnyAdminReal = true,
+      isAnyAdminEffective = true,
+      effectiveAdminTier = com.example.model.AdminTier.CORPORATE,
+    )
+    val supCaps = com.example.model.EffectiveUserCapabilities(
+      isAnySupervisorEffective = true,
+    )
+    val tecCaps = com.example.model.EffectiveUserCapabilities()
+
+    assertEquals(true, com.example.model.resolveInventoryAccessProfile(allProjs, platCaps, "plat@acme.com", "u_plat").canDirectProjectEntry)
+    assertEquals(true, com.example.model.canDirectProjectEntryOnProject(projGold, platCaps, "plat@acme.com", "u_plat"))
+    assertEquals(true, com.example.model.canDirectProjectEntryOnProject(projOther, platCaps, "plat@acme.com", "u_plat"))
+
+    assertEquals(true, com.example.model.resolveInventoryAccessProfile(allProjs, bodCaps, "bod@acme.com", "u_bod").canDirectProjectEntry)
+    assertEquals(true, com.example.model.canDirectProjectEntryOnProject(projGold, bodCaps, "bod@acme.com", "u_bod"))
+
+    assertEquals(true, com.example.model.resolveInventoryAccessProfile(allProjs, goldCaps, "gold@acme.com", "u_gold").canDirectProjectEntry)
+    assertEquals(true, com.example.model.canDirectProjectEntryOnProject(projGold, goldCaps, "gold@acme.com", "u_gold"))
+    assertEquals(false, com.example.model.canDirectProjectEntryOnProject(projOther, goldCaps, "gold@acme.com", "u_gold"))
+
+    assertEquals(false, com.example.model.resolveInventoryAccessProfile(allProjs, corpCaps, "corp@acme.com", "u_corp").canDirectProjectEntry)
+    assertEquals(false, com.example.model.canDirectProjectEntryOnProject(projGold, corpCaps, "corp@acme.com", "u_corp"))
+    assertEquals(false, com.example.model.resolveInventoryAccessProfile(allProjs, supCaps, "sup@acme.com", "u_sup").canDirectProjectEntry)
+    assertEquals(false, com.example.model.canDirectProjectEntryOnProject(projGold, supCaps, "sup@acme.com", "u_sup"))
+    assertEquals(false, com.example.model.resolveInventoryAccessProfile(allProjs, tecCaps, "tec@acme.com", "u_tec").canDirectProjectEntry)
+    assertEquals(false, com.example.model.canDirectProjectEntryOnProject(projGold, tecCaps, "tec@acme.com", "u_tec"))
+
+    // 2. Core-Tec 37-item template & multi-line parser
+    assertEquals(37, com.example.model.BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE.items.size)
+    val parsed = com.example.model.parseQuickConsumableTextLines("Peel ply 450mm | MTS\nDuko | C/U\nGuante Multiflex | PAR\nKit Top Coat | KIT")
+    assertEquals(4, parsed.size)
+    assertEquals("m", parsed[0].unit)
+    assertEquals("Unid", parsed[1].unit)
+    assertEquals("Par", parsed[2].unit)
+    assertEquals("set", parsed[3].unit)
+
+    // 3. Customizable InventoryExcelExporter checklist options & project scope
+    val nowMs = 1796500000000L
+    val bytes = com.example.export.InventoryExcelExporter.buildWorkbookBytes(
+      inventoryItems = listOf(
+        com.example.model.InventoryItem(id = "w1", name = "Resina", quantity = 5.0, unit = "Unid"),
+        com.example.model.InventoryItem(id = "w2", name = "Agotado", quantity = 0.0, unit = "Unid"),
+      ),
+      inventoryMovements = listOf(
+        com.example.model.InventoryMovement(
+          id = "m1",
+          movementType = com.example.model.InventoryMovementType.EGRESO.name,
+          movementReason = com.example.model.InventoryEgresoReason.VENTA.name,
+          itemName = "Resina",
+          quantity = 2.0,
+          unit = "Unid",
+          projectId = "p_gold",
+          projectName = "Parque Chiloé",
+          documentRef = "FAC-100",
+          counterparty = "Cliente A",
+          createdAtMillis = nowMs,
+        ),
+        com.example.model.InventoryMovement(
+          id = "m2",
+          movementType = com.example.model.InventoryMovementType.INGRESO.name,
+          movementReason = com.example.model.InventoryIngresoReason.COMPRA.name,
+          itemName = "Resina",
+          quantity = 4.0,
+          unit = "Unid",
+          projectId = "p_other",
+          projectName = "Parque Otro",
+          createdAtMillis = nowMs,
+        ),
+      ),
+      projectInventoryItems = listOf(
+        com.example.model.ProjectInventoryItem(
+          id = "pi1",
+          projectId = "p_gold",
+          projectName = "Parque Chiloé",
+          name = "Duko",
+          quantity = 3.0,
+          unit = "Unid",
+          originType = com.example.model.ProjectInventoryOrigin.BODEGA_SIN_DESCUENTO.name,
+          documentRef = "GUIA-77",
+          supplierName = "Bodega Central",
+          reconciledWithWarehouse = false,
+        ),
+      ),
+      consumableLists = listOf(
+        com.example.model.ConsumableList(
+          id = "cl1",
+          projectId = "p_gold",
+          projectName = "Parque Chiloé",
+          turbineNumber = "WTG-01",
+          name = "Consumos Pala A",
+          items = listOf(
+            com.example.model.ConsumableListLineItem(
+              id = "li1",
+              name = "Peel ply 450mm",
+              unit = "m",
+              logs = listOf(
+                com.example.model.ConsumableUsageEntry(
+                  id = "lg1",
+                  dateKey = "2026-12-15",
+                  quantity = 12.0,
+                  processName = "Laminación",
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+      projects = allProjs,
+      options = com.example.model.InventoryExcelExportOptions(
+        includeSummary = false,
+        includeWarehouseStock = true,
+        includeZeroStockItems = false,
+        includeMovements = true,
+        movementsLast30DaysOnly = false,
+        includeProjectInventory = true,
+        includeConsumables = true,
+        selectedProjectId = "p_gold",
+      ),
+      nowMillis = nowMs,
+    )
+
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val workbookXml = entries["xl/workbook.xml"] ?: ""
+    assertEquals(false, workbookXml.contains("Resumen Ejecutivo"))
+    assertEquals(true, workbookXml.contains("Bodega Central"))
+    assertEquals(true, workbookXml.contains("Movimientos"))
+    assertEquals(true, workbookXml.contains("Inventario Proyectos"))
+    assertEquals(true, workbookXml.contains("Planilla Consumibles"))
+
+    val allSheetsXml = entries.filterKeys { it.startsWith("xl/worksheets/") }.values.joinToString("\n")
+    assertEquals(false, allSheetsXml.contains("Agotado"))
+    assertEquals(true, allSheetsXml.contains("FAC-100"))
+    assertEquals(false, allSheetsXml.contains("Parque Otro"))
+    assertEquals(true, allSheetsXml.contains("GUIA-77"))
+    assertEquals(true, allSheetsXml.contains("Peel ply 450mm"))
+  }
 }

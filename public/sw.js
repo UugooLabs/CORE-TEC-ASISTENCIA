@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avance-wtg-pwa-v47';
+const CACHE_NAME = 'avance-wtg-pwa-v50';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -8,6 +8,7 @@ const APP_SHELL = [
   '/icons/apple-touch-icon.png',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
+  '/assets/aistudio/Screenshot_20261215_225822_App_Tester_1_eb2ccd9e.jpg',
   '/js/firebase-config.js',
   '/js/models.js',
   '/js/hoist-report.js',
@@ -15,6 +16,7 @@ const APP_SHELL = [
   '/js/xlsx-exporter.js',
   '/js/repair-excel.js',
   '/js/inventory-excel.js',
+  '/js/inventory-excel-export.js',
   '/js/repository.js',
   '/js/ui-helpers.js',
   '/js/views-consumables.js',

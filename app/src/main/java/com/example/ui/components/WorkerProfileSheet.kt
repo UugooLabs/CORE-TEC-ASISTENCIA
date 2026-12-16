@@ -425,6 +425,19 @@ fun CollaboratorFichaDetailCard(
                 )
               }
             }
+            if (profile.isEligibleAttendanceApprover && !profile.canApproveAttendance) {
+              Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(8.dp),
+              ) {
+                Text(
+                  text = "Sin aprob. asistencia",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                  color = MaterialTheme.colorScheme.onSecondaryContainer,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+              }
+            }
           }
         }
 
@@ -840,7 +853,10 @@ fun WorkerProfileDetailDialog(
                     overflow = TextOverflow.Ellipsis,
                   )
                 }
-                if (profile.userCode.isNotBlank() || profile.temporaryWarehouseKeeper) {
+                if (profile.userCode.isNotBlank() ||
+                  profile.temporaryWarehouseKeeper ||
+                  (profile.isEligibleAttendanceApprover && !profile.canApproveAttendance)
+                ) {
                   FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -869,6 +885,21 @@ fun WorkerProfileDetailDialog(
                           text = "Bodeguero temporal",
                           style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                           color = MaterialTheme.colorScheme.onTertiaryContainer,
+                          modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                    }
+                    if (profile.isEligibleAttendanceApprover && !profile.canApproveAttendance) {
+                      Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(8.dp),
+                      ) {
+                        Text(
+                          text = "Solo solicita (sin aprobación)",
+                          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                          color = MaterialTheme.colorScheme.onSecondaryContainer,
                           modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                           maxLines = 1,
                           overflow = TextOverflow.Ellipsis,
@@ -1255,6 +1286,7 @@ fun EditWorkerProfileDialog(
   activeAdminProjects: List<com.example.model.Project> = emptyList(),
   signedInUserEmail: String,
   signedInUserPhotoUrl: String,
+  canEditAttendanceApprover: Boolean = false,
   isSaving: Boolean,
   onSave: (WorkerProfile, Set<String>) -> Unit,
   onDismiss: () -> Unit,
@@ -1275,6 +1307,9 @@ fun EditWorkerProfileDialog(
   }
   var temporaryWarehouseKeeper by remember(initialProfile) {
     mutableStateOf(initialProfile?.temporaryWarehouseKeeper == true)
+  }
+  var canApproveAttendance by remember(initialProfile) {
+    mutableStateOf(initialProfile?.canApproveAttendance != false)
   }
   var selectedProjectIds by remember(initialProfile, activeAdminProjects) {
     val cleanInitialEmail = initialProfile?.normalizedEmail.orEmpty()
@@ -1571,6 +1606,53 @@ fun EditWorkerProfileDialog(
                       .weight(1f)
                       .testTag("worker_admin_tier_${tier.name}"),
                   )
+                }
+              }
+              if (adminTier != AdminTier.CORPORATE) {
+                Surface(
+                  shape = RoundedCornerShape(12.dp),
+                  color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                  border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                ) {
+                  Row(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .then(
+                        if (canEditAttendanceApprover) {
+                          Modifier.clickable { canApproveAttendance = !canApproveAttendance }
+                        } else Modifier
+                      )
+                      .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                      Text(
+                        text = "Puede aprobar asistencias",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                      )
+                      Text(
+                        text = if (canEditAttendanceApprover) {
+                          "Autoriza solicitudes y marca sin aprobación previa"
+                        } else {
+                          "Solo Platinum puede cambiar este permiso"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
+                    androidx.compose.material3.Switch(
+                      checked = canApproveAttendance,
+                      onCheckedChange = if (canEditAttendanceApprover) {
+                        { canApproveAttendance = it }
+                      } else null,
+                      enabled = canEditAttendanceApprover,
+                      modifier = Modifier.testTag("worker_can_approve_attendance_switch"),
+                    )
+                  }
                 }
               }
             }
@@ -1985,6 +2067,12 @@ fun EditWorkerProfileDialog(
                           null
                         }
                       }
+                      val isEligibleApprover = role == CollaboratorRole.ADMIN && adminTier != AdminTier.CORPORATE
+                      val resolvedCanApprove = if (isEligibleApprover) {
+                        if (canEditAttendanceApprover) canApproveAttendance else (initialProfile?.canApproveAttendance != false)
+                      } else {
+                        true
+                      }
                       onSave(
                         base.copy(
                           email = cleanEmail,
@@ -1994,6 +2082,7 @@ fun EditWorkerProfileDialog(
                           role = role.name,
                           adminTier = if (role == CollaboratorRole.ADMIN) adminTier.name else AdminTier.NORMAL.name,
                           temporaryWarehouseKeeper = temporaryWarehouseKeeper,
+                          canApproveAttendance = resolvedCanApprove,
                           irataLevel = irataLevel.trim().take(40),
                           irataRenewalDate = irataRenewalDate.trim().take(32),
                           gwoCert = gwoCert.trim().take(80),

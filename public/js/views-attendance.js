@@ -317,7 +317,7 @@ export function renderAttendanceTab(state) {
   const allApprovals = Object.values(state.approvalsByProject).flat();
   const policyByProject = buildPolicyByProjectMap(activeProjects, state.workspaceSchedules);
 
-  const isAdminPlatinumOrGold = !!state.capabilities?.canApproveAllAttendanceRequests;
+  const isAdminPlatinumOrGold = !!state.capabilities?.isNonCorporateAdmin;
 
   const matchesProjectScopeRecord = (rec) => {
     const recWt = String(rec?.workType || 'PROYECTO').toUpperCase();
@@ -410,7 +410,28 @@ export function renderAttendanceTab(state) {
     ? false
     : clockProject
     ? effectiveIsApproverAdmin(clockProject, state.capabilities, state.userEmail, state.userUid)
-    : isAdminPlatinumOrGold;
+    : !!state.capabilities?.canApproveAllAttendanceRequests;
+
+  const hasEntryMarkedOrPending = markedEntries.length > 0 || pendingEntriesToday.length > 0;
+  const hasExitMarkedOrPending = markedExits.length > 0 || pendingExitsToday.length > 0;
+  const hasPendingApprovalToday = pendingEntriesToday.length > 0 || pendingExitsToday.length > 0;
+  const dayStatusPill = (() => {
+    if (markedEntries.length > 0 && markedExits.length > 0) {
+      return { cls: 'is-complete', text: 'Aprobado · Jornada completa' };
+    }
+    if (hasPendingApprovalToday) {
+      return { cls: 'is-pending', text: 'Pendiente de aprobación' };
+    }
+    if (markedEntries.length > 0 && markedExits.length === 0) {
+      return { cls: 'is-entry-only', text: 'Ingreso aprobado · Falta salida' };
+    }
+    if (markedExits.length > 0 && markedEntries.length === 0) {
+      return { cls: 'is-entry-only', text: 'Salida aprobada · Sin ingreso' };
+    }
+    return isApprover
+      ? { cls: 'is-direct', text: 'Aprobación directa activa' }
+      : { cls: 'is-request', text: 'Requiere aprobación' };
+  })();
 
   const myOwnWorkedRecs = allRecords.filter(
     (r) =>
@@ -505,7 +526,10 @@ export function renderAttendanceTab(state) {
                   : ''
               }
 
-              <div class="att-today-headline">${esc(todayHeadlineEs)}</div>
+              <div class="row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                <div class="att-today-headline" style="margin-bottom:0;">${esc(todayHeadlineEs)}</div>
+                <span class="att-day-status-pill ${dayStatusPill.cls}">${esc(dayStatusPill.text)}</span>
+              </div>
 
               <div class="chips-scroll att-dest-scroll" style="margin-bottom:12px;">
                 ${
@@ -952,7 +976,7 @@ function renderAttendanceRow(rec, bd, state) {
           ? `<div class="muted" style="font-size:12px;">001 · En casa</div>`
           : renderTimePillsHtml({ entryTime: rec.entryTime, exitTime: rec.exitTime, lunchTime: rec.lunchTime })
       }
-      ${state.capabilities?.canApproveAllAttendanceRequests && loc ? `<div class="muted" style="font-size:11.5px;">📍 ${esc(loc)}</div>` : ''}
+      ${state.capabilities?.isNonCorporateAdmin && loc ? `<div class="muted" style="font-size:11.5px;">📍 ${esc(loc)}</div>` : ''}
       <div style="display:flex;gap:6px;margin-top:4px;">
         <button class="btn btn-secondary btn-sm" data-action="edit-attendance-row" data-project="${esc(rec.projectId)}" data-rec="${esc(rec.id)}">Editar</button>
         <button class="btn btn-danger btn-sm" data-action="delete-attendance-row" data-project="${esc(rec.projectId)}" data-rec="${esc(rec.id)}">Eliminar</button>
@@ -1075,7 +1099,7 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         workspaceAttendanceSettings: state.workspaceAttendanceSettings,
         codeCatalog,
         workerProfiles: state.workerProfiles || [],
-        canEdit: !!state.capabilities?.canApproveAllAttendanceRequests,
+        canEdit: !!state.capabilities?.isNonCorporateAdmin,
       });
       return;
     }
@@ -1099,7 +1123,7 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         ? !!state.capabilities?.canApproveAllAttendanceRequests
         : effectiveIsApproverAdmin(recProject, state.capabilities, state.userEmail, state.userUid);
       const recRole = recIsStandalone
-        ? (state.capabilities?.isCorporateSolo ? 'ADMIN' : state.capabilities?.isBodegueroSolo ? 'BODEGUERO' : state.capabilities?.canApproveAllAttendanceRequests ? 'ADMIN' : 'EDITOR')
+        ? (state.capabilities?.isCorporateSolo ? 'ADMIN' : state.capabilities?.isBodegueroSolo ? 'BODEGUERO' : state.capabilities?.isNonCorporateAdmin ? 'ADMIN' : 'EDITOR')
         : effectiveRoleForProject(recProject, state.capabilities, state.userEmail, state.userUid);
 
       if (action === 'delete-attendance-row') {
@@ -1340,7 +1364,7 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
         ? !!state.capabilities?.canApproveAllAttendanceRequests
         : effectiveIsApproverAdmin(targetProj, state.capabilities, state.userEmail, state.userUid);
       const targetRole = isStandaloneTarget
-        ? (state.capabilities?.isCorporateSolo ? 'ADMIN' : state.capabilities?.isBodegueroSolo ? 'BODEGUERO' : state.capabilities?.canApproveAllAttendanceRequests ? 'ADMIN' : 'EDITOR')
+        ? (state.capabilities?.isCorporateSolo ? 'ADMIN' : state.capabilities?.isBodegueroSolo ? 'BODEGUERO' : state.capabilities?.isNonCorporateAdmin ? 'ADMIN' : 'EDITOR')
         : effectiveRoleForProject(targetProj, state.capabilities, state.userEmail, state.userUid);
       openPastDateModal(targetProj, targetMember, targetRoster, state, targetApprover, targetRole, {
         initialDateKey: rawTargetDate,

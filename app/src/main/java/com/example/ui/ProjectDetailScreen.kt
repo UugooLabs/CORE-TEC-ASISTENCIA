@@ -1,11 +1,25 @@
 package com.example.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,9 +33,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -73,6 +90,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -81,10 +99,14 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -172,8 +194,11 @@ fun ProjectDetailScreen(
   val isSaving by viewModel.isSaving.collectAsStateWithLifecycle()
 
   val context = LocalContext.current
+  val haptic = LocalHapticFeedback.current
+  val listState = rememberLazyListState()
   val snackbarHostState = remember { SnackbarHostState() }
   val coroutineScope = rememberCoroutineScope()
+  var lastFilterToggleMs by remember { mutableLongStateOf(0L) }
   var showAddSheet by remember { mutableStateOf(false) }
   var showCollaboratorsSheet by remember { mutableStateOf(false) }
   var showHoistEmailSheet by remember { mutableStateOf(false) }
@@ -405,6 +430,7 @@ fun ProjectDetailScreen(
             val visual = projectTypeVisual(type)
 
             LazyColumn(
+              state = listState,
               modifier = Modifier
                 .widthIn(max = 760.dp)
                 .fillMaxSize(),
@@ -548,15 +574,53 @@ fun ProjectDetailScreen(
 
                       if (type == ProjectType.POLIPASTO) {
                         val completedHoistCount = tasks.count { it.isHoistCompleted }
+                        val sortRotation by animateFloatAsState(
+                          targetValue = if (sortBySecondDateDesc) 180f else 0f,
+                          animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                          label = "sort_hoist_icon_rotation",
+                        )
+                        val hideScale by animateFloatAsState(
+                          targetValue = if (hideCertified) 1.03f else 1f,
+                          animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioMediumBouncy),
+                          label = "hide_certified_scale",
+                        )
+                        val sortScale by animateFloatAsState(
+                          targetValue = if (sortBySecondDateDesc) 1.03f else 1f,
+                          animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioMediumBouncy),
+                          label = "sort_hoist_scale",
+                        )
                         FilterChip(
                           selected = hideCertified,
-                          onClick = { viewModel.toggleHideCertified() },
+                          onClick = {
+                            val nowMs = android.os.SystemClock.elapsedRealtime()
+                            if (nowMs - lastFilterToggleMs < 220L) return@FilterChip
+                            lastFilterToggleMs = nowMs
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val nextHide = !hideCertified
+                            viewModel.toggleHideCertified()
+                            coroutineScope.launch {
+                              snackbarHostState.currentSnackbarData?.dismiss()
+                              snackbarHostState.showSnackbar(
+                                if (nextHide) {
+                                  "Ocultando $completedHoistCount completadas"
+                                } else {
+                                  "Mostrando todas ($completedHoistCount completadas)"
+                                }
+                              )
+                            }
+                          },
                           leadingIcon = {
-                            Icon(
-                              imageVector = if (hideCertified) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
-                              contentDescription = null,
-                              modifier = Modifier.size(18.dp),
-                            )
+                            AnimatedContent(
+                              targetState = hideCertified,
+                              transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                              label = "hide_certified_icon",
+                            ) { hidden ->
+                              Icon(
+                                imageVector = if (hidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                              )
+                            }
                           },
                           label = {
                             Text(
@@ -567,17 +631,42 @@ fun ProjectDetailScreen(
                               }
                             )
                           },
-                          modifier = Modifier.testTag("toggle_hide_certified_button"),
+                          modifier = Modifier
+                            .graphicsLayer {
+                              scaleX = hideScale
+                              scaleY = hideScale
+                            }
+                            .testTag("toggle_hide_certified_button"),
                         )
 
                         FilterChip(
                           selected = sortBySecondDateDesc,
-                          onClick = { viewModel.toggleSortBySecondDateDesc() },
+                          onClick = {
+                            val nowMs = android.os.SystemClock.elapsedRealtime()
+                            if (nowMs - lastFilterToggleMs < 220L) return@FilterChip
+                            lastFilterToggleMs = nowMs
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val nextSort = !sortBySecondDateDesc
+                            viewModel.toggleSortBySecondDateDesc()
+                            coroutineScope.launch {
+                              listState.animateScrollToItem(1)
+                              snackbarHostState.currentSnackbarData?.dismiss()
+                              snackbarHostState.showSnackbar(
+                                if (nextSort) {
+                                  "Ordenado por 2ª fecha más reciente"
+                                } else {
+                                  "Orden original restaurado"
+                                }
+                              )
+                            }
+                          },
                           leadingIcon = {
                             Icon(
                               imageVector = Icons.Rounded.SwapVert,
                               contentDescription = null,
-                              modifier = Modifier.size(18.dp),
+                              modifier = Modifier
+                                .size(18.dp)
+                                .graphicsLayer { rotationZ = sortRotation },
                             )
                           },
                           label = {
@@ -589,8 +678,76 @@ fun ProjectDetailScreen(
                               }
                             )
                           },
-                          modifier = Modifier.testTag("sort_hoist_second_date_chip"),
+                          modifier = Modifier
+                            .graphicsLayer {
+                              scaleX = sortScale
+                              scaleY = sortScale
+                            }
+                            .testTag("sort_hoist_second_date_chip"),
                         )
+                      }
+                    }
+
+                    val hasActiveFilters = statusFilter != TaskFilter.ALL ||
+                      searchQuery.isNotBlank() ||
+                      (type == ProjectType.POLIPASTO && (hideCertified || sortBySecondDateDesc))
+                    AnimatedVisibility(
+                      visible = hasActiveFilters,
+                      enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                      exit = fadeOut(tween(150)) + shrinkVertically(tween(180)),
+                    ) {
+                      val activeParts = buildList {
+                        if (type == ProjectType.POLIPASTO && sortBySecondDateDesc) add("2ª fecha más reciente")
+                        if (type == ProjectType.POLIPASTO && hideCertified) add("Sin completadas")
+                        if (statusFilter != TaskFilter.ALL) add(statusFilter.label)
+                        if (searchQuery.isNotBlank()) add("\"${searchQuery.trim()}\"")
+                      }
+                      Surface(
+                        color = visual.container.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, visual.accent.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                          .fillMaxWidth()
+                          .testTag("active_task_filters_banner"),
+                      ) {
+                        Row(
+                          modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                          Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                              text = "Mostrando ${filteredTasks.size} de ${tasks.size}",
+                              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                              color = visual.accent,
+                            )
+                            if (activeParts.isNotEmpty()) {
+                              Text(
+                                text = activeParts.joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                              )
+                            }
+                          }
+                          TextButton(
+                            onClick = {
+                              haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                              viewModel.setSearchQuery("")
+                              viewModel.setStatusFilter(TaskFilter.ALL)
+                              if (type == ProjectType.POLIPASTO) {
+                                if (hideCertified) viewModel.toggleHideCertified()
+                                if (sortBySecondDateDesc) viewModel.toggleSortBySecondDateDesc()
+                              }
+                            },
+                            modifier = Modifier.testTag("clear_task_filters_button"),
+                          ) {
+                            Text("Limpiar")
+                          }
+                        }
                       }
                     }
                   }
@@ -608,76 +765,87 @@ fun ProjectDetailScreen(
                 }
               } else {
                 items(filteredTasks, key = { it.id }) { task ->
-                  when (type) {
-                    ProjectType.POLIPASTO -> {
-                      HoistTaskCard(
-                        task = task,
-                        accentColor = visual.accent,
-                        canEdit = canEdit,
-                        canDelete = isPlatinum,
-                        voiceNotes = voiceNotesByTaskId[task.id].orEmpty(),
-                        currentUserEmail = currentUserEmail,
-                        canModerateVoiceNotes = isAdmin || isSupervisor,
-                        playingVoiceNoteId = voiceController.playingNoteId,
-                        isRecordingVoice = voiceController.recordingTask?.id == task.id,
-                        recordingVoiceElapsedSec = voiceController.recordingElapsedSec,
-                        isSavingVoice = isSaving,
-                        onToggleFirstPart = { viewModel.toggleOrSetFirstPartDate(task) },
-                        onLongPressFirstPart = {
-                          manualDateTarget = ManualHoistDateTarget(task, isSecondPart = false)
-                        },
-                        onTapSecondPart = {
-                          if (task.secondPartDate.isBlank()) {
-                            certificationPrompt = CertificationPromptState(task, viewModel.todayFormatted())
+                  Box(
+                    modifier = Modifier.animateItem(
+                      fadeInSpec = tween(220),
+                      fadeOutSpec = tween(180),
+                      placementSpec = spring<IntOffset>(
+                        stiffness = Spring.StiffnessMediumLow,
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                      ),
+                    ),
+                  ) {
+                    when (type) {
+                      ProjectType.POLIPASTO -> {
+                        HoistTaskCard(
+                          task = task,
+                          accentColor = visual.accent,
+                          canEdit = canEdit,
+                          canDelete = isPlatinum,
+                          voiceNotes = voiceNotesByTaskId[task.id].orEmpty(),
+                          currentUserEmail = currentUserEmail,
+                          canModerateVoiceNotes = isAdmin || isSupervisor,
+                          playingVoiceNoteId = voiceController.playingNoteId,
+                          isRecordingVoice = voiceController.recordingTask?.id == task.id,
+                          recordingVoiceElapsedSec = voiceController.recordingElapsedSec,
+                          isSavingVoice = isSaving,
+                          onToggleFirstPart = { viewModel.toggleOrSetFirstPartDate(task) },
+                          onLongPressFirstPart = {
+                            manualDateTarget = ManualHoistDateTarget(task, isSecondPart = false)
+                          },
+                          onTapSecondPart = {
+                            if (task.secondPartDate.isBlank()) {
+                              certificationPrompt = CertificationPromptState(task, viewModel.todayFormatted())
+                            } else {
+                              viewModel.clearSecondPartDate(task)
+                            }
+                          },
+                          onLongPressSecondPart = {
+                            manualDateTarget = ManualHoistDateTarget(task, isSecondPart = true)
+                          },
+                          onTapStatusBadge = {
+                            if (canEdit && task.secondPartDate.isNotBlank()) {
+                              certificationPrompt = CertificationPromptState(task, task.secondPartDate)
+                            }
+                          },
+                          onEditObservation = { taskForObservation = task },
+                          onToggleRecordVoice = { voiceController.onRecordRequested(task) },
+                          onCancelRecordVoice = { voiceController.cancelRecording() },
+                          onTogglePlayVoiceNote = { note -> voiceController.togglePlay(note) },
+                          onRequestDeleteVoiceNote = { note -> voiceNotePendingDelete = task to note },
+                          onMoveToTrash = {
+                            taskToTrash = task
+                          },
+                        )
+                      }
+                      ProjectType.REPARACION, ProjectType.LIMPIEZA -> {
+                        ChecklistTaskCard(
+                          task = task,
+                          projectType = type,
+                          accentColor = visual.accent,
+                          canEdit = canEdit,
+                          canManageStructure = isPlatinum,
+                          canManageRepairDates = canManageRepairDates,
+                          isExpanded = if (type == ProjectType.LIMPIEZA) {
+                            task.id in expandedCleaningTaskIds
                           } else {
-                            viewModel.clearSecondPartDate(task)
-                          }
-                        },
-                        onLongPressSecondPart = {
-                          manualDateTarget = ManualHoistDateTarget(task, isSecondPart = true)
-                        },
-                        onTapStatusBadge = {
-                          if (canEdit && task.secondPartDate.isNotBlank()) {
-                            certificationPrompt = CertificationPromptState(task, task.secondPartDate)
-                          }
-                        },
-                        onEditObservation = { taskForObservation = task },
-                        onToggleRecordVoice = { voiceController.onRecordRequested(task) },
-                        onCancelRecordVoice = { voiceController.cancelRecording() },
-                        onTogglePlayVoiceNote = { note -> voiceController.togglePlay(note) },
-                        onRequestDeleteVoiceNote = { note -> voiceNotePendingDelete = task to note },
-                        onMoveToTrash = {
-                          taskToTrash = task
-                        },
-                      )
-                    }
-                    ProjectType.REPARACION, ProjectType.LIMPIEZA -> {
-                      ChecklistTaskCard(
-                        task = task,
-                        projectType = type,
-                        accentColor = visual.accent,
-                        canEdit = canEdit,
-                        canManageStructure = isPlatinum,
-                        canManageRepairDates = canManageRepairDates,
-                        isExpanded = if (type == ProjectType.LIMPIEZA) {
-                          task.id in expandedCleaningTaskIds
-                        } else {
-                          task.id !in collapsedTaskIds
-                        },
-                        onToggleExpand = { viewModel.toggleTaskExpanded(task.id) },
-                        onToggleStage = { stageId -> viewModel.toggleStage(task, stageId) },
-                        onOpenStageCalendar = { stage -> repairStageScheduleTarget = task to stage },
-                        onOpenPreRepairCalibration = { repairPreWorkCalibrationTarget = task },
-                        onAddStageClick = { taskForNewStage = task },
-                        onRemoveStage = { stage ->
-                          stageToDelete = task to stage
-                        },
-                        onEditObservation = { taskForObservation = task },
-                        onEditBladeDetails = { taskToEditDetails = task },
-                        onMoveToTrash = {
-                          taskToTrash = task
-                        },
-                      )
+                            task.id !in collapsedTaskIds
+                          },
+                          onToggleExpand = { viewModel.toggleTaskExpanded(task.id) },
+                          onToggleStage = { stageId -> viewModel.toggleStage(task, stageId) },
+                          onOpenStageCalendar = { stage -> repairStageScheduleTarget = task to stage },
+                          onOpenPreRepairCalibration = { repairPreWorkCalibrationTarget = task },
+                          onAddStageClick = { taskForNewStage = task },
+                          onRemoveStage = { stage ->
+                            stageToDelete = task to stage
+                          },
+                          onEditObservation = { taskForObservation = task },
+                          onEditBladeDetails = { taskToEditDetails = task },
+                          onMoveToTrash = {
+                            taskToTrash = task
+                          },
+                        )
+                      }
                     }
                   }
                 }
@@ -1248,18 +1416,20 @@ private fun HoistTaskCard(
   val secondMarked = task.secondPartDate.isNotBlank()
   val statusLabel = task.hoistStatusLabel
 
-  val statusColor = when {
+  val targetStatusColor = when {
     task.isHoistFailed -> failedColor
     task.isHoistCertified -> completeColor
     firstMarked || task.progressPercent >= 50L -> partialColor
     else -> MaterialTheme.colorScheme.onSurfaceVariant
   }
-  val statusBg = when {
+  val targetStatusBg = when {
     task.isHoistFailed -> failedColor.copy(alpha = 0.16f)
     task.isHoistCertified -> completeColor.copy(alpha = 0.16f)
     firstMarked || task.progressPercent >= 50L -> partialColor.copy(alpha = 0.16f)
     else -> MaterialTheme.colorScheme.surfaceVariant
   }
+  val statusColor by animateColorAsState(targetValue = targetStatusColor, animationSpec = tween(220), label = "hoist_status_fg")
+  val statusBg by animateColorAsState(targetValue = targetStatusBg, animationSpec = tween(220), label = "hoist_status_bg")
 
   Card(
     modifier = Modifier
@@ -1297,14 +1467,20 @@ private fun HoistTaskCard(
               .then(if (canEdit && secondMarked) Modifier.clickable(onClick = onTapStatusBadge) else Modifier)
               .testTag("hoist_status_${task.id}"),
           ) {
-            Text(
-              text = statusLabel,
-              style = MonoMetricStyle.copy(
-                fontSize = 12.sp,
-                color = statusColor,
-              ),
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-            )
+            AnimatedContent(
+              targetState = statusLabel,
+              transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+              label = "hoist_status_label",
+            ) { label ->
+              Text(
+                text = label,
+                style = MonoMetricStyle.copy(
+                  fontSize = 12.sp,
+                  color = statusColor,
+                ),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+              )
+            }
           }
         }
 
@@ -1426,19 +1602,49 @@ private fun HoistDateMarkButton(
   modifier: Modifier = Modifier,
 ) {
   val isMarked = dateText.isNotBlank()
+  val haptic = LocalHapticFeedback.current
+  val interactionSource = remember { MutableInteractionSource() }
+  val isPressed by interactionSource.collectIsPressedAsState()
+  val scale by animateFloatAsState(
+    targetValue = if (isPressed && enabled) 0.965f else 1f,
+    animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioMediumBouncy),
+    label = "hoist_mark_btn_scale",
+  )
+  val animatedBg by animateColorAsState(
+    targetValue = if (isMarked) activeColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
+    animationSpec = tween(200),
+    label = "hoist_mark_btn_bg",
+  )
+  val animatedBorder by animateColorAsState(
+    targetValue = if (isMarked) activeColor else MaterialTheme.colorScheme.outlineVariant,
+    animationSpec = tween(200),
+    label = "hoist_mark_btn_border",
+  )
   Surface(
     modifier = modifier
+      .graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+      }
       .height(50.dp)
       .combinedClickable(
+        interactionSource = interactionSource,
+        indication = LocalIndication.current,
         enabled = enabled,
-        onClick = onClick,
-        onLongClick = onLongClick,
+        onClick = {
+          haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+          onClick()
+        },
+        onLongClick = {
+          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+          onLongClick()
+        },
       ),
     shape = RoundedCornerShape(12.dp),
-    color = if (isMarked) activeColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
+    color = animatedBg,
     border = BorderStroke(
       width = if (isMarked) 1.5.dp else 1.dp,
-      color = if (isMarked) activeColor else MaterialTheme.colorScheme.outlineVariant,
+      color = animatedBorder,
     ),
   ) {
     Row(
@@ -1516,7 +1722,16 @@ private fun ChecklistTaskCard(
   val hasCalibratedPercent = projectType == ProjectType.REPARACION &&
     (task.calibratedProgressPercent != null || resolvedRepairDateCalibratedPercent(task) != null)
   val preRepairDays = remember(task.preRepairWorkDays) { normalizeStageWorkDays(task.preRepairWorkDays) }
-  val cardAccent = if (displayPercent >= 100.0) completeColor else accentColor
+  val cardAccent by animateColorAsState(
+    targetValue = if (displayPercent >= 100.0) completeColor else accentColor,
+    animationSpec = tween(220),
+    label = "checklist_card_accent",
+  )
+  val chevronRotation by animateFloatAsState(
+    targetValue = if (isExpanded) 180f else 0f,
+    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+    label = "checklist_expand_chevron",
+  )
   val doneCount = task.stages.count { it.completed }
 
   Card(
@@ -1599,8 +1814,9 @@ private fun ChecklistTaskCard(
               modifier = Modifier.size(48.dp),
             ) {
               Icon(
-                imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                imageVector = Icons.Rounded.ExpandMore,
                 contentDescription = if (isExpanded) "Contraer" else "Expandir",
+                modifier = Modifier.graphicsLayer { rotationZ = chevronRotation },
               )
             }
           }

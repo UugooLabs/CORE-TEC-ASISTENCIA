@@ -93,6 +93,61 @@ function projectVisualMeta(projectType) {
 }
 
 let activeVoiceRecorder = null;
+let lastProjectFilterToggleAt = 0;
+
+function captureTaskCardRects(rootEl) {
+  const map = new Map();
+  if (!rootEl) return map;
+  rootEl.querySelectorAll('#proj-tasks-list [data-task-id]').forEach((el) => {
+    const id = el.dataset.taskId;
+    if (id) map.set(id, el.getBoundingClientRect().top);
+  });
+  return map;
+}
+
+function animateFlippedTaskCards(prevRects, scrollToControls = false) {
+  requestAnimationFrame(() => {
+    const list = document.getElementById('proj-tasks-list');
+    if (list) {
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        !!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+      if (!reducedMotion) {
+        list.querySelectorAll('[data-task-id]').forEach((el) => {
+          const id = el.dataset.taskId;
+          const prevTop = prevRects?.get(id);
+          const nextTop = el.getBoundingClientRect().top;
+          if (typeof prevTop === 'number') {
+            const dy = prevTop - nextTop;
+            if (Math.abs(dy) >= 2) {
+              el.style.transition = 'none';
+              el.style.transform = `translateY(${dy}px)`;
+              el.getBoundingClientRect();
+              el.style.transition = 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1)';
+              el.style.transform = 'translateY(0)';
+              el.addEventListener(
+                'transitionend',
+                () => {
+                  el.style.transition = '';
+                  el.style.transform = '';
+                },
+                { once: true }
+              );
+            }
+          } else if (prevRects && prevRects.size > 0) {
+            el.classList.add('task-enter-anim');
+          }
+        });
+      }
+    }
+    if (scrollToControls) {
+      const ctrl = document.getElementById('proj-tasks-controls');
+      if (ctrl && typeof ctrl.scrollIntoView === 'function') {
+        ctrl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    }
+  });
+}
 
 function formatVoiceDurationShort(durationMs) {
   const totalSec = Math.max(0, Math.round(Number(durationMs || 0) / 1000));
@@ -499,8 +554,16 @@ export function renderProjectsTab(state, actions) {
 
       ${
         isPlatinum
-          ? `<button type="button" class="proj-fab" data-action="new-project">＋ Nuevo proyecto</button>`
-          : ''
+          ? `<div class="proj-fab-split" role="group" aria-label="Acciones rápidas de proyectos">
+               <button type="button" class="proj-fab-split-btn proj-fab-split-add" data-action="new-project" aria-label="Nuevo proyecto" title="Nuevo proyecto">＋</button>
+               <span class="proj-fab-split-divider" aria-hidden="true"></span>
+               <button type="button" class="proj-fab-split-btn proj-fab-split-drone" data-action="launch-drone-app" aria-label="Abrir CoreInsight Drone" title="Abrir CoreInsight Drone">
+                 <img src="/assets/aistudio/Screenshot_20261215_225822_App_Tester_1_eb2ccd9e.jpg" alt="CoreInsight Drone" class="proj-fab-drone-icon" />
+               </button>
+             </div>`
+          : `<button type="button" class="proj-fab-drone-only" data-action="launch-drone-app" aria-label="Abrir CoreInsight Drone" title="Abrir CoreInsight Drone">
+               <img src="/assets/aistudio/Screenshot_20261215_225822_App_Tester_1_eb2ccd9e.jpg" alt="CoreInsight Drone" class="proj-fab-drone-icon" />
+             </button>`
       }
     </div>
   `;
@@ -542,6 +605,44 @@ function buildFilteredTasksMarkup(project, tasks, canEdit, isPlatinum, state) {
     `;
   }
   return filtered.map((t) => renderTaskCard(project, t, canEdit, isPlatinum, state)).join('');
+}
+
+function renderProjectFilterBannerHtml(project, tasks, state) {
+  const pType = project.projectType || 'POLIPASTO';
+  const isHoist = pType === 'POLIPASTO';
+  const statusFilter = state.projectTaskFilter || 'ALL';
+  const query = String(state.projectTaskSearch || '').trim();
+  const hideCertified = isHoist && !!state.projectHideCertified;
+  const sortDesc = isHoist && !!state.projectSortSecondDateDesc;
+
+  const activeLabels = [];
+  if (statusFilter === 'PENDING') activeLabels.push('Pendientes');
+  else if (statusFilter === 'IN_PROGRESS') activeLabels.push(isHoist ? '50%' : 'En progreso');
+  else if (statusFilter === 'COMPLETED') activeLabels.push('Completadas');
+  if (hideCertified) activeLabels.push('Ocultando completadas');
+  if (sortDesc) activeLabels.push('Ordenado por 2ª fecha ↓');
+  if (query) activeLabels.push(`"${query}"`);
+
+  if (activeLabels.length === 0) return '';
+
+  const filtered = filterProjectTasksForUi({
+    tasks,
+    projectType: pType,
+    searchQuery: query,
+    statusFilter,
+    hideCertified,
+    sortBySecondDateDesc: sortDesc,
+  });
+
+  return `
+    <div class="proj-filter-banner" role="status">
+      <div class="proj-filter-banner-text">
+        <strong>Mostrando ${filtered.length} de ${tasks.length}</strong>
+        <span> · ${esc(activeLabels.join(' · '))}</span>
+      </div>
+      <button type="button" class="proj-filter-clear-btn" data-action="clear-project-filters">Limpiar</button>
+    </div>
+  `;
 }
 
 function renderProjectDetail(state, project, actions) {
@@ -656,7 +757,7 @@ function renderProjectDetail(state, project, actions) {
 
       ${
         tasks.length > 0
-          ? `<div class="list-stack" style="gap:7px;">
+          ? `<div class="list-stack" id="proj-tasks-controls" style="gap:7px;">
               <div class="proj-search-box">
                 <span class="proj-search-icon">🔍</span>
                 <input class="input" id="proj-task-search" type="search" value="${esc(state.projectTaskSearch || '')}" placeholder="${pType === 'REPARACION' ? 'Buscar turbina o pala…' : 'Buscar turbina (ej. WTG A02)…'}" />
@@ -669,14 +770,18 @@ function renderProjectDetail(state, project, actions) {
                 <button type="button" class="chip ${statusFilter === 'COMPLETED' ? 'selected' : ''}" data-action="filter-task-status" data-status="COMPLETED">Completadas (${countComp})</button>
                 ${
                   isHoist
-                    ? `<button type="button" class="chip ${state.projectHideCertified ? 'selected' : ''}" data-action="toggle-hide-certified">${state.projectHideCertified ? `👁️ Ocultas (${countComp})` : `🙈 Ocultar comp. (${countComp})`}</button>
-                       <button type="button" class="chip ${state.projectSortSecondDateDesc ? 'selected' : ''}" data-action="toggle-sort-second-date">${state.projectSortSecondDateDesc ? '⇅ 2ª fecha ↓' : '⇅ Ordenar 2ª fecha'}</button>`
+                    ? `<button type="button" class="chip proj-filter-chip ${state.projectHideCertified ? 'selected' : ''}" data-action="toggle-hide-certified" aria-pressed="${state.projectHideCertified ? 'true' : 'false'}">${state.projectHideCertified ? `👁️ Ocultas (${countComp})` : `🙈 Ocultar comp. (${countComp})`}</button>
+                       <button type="button" class="chip proj-filter-chip ${state.projectSortSecondDateDesc ? 'selected' : ''}" data-action="toggle-sort-second-date" aria-pressed="${state.projectSortSecondDateDesc ? 'true' : 'false'}"><svg class="sort-hoist-svg ${state.projectSortSecondDateDesc ? 'is-desc' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="m21 8-4-4-4 4"/><path d="M17 4v16"/></svg> ${state.projectSortSecondDateDesc ? '2ª fecha ↓' : 'Ordenar 2ª fecha'}</button>`
                     : ''
                 }
               </div>
             </div>`
           : ''
       }
+
+      <div id="proj-filter-banner-wrap">
+        ${tasks.length > 0 ? renderProjectFilterBannerHtml(project, tasks, state) : ''}
+      </div>
 
       <div id="proj-tasks-list" class="list-stack">
         ${buildFilteredTasksMarkup(project, tasks, canEdit, isPlatinum, state)}
@@ -717,11 +822,11 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
       !!activeVoiceRecorder.saving;
     const showVoicePanel = canEdit || voiceNotes.length > 0;
     return `
-      <div class="card" style="padding:12px;">
+      <div class="card hoist-card" data-task-id="${esc(task.id)}" style="padding:12px;">
         <div class="row-between" style="gap:6px;">
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;flex:1;">
             <span style="font-weight:800;font-size:15.5px;">${esc(task.title)}</span>
-            <button type="button" class="badge ${badgeCls}" ${canEdit && p2Done ? `data-action="tap-hoist-status" data-project="${esc(project.id)}" data-task="${esc(task.id)}"` : ''} style="border:none;">${statusText}</button>
+            <button type="button" class="badge hoist-status-badge ${badgeCls}" ${canEdit && p2Done ? `data-action="tap-hoist-status" data-project="${esc(project.id)}" data-task="${esc(task.id)}"` : ''} style="border:none;">${statusText}</button>
             ${task._hasPendingWrites ? `<span class="badge badge-standby">⏳</span>` : ''}
           </div>
           <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
@@ -836,7 +941,7 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
     : `${completedCount}/${stages.length} completadas · ${pct}%`;
 
   return `
-    <div class="card" style="padding:13px;">
+    <div class="card checklist-card ${isExpanded ? 'is-expanded' : ''}" data-task-id="${esc(task.id)}" style="padding:13px;">
       <div class="row-between" style="gap:8px;">
         <button type="button" style="flex:1;min-width:0;text-align:left;padding:0;display:flex;flex-direction:column;gap:2px;" data-action="toggle-cleaning-task" data-task="${esc(task.id)}">
           <div style="display:flex;align-items:center;gap:6px;">
@@ -855,7 +960,7 @@ function renderTaskCard(project, task, canEdit, isPlatinum, state = null) {
           ${renderCircularGauge(displayPct, cardAccent, 44, 5, 11)}
           ${
             isCleaning
-              ? `<button type="button" class="icon-btn" style="min-width:36px;height:36px;padding:0;background:transparent;" data-action="toggle-cleaning-task" data-task="${esc(task.id)}" aria-label="${isExpanded ? 'Contraer' : 'Expandir'}">${isExpanded ? '▲' : '▼'}</button>`
+              ? `<button type="button" class="icon-btn chk-chevron-btn ${isExpanded ? 'is-expanded' : ''}" style="min-width:36px;height:36px;padding:0;background:transparent;" data-action="toggle-cleaning-task" data-task="${esc(task.id)}" aria-label="${isExpanded ? 'Contraer' : 'Expandir'}">▼</button>`
               : ''
           }
           ${
@@ -939,6 +1044,7 @@ export function bindProjectEvents(root, state, { setState }) {
   const searchInput = root.querySelector('#proj-task-search');
   const clearBtn = root.querySelector('#proj-task-clear');
   const listWrap = root.querySelector('#proj-tasks-list');
+  const bannerWrap = root.querySelector('#proj-filter-banner-wrap');
 
   if (searchInput && listWrap) {
     searchInput.addEventListener('input', () => {
@@ -951,6 +1057,7 @@ export function bindProjectEvents(root, state, { setState }) {
       const role = effectiveRoleForProject(project, state.capabilities, state.userEmail, state.userUid);
       const isPlatinum = !!state.capabilities?.isPlatinumEffective;
       const canEdit = role !== 'VIEWER';
+      if (bannerWrap) bannerWrap.innerHTML = renderProjectFilterBannerHtml(project, tasks, state);
       listWrap.innerHTML = buildFilteredTasksMarkup(project, tasks, canEdit, isPlatinum, state);
     });
   }
@@ -986,11 +1093,37 @@ export function bindProjectEvents(root, state, { setState }) {
     if (action === 'filter-project-type') {
       setState({ projectTypeFilter: btn.dataset.type });
     } else if (action === 'filter-task-status') {
+      const prevRects = captureTaskCardRects(root);
       setState({ projectTaskFilter: btn.dataset.status || 'ALL' });
+      animateFlippedTaskCards(prevRects, false);
     } else if (action === 'toggle-hide-certified') {
-      setState({ projectHideCertified: !state.projectHideCertified });
+      const nowMs = Date.now();
+      if (nowMs - lastProjectFilterToggleAt < 220) return;
+      lastProjectFilterToggleAt = nowMs;
+      const prevRects = captureTaskCardRects(root);
+      const nextHide = !state.projectHideCertified;
+      setState({ projectHideCertified: nextHide });
+      animateFlippedTaskCards(prevRects, true);
+      showToast(nextHide ? 'Ocultando unidades completadas' : 'Mostrando unidades completadas');
     } else if (action === 'toggle-sort-second-date') {
-      setState({ projectSortSecondDateDesc: !state.projectSortSecondDateDesc });
+      const nowMs = Date.now();
+      if (nowMs - lastProjectFilterToggleAt < 220) return;
+      lastProjectFilterToggleAt = nowMs;
+      const prevRects = captureTaskCardRects(root);
+      const nextSort = !state.projectSortSecondDateDesc;
+      setState({ projectSortSecondDateDesc: nextSort });
+      animateFlippedTaskCards(prevRects, true);
+      showToast(nextSort ? 'Ordenado por 2ª fecha (más recientes primero)' : 'Orden original restaurado');
+    } else if (action === 'clear-project-filters') {
+      const prevRects = captureTaskCardRects(root);
+      setState({
+        projectTaskSearch: '',
+        projectTaskFilter: 'ALL',
+        projectHideCertified: false,
+        projectSortSecondDateDesc: false,
+      });
+      animateFlippedTaskCards(prevRects, true);
+      showToast('Filtros restablecidos');
     } else if (action === 'open-project') {
       setState({
         selectedProjectId: btn.dataset.id,
@@ -1021,6 +1154,14 @@ export function bindProjectEvents(root, state, { setState }) {
     } else if (action === 'new-project') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede crear proyectos');
       openNewProjectModal();
+    } else if (action === 'launch-drone-app') {
+      const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+      if (/android/i.test(ua)) {
+        window.location.href =
+          'intent:#Intent;package=com.coreinsight.drone;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;end';
+      } else {
+        showToast('Disponible en Android para abrir CoreInsight Drone (com.coreinsight.drone).');
+      }
     } else if (action === 'edit-project') {
       const p = state.projects.find((x) => x.id === btn.dataset.id);
       if (p) openEditProjectModal(p);

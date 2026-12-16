@@ -509,6 +509,10 @@
         "expiryDate": { "type": "string" },
         "expiryAlertDays": { "type": "integer" },
         "notes": { "type": "string" },
+        "originType": { "type": "string", "enum": ["", "BODEGA_DESPACHO", "BODEGA_SIN_DESCUENTO", "COMPRA_DIRECTA"] },
+        "documentRef": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "reconciledWithWarehouse": { "type": "boolean" },
         "memberEmails": { "type": "array", "items": { "type": "string" } },
         "editorEmails": { "type": "array", "items": { "type": "string" } },
         "bodegueroEmails": { "type": "array", "items": { "type": "string" } },
@@ -550,6 +554,11 @@
         "brand": { "type": "string" },
         "quantity": { "type": "number" },
         "destinationType": { "type": "string", "enum": ["BODEGA", "PROYECTO", "OTRO"] },
+        "movementReason": { "type": "string" },
+        "originType": { "type": "string" },
+        "affectWarehouseStock": { "type": "boolean" },
+        "documentRef": { "type": "string" },
+        "counterparty": { "type": "string" },
         "projectId": { "type": "string" },
         "projectName": { "type": "string" },
         "projectCode": { "type": "string" },
@@ -752,6 +761,9 @@
     "/inventoryRequests/{requestId}": {
       "schema": { "$ref": "#/entities/InventoryRequest" },
       "description": "Solicitudes enviadas desde el carrito de proyecto para autorización y despacho automático por Bodeguero / Platinum."
+    },
+    "/consumableTemplates/{templateId}": {
+      "description": "Plantillas reutilizables de consumibles para crear o rellenar rápidamente listas diarias en terreno."
     },
     "/standaloneAttendance/{attendanceId}": {
       "schema": { "$ref": "#/entities/AttendanceRecord" },

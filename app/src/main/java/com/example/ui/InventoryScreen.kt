@@ -33,9 +33,11 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.AssignmentReturn
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAddCheck
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.HealthAndSafety
@@ -105,6 +107,7 @@ import com.example.model.InventoryMovementType
 import com.example.model.InventoryRequest
 import com.example.model.InventoryRequestStatus
 import com.example.model.buildInventoryItemGroups
+import com.example.model.canDirectProjectEntryOnProject
 import com.example.model.eligibleConsumableProjectsForUser
 import com.example.model.evaluateInventoryItemAlerts
 import com.example.model.formatInventoryQuantity
@@ -257,6 +260,9 @@ fun InventoryScreen(
   var excelImportReport by remember { mutableStateOf<InventoryExcelImportReport?>(null) }
   var showBackupsDialog by remember { mutableStateOf(false) }
   var showGroupAssignDialog by remember { mutableStateOf(false) }
+  var showExcelExportDialog by remember { mutableStateOf(false) }
+  var excelExportInitialProjectId by remember { mutableStateOf("") }
+  var showDirectProjectEntryDialog by remember { mutableStateOf(false) }
 
   val excelPickerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
@@ -517,6 +523,7 @@ fun InventoryScreen(
                   WarehouseExcelAndGroupActionsRow(
                     backupsCount = inventoryBackups.size,
                     canGroup = inventoryItems.isNotEmpty(),
+                    canDirectProjectEntry = accessProfile.canDirectProjectEntry && activeProjects.isNotEmpty(),
                     onLoadExcel = {
                       excelPickerLauncher.launch(
                         arrayOf(
@@ -528,6 +535,11 @@ fun InventoryScreen(
                         )
                       )
                     },
+                    onExportExcel = {
+                      excelExportInitialProjectId = ""
+                      showExcelExportDialog = true
+                    },
+                    onOpenDirectEntry = { showDirectProjectEntryDialog = true },
                     onOpenBackups = { showBackupsDialog = true },
                     onOpenGroupAssign = { showGroupAssignDialog = true },
                   )
@@ -952,6 +964,12 @@ fun InventoryScreen(
             when (projectTab) {
               ProjectInventoryTab.PROJECT -> {
                 item {
+                  val canDirectOnSelected = canDirectProjectEntryOnProject(
+                    project = selectedProject,
+                    capabilities = capabilities,
+                    emailLower = currentUserEmail,
+                    uid = currentUserId,
+                  )
                   ProjectInventoryAssignedSection(
                     projectItems = assignedProjectItems,
                     selectedProject = selectedProject,
@@ -959,10 +977,23 @@ fun InventoryScreen(
                     searchQuery = searchQuery,
                     isDark = isDark,
                     canRequestViaCart = accessProfile.canRequestViaCart,
+                    canDirectProjectEntry = canDirectOnSelected,
                     cartCount = inventoryCartLines.size,
                     onSelectCategory = { selectedCategory = it },
                     onOpenWarehouseTab = { projectTab = ProjectInventoryTab.WAREHOUSE },
                     onOpenCart = { showCartDialog = true },
+                    onOpenDirectEntry = { showDirectProjectEntryDialog = true },
+                    onOpenExportExcel = {
+                      excelExportInitialProjectId = selectedProject?.id.orEmpty()
+                      showExcelExportDialog = true
+                    },
+                    onToggleReconciled = { item ->
+                      viewModel.toggleProjectInventoryReconciled(
+                        projectId = item.projectId,
+                        inventoryItemId = item.id,
+                        reconciled = !item.reconciledWithWarehouse,
+                      )
+                    },
                   )
                 }
               }
@@ -1054,8 +1085,16 @@ fun InventoryScreen(
       item = target,
       isMutating = isMutating,
       onDismiss = { ingresoTarget = null },
-      onConfirm = { addQty, cond, notes ->
-        viewModel.registerWarehouseIngreso(target, addQty, cond, notes) {
+      onConfirm = { addQty, cond, reason, docRef, counterparty, notes ->
+        viewModel.registerWarehouseIngreso(
+          item = target,
+          addQuantity = addQty,
+          newCondition = cond,
+          reason = reason,
+          documentRef = docRef,
+          counterparty = counterparty,
+          notes = notes,
+        ) {
           ingresoTarget = null
         }
       },
@@ -1068,8 +1107,18 @@ fun InventoryScreen(
       activeProjects = activeProjects,
       isMutating = isMutating,
       onDismiss = { egresoTarget = null },
-      onConfirm = { proj, destType, detail, qty, notes ->
-        viewModel.registerWarehouseEgreso(target, proj, destType, detail, qty, notes) {
+      onConfirm = { proj, destType, detail, qty, reason, docRef, counterparty, notes ->
+        viewModel.registerWarehouseEgreso(
+          item = target,
+          project = proj,
+          destinationType = destType,
+          destinationDetail = detail,
+          outQuantity = qty,
+          reason = reason,
+          documentRef = docRef,
+          counterparty = counterparty,
+          notes = notes,
+        ) {
           egresoTarget = null
         }
       },
@@ -1224,13 +1273,66 @@ fun InventoryScreen(
       )
     }
   }
+
+  if (showDirectProjectEntryDialog && accessProfile.canDirectProjectEntry) {
+    val directEligibleProjects = remember(activeProjects, capabilities, currentUserEmail, currentUserId) {
+      activeProjects.filter { p ->
+        canDirectProjectEntryOnProject(p, capabilities, currentUserEmail, currentUserId)
+      }
+    }
+    if (directEligibleProjects.isNotEmpty()) {
+      val initialDirectProj = directEligibleProjects.firstOrNull { it.id == selectedProjectId }
+        ?: directEligibleProjects.firstOrNull()
+      DirectProjectEntryDialog(
+        initialProject = initialDirectProj,
+        eligibleProjects = directEligibleProjects,
+        catalogItems = inventoryItems,
+        savedBrands = savedBrandNames,
+        onDismiss = { showDirectProjectEntryDialog = false },
+        onConfirm = { proj, catalogItem, name, code, cat, qty, unit, brand, cond, origin, docRef, supplier, notes ->
+          viewModel.registerDirectProjectInventoryEntry(
+            project = proj,
+            catalogItem = catalogItem,
+            name = name,
+            code = code,
+            category = cat,
+            quantity = qty,
+            unit = unit,
+            brand = brand,
+            condition = cond,
+            originType = origin,
+            documentRef = docRef,
+            supplierName = supplier,
+            notes = notes,
+          ) {
+            showDirectProjectEntryDialog = false
+          }
+        },
+      )
+    }
+  }
+
+  if (showExcelExportDialog) {
+    InventoryExcelExportDialog(
+      initialProjectId = excelExportInitialProjectId,
+      projects = activeProjects,
+      inventoryItems = inventoryItems,
+      inventoryMovements = inventoryMovements,
+      projectInventoryItems = projectInventoryItems,
+      consumableLists = consumableLists,
+      onDismiss = { showExcelExportDialog = false },
+    )
+  }
 }
 
 @Composable
 private fun WarehouseExcelAndGroupActionsRow(
   backupsCount: Int,
   canGroup: Boolean,
+  canDirectProjectEntry: Boolean = false,
   onLoadExcel: () -> Unit,
+  onExportExcel: () -> Unit = {},
+  onOpenDirectEntry: () -> Unit = {},
   onOpenBackups: () -> Unit,
   onOpenGroupAssign: () -> Unit,
 ) {
@@ -1240,6 +1342,32 @@ private fun WarehouseExcelAndGroupActionsRow(
       .horizontalScroll(rememberScrollState()),
     horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
+    FilledTonalButton(
+      onClick = onExportExcel,
+      modifier = Modifier
+        .height(42.dp)
+        .testTag("warehouse_export_excel_btn"),
+      shape = RoundedCornerShape(12.dp),
+      contentPadding = PaddingValues(horizontal = 12.dp),
+    ) {
+      Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+      Spacer(modifier = Modifier.width(6.dp))
+      Text("Exportar Excel", maxLines = 1)
+    }
+    if (canDirectProjectEntry) {
+      FilledTonalButton(
+        onClick = onOpenDirectEntry,
+        modifier = Modifier
+          .height(42.dp)
+          .testTag("warehouse_direct_project_entry_btn"),
+        shape = RoundedCornerShape(12.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+      ) {
+        Icon(Icons.Rounded.AddCircleOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Directo Proyecto", maxLines = 1)
+      }
+    }
     FilledTonalButton(
       onClick = onLoadExcel,
       modifier = Modifier

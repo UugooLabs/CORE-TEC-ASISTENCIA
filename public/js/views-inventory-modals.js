@@ -4,7 +4,10 @@ import {
   INVENTORY_CONDITIONS,
   INVENTORY_CONTROL_REASONS,
   INVENTORY_CONTROL_TYPES,
+  INVENTORY_EGRESO_REASONS,
+  INVENTORY_INGRESO_REASONS,
   INVENTORY_UNITS,
+  PROJECT_INVENTORY_ORIGINS,
   formatInventoryQty,
   inventoryAreaMeta,
   inventoryCategoryMeta,
@@ -14,9 +17,11 @@ import {
   inventoryUnitMeta,
 } from './models.js';
 import { parseInventoryExcelBuffer } from './inventory-excel.js';
+import { downloadInventoryExcelWorkbook } from './inventory-excel-export.js';
 import {
   assignInventoryItemsGroup,
   importExcelInventoryWithBackup,
+  registerDirectProjectInventoryEntry,
   registerWarehouseDevolucion,
   registerWarehouseEgreso,
   registerWarehouseIngreso,
@@ -328,9 +333,19 @@ export function openWarehouseIngresoModal(item, actorName = '') {
     `Ingreso a Bodega · ${item.name}`,
     `<form id="wh-ingreso-form" class="list-stack">
       <div class="muted">Stock actual: <strong>${formatInventoryQty(item.quantity)} ${esc(unitMeta.shortLabel)}</strong></div>
-      <div class="field">
-        <label>Cantidad que ingresa (${esc(unitMeta.shortLabel)}) *</label>
-        <input class="input" id="wh-ing-qty" type="number" step="0.01" min="0.01" max="1000000" required value="1" />
+      <div class="grid-2">
+        <div class="field">
+          <label>Cantidad (${esc(unitMeta.shortLabel)}) *</label>
+          <input class="input" id="wh-ing-qty" type="number" step="0.01" min="0.01" max="1000000" required value="1" />
+        </div>
+        <div class="field">
+          <label>Motivo ingreso *</label>
+          <select class="select" id="wh-ing-reason">
+            ${INVENTORY_INGRESO_REASONS.map(
+              (r) => `<option value="${esc(r.id)}">${esc(r.label)}</option>`
+            ).join('')}
+          </select>
+        </div>
       </div>
       ${
         supportsCond
@@ -344,9 +359,19 @@ export function openWarehouseIngresoModal(item, actorName = '') {
             </div>`
           : ''
       }
+      <div class="grid-2">
+        <div class="field">
+          <label>N° Guía / Factura</label>
+          <input class="input" id="wh-ing-doc" maxlength="60" placeholder="Ej. FAC-4821" />
+        </div>
+        <div class="field">
+          <label>Proveedor / Proyecto</label>
+          <input class="input" id="wh-ing-counterparty" maxlength="80" placeholder="Ej. Sika / Parque" />
+        </div>
+      </div>
       <div class="field">
-        <label>Nota / Guía (opcional)</label>
-        <input class="input" id="wh-ing-notes" maxlength="200" placeholder="Ej. Compra factura #123" />
+        <label>Observación (opcional)</label>
+        <input class="input" id="wh-ing-notes" maxlength="200" placeholder="Detalle rápido..." />
       </div>
       <button class="btn btn-primary btn-block" type="submit" id="wh-ing-submit">Confirmar ingreso</button>
     </form>`,
@@ -361,6 +386,9 @@ export function openWarehouseIngresoModal(item, actorName = '') {
             item,
             addQuantity: Number(body.querySelector('#wh-ing-qty').value || 0),
             newCondition: supportsCond ? body.querySelector('#wh-ing-cond').value : null,
+            reason: body.querySelector('#wh-ing-reason').value,
+            documentRef: body.querySelector('#wh-ing-doc').value,
+            counterparty: body.querySelector('#wh-ing-counterparty').value,
             notes: body.querySelector('#wh-ing-notes').value,
             actorName,
           });
@@ -379,18 +407,31 @@ export function openWarehouseIngresoModal(item, actorName = '') {
 export function openWarehouseEgresoModal(item, activeProjects = [], actorName = '') {
   const unitMeta = inventoryUnitMeta(item.unit);
   const hasProjs = activeProjects.length > 0;
+  const defaultReason = hasProjs ? 'DESPACHO_PROYECTO' : 'VENTA';
+  const defaultDest = hasProjs ? 'PROYECTO' : 'OTRO';
+
   openModal(
-    `Egreso de Bodega · ${item.name}`,
+    `Salida de Bodega · ${item.name}`,
     `<form id="wh-egreso-form" class="list-stack">
       <div class="muted">Disponible en Bodega: <strong>${formatInventoryQty(item.quantity)} ${esc(unitMeta.shortLabel)}</strong></div>
-      <div class="field">
-        <label>Tipo de destino *</label>
-        <select class="select" id="wh-egr-dest-type">
-          ${hasProjs ? `<option value="PROYECTO" selected>Hacia Proyecto</option>` : ''}
-          <option value="OTRO" ${!hasProjs ? 'selected' : ''}>Otro destino</option>
-        </select>
+      <div class="grid-2">
+        <div class="field">
+          <label>Motivo salida *</label>
+          <select class="select" id="wh-egr-reason">
+            ${INVENTORY_EGRESO_REASONS.map(
+              (r) => `<option value="${esc(r.id)}" ${r.id === defaultReason ? 'selected' : ''}>${esc(r.label)}</option>`
+            ).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label>Destino *</label>
+          <select class="select" id="wh-egr-dest-type">
+            ${hasProjs ? `<option value="PROYECTO" ${defaultDest === 'PROYECTO' ? 'selected' : ''}>Hacia Proyecto</option>` : ''}
+            <option value="OTRO" ${defaultDest === 'OTRO' ? 'selected' : ''}>Externo / Venta / Otro</option>
+          </select>
+        </div>
       </div>
-      <div class="field" id="wh-egr-proj-wrap" style="${hasProjs ? '' : 'display:none;'}">
+      <div class="field" id="wh-egr-proj-wrap" style="${defaultDest === 'PROYECTO' ? '' : 'display:none;'}">
         <label>Proyecto destino *</label>
         <select class="select" id="wh-egr-proj">
           ${activeProjects
@@ -398,29 +439,54 @@ export function openWarehouseEgresoModal(item, activeProjects = [], actorName = 
             .join('')}
         </select>
       </div>
-      <div class="field" id="wh-egr-other-wrap" style="${hasProjs ? 'display:none;' : ''}">
+      <div class="field" id="wh-egr-other-wrap" style="${defaultDest === 'OTRO' ? '' : 'display:none;'}">
         <label>Detalle destino *</label>
-        <input class="input" id="wh-egr-detail" maxlength="120" placeholder="Ej. Taller externo / Prueba" />
+        <input class="input" id="wh-egr-detail" maxlength="120" placeholder="Ej. Cliente / Proveedor / Merma" />
       </div>
-      <div class="field">
-        <label>Cantidad a egresar (${esc(unitMeta.shortLabel)}) *</label>
-        <input class="input" id="wh-egr-qty" type="number" step="0.01" min="0.01" max="${Math.max(0.01, Number(item.quantity) || 0)}" required value="1" />
+      <div class="grid-2">
+        <div class="field">
+          <label>Cantidad (${esc(unitMeta.shortLabel)}) *</label>
+          <input class="input" id="wh-egr-qty" type="number" step="0.01" min="0.01" max="${Math.max(0.01, Number(item.quantity) || 0)}" required value="1" />
+        </div>
+        <div class="field">
+          <label>N° Guía / Factura</label>
+          <input class="input" id="wh-egr-doc" maxlength="60" placeholder="Ej. GD-204" />
+        </div>
       </div>
-      <div class="field">
-        <label>Observación (opcional)</label>
-        <input class="input" id="wh-egr-notes" maxlength="200" placeholder="Ej. Despacho cuadrilla turno A" />
+      <div class="grid-2">
+        <div class="field">
+          <label>Cliente / Contraparte</label>
+          <input class="input" id="wh-egr-counterparty" maxlength="80" placeholder="Opcional" />
+        </div>
+        <div class="field">
+          <label>Observación</label>
+          <input class="input" id="wh-egr-notes" maxlength="200" placeholder="Turno o detalle" />
+        </div>
       </div>
-      <button class="btn btn-primary btn-block" type="submit" id="wh-egr-submit">Confirmar egreso</button>
+      <button class="btn btn-primary btn-block" type="submit" id="wh-egr-submit">Confirmar salida</button>
     </form>`,
     (body, close) => {
+      const reasonSelect = body.querySelector('#wh-egr-reason');
       const destSelect = body.querySelector('#wh-egr-dest-type');
       const projWrap = body.querySelector('#wh-egr-proj-wrap');
       const otherWrap = body.querySelector('#wh-egr-other-wrap');
-      destSelect?.addEventListener('change', () => {
+
+      const syncDestVisibility = () => {
         const isProj = destSelect.value === 'PROYECTO';
         projWrap.style.display = isProj ? '' : 'none';
         otherWrap.style.display = isProj ? 'none' : '';
+      };
+
+      reasonSelect?.addEventListener('change', () => {
+        const meta = INVENTORY_EGRESO_REASONS.find((r) => r.id === reasonSelect.value);
+        if (meta) {
+          const targetDest = meta.defaultDest === 'PROYECTO' && hasProjs ? 'PROYECTO' : 'OTRO';
+          destSelect.value = targetDest;
+          syncDestVisibility();
+        }
       });
+      destSelect?.addEventListener('change', syncDestVisibility);
+
       body.querySelector('#wh-egreso-form').onsubmit = async (ev) => {
         ev.preventDefault();
         const btn = body.querySelector('#wh-egr-submit');
@@ -436,15 +502,18 @@ export function openWarehouseEgresoModal(item, activeProjects = [], actorName = 
             destinationType: destType,
             destinationDetail: body.querySelector('#wh-egr-detail').value,
             outQuantity: Number(body.querySelector('#wh-egr-qty').value || 0),
+            reason: reasonSelect.value,
+            documentRef: body.querySelector('#wh-egr-doc').value,
+            counterparty: body.querySelector('#wh-egr-counterparty').value,
             notes: body.querySelector('#wh-egr-notes').value,
             actorName,
           });
           close();
-          showToast('Egreso registrado correctamente');
+          showToast('Salida registrada correctamente');
         } catch (err) {
-          showToast(err.message || 'No se pudo registrar egreso');
+          showToast(err.message || 'No se pudo registrar la salida');
           btn.disabled = false;
-          btn.textContent = 'Confirmar egreso';
+          btn.textContent = 'Confirmar salida';
         }
       };
     }
@@ -1217,6 +1286,379 @@ export function openGroupAssignModal(items = [], existingGroups = []) {
           showToast(err?.message || 'Error al agrupar ítems');
           btn.disabled = false;
           btn.textContent = 'Guardar agrupación';
+        }
+      };
+    }
+  );
+}
+
+export function openDirectProjectEntryModal({
+  project = null,
+  projects = [],
+  catalogItems = [],
+  savedBrands = [],
+  actorName = '',
+}) {
+  const activeProjects = (projects || []).filter((p) => p && !p.deleted);
+  const initialProject = project || activeProjects[0] || null;
+  if (!initialProject) {
+    showToast('No hay proyectos activos disponibles.');
+    return;
+  }
+
+  const directOrigins = PROJECT_INVENTORY_ORIGINS.filter((o) => o.id !== 'BODEGA_DESPACHO');
+  const sortedCatalog = [...(catalogItems || [])]
+    .filter((c) => c && !c.deleted)
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  let selectedCatalogItem = null;
+
+  openModal(
+    'Ingreso directo a Proyecto',
+    `<form id="dir-proj-entry-form" class="list-stack">
+      <div class="notice-box" style="font-size:12px;">
+        Agrega material o equipo al stock del proyecto <strong>sin descontar Bodega Central</strong>.
+      </div>
+      ${
+        activeProjects.length > 1
+          ? `<div class="field">
+              <label>Proyecto *</label>
+              <select class="select" id="dir-proj-id">
+                ${activeProjects
+                  .map(
+                    (p) => `<option value="${esc(p.id)}" ${p.id === initialProject.id ? 'selected' : ''}>${esc(p.code ? `${p.code} · ${p.name}` : p.name)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>`
+          : `<div class="muted" style="font-size:12.5px;">Proyecto: <strong>${esc(initialProject.name)}</strong></div>`
+      }
+      <div class="field">
+        <label>Origen del material *</label>
+        <div class="chips-scroll" id="dir-origin-chips">
+          ${directOrigins
+            .map(
+              (o, i) =>
+                `<button type="button" class="chip ${i === 0 ? 'selected' : ''}" data-dir-origin="${esc(o.id)}">${esc(o.label)}</button>`
+            )
+            .join('')}
+        </div>
+        <input type="hidden" id="dir-origin-val" value="${esc(directOrigins[0].id)}" />
+      </div>
+      ${
+        sortedCatalog.length > 0
+          ? `<div class="field">
+              <label>Tomar referencia de Bodega (opc.)</label>
+              <select class="select" id="dir-catalog-pick">
+                <option value="">-- Escribir ítem manualmente --</option>
+                ${sortedCatalog
+                  .map(
+                    (c) => `<option value="${esc(c.id)}">${esc(c.name)}${c.code ? ` (${esc(c.code)})` : ''}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>`
+          : ''
+      }
+      <div class="field">
+        <label>Nombre del ítem *</label>
+        <input class="input" id="dir-name" required maxlength="80" placeholder="Ej. Guantes Nitrilo / Resina" />
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label>Cantidad *</label>
+          <input class="input" id="dir-qty" type="number" step="0.01" min="0.01" max="1000000" required value="1" />
+        </div>
+        <div class="field">
+          <label>Unidad *</label>
+          <select class="select" id="dir-unit">
+            ${INVENTORY_UNITS.map((u) => `<option value="${esc(u.id)}">${esc(u.label)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label>Categoría *</label>
+          <select class="select" id="dir-cat">
+            ${INVENTORY_CATEGORIES.map(
+              (c) => `<option value="${esc(c.id)}" ${c.id === 'CONSUMIBLES' ? 'selected' : ''}>${c.icon} ${esc(c.label)}</option>`
+            ).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label>Código / Ref.</label>
+          <input class="input" id="dir-code" maxlength="40" placeholder="Opcional" />
+        </div>
+      </div>
+      <div class="field" id="dir-cond-wrap" style="display:none;">
+        <label>Estado físico</label>
+        <select class="select" id="dir-cond">
+          ${INVENTORY_CONDITIONS.map(
+            (c) => `<option value="${esc(c.id)}" ${c.id === 'BUENO' ? 'selected' : ''}>${esc(c.label)}</option>`
+          ).join('')}
+        </select>
+      </div>
+      <div class="field">
+        <label>Marca (opcional)</label>
+        <input class="input" id="dir-brand" maxlength="60" placeholder="Ej. 3M, Sika..." />
+        ${
+          savedBrands.length > 0
+            ? `<div class="chips-scroll" style="margin-top:6px;" id="dir-brand-chips">
+                ${savedBrands.slice(0, 12).map((b) => `<button type="button" class="chip" data-dir-brand="${esc(b)}">${esc(b)}</button>`).join('')}
+              </div>`
+            : ''
+        }
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label>N° Guía / Boleta / OC</label>
+          <input class="input" id="dir-doc" maxlength="60" placeholder="Ej. FAC-9012" />
+        </div>
+        <div class="field">
+          <label>Proveedor / Origen</label>
+          <input class="input" id="dir-supplier" maxlength="80" placeholder="Ej. Ferretería Sur / Bodega" />
+        </div>
+      </div>
+      <div class="field">
+        <label>Notas (opcional)</label>
+        <input class="input" id="dir-notes" maxlength="200" placeholder="Observación en terreno..." />
+      </div>
+      <button type="submit" class="btn btn-primary btn-block" id="dir-submit-btn">Registrar en Proyecto</button>
+    </form>`,
+    (body, close) => {
+      const originHidden = body.querySelector('#dir-origin-val');
+      const catSel = body.querySelector('#dir-cat');
+      const condWrap = body.querySelector('#dir-cond-wrap');
+      const nameIn = body.querySelector('#dir-name');
+      const codeIn = body.querySelector('#dir-code');
+      const unitSel = body.querySelector('#dir-unit');
+      const brandIn = body.querySelector('#dir-brand');
+      const catalogPick = body.querySelector('#dir-catalog-pick');
+
+      body.querySelector('#dir-origin-chips')?.addEventListener('click', (ev) => {
+        const chip = ev.target.closest('[data-dir-origin]');
+        if (!chip) return;
+        originHidden.value = chip.dataset.dirOrigin || 'BODEGA_SIN_DESCUENTO';
+        body.querySelectorAll('#dir-origin-chips .chip').forEach((el) => el.classList.remove('selected'));
+        chip.classList.add('selected');
+      });
+
+      const syncCondVis = () => {
+        condWrap.style.display = inventoryCategorySupportsCondition(catSel.value) ? '' : 'none';
+      };
+      catSel?.addEventListener('change', syncCondVis);
+
+      catalogPick?.addEventListener('change', () => {
+        const found = sortedCatalog.find((c) => c.id === catalogPick.value) || null;
+        selectedCatalogItem = found;
+        if (found) {
+          nameIn.value = found.name || '';
+          codeIn.value = found.code || '';
+          catSel.value = inventoryCategoryMeta(found.category).id;
+          unitSel.value = inventoryUnitMeta(found.unit).id;
+          brandIn.value = found.brand || '';
+          syncCondVis();
+        }
+      });
+
+      body.querySelector('#dir-brand-chips')?.addEventListener('click', (ev) => {
+        const chip = ev.target.closest('[data-dir-brand]');
+        if (!chip) return;
+        brandIn.value = chip.dataset.dirBrand || '';
+      });
+
+      body.querySelector('#dir-proj-entry-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const btn = body.querySelector('#dir-submit-btn');
+        btn.disabled = true;
+        btn.textContent = 'Guardando...';
+        try {
+          const targetPid = body.querySelector('#dir-proj-id')?.value || initialProject.id;
+          const targetProj = activeProjects.find((p) => p.id === targetPid) || initialProject;
+          const catVal = catSel.value;
+          await registerDirectProjectInventoryEntry({
+            project: targetProj,
+            catalogItem: selectedCatalogItem,
+            name: nameIn.value,
+            code: codeIn.value,
+            category: catVal,
+            quantity: Number(body.querySelector('#dir-qty').value || 0),
+            unit: unitSel.value,
+            brand: brandIn.value,
+            condition: inventoryCategorySupportsCondition(catVal) ? body.querySelector('#dir-cond').value : '',
+            originType: originHidden.value,
+            documentRef: body.querySelector('#dir-doc').value,
+            supplierName: body.querySelector('#dir-supplier').value,
+            notes: body.querySelector('#dir-notes').value,
+            actorName,
+          });
+          close();
+          showToast(`Material ingresado a ${targetProj.name} (sin descontar Bodega)`);
+        } catch (err) {
+          showToast(err?.message || 'No se pudo registrar el ingreso directo');
+          btn.disabled = false;
+          btn.textContent = 'Registrar en Proyecto';
+        }
+      };
+    }
+  );
+}
+
+export function openInventoryExcelExportModal(state, preselectedProjectId = '') {
+  const activeProjects = (state?.projects || []).filter((p) => p && !p.deleted);
+  const allWh = state?.inventoryItems || [];
+  const allMov = state?.inventoryMovements || [];
+  const projInvMap = state?.projectInventoryByProject || {};
+  const allProjInv = Object.values(projInvMap).flat();
+  const allConsumables = (
+    Array.isArray(state?.consumableLists)
+      ? state.consumableLists
+      : Object.values(state?.consumableListsByProject || {}).flat()
+  ).filter((l) => l && !l.deleted);
+
+  const initialProj = activeProjects.some((p) => p.id === preselectedProjectId) ? preselectedProjectId : '';
+
+  openModal(
+    'Exportar a Excel',
+    `<form id="inv-excel-export-form" class="list-stack">
+      <div class="muted" style="font-size:12px;">Marca o desmarca las hojas que deseas incluir en el libro Excel:</div>
+      ${
+        activeProjects.length > 0
+          ? `<div class="field">
+              <label>Alcance por proyecto</label>
+              <select class="select" id="exp-scope-proj">
+                <option value="">Todos los proyectos (${activeProjects.length})</option>
+                ${activeProjects
+                  .map(
+                    (p) => `<option value="${esc(p.id)}" ${p.id === initialProj ? 'selected' : ''}>${esc(p.code ? `${p.code} · ${p.name}` : p.name)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>`
+          : ''
+      }
+      <div class="card-subtle list-stack" style="gap:8px;">
+        <label class="inv-exp-check">
+          <input type="checkbox" id="exp-summary" checked />
+          <div><strong>Resumen Ejecutivo</strong><div class="muted" style="font-size:11px;">KPIs, alertas y totales por origen</div></div>
+        </label>
+        <label class="inv-exp-check">
+          <input type="checkbox" id="exp-warehouse" checked />
+          <div><strong id="exp-wh-lbl">Stock Bodega Central (${allWh.length})</strong><div class="muted" style="font-size:11px;">Catálogo, mínimos, ubicaciones y vencimientos</div></div>
+        </label>
+        <label class="inv-exp-subcheck" id="exp-wh-zero-wrap">
+          <input type="checkbox" id="exp-wh-zero" checked />
+          <span>Incluir ítems con stock 0</span>
+        </label>
+        <label class="inv-exp-check">
+          <input type="checkbox" id="exp-movements" checked />
+          <div><strong id="exp-mov-lbl">Movimientos (${allMov.length})</strong><div class="muted" style="font-size:11px;">Ingresos, ventas, despachos, doc. y origen</div></div>
+        </label>
+        <label class="inv-exp-subcheck" id="exp-mov-30d-wrap">
+          <input type="checkbox" id="exp-mov-30d" />
+          <span>Solo últimos 30 días</span>
+        </label>
+        <label class="inv-exp-check">
+          <input type="checkbox" id="exp-project-inv" checked />
+          <div><strong id="exp-proj-lbl">Inventario por Proyecto (${allProjInv.length})</strong><div class="muted" style="font-size:11px;">Bodega, Bodega s/desc, Compra directa y conciliación</div></div>
+        </label>
+        <label class="inv-exp-check">
+          <input type="checkbox" id="exp-consumables" checked />
+          <div><strong id="exp-cons-lbl">Planillas Consumibles (${allConsumables.length})</strong><div class="muted" style="font-size:11px;">Consumos diarios por turbina, fecha y proceso</div></div>
+        </label>
+      </div>
+      <div class="modal-actions-2">
+        <button type="button" class="btn btn-secondary" id="exp-cancel-btn">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="exp-download-btn">📊 Descargar Excel</button>
+      </div>
+    </form>`,
+    (body, close) => {
+      const projSel = body.querySelector('#exp-scope-proj');
+      const chkSummary = body.querySelector('#exp-summary');
+      const chkWh = body.querySelector('#exp-warehouse');
+      const chkWhZero = body.querySelector('#exp-wh-zero');
+      const whZeroWrap = body.querySelector('#exp-wh-zero-wrap');
+      const chkMov = body.querySelector('#exp-movements');
+      const chkMov30 = body.querySelector('#exp-mov-30d');
+      const mov30Wrap = body.querySelector('#exp-mov-30d-wrap');
+      const chkProjInv = body.querySelector('#exp-project-inv');
+      const chkCons = body.querySelector('#exp-consumables');
+      const dlBtn = body.querySelector('#exp-download-btn');
+
+      const refreshCounts = () => {
+        const pid = projSel?.value || '';
+        const incZero = !!chkWhZero?.checked;
+        const only30 = !!chkMov30?.checked;
+        const cutoff = Date.now() - 30 * 86400000;
+
+        const whCnt = allWh.filter((it) => incZero || Number(it?.quantity || 0) > 0).length;
+        const movCnt = allMov.filter((m) => {
+          const pOk = !pid || m?.projectId === pid;
+          const ms = Number(m?.createdAtMillis || 0) || (m?.createdAt?.seconds ? Number(m.createdAt.seconds) * 1000 : 0);
+          return pOk && (!only30 || ms <= 0 || ms >= cutoff);
+        }).length;
+        const projCnt = allProjInv.filter((it) => !pid || it?.projectId === pid).length;
+        const consCnt = allConsumables.filter((l) => !pid || l?.projectId === pid).length;
+
+        body.querySelector('#exp-wh-lbl').textContent = `Stock Bodega Central (${whCnt})`;
+        body.querySelector('#exp-mov-lbl').textContent = `Movimientos (${movCnt})`;
+        body.querySelector('#exp-proj-lbl').textContent = `Inventario por Proyecto (${projCnt})`;
+        body.querySelector('#exp-cons-lbl').textContent = `Planillas Consumibles (${consCnt})`;
+
+        if (whZeroWrap) whZeroWrap.style.display = chkWh.checked ? 'flex' : 'none';
+        if (mov30Wrap) mov30Wrap.style.display = chkMov.checked ? 'flex' : 'none';
+
+        const anyChecked =
+          chkSummary.checked || chkWh.checked || chkMov.checked || chkProjInv.checked || chkCons.checked;
+        dlBtn.disabled = !anyChecked;
+      };
+
+      [projSel, chkSummary, chkWh, chkWhZero, chkMov, chkMov30, chkProjInv, chkCons].forEach((el) =>
+        el?.addEventListener('change', refreshCounts)
+      );
+      refreshCounts();
+
+      body.querySelector('#exp-cancel-btn').onclick = close;
+      body.querySelector('#inv-excel-export-form').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const options = {
+          includeSummary: !!chkSummary.checked,
+          includeWarehouseStock: !!chkWh.checked,
+          includeZeroStockItems: !!chkWhZero.checked,
+          includeMovements: !!chkMov.checked,
+          movementsLast30DaysOnly: !!chkMov30.checked,
+          includeProjectInventory: !!chkProjInv.checked,
+          includeConsumables: !!chkCons.checked,
+          selectedProjectId: projSel?.value || '',
+        };
+        if (
+          !options.includeSummary &&
+          !options.includeWarehouseStock &&
+          !options.includeMovements &&
+          !options.includeProjectInventory &&
+          !options.includeConsumables
+        ) {
+          showToast('Marca al menos una hoja para exportar.');
+          return;
+        }
+        dlBtn.disabled = true;
+        dlBtn.textContent = 'Generando Excel...';
+        try {
+          await downloadInventoryExcelWorkbook(
+            {
+              inventoryItems: allWh,
+              inventoryMovements: allMov,
+              projectInventoryItems: allProjInv,
+              consumableLists: allConsumables,
+              projects: activeProjects,
+            },
+            options
+          );
+          close();
+          showToast('Libro Excel generado');
+        } catch (err) {
+          showToast(err?.message || 'No se pudo generar el Excel');
+          dlBtn.disabled = false;
+          dlBtn.textContent = '📊 Descargar Excel';
         }
       };
     }

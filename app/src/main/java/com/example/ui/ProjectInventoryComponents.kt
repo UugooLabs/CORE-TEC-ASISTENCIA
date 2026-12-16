@@ -22,8 +22,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.AddShoppingCart
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Remove
@@ -66,6 +68,7 @@ import com.example.model.InventoryRequestStatus
 import com.example.model.InventoryUnit
 import com.example.model.Project
 import com.example.model.ProjectInventoryItem
+import com.example.model.ProjectInventoryOrigin
 import com.example.model.buildInventoryItemGroups
 import com.example.model.evaluateInventoryItemAlerts
 import com.example.model.formatInventoryQuantity
@@ -80,10 +83,14 @@ internal fun ProjectInventoryAssignedSection(
   searchQuery: String,
   isDark: Boolean,
   canRequestViaCart: Boolean,
+  canDirectProjectEntry: Boolean = false,
   cartCount: Int = 0,
   onSelectCategory: (InventoryCategory?) -> Unit,
   onOpenWarehouseTab: () -> Unit,
   onOpenCart: () -> Unit = {},
+  onOpenDirectEntry: () -> Unit = {},
+  onOpenExportExcel: () -> Unit = {},
+  onToggleReconciled: (ProjectInventoryItem) -> Unit = {},
 ) {
   val cleanQ = remember(searchQuery) { searchQuery.trim().lowercase(Locale.ROOT) }
   val filtered = remember(projectItems, selectedCategory, cleanQ) {
@@ -92,7 +99,9 @@ internal fun ProjectInventoryAssignedSection(
       val qOk = cleanQ.isBlank() ||
         item.name.lowercase(Locale.ROOT).contains(cleanQ) ||
         item.code.lowercase(Locale.ROOT).contains(cleanQ) ||
-        item.brand.lowercase(Locale.ROOT).contains(cleanQ)
+        item.brand.lowercase(Locale.ROOT).contains(cleanQ) ||
+        item.documentRef.lowercase(Locale.ROOT).contains(cleanQ) ||
+        item.supplierName.lowercase(Locale.ROOT).contains(cleanQ)
       catOk && qOk
     }
   }
@@ -147,6 +156,41 @@ internal fun ProjectInventoryAssignedSection(
         }
       }
     }
+
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      if (canDirectProjectEntry && selectedProject != null) {
+        FilledTonalButton(
+          onClick = onOpenDirectEntry,
+          modifier = Modifier
+            .weight(1f)
+            .height(44.dp)
+            .testTag("project_direct_entry_btn"),
+          shape = RoundedCornerShape(12.dp),
+          contentPadding = PaddingValues(horizontal = 10.dp),
+        ) {
+          Icon(Icons.Rounded.AddCircleOutline, contentDescription = null, modifier = Modifier.size(17.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Ingreso directo", fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+      }
+      OutlinedButton(
+        onClick = onOpenExportExcel,
+        modifier = Modifier
+          .weight(1f)
+          .height(44.dp)
+          .testTag("project_export_excel_btn"),
+        shape = RoundedCornerShape(12.dp),
+        contentPadding = PaddingValues(horizontal = 10.dp),
+      ) {
+        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Exportar Excel", fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+      }
+    }
+
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -187,17 +231,30 @@ internal fun ProjectInventoryAssignedSection(
             text = if (selectedProject == null) {
               "Sin proyecto seleccionado"
             } else {
-              "Sin stock asignado aún en ${selectedProject.name}"
+              "Sin stock registrado en ${selectedProject.name}"
             },
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
             textAlign = TextAlign.Center,
           )
           Text(
-            text = "Cuando Bodega despache materiales o herramientas hacia este proyecto, aparecerán aquí automáticamente.",
+            text = "Los despachos desde Bodega Central y los ingresos directos a obra aparecerán aquí.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
           )
+          if (canDirectProjectEntry && selectedProject != null) {
+            Button(
+              onClick = onOpenDirectEntry,
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier
+                .height(48.dp)
+                .testTag("project_empty_direct_entry_btn"),
+            ) {
+              Icon(Icons.Rounded.AddCircleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Ingreso directo a proyecto")
+            }
+          }
           if (canRequestViaCart) {
             FilledTonalButton(
               onClick = onOpenWarehouseTab,
@@ -268,6 +325,21 @@ internal fun ProjectInventoryAssignedSection(
                     .padding(10.dp),
                   verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                  val origin = item.resolvedOrigin
+                  val (originBg, originFg) = when (origin) {
+                    ProjectInventoryOrigin.BODEGA_DESPACHO -> Color(0xFFDCFCE7) to Color(0xFF166534)
+                    ProjectInventoryOrigin.BODEGA_SIN_DESCUENTO -> Color(0xFFFEF3C7) to Color(0xFF92400E)
+                    ProjectInventoryOrigin.COMPRA_DIRECTA -> Color(0xFFE0F2FE) to Color(0xFF075985)
+                  }
+                  Surface(color = originBg, shape = RoundedCornerShape(6.dp)) {
+                    Text(
+                      text = origin.shortBadge,
+                      style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
+                      color = originFg,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                      maxLines = 1,
+                    )
+                  }
                   if (item.code.isNotBlank()) {
                     Text(
                       text = "Cód. ${item.code}",
@@ -291,8 +363,52 @@ internal fun ProjectInventoryAssignedSection(
                       maxLines = 1,
                     )
                   }
+                  if (item.documentRef.isNotBlank() || item.supplierName.isNotBlank()) {
+                    val docParts = listOfNotNull(
+                      item.documentRef.takeIf { it.isNotBlank() }?.let { "Doc. $it" },
+                      item.supplierName.takeIf { it.isNotBlank() },
+                    )
+                    Text(
+                      text = docParts.joinToString(" · "),
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
                   if (cond != null) {
                     ConditionPill(condition = cond)
+                  }
+                  if (origin != ProjectInventoryOrigin.BODEGA_DESPACHO) {
+                    val recBg = if (item.reconciledWithWarehouse) Color(0xFFDCFCE7) else Color(0xFFFEE2E2)
+                    val recFg = if (item.reconciledWithWarehouse) Color(0xFF166534) else Color(0xFF991B1B)
+                    val recText = if (item.reconciledWithWarehouse) "✓ Conciliado" else "Pendiente conciliar"
+                    if (canDirectProjectEntry) {
+                      Surface(
+                        onClick = { onToggleReconciled(item) },
+                        color = recBg,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.testTag("project_reconcile_pill_${item.id}"),
+                      ) {
+                        Text(
+                          text = recText,
+                          style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                          color = recFg,
+                          modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                          maxLines = 1,
+                        )
+                      }
+                    } else {
+                      Surface(color = recBg, shape = RoundedCornerShape(8.dp)) {
+                        Text(
+                          text = recText,
+                          style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                          color = recFg,
+                          modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                          maxLines = 1,
+                        )
+                      }
+                    }
                   }
                 }
               }

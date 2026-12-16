@@ -4516,3 +4516,255 @@ test("Exit-only attendance without GPS, teammate closing PENDING ENTRY request, 
     })
   );
 });
+
+test("Direct project inventory entry, expanded movement variables, and consumableTemplates enforce Bodeguero/Platinum/Gold-only rules", async () => {
+  const BOD_UID = "bod_direct_uid";
+  const BOD_EMAIL = "boddirect@example.com";
+  const CORP_UID = "corp_direct_uid";
+  const CORP_EMAIL = "corpdirect@example.com";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const supDb = testEnv.authenticatedContext(SUP_UID, { email: SUP_EMAIL, email_verified: true }).firestore();
+  const bodDb = testEnv.authenticatedContext(BOD_UID, { email: BOD_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  // Alice = Platinum, Bob = Gold (NORMAL), Dave = Editor/Técnico, Sup = Supervisor, Corp = Corporate Admin, Carol = Viewer, Bod = Official Bodeguero
+  const members = [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL, SUP_EMAIL, CORP_EMAIL, CAROL_EMAIL];
+  const editors = [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL, SUP_EMAIL, CORP_EMAIL];
+  const admins = [ALICE_EMAIL, BOB_EMAIL, CORP_EMAIL];
+  const supervisors = [SUP_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [BOB_EMAIL]: "NORMAL", [CORP_EMAIL]: "CORPORATE" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_direct_inv").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, editors, admins, ts, supervisors, adminTiers)
+    )
+  );
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("admins").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_direct_inv",
+      approverEmails: [ALICE_EMAIL, BOB_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      bodegueroEmails: [BOD_EMAIL],
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  const directItemPayload = (uid, actorEmail, originType, docRef = "", supplier = "") => ({
+    ownerId: ALICE_UID,
+    projectId: "proj_direct_inv",
+    projectName: "San Pedro II - Reparación",
+    projectCode: "PRJ-042",
+    inventoryItemId: `direct_${originType.toLowerCase()}_${uid}`,
+    name: "Peel ply 450mm",
+    code: "PL-450",
+    category: "CONSUMIBLES",
+    quantity: 50,
+    unit: "m",
+    brand: "Gurit",
+    photoUrl: "",
+    condition: "",
+    controlType: "NORMAL",
+    controlReason: "",
+    notes: "Ingreso directo terreno",
+    originType,
+    documentRef: docRef,
+    supplierName: supplier,
+    reconciledWithWarehouse: originType === "COMPRA_DIRECTA",
+    memberEmails: members,
+    editorEmails: editors,
+    bodegueroEmails: [],
+    supervisorEmails: supervisors,
+    adminEmails: admins,
+    lastMovementId: "mov_dir_1",
+    updatedByEmail: actorEmail,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  // 1. Gold Admin (Bob), Platinum (Alice), and Bodeguero (Bod) CAN perform Direct Project Inventory Entry
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_direct_inv").collection("projectInventory")
+      .doc(`direct_compra_directa_${BOB_UID}`)
+      .set(directItemPayload(BOB_UID, BOB_EMAIL, "COMPRA_DIRECTA", "FAC-1042", "Comercial Sur"))
+  );
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_direct_inv").collection("projectInventory")
+      .doc(`direct_bodega_sin_descuento_${ALICE_UID}`)
+      .set(directItemPayload(ALICE_UID, ALICE_EMAIL, "BODEGA_SIN_DESCUENTO", "", "Bodega Central (s/desc)"))
+  );
+  await assertSucceeds(
+    bodDb.collection("projects").doc("proj_direct_inv").collection("projectInventory")
+      .doc(`direct_bodega_sin_descuento_${BOD_UID}`)
+      .set(directItemPayload(BOD_UID, BOD_EMAIL, "BODEGA_SIN_DESCUENTO", "", "Bodega Central"))
+  );
+
+  // Gold Admin (Bob) CAN update direct projectInventory item (e.g. increment quantity or mark reconciledWithWarehouse)
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_direct_inv").collection("projectInventory")
+      .doc(`direct_compra_directa_${BOB_UID}`)
+      .update({
+        quantity: 75,
+        reconciledWithWarehouse: true,
+        updatedByEmail: BOB_EMAIL,
+        updatedAt: new Date(Date.now() - 1000),
+      })
+  );
+
+  // 2. Technician (Dave), Supervisor (Sup), Corporate Admin (Corp), and Viewer (Carol) CANNOT create direct projectInventory items
+  await assertFails(
+    daveDb.collection("projects").doc("proj_direct_inv").collection("projectInventory")
+      .doc(`direct_compra_directa_${DAVE_UID}`)
+      .set(directItemPayload(DAVE_UID, DAVE_EMAIL, "COMPRA_DIRECTA"))
+  );
+  await assertFails(
+    supDb.collection("projects").doc("proj_direct_inv").collection("projectInventory")
+      .doc(`direct_compra_directa_${SUP_UID}`)
+      .set(directItemPayload(SUP_UID, SUP_EMAIL, "COMPRA_DIRECTA"))
+  );
+  await assertFails(
+    corpDb.collection("projects").doc("proj_direct_inv").collection("projectInventory")
+      .doc(`direct_compra_directa_${CORP_UID}`)
+      .set(directItemPayload(CORP_UID, CORP_EMAIL, "COMPRA_DIRECTA"))
+  );
+  await assertFails(
+    carolDb.collection("projects").doc("proj_direct_inv").collection("projectInventory")
+      .doc(`direct_compra_directa_${CAROL_UID}`)
+      .set(directItemPayload(CAROL_UID, CAROL_EMAIL, "COMPRA_DIRECTA"))
+  );
+
+  // 3. Direct project entry audit movement: Gold Admin CAN log COMPRA_DIRECTA_PROYECTO / BODEGA_SIN_DESCUENTO with affectWarehouseStock: false
+  const directMovementPayload = (uid, email, reason, extra = {}) => ({
+    ownerId: uid,
+    movementType: "INGRESO",
+    inventoryItemId: `direct_compra_directa_${BOB_UID}`,
+    itemName: "Peel ply 450mm",
+    itemCode: "PL-450",
+    itemCategory: "CONSUMIBLES",
+    unit: "m",
+    brand: "Gurit",
+    quantity: 50,
+    destinationType: "PROYECTO",
+    movementReason: reason,
+    originType: reason === "BODEGA_SIN_DESCUENTO" ? "BODEGA_SIN_DESCUENTO" : "COMPRA_DIRECTA",
+    affectWarehouseStock: false,
+    documentRef: "FAC-1042",
+    counterparty: "Comercial Sur",
+    projectId: "proj_direct_inv",
+    projectName: "San Pedro II - Reparación",
+    projectCode: "PRJ-042",
+    destinationDetail: "Compra directa proyecto",
+    returnToTarget: "",
+    previousCondition: "",
+    newCondition: "",
+    notes: "Sin paso por Bodega Central",
+    performedByEmail: email,
+    performedByName: "Actor",
+    createdAtMillis: Date.now(),
+    createdAt: ts,
+    updatedAt: ts,
+    ...extra,
+  });
+
+  await assertSucceeds(
+    bobDb.collection("inventoryMovements").doc("mov_direct_gold_ok")
+      .set(directMovementPayload(BOB_UID, BOB_EMAIL, "COMPRA_DIRECTA_PROYECTO"))
+  );
+  await assertSucceeds(
+    bobDb.collection("inventoryMovements").doc("mov_direct_gold_bodega_sdesc")
+      .set(directMovementPayload(BOB_UID, BOB_EMAIL, "BODEGA_SIN_DESCUENTO"))
+  );
+
+  // Gold Admin CANNOT forge a central warehouse movement (affectWarehouseStock: true or destinationType: BODEGA or reason: VENTA)
+  await assertFails(
+    bobDb.collection("inventoryMovements").doc("mov_gold_bad_central")
+      .set(directMovementPayload(BOB_UID, BOB_EMAIL, "COMPRA", { destinationType: "BODEGA", affectWarehouseStock: true }))
+  );
+  await assertFails(
+    bobDb.collection("inventoryMovements").doc("mov_gold_bad_venta")
+      .set(directMovementPayload(BOB_UID, BOB_EMAIL, "VENTA", { movementType: "EGRESO", destinationType: "OTRO", affectWarehouseStock: true }))
+  );
+
+  // Technician, Supervisor, Corporate Admin CANNOT log direct project entry movements
+  await assertFails(
+    daveDb.collection("inventoryMovements").doc("mov_direct_dave_denied")
+      .set(directMovementPayload(DAVE_UID, DAVE_EMAIL, "COMPRA_DIRECTA_PROYECTO"))
+  );
+  await assertFails(
+    supDb.collection("inventoryMovements").doc("mov_direct_sup_denied")
+      .set(directMovementPayload(SUP_UID, SUP_EMAIL, "COMPRA_DIRECTA_PROYECTO"))
+  );
+  await assertFails(
+    corpDb.collection("inventoryMovements").doc("mov_direct_corp_denied")
+      .set(directMovementPayload(CORP_UID, CORP_EMAIL, "COMPRA_DIRECTA_PROYECTO"))
+  );
+
+  // Bodeguero CAN log expanded VENTA / DEVOLUCION_PROVEEDOR / BAJA_MERMA movements
+  await assertSucceeds(
+    bodDb.collection("inventoryMovements").doc("mov_bod_venta").set({
+      ownerId: BOD_UID,
+      movementType: "EGRESO",
+      inventoryItemId: "inv_item_1",
+      itemName: "Kit Top Coat 1kg",
+      itemCode: "TC-1",
+      itemCategory: "CONSUMIBLES",
+      unit: "set",
+      brand: "Gurit",
+      quantity: 2,
+      destinationType: "OTRO",
+      movementReason: "VENTA",
+      originType: "BODEGA_CENTRAL",
+      affectWarehouseStock: true,
+      documentRef: "BOL-9801",
+      counterparty: "Cliente Eólico SpA",
+      destinationDetail: "Venta directa",
+      notes: "Venta autorizada",
+      performedByEmail: BOD_EMAIL,
+      performedByName: "Bodeguero",
+      createdAtMillis: Date.now(),
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 4. consumableTemplates CRUD: Dave creates template, everyone reads, owner/admin updates, Dave deletes
+  await assertSucceeds(
+    daveDb.collection("consumableTemplates").doc("tpl_blade_std").set({
+      ownerId: DAVE_UID,
+      name: "Estándar Palas CORE-TEC",
+      description: "Consumibles diarios reparación",
+      categoryLabel: "Laminación",
+      items: [
+        { name: "Peel ply 450mm", unit: "m", code: "", brand: "" },
+        { name: "Breather Fab 400mm 150g", unit: "m", code: "", brand: "" },
+      ],
+      createdByEmail: DAVE_EMAIL,
+      updatedByEmail: DAVE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(bobDb.collection("consumableTemplates").doc("tpl_blade_std").get());
+  await assertFails(
+    carolDb.collection("consumableTemplates").doc("tpl_blade_std").update({
+      name: "Cambio no autorizado",
+      updatedByEmail: CAROL_EMAIL,
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+  await assertSucceeds(
+    daveDb.collection("consumableTemplates").doc("tpl_blade_std").update({
+      name: "Estándar Palas v2",
+      updatedByEmail: DAVE_EMAIL,
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+  await assertSucceeds(daveDb.collection("consumableTemplates").doc("tpl_blade_std").delete());
+});
+

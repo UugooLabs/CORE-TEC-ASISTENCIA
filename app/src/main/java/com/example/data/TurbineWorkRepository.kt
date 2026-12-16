@@ -17,9 +17,12 @@ import com.example.model.AttendanceRecord
 import com.example.model.AttendanceWorkType
 import com.example.model.BackupRecord
 import com.example.model.CollaboratorRole
+import com.example.model.ConsumableDailyDraftInput
 import com.example.model.ConsumableList
 import com.example.model.ConsumableListLineItem
 import com.example.model.ConsumablePromotionResult
+import com.example.model.ConsumableTemplate
+import com.example.model.ConsumableTemplateItem
 import com.example.model.ConsumableUsageEntry
 import com.example.model.CrewMember
 import com.example.model.CustomAttendanceActivity
@@ -32,9 +35,11 @@ import com.example.model.InventoryCondition
 import com.example.model.InventoryControlReason
 import com.example.model.InventoryControlType
 import com.example.model.InventoryDestinationType
+import com.example.model.InventoryEgresoReason
 import com.example.model.InventoryExcelImportReport
 import com.example.model.InventoryExcelParseResult
 import com.example.model.InventoryExcelRowIssue
+import com.example.model.InventoryIngresoReason
 import com.example.model.InventoryItem
 import com.example.model.InventoryMovement
 import com.example.model.InventoryMovementType
@@ -47,6 +52,7 @@ import com.example.model.NewTaskSpec
 import com.example.model.OvertimePolicy
 import com.example.model.Project
 import com.example.model.ProjectInventoryItem
+import com.example.model.ProjectInventoryOrigin
 import com.example.model.ProjectSummaryMetrics
 import com.example.model.ProjectTask
 import com.example.model.ProjectType
@@ -253,6 +259,7 @@ class TurbineWorkRepository(
   private fun inventoryRequestsCollection() = db.collection("inventoryRequests")
   private fun projectInventoryCollection(projectId: String) = projectsCollection().document(projectId).collection("projectInventory")
   private fun consumableListsCollection(projectId: String) = projectsCollection().document(projectId).collection("consumableLists")
+  private fun consumableTemplatesCollection() = db.collection("consumableTemplates")
   private fun backupsCollection(uid: String) = db.collection("users").document(uid).collection("backups")
 
   fun observeProjects(userId: String, userEmail: String): Flow<List<Project>> = flow {
@@ -691,6 +698,20 @@ class TurbineWorkRepository(
         )
       }
 
+      val isActorPlatinum = eligibleAdminProjects.any { proj ->
+        proj.ownerId == uid ||
+          proj.ownerEmail.equals(actorEmail, ignoreCase = true) ||
+          proj.adminTierForEmail(actorEmail) == AdminTier.PLATINUM
+      } || knownFichas.firstOrNull { it.normalizedEmail == actorEmail }?.let { wp ->
+        wp.resolvedRole.isAdminRole && wp.resolvedAdminTier == AdminTier.PLATINUM
+      } == true
+      val existingCanApprove = existingSnap?.getBoolean("canApproveAttendance") ?: true
+      val resolvedCanApproveForSave = when {
+        !targetRole.isAdminRole || targetAdminTier == AdminTier.CORPORATE -> true
+        isActorPlatinum -> profile.canApproveAttendance
+        else -> existingCanApprove
+      }
+
       if (existingSnap?.exists() != true) {
         val payload = mapOf(
           "ownerId" to uid,
@@ -703,6 +724,7 @@ class TurbineWorkRepository(
           "role" to targetRole.name,
           "adminTier" to targetAdminTier.name,
           "temporaryWarehouseKeeper" to profile.temporaryWarehouseKeeper,
+          "canApproveAttendance" to resolvedCanApproveForSave,
           "userCode" to rawUserCode,
           "irataLevel" to profile.irataLevel.trim().take(40),
           "irataRenewalDate" to profile.irataRenewalDate.trim().take(32),
@@ -727,6 +749,7 @@ class TurbineWorkRepository(
           "role" to targetRole.name,
           "adminTier" to targetAdminTier.name,
           "temporaryWarehouseKeeper" to profile.temporaryWarehouseKeeper,
+          "canApproveAttendance" to resolvedCanApproveForSave,
           "userCode" to rawUserCode,
           "irataLevel" to profile.irataLevel.trim().take(40),
           "irataRenewalDate" to profile.irataRenewalDate.trim().take(32),
@@ -4828,7 +4851,7 @@ class TurbineWorkRepository(
   suspend fun publishAppReleaseConfig(
     release: AppReleaseInfo,
     adminProjects: List<Project>,
-  ): Result<Unit> {
+  ): Result<AppReleaseInfo> {
     val path = "workspaceConfig/appRelease"
     return try {
       val uid = requireUserId()
@@ -4888,7 +4911,17 @@ class TurbineWorkRepository(
         )
         docRef.update(updates).awaitQueued()
       }
-      Result.success(Unit)
+      Result.success(
+        AppReleaseInfo(
+          latestVersionCode = cleanCode,
+          latestVersionName = cleanName,
+          apkDownloadUrl = cleanUrl,
+          releaseNotes = cleanNotes,
+          mandatory = release.mandatory,
+          publishedAtMillis = nowMillis,
+          publishedByEmail = actorEmail.take(120),
+        )
+      )
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -4928,10 +4961,16 @@ class TurbineWorkRepository(
               ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) }
               ?.distinct()
               ?: emptyList()
+            @Suppress("UNCHECKED_CAST")
+            val disabledAttendanceApprovers = (snapshot.get("disabledAttendanceApproverEmails") as? List<*>)
+              ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) }
+              ?.distinct()
+              ?: emptyList()
             WorkspaceAdminsConfig(
               approverEmails = approvers,
               platinumEmails = platinums,
               bodegueroEmails = bodegueros,
+              disabledAttendanceApproverEmails = disabledAttendanceApprovers,
               sourceProjectId = snapshot.getString("sourceProjectId").orEmpty().trim(),
             )
           }
@@ -4994,7 +5033,17 @@ class TurbineWorkRepository(
       .distinct()
       .sorted()
       .take(50)
-    val signature = "${sourceProject.id}|${computedApprovers.joinToString(",")}|${computedPlatinums.joinToString(",")}|${computedBodegueros.joinToString(",")}|$isActorPlatinum"
+    val computedDisabledAttendanceApprovers = currentFichas
+      .filter { wp ->
+        wp.normalizedEmail.contains("@") &&
+          wp.isEligibleAttendanceApprover &&
+          !wp.canApproveAttendance
+      }
+      .map { it.normalizedEmail }
+      .distinct()
+      .sorted()
+      .take(60)
+    val signature = "${sourceProject.id}|${computedApprovers.joinToString(",")}|${computedPlatinums.joinToString(",")}|${computedBodegueros.joinToString(",")}|${computedDisabledAttendanceApprovers.joinToString(",")}|$isActorPlatinum"
     if (lastSyncedWorkspaceAdminsSignature == signature) return
 
     val path = "workspaceConfig/admins"
@@ -5024,6 +5073,13 @@ class TurbineWorkRepository(
           ?.distinct()
           ?.sorted()
           ?: emptyList()
+        @Suppress("UNCHECKED_CAST")
+        val existingDisabledAttendanceApprovers = (existing.get("disabledAttendanceApproverEmails") as? List<*>)
+          ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT) }
+          ?.filter { it.contains("@") }
+          ?.distinct()
+          ?.sorted()
+          ?: emptyList()
         val finalApprovers = if (isActorPlatinum) {
           computedApprovers
         } else {
@@ -5039,10 +5095,16 @@ class TurbineWorkRepository(
         } else {
           (existingBodegueros + computedBodegueros).distinct().sorted().take(60)
         }
+        val finalDisabledAttendanceApprovers = if (isActorPlatinum) {
+          computedDisabledAttendanceApprovers
+        } else {
+          existingDisabledAttendanceApprovers
+        }
         val existingSource = existing.getString("sourceProjectId").orEmpty().trim()
         if (existingApprovers == finalApprovers &&
           existingPlatinums == finalPlatinums &&
           existingBodegueros == finalBodegueros &&
+          existingDisabledAttendanceApprovers == finalDisabledAttendanceApprovers &&
           existingSource == sourceProject.id
         ) {
           lastSyncedWorkspaceAdminsSignature = signature
@@ -5054,6 +5116,7 @@ class TurbineWorkRepository(
             "approverEmails" to finalApprovers,
             "platinumEmails" to finalPlatinums,
             "bodegueroEmails" to finalBodegueros,
+            "disabledAttendanceApproverEmails" to finalDisabledAttendanceApprovers,
             "updatedByEmail" to actorEmail.take(120),
             "updatedAt" to FieldValue.serverTimestamp(),
           )
@@ -5066,6 +5129,7 @@ class TurbineWorkRepository(
             "approverEmails" to computedApprovers,
             "platinumEmails" to computedPlatinums,
             "bodegueroEmails" to computedBodegueros,
+            "disabledAttendanceApproverEmails" to if (isActorPlatinum) computedDisabledAttendanceApprovers else emptyList(),
             "updatedByEmail" to actorEmail.take(120),
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp(),
@@ -5508,6 +5572,10 @@ class TurbineWorkRepository(
     notes: String,
     movementId: String,
     actorEmail: String,
+    originType: ProjectInventoryOrigin = ProjectInventoryOrigin.BODEGA_DESPACHO,
+    documentRef: String = "",
+    supplierName: String = "",
+    reconciledWithWarehouse: Boolean = true,
     existingOwnerId: String? = null,
     includeCreatedAt: Boolean = true,
   ): Map<String, Any> = buildMap {
@@ -5530,6 +5598,10 @@ class TurbineWorkRepository(
     put("expiryDate", sanitizeIsoDateKey(expiryDate))
     put("expiryAlertDays", normalizeExpiryAlertDays(expiryAlertDays))
     put("notes", notes.trim().take(200))
+    put("originType", originType.rawValue)
+    put("documentRef", documentRef.trim().take(80))
+    put("supplierName", supplierName.trim().take(100))
+    put("reconciledWithWarehouse", reconciledWithWarehouse)
     put("memberEmails", project.memberEmails.ifEmpty { listOf(actorEmail) })
     put("editorEmails", project.editorEmails.ifEmpty { listOf(actorEmail) })
     if (project.bodegueroEmails.isNotEmpty()) put("bodegueroEmails", project.bodegueroEmails)
@@ -5548,6 +5620,9 @@ class TurbineWorkRepository(
     item: InventoryItem,
     addQuantity: Double,
     newCondition: InventoryCondition? = null,
+    reason: InventoryIngresoReason = InventoryIngresoReason.COMPRA,
+    documentRef: String = "",
+    counterparty: String = "",
     notes: String = "",
     actorName: String = "",
   ): Result<Unit> {
@@ -5592,6 +5667,11 @@ class TurbineWorkRepository(
         mapOf(
           "ownerId" to uid,
           "movementType" to InventoryMovementType.INGRESO.rawValue,
+          "movementReason" to reason.rawValue,
+          "originType" to "BODEGA_CENTRAL",
+          "affectWarehouseStock" to true,
+          "documentRef" to documentRef.trim().take(80),
+          "counterparty" to counterparty.trim().take(100),
           "inventoryItemId" to item.id,
           "itemName" to item.name.trim().take(80),
           "itemCode" to item.code.trim().take(40),
@@ -5608,7 +5688,7 @@ class TurbineWorkRepository(
           "previousCondition" to prevCond,
           "newCondition" to nextCond,
           "relatedRequestId" to "",
-          "notes" to notes.trim().ifBlank { "Reposición de stock en Bodega" }.take(240),
+          "notes" to notes.trim().ifBlank { reason.label }.take(240),
           "performedByEmail" to actorEmail.take(120),
           "performedByName" to cleanActorName,
           "createdAtMillis" to System.currentTimeMillis(),
@@ -5632,6 +5712,9 @@ class TurbineWorkRepository(
     destinationType: InventoryDestinationType,
     destinationDetail: String = "",
     outQuantity: Double,
+    reason: InventoryEgresoReason = if (destinationType == InventoryDestinationType.PROYECTO) InventoryEgresoReason.DESPACHO_PROYECTO else InventoryEgresoReason.OTRO,
+    documentRef: String = "",
+    counterparty: String = "",
     notes: String = "",
     actorName: String = "",
   ): Result<Unit> {
@@ -5694,6 +5777,10 @@ class TurbineWorkRepository(
           notes = notes.trim().ifBlank { item.notes },
           movementId = movId,
           actorEmail = actorEmail,
+          originType = ProjectInventoryOrigin.BODEGA_DESPACHO,
+          documentRef = documentRef,
+          supplierName = counterparty,
+          reconciledWithWarehouse = true,
           existingOwnerId = existingProjOwner,
           includeCreatedAt = projSnap?.exists() != true,
         )
@@ -5706,7 +5793,9 @@ class TurbineWorkRepository(
 
       val destLabel = when (destinationType) {
         InventoryDestinationType.PROYECTO -> project?.name.orEmpty().trim().take(120)
-        InventoryDestinationType.OTRO -> destinationDetail.trim().ifBlank { "Otro destino" }.take(120)
+        InventoryDestinationType.OTRO -> destinationDetail.trim().ifBlank {
+          counterparty.trim().ifBlank { reason.label }
+        }.take(120)
         InventoryDestinationType.BODEGA -> "Bodega"
       }
       batch.set(
@@ -5714,6 +5803,11 @@ class TurbineWorkRepository(
         mapOf(
           "ownerId" to uid,
           "movementType" to InventoryMovementType.EGRESO.rawValue,
+          "movementReason" to reason.rawValue,
+          "originType" to "BODEGA_CENTRAL",
+          "affectWarehouseStock" to true,
+          "documentRef" to documentRef.trim().take(80),
+          "counterparty" to counterparty.trim().take(100),
           "inventoryItemId" to item.id,
           "itemName" to item.name.trim().take(80),
           "itemCode" to item.code.trim().take(40),
@@ -5744,6 +5838,166 @@ class TurbineWorkRepository(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun registerDirectProjectInventoryEntry(
+    project: Project,
+    catalogItem: InventoryItem? = null,
+    name: String,
+    code: String = "",
+    category: InventoryCategory = InventoryCategory.CONSUMIBLES,
+    quantity: Double,
+    unit: InventoryUnit = InventoryUnit.UNID,
+    brand: String = "",
+    condition: String = "",
+    originType: ProjectInventoryOrigin = ProjectInventoryOrigin.BODEGA_SIN_DESCUENTO,
+    documentRef: String = "",
+    supplierName: String = "",
+    notes: String = "",
+    actorName: String = "",
+  ): Result<Unit> {
+    val path = "projects/${project.id}/projectInventory"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanQty = roundQty2(quantity)
+      require(cleanQty > 0.0) { "La cantidad de ingreso debe ser mayor a cero." }
+      val effOrigin = if (originType == ProjectInventoryOrigin.COMPRA_DIRECTA) {
+        ProjectInventoryOrigin.COMPRA_DIRECTA
+      } else {
+        ProjectInventoryOrigin.BODEGA_SIN_DESCUENTO
+      }
+      val finalCat = catalogItem?.resolvedCategory ?: category
+      val finalUnit = catalogItem?.resolvedUnit ?: unit
+      val finalName = catalogItem?.name?.trim()?.ifBlank { name.trim() } ?: name.trim()
+      require(finalName.isNotBlank()) { "Ingresa el nombre del material o ítem." }
+      val invId = catalogItem?.id?.takeIf { it.isNotBlank() }
+        ?: "dir_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+      val cleanCode = (catalogItem?.code ?: code).trim().take(40)
+      val cleanBrand = (catalogItem?.brand ?: brand).trim().take(60)
+      val cleanCond = resolveConditionForCategory(
+        condition.ifBlank { catalogItem?.condition.orEmpty() },
+        finalCat
+      )
+      val movId = "mov_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+      val cleanActorName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100)
+      val projInvRef = projectInventoryCollection(project.id).document(invId)
+      val projSnap = getDocumentCacheFirstOrNull(projInvRef)
+      val existingQty = projSnap?.getDouble("quantity")?.coerceAtLeast(0.0) ?: 0.0
+      val nextQty = roundQty2(existingQty + cleanQty)
+      val existingOwner = projSnap?.getString("ownerId").orEmpty()
+      val reconciled = effOrigin == ProjectInventoryOrigin.COMPRA_DIRECTA
+
+      val payload = buildProjectInventoryPayloadMap(
+        uid = uid,
+        project = project,
+        invId = invId,
+        name = finalName,
+        code = cleanCode,
+        category = finalCat,
+        quantity = nextQty,
+        unit = finalUnit,
+        brand = cleanBrand,
+        photoUrl = catalogItem?.photoUrl.orEmpty(),
+        condition = cleanCond,
+        controlType = catalogItem?.resolvedControlType ?: InventoryControlType.NORMAL,
+        controlReason = catalogItem?.resolvedControlReason ?: InventoryControlReason.NONE,
+        manufacturingDate = catalogItem?.manufacturingDate.orEmpty(),
+        expiryDate = catalogItem?.expiryDate.orEmpty(),
+        expiryAlertDays = catalogItem?.expiryAlertDays ?: 30,
+        notes = notes.trim().ifBlank { effOrigin.label },
+        movementId = movId,
+        actorEmail = actorEmail,
+        originType = effOrigin,
+        documentRef = documentRef,
+        supplierName = supplierName,
+        reconciledWithWarehouse = reconciled,
+        existingOwnerId = existingOwner,
+        includeCreatedAt = projSnap?.exists() != true,
+      )
+
+      val batch = db.batch()
+      if (projSnap?.exists() == true) {
+        batch.update(projInvRef, payload)
+      } else {
+        batch.set(projInvRef, payload)
+      }
+
+      val movReason = if (effOrigin == ProjectInventoryOrigin.COMPRA_DIRECTA) {
+        "COMPRA_DIRECTA_PROYECTO"
+      } else {
+        "BODEGA_SIN_DESCUENTO"
+      }
+      val counterpartyValue = supplierName.trim().ifBlank {
+        if (effOrigin == ProjectInventoryOrigin.BODEGA_SIN_DESCUENTO) "Bodega Central (s/desc)" else "Proveedor directo"
+      }.take(100)
+      batch.set(
+        inventoryMovementsCollection().document(movId),
+        mapOf(
+          "ownerId" to uid,
+          "movementType" to InventoryMovementType.INGRESO.rawValue,
+          "movementReason" to movReason,
+          "originType" to effOrigin.rawValue,
+          "affectWarehouseStock" to false,
+          "documentRef" to documentRef.trim().take(80),
+          "counterparty" to counterpartyValue,
+          "inventoryItemId" to invId,
+          "itemName" to finalName.take(80),
+          "itemCode" to cleanCode,
+          "itemCategory" to finalCat.name,
+          "unit" to finalUnit.code,
+          "brand" to cleanBrand,
+          "quantity" to cleanQty,
+          "destinationType" to InventoryDestinationType.PROYECTO.rawValue,
+          "projectId" to project.id.take(128),
+          "projectName" to project.name.trim().take(120),
+          "projectCode" to project.code.trim().take(30),
+          "destinationDetail" to "${project.name.trim()} (${effOrigin.shortBadge})".take(120),
+          "returnToTarget" to "",
+          "previousCondition" to "",
+          "newCondition" to cleanCond,
+          "relatedRequestId" to "",
+          "notes" to notes.trim().ifBlank { effOrigin.label }.take(240),
+          "performedByEmail" to actorEmail.take(120),
+          "performedByName" to cleanActorName,
+          "createdAtMillis" to System.currentTimeMillis(),
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      )
+      batch.commit().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun toggleProjectInventoryReconciled(
+    projectId: String,
+    inventoryItemId: String,
+    reconciled: Boolean,
+  ): Result<Unit> {
+    val path = "projects/$projectId/projectInventory/$inventoryItemId"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      projectInventoryCollection(projectId).document(inventoryItemId).update(
+        mapOf(
+          "reconciledWithWarehouse" to reconciled,
+          "updatedByEmail" to actorEmail.take(120),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
       Result.failure(e)
     }
   }
@@ -5853,6 +6107,10 @@ class TurbineWorkRepository(
           notes = notes.trim().ifBlank { projectInvItem?.notes ?: item?.notes.orEmpty() },
           movementId = movId,
           actorEmail = actorEmail,
+          originType = projectInvItem?.resolvedOrigin ?: ProjectInventoryOrigin.BODEGA_DESPACHO,
+          documentRef = projectInvItem?.documentRef.orEmpty(),
+          supplierName = projectInvItem?.supplierName.orEmpty(),
+          reconciledWithWarehouse = projectInvItem?.reconciledWithWarehouse ?: true,
           existingOwnerId = projSnap?.getString("ownerId"),
           includeCreatedAt = projSnap?.exists() != true,
         )
@@ -5869,6 +6127,11 @@ class TurbineWorkRepository(
         mapOf(
           "ownerId" to uid,
           "movementType" to InventoryMovementType.DEVOLUCION.rawValue,
+          "movementReason" to "DEVOLUCION_PROYECTO",
+          "originType" to "PROYECTO",
+          "affectWarehouseStock" to (normalizedTarget == "BODEGA"),
+          "documentRef" to "",
+          "counterparty" to project?.name.orEmpty().trim().take(100),
           "inventoryItemId" to invId,
           "itemName" to itemName,
           "itemCode" to itemCode,
@@ -6916,6 +7179,351 @@ class TurbineWorkRepository(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun bulkAddConsumableLines(
+    list: ConsumableList,
+    templateItems: List<ConsumableTemplateItem>,
+    catalogItems: List<InventoryItem> = emptyList(),
+  ): Result<Int> {
+    val path = "projects/${list.projectId}/consumableLists/${list.id}"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      val existingNames = list.items.map { it.name.trim().lowercase(Locale.ROOT) }.toMutableSet()
+      val catalogByName = catalogItems
+        .filter { it.id.isNotBlank() && it.name.isNotBlank() }
+        .associateBy { it.name.trim().lowercase(Locale.ROOT) }
+      val remainingSlots = (120 - list.items.size).coerceAtLeast(0)
+      if (remainingSlots == 0) return Result.success(0)
+
+      val additions = mutableListOf<ConsumableListLineItem>()
+      for (t in templateItems) {
+        if (additions.size >= remainingSlots) break
+        val cleanName = t.name.trim().take(80)
+        if (cleanName.isBlank()) continue
+        val key = cleanName.lowercase(Locale.ROOT)
+        if (!existingNames.add(key)) continue
+        val matched = catalogByName[key]
+        val compactPhoto = matched?.photoUrl?.trim()?.let { raw ->
+          when {
+            raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) -> raw.take(500)
+            raw.length <= 15_000 -> raw
+            else -> ""
+          }
+        }.orEmpty()
+        additions.add(
+          ConsumableListLineItem(
+            id = UUID.randomUUID().toString().replace("-", "").take(16),
+            seqOrder = list.items.size + additions.size + 1,
+            inventoryItemId = matched?.id.orEmpty(),
+            name = cleanName,
+            code = t.code.ifBlank { matched?.code.orEmpty() }.trim().take(40),
+            brand = t.brand.ifBlank { matched?.brand.orEmpty() }.trim().take(60),
+            photoUrl = compactPhoto,
+            unit = t.resolvedUnit.code,
+            logs = emptyList(),
+          )
+        )
+      }
+      if (additions.isEmpty()) return Result.success(0)
+      val merged = (list.items + additions).take(120).mapIndexed { index, line ->
+        line.copy(seqOrder = index + 1)
+      }
+      consumableListsCollection(list.projectId).document(list.id).update(
+        mapOf(
+          "items" to merged.map { it.toMap() },
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(additions.size)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun recordConsumableUsageBatch(
+    list: ConsumableList,
+    dateKey: String,
+    displayDate: String,
+    defaultProcessName: String,
+    draftInputs: List<ConsumableDailyDraftInput>,
+    actorName: String,
+  ): Result<Int> {
+    val path = "projects/${list.projectId}/consumableLists/${list.id}"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanDateKey = sanitizeIsoDateKey(dateKey)
+      require(cleanDateKey.isNotBlank()) { "Fecha inválida." }
+      val validByLineId = draftInputs
+        .mapNotNull { input ->
+          val q = roundQty2(input.quantity)
+          if (q > 0.0 && input.lineItemId.isNotBlank()) input.copy(quantity = q) else null
+        }
+        .associateBy { it.lineItemId }
+      require(validByLineId.isNotEmpty()) { "Ingresa al menos una cantidad mayor a cero." }
+
+      val nowMillis = System.currentTimeMillis()
+      val cleanActorName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100)
+      val cleanDisplayDate = displayDate.trim().ifBlank { cleanDateKey }.take(24)
+      val qtyByInvId = linkedMapOf<String, Pair<Double, String>>()
+      var recordedCount = 0
+
+      val updatedItems = list.items.mapIndexed { index, line ->
+        val draft = validByLineId[line.id]
+        if (draft == null) {
+          line.copy(seqOrder = index + 1)
+        } else {
+          recordedCount++
+          val entry = ConsumableUsageEntry(
+            id = UUID.randomUUID().toString().replace("-", "").take(16),
+            dateKey = cleanDateKey,
+            displayDate = cleanDisplayDate,
+            quantity = draft.quantity,
+            unit = line.resolvedUnit.code,
+            processName = draft.processName.ifBlank { defaultProcessName }.trim().take(80),
+            note = draft.note.trim().take(160),
+            recordedByEmail = actorEmail,
+            recordedByName = cleanActorName,
+            createdAtMillis = nowMillis,
+          )
+          val invId = line.inventoryItemId.trim()
+          if (!list.draft && invId.isNotBlank()) {
+            val prev = qtyByInvId[invId]
+            qtyByInvId[invId] = roundQty2((prev?.first ?: 0.0) + draft.quantity) to line.resolvedUnit.code
+          }
+          line.copy(
+            seqOrder = index + 1,
+            logs = (line.logs + entry).takeLast(250),
+          )
+        }
+      }
+      require(recordedCount > 0) { "No se encontraron líneas válidas para registrar." }
+
+      consumableListsCollection(list.projectId).document(list.id).update(
+        mapOf(
+          "items" to updatedItems.map { it.toMap() },
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+
+      if (!list.draft && qtyByInvId.isNotEmpty()) {
+        qtyByInvId.forEach { (invId, qtyUnitPair) ->
+          val (deductQty, unitCode) = qtyUnitPair
+          if (deductQty <= 0.0) return@forEach
+          val projInvRef = projectInventoryCollection(list.projectId).document(invId)
+          val projSnap = getDocumentCacheFirstOrNull(projInvRef)
+          if (projSnap?.exists() == true) {
+            val baseStock = (projSnap.getDouble("quantity") ?: 0.0).coerceAtLeast(0.0)
+            val nextStock = roundQty2((baseStock - deductQty).coerceAtLeast(0.0))
+            runCatching {
+              projInvRef.update(
+                mapOf(
+                  "quantity" to nextStock,
+                  "unit" to unitCode,
+                  "updatedByEmail" to actorEmail,
+                  "updatedAt" to FieldValue.serverTimestamp(),
+                )
+              ).awaitQueued()
+            }
+          } else {
+            val invRef = inventoryItemsCollection().document(invId)
+            val snap = getDocumentCacheFirstOrNull(invRef)
+            if (snap?.exists() == true) {
+              val baseStock = (snap.getDouble("quantity") ?: 0.0).coerceAtLeast(0.0)
+              val nextStock = roundQty2((baseStock - deductQty).coerceAtLeast(0.0))
+              runCatching {
+                invRef.update(
+                  mapOf(
+                    "quantity" to nextStock,
+                    "unit" to unitCode,
+                    "updatedByEmail" to actorEmail,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                  )
+                ).awaitQueued()
+              }
+            }
+          }
+        }
+      }
+      Result.success(recordedCount)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun quickAddConsumableLineAndMaybeRecord(
+    list: ConsumableList,
+    name: String,
+    unit: InventoryUnit,
+    initialQuantity: Double? = null,
+    dateKey: String = "",
+    displayDate: String = "",
+    processName: String = "",
+    note: String = "",
+    actorName: String = "",
+  ): Result<Unit> {
+    val path = "projects/${list.projectId}/consumableLists/${list.id}"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanName = name.trim().take(80)
+      require(cleanName.isNotEmpty()) { "Ingresa el nombre del material." }
+      val cleanQty = initialQuantity?.let { roundQty2(it) } ?: 0.0
+      val logs = if (cleanQty > 0.0) {
+        val cleanDate = sanitizeIsoDateKey(dateKey).ifBlank { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
+        listOf(
+          ConsumableUsageEntry(
+            id = UUID.randomUUID().toString().replace("-", "").take(16),
+            dateKey = cleanDate,
+            displayDate = displayDate.trim().ifBlank { cleanDate }.take(24),
+            quantity = cleanQty,
+            unit = unit.code,
+            processName = processName.trim().take(80),
+            note = note.trim().take(160),
+            recordedByEmail = actorEmail,
+            recordedByName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100),
+            createdAtMillis = System.currentTimeMillis(),
+          )
+        )
+      } else {
+        emptyList()
+      }
+      val newLine = ConsumableListLineItem(
+        id = UUID.randomUUID().toString().replace("-", "").take(16),
+        seqOrder = list.items.size + 1,
+        inventoryItemId = "",
+        name = cleanName,
+        code = "",
+        brand = "",
+        photoUrl = "",
+        unit = unit.code,
+        logs = logs,
+      )
+      val merged = (list.items + newLine).take(120).mapIndexed { index, line ->
+        line.copy(seqOrder = index + 1)
+      }
+      consumableListsCollection(list.projectId).document(list.id).update(
+        mapOf(
+          "items" to merged.map { it.toMap() },
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  fun observeConsumableTemplates(): Flow<List<ConsumableTemplate>> = flow {
+    val uid = auth.currentUser?.uid ?: run {
+      emit(emptyList())
+      return@flow
+    }
+    val path = "consumableTemplates"
+    emitAll(
+      consumableTemplatesCollection()
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snap ->
+          snap.documents.mapNotNull { doc ->
+            doc.toObject(ConsumableTemplate::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+              ?.copy(id = doc.id, isBuiltIn = false)
+          }.sortedBy { it.name.lowercase(Locale.ROOT) }
+        }
+        .catch { err ->
+          logFlowError(err, OperationType.LIST, path, uid)
+          emit(emptyList())
+        }
+    )
+  }
+
+  suspend fun saveConsumableTemplate(
+    templateId: String = "",
+    name: String,
+    description: String = "",
+    categoryLabel: String = "",
+    items: List<ConsumableTemplateItem>,
+  ): Result<String> {
+    val path = "consumableTemplates"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanName = name.trim().take(100)
+      require(cleanName.isNotEmpty()) { "Ingresa un nombre para la plantilla." }
+      val cleanItems = items
+        .filter { it.name.isNotBlank() }
+        .distinctBy { it.name.trim().lowercase(Locale.ROOT) }
+        .take(80)
+      require(cleanItems.isNotEmpty()) { "La plantilla debe incluir al menos un material." }
+
+      val cleanId = templateId.trim().takeIf { it.isNotBlank() && !it.startsWith("builtin_") }
+      if (cleanId != null) {
+        val ref = consumableTemplatesCollection().document(cleanId)
+        val snap = getDocumentCacheFirstOrNull(ref)
+        if (snap?.exists() == true) {
+          ref.update(
+            mapOf(
+              "name" to cleanName,
+              "description" to description.trim().take(200),
+              "categoryLabel" to categoryLabel.trim().take(60),
+              "items" to cleanItems.map { it.toMap() },
+              "updatedByEmail" to actorEmail.take(120),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          ).awaitQueued()
+          return Result.success(cleanId)
+        }
+      }
+      val newId = "tpl_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+      consumableTemplatesCollection().document(newId).set(
+        mapOf(
+          "ownerId" to uid,
+          "name" to cleanName,
+          "description" to description.trim().take(200),
+          "categoryLabel" to categoryLabel.trim().take(60),
+          "items" to cleanItems.map { it.toMap() },
+          "createdByEmail" to actorEmail.take(120),
+          "updatedByEmail" to actorEmail.take(120),
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(newId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteConsumableTemplate(templateId: String): Result<Unit> {
+    val cleanId = templateId.trim()
+    val path = "consumableTemplates/$cleanId"
+    return try {
+      requireUserId()
+      require(cleanId.isNotBlank() && !cleanId.startsWith("builtin_")) { "Plantilla inválida." }
+      consumableTemplatesCollection().document(cleanId).delete().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
       Result.failure(e)
     }
   }
@@ -8747,7 +9355,7 @@ class TurbineWorkRepository(
     val emailLower = userEmail.trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() } ?: requireUserEmail()
     val path = "standaloneApprovals"
 
-    val selfFlow = standaloneApprovalsCollection()
+    val requesterFlow = standaloneApprovalsCollection()
       .whereEqualTo("requesterEmail", emailLower)
       .snapshots(MetadataChanges.INCLUDE)
       .map { snapshot ->
@@ -8760,6 +9368,24 @@ class TurbineWorkRepository(
         logFlowError(error, OperationType.LIST, path, uid)
         emit(emptyList())
       }
+
+    val targetFlow = standaloneApprovalsCollection()
+      .whereEqualTo("targetUserEmail", emailLower)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snapshot ->
+        snapshot.documents.mapNotNull { doc ->
+          doc.toObject(AttendanceApprovalRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+        }
+      }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, path, uid)
+        emit(emptyList())
+      }
+
+    val selfFlow = combine(requesterFlow, targetFlow) { reqs, targeted ->
+      (reqs + targeted).distinctBy { it.id }
+    }
 
     if (!includeAdminManaged) {
       emitAll(selfFlow.map { it.sortedByDescending { req -> req.requestedAtMillis } })

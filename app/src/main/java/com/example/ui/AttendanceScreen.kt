@@ -234,7 +234,7 @@ fun AttendanceScreen(
     viewModel.policyForProject(selectedProject?.id, overtimePolicyByProject, overtimePolicy)
   }
 
-  val isAdminPlatinumOrGold = capabilities.canApproveAllAttendanceRequests
+  val isAdminPlatinumOrGold = capabilities.isNonCorporateAdmin
   val isCorporateSolo = capabilities.isCorporateSolo
   val isBodegueroSolo = capabilities.isBodegueroSolo
   val isSoloRestricted = capabilities.isSoloRestrictedAttendance
@@ -620,6 +620,7 @@ fun AttendanceScreen(
               isCorporateSolo = isCorporateSolo,
               isBodegueroSolo = isBodegueroSolo,
               isAttendanceExempt = !isSoloRestricted && effectiveClockProject.isAttendanceExempt(currentUserEmail),
+              isApproverForSelected = viewModel.effectiveIsApproverAdmin(effectiveClockProject, capabilities.activePreview),
               currentUserEmail = currentUserEmail,
               markingSettings = attendanceMarkingSettings,
               codeCatalog = workspaceCodeCatalog,
@@ -2118,7 +2119,8 @@ fun AttendanceScreen(
   recordToDelete?.let { rec ->
     val proj = projectsById[rec.projectId]
       ?: viewModel.resolveProjectForRecordOrRequest(rec.projectId, rec.adminEmails)
-    val isAdminForRecord = proj == null || viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
+    val isAdminForRecord = proj?.let { viewModel.effectiveIsApproverAdmin(it, capabilities.activePreview) }
+      ?: capabilities.canApproveAllAttendanceRequests
     val isLegacyUnlinked = !rec.normalizedEmail.contains("@")
     val canDeleteDirectly = isAdminForRecord || isLegacyUnlinked
     AlertDialog(

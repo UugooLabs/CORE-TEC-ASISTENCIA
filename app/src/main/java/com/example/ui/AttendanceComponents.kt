@@ -1,5 +1,14 @@
 package com.example.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -7,6 +16,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,7 +92,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -413,6 +427,7 @@ fun TodayClockCard(
   isCorporateSolo: Boolean = false,
   isBodegueroSolo: Boolean = false,
   isAttendanceExempt: Boolean = false,
+  isApproverForSelected: Boolean = true,
   currentUserEmail: String = "",
   markingSettings: AttendanceMarkingSettings = AttendanceMarkingSettings(),
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
@@ -485,6 +500,29 @@ fun TodayClockCard(
     else -> "Fin $activitySubLower"
   }
 
+  val haptic = LocalHapticFeedback.current
+  val hasAnyPendingReq = scopedPendingEntries.isNotEmpty() || scopedPendingExits.isNotEmpty()
+  val hasApprovedFull = markedEntries.isNotEmpty() && markedExits.isNotEmpty()
+  val hasApprovedPartial = markedEntries.isNotEmpty() xor markedExits.isNotEmpty()
+  val dayStatusLabel: String? = when {
+    hasApprovedFull -> "Aprobado · Jornada completa"
+    hasApprovedPartial && hasAnyPendingReq -> "Parcial + Pendiente"
+    hasApprovedPartial -> if (markedEntries.isNotEmpty()) "Ingreso aprobado" else "Salida registrada"
+    hasAnyPendingReq -> "Pendiente de aprobación"
+    !isApproverForSelected && !isAttendanceExempt -> "Requiere aprobación"
+    else -> null
+  }
+  val dayStatusColor by animateColorAsState(
+    targetValue = when {
+      hasApprovedFull -> completeColor
+      hasAnyPendingReq || !isApproverForSelected -> exitColor
+      hasApprovedPartial -> MaterialTheme.colorScheme.primary
+      else -> MaterialTheme.colorScheme.onSurfaceVariant
+    },
+    animationSpec = tween(220),
+    label = "today_status_color",
+  )
+
   Card(
     modifier = Modifier
       .fillMaxWidth()
@@ -499,11 +537,51 @@ fun TodayClockCard(
         .padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      if ((isAttendanceExempt && !isSoloRestricted && selectedWorkType == AttendanceWorkType.PROYECTO) || pendingUploadCountToday > 0) {
+      if ((isAttendanceExempt && !isSoloRestricted && selectedWorkType == AttendanceWorkType.PROYECTO) ||
+        pendingUploadCountToday > 0 ||
+        dayStatusLabel != null
+      ) {
         FlowRow(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+          if (dayStatusLabel != null) {
+            Surface(
+              color = dayStatusColor.copy(alpha = 0.14f),
+              shape = RoundedCornerShape(8.dp),
+              border = BorderStroke(1.dp, dayStatusColor.copy(alpha = 0.42f)),
+            ) {
+              AnimatedContent(
+                targetState = dayStatusLabel,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                label = "today_status_pill",
+              ) { label ->
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(5.dp),
+                  modifier = Modifier
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .testTag("today_attendance_status_pill"),
+                ) {
+                  Icon(
+                    imageVector = when {
+                      hasApprovedFull -> Icons.Rounded.Check
+                      hasAnyPendingReq || !isApproverForSelected -> Icons.Rounded.Schedule
+                      else -> Icons.Rounded.Info
+                    },
+                    contentDescription = null,
+                    tint = dayStatusColor,
+                    modifier = Modifier.size(14.dp),
+                  )
+                  Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = dayStatusColor,
+                  )
+                }
+              }
+            }
+          }
           if (isAttendanceExempt && !isSoloRestricted && selectedWorkType == AttendanceWorkType.PROYECTO) {
             Surface(
               color = standbyBg,
@@ -1357,30 +1435,55 @@ private fun ClockMarkButton(
   onLongClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val haptic = LocalHapticFeedback.current
+  val interactionSource = remember { MutableInteractionSource() }
+  val isPressed by interactionSource.collectIsPressedAsState()
+  val scale by animateFloatAsState(
+    targetValue = if (isPressed && enabled) 0.96f else 1f,
+    animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioMediumBouncy),
+    label = "clock_btn_scale",
+  )
   val contentAlpha = if (isBlocked && !isMarked && !emphasizePrimary) 0.58f else 1f
   val showTintedSurface = isMarked || emphasizePrimary
+  val targetBgColor = when {
+    isMarked -> accentColor.copy(alpha = 0.22f)
+    emphasizePrimary -> accentColor.copy(alpha = 0.16f)
+    isBlocked -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+    else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+  }
+  val targetBorderColor = when {
+    showTintedSurface -> accentColor.copy(alpha = if (isMarked) 1f else 0.78f)
+    isBlocked -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    else -> MaterialTheme.colorScheme.outlineVariant
+  }
+  val animatedBg by animateColorAsState(targetValue = targetBgColor, animationSpec = tween(200), label = "clock_bg")
+  val animatedBorder by animateColorAsState(targetValue = targetBorderColor, animationSpec = tween(200), label = "clock_border")
+
   Surface(
     modifier = modifier
+      .graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+      }
       .heightIn(min = 112.dp)
       .combinedClickable(
+        interactionSource = interactionSource,
+        indication = androidx.compose.foundation.LocalIndication.current,
         enabled = enabled,
-        onClick = onClick,
-        onLongClick = onLongClick,
+        onClick = {
+          haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+          onClick()
+        },
+        onLongClick = {
+          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+          onLongClick()
+        },
       ),
     shape = RoundedCornerShape(18.dp),
-    color = when {
-      isMarked -> accentColor.copy(alpha = 0.22f)
-      emphasizePrimary -> accentColor.copy(alpha = 0.16f)
-      isBlocked -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-      else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
-    },
+    color = animatedBg,
     border = BorderStroke(
       width = if (showTintedSurface) 1.5.dp else 1.dp,
-      color = when {
-        showTintedSurface -> accentColor.copy(alpha = if (isMarked) 1f else 0.78f)
-        isBlocked -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-        else -> MaterialTheme.colorScheme.outlineVariant
-      },
+      color = animatedBorder,
     ),
   ) {
     Column(

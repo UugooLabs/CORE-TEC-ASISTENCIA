@@ -2545,7 +2545,7 @@ test('Draft consumable auto-matching prioritizes project stock and UI/repository
   // Parity checks across Android, PWA, and Rules
   assert.ok(read('public', 'styles.css').includes('.modal-sticky-actions'));
   assert.ok(read('public', 'js', 'views-profiles.js').includes('modal-sticky-actions'));
-  assert.ok(read('public', 'js', 'views-consumables.js').includes('Pasar a Original y descontar stock'));
+  assert.ok(read('public', 'js', 'views-consumables.js').includes('Vincular con stock'));
   assert.ok(read('public', 'js', 'repository.js').includes('promoteConsumableListToOriginal'));
   assert.ok(read('public', 'js', 'repository.js').includes('attachExitToPendingApprovalRequest'));
   assert.ok(read('public', 'js', 'views-attendance.js').includes('findMemberPendingEntryRequest'));
@@ -2842,7 +2842,7 @@ test('Excel exporters emit Desktop OOXML metadata, non-zero DOS ZIP headers, sty
   assert.deepEqual(parsedBundle.projects[0].attendanceExemptEmails, ['plat@acme.com']);
 
   const sw = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(sw.includes("avance-wtg-pwa-v47"));
+  assert.ok(/avance-wtg-pwa-v\d+/.test(sw));
 });
 
 test('Repair Excel emits 1 row per date, enforces monotonic per-date calibrated percents, omits Generado timestamp, and keeps Desktop OOXML', async () => {
@@ -3513,7 +3513,7 @@ test('General calendar, marking settings toggles, PROJECT_CASA_SPLIT, official b
   assert.ok(profSrc.includes('PROJECT_CASA_SPLIT'));
 
   const appSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'app.js'), 'utf8');
-  assert.ok(appSrc.includes('hasPendingEntryApprovalForDate'));
+  assert.ok(appSrc.includes('resolveAttendanceDayReminderMarkStatus'));
   assert.ok(appSrc.includes('observeWorkspaceAttendanceSettings'));
 
   assert.equal(attSrc.includes('Bandeja del Supervisor'), false);
@@ -3736,11 +3736,12 @@ test('Per-user marking settings, disable-all, calendar hasMissingExit, and assig
   assert.ok(profSrc2.includes('renderTimePillsHtml'));
   assert.ok(profSrc2.includes('att-time-pill is-entry'));
   assert.ok(profSrc2.includes('att-time-pill is-exit'));
-  assert.ok(profSrc2.includes('const canSeeLocation = !!state?.capabilities?.canApproveAllAttendanceRequests'));
+  assert.ok(profSrc2.includes('const canSeeLocation = !!state?.capabilities?.isNonCorporateAdmin'));
   assert.ok(profSrc2.includes('forceCorporateOficina'));
 
   const swSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes('avance-wtg-pwa-v47'));
+  assert.ok(/avance-wtg-pwa-v\d+/.test(swSrc));
+  assert.ok(swSrc.includes("'/js/inventory-excel-export.js'"));
 });
 
 test('5-point attendance reliability hardening keeps parity across Web PWA, Android, and Firestore Rules', async () => {
@@ -3793,6 +3794,334 @@ test('5-point attendance reliability hardening keeps parity across Web PWA, Andr
   assert.ok(pwaRepo.includes('crewRoster: [...map.values()].slice(0, 100)'));
   assert.ok(ktRepo.includes('.take(100)'));
 });
+
+test('Configurable attendance approver gating (Platinum self & Gold) and Polipastos animation parity', async () => {
+  const { computeEffectiveCapabilities, effectiveIsApproverAdmin } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
+
+  const projects = [
+    {
+      id: 'p1',
+      name: 'Parque Sur',
+      ownerId: 'uid_plat',
+      ownerEmail: 'plat@acme.com',
+      adminEmails: ['plat@acme.com', 'gold@acme.com'],
+      adminTiers: {
+        'plat@acme.com': 'PLATINUM',
+        'gold@acme.com': 'NORMAL',
+      },
+      memberEmails: ['plat@acme.com', 'gold@acme.com', 'tec@acme.com'],
+      deleted: false,
+    },
+  ];
+
+  // 1. Default Platinum & Gold can approve attendance
+  const defaultProfiles = [
+    { email: 'plat@acme.com', displayName: 'Plat', role: 'ADMIN', adminTier: 'PLATINUM' },
+    { email: 'gold@acme.com', displayName: 'Gold', role: 'ADMIN', adminTier: 'NORMAL' },
+  ];
+  const defaultPlatCaps = computeEffectiveCapabilities(projects, defaultProfiles, 'plat@acme.com', 'uid_plat', null);
+  assert.equal(defaultPlatCaps.isPlatinumEffective, true);
+  assert.equal(defaultPlatCaps.isNonCorporateAdmin, true);
+  assert.equal(defaultPlatCaps.canApproveAttendance, true);
+  assert.equal(defaultPlatCaps.canApproveAllAttendanceRequests, true);
+  assert.equal(effectiveIsApproverAdmin(projects[0], defaultPlatCaps, 'plat@acme.com', 'uid_plat'), true);
+
+  // 2. Platinum disables attendance approval on self -> loses approval power, keeps Perfiles/Admin tools
+  const disabledPlatProfiles = [
+    { email: 'plat@acme.com', displayName: 'Plat', role: 'ADMIN', adminTier: 'PLATINUM', canApproveAttendance: false },
+    { email: 'gold@acme.com', displayName: 'Gold', role: 'ADMIN', adminTier: 'NORMAL', canApproveAttendance: true },
+  ];
+  const disabledPlatCaps = computeEffectiveCapabilities(projects, disabledPlatProfiles, 'plat@acme.com', 'uid_plat', null);
+  assert.equal(disabledPlatCaps.isPlatinumEffective, true);
+  assert.equal(disabledPlatCaps.isNonCorporateAdmin, true);
+  assert.equal(disabledPlatCaps.canManageWorkerProfiles, true);
+  assert.equal(disabledPlatCaps.canApproveAttendance, false);
+  assert.equal(disabledPlatCaps.canApproveAllAttendanceRequests, false);
+  assert.equal(disabledPlatCaps.canApproveSupervisorInbox, false);
+  assert.equal(effectiveIsApproverAdmin(projects[0], disabledPlatCaps, 'plat@acme.com', 'uid_plat'), false);
+
+  // 3. Disabled via workspaceAdmins.disabledAttendanceApproverEmails also enforces non-approver behavior
+  const wsDisabledGoldCaps = computeEffectiveCapabilities(projects, defaultProfiles, 'gold@acme.com', 'uid_gold', null, {
+    workspaceAdmins: { disabledAttendanceApproverEmails: ['gold@acme.com'] },
+  });
+  assert.equal(wsDisabledGoldCaps.isNonCorporateAdmin, true);
+  assert.equal(wsDisabledGoldCaps.canManageWorkerProfiles, true);
+  assert.equal(wsDisabledGoldCaps.canApproveAttendance, false);
+  assert.equal(wsDisabledGoldCaps.canApproveAllAttendanceRequests, false);
+  assert.equal(effectiveIsApproverAdmin(projects[0], wsDisabledGoldCaps, 'gold@acme.com', 'uid_gold'), false);
+
+  // 4. Verify UI, Firestore rules, and Polipastos animation/filter parity
+  const rulesSrc = read('firestore.rules');
+  const pwaProjSrc = read('public', 'js', 'views-projects.js');
+  const pwaProfSrc = read('public', 'js', 'views-profiles.js');
+  const ktProjDetail = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectDetailScreen.kt');
+  const ktSheet = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'components', 'WorkerProfileSheet.kt');
+
+  assert.ok(rulesSrc.includes('isAttendanceApproverDisabled()'));
+  assert.ok(rulesSrc.includes('disabledAttendanceApproverEmails'));
+  assert.ok(pwaProfSrc.includes('id="ff-can-approve"'));
+  assert.ok(ktSheet.includes('worker_can_approve_attendance_switch'));
+  assert.ok(pwaProjSrc.includes('renderProjectFilterBannerHtml'));
+  assert.ok(pwaProjSrc.includes('animateFlippedTaskCards'));
+  assert.ok(ktProjDetail.includes('active_task_filters_banner'));
+  assert.ok(ktProjDetail.includes('animateItem'));
+});
+
+test('Pending peer/edit approvals suppress exit reminders, startup lands on Attendance, and split FAB launches Drone', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { resolveAttendanceDayReminderMarkStatus } = await import('./public/js/models.js');
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
+
+  const profiles = [{ email: 'luis@acme.com', displayName: 'Luis', userCode: 'TEC-42' }];
+  const status = resolveAttendanceDayReminderMarkStatus({
+    dateKey: '2026-12-15',
+    userUid: 'u_luis',
+    userEmail: 'luis@acme.com',
+    allRecords: [],
+    allApprovalRequests: [
+      {
+        id: 'req_1',
+        projectId: 'p_norte',
+        requesterEmail: 'capataz@acme.com',
+        targetUserEmail: 'luis@acme.com',
+        dateKey: '2026-12-15',
+        requestType: 'ENTRY',
+        status: 'PENDING',
+        entryTime: '08:00',
+        exitTime: '',
+      },
+      {
+        id: 'req_2',
+        projectId: 'p_norte',
+        requesterEmail: 'luis@acme.com',
+        targetUserEmail: 'luis@acme.com',
+        dateKey: '2026-12-15',
+        requestType: 'EDIT_ATTENDANCE',
+        status: 'PENDING',
+        entryTime: '08:00',
+        exitTime: '18:05',
+      },
+    ],
+    workerProfiles: profiles,
+  });
+  assert.equal(status.hasEntryMarked, true);
+  assert.equal(status.hasExitMarked, true);
+  assert.equal(status.matchedPendingProjectId, 'p_norte');
+
+  const appSrc = read('public', 'js', 'app.js');
+  const mainActSrc = read('app', 'src', 'main', 'java', 'com', 'example', 'MainActivity.kt');
+  const projSrc = read('public', 'js', 'views-projects.js');
+  const cssSrc = read('public', 'styles.css');
+  const overviewSrc = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'OverviewScreen.kt');
+  const manifestSrc = read('app', 'src', 'main', 'AndroidManifest.xml');
+
+  assert.ok(appSrc.includes("activeTab: 'attendance'"));
+  assert.ok(mainActSrc.includes('startDestination = ROUTE_ATTENDANCE'));
+  assert.ok(mainActSrc.includes('shouldShowPrompt('));
+  assert.ok(projSrc.includes('proj-fab-split'));
+  assert.ok(projSrc.includes('launch-drone-app'));
+  assert.ok(projSrc.includes('com.coreinsight.drone'));
+  assert.ok(cssSrc.includes('.proj-fab-split'));
+  assert.ok(overviewSrc.includes('launch_coreinsight_drone_fab'));
+  assert.ok(overviewSrc.includes('com.coreinsight.drone'));
+  assert.ok(manifestSrc.includes('<package android:name="com.coreinsight.drone" />'));
+});
+
+test('Direct project entry role gating, Core-Tec 37-item template, quick paste parser & customizable Excel workbook', async () => {
+  const {
+    BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE,
+    canDirectProjectEntryOnProject,
+    computeEffectiveCapabilities,
+    parseQuickConsumableTextLines,
+    resolveInventoryAccessProfile,
+  } = await import('./public/js/models.js');
+  const { buildInventoryWorkbookUint8Array } = await import('./public/js/inventory-excel-export.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const projGold = {
+    id: 'p_gold',
+    name: 'Parque Chiloé',
+    code: 'PC-01',
+    ownerId: 'u_plat',
+    ownerEmail: 'plat@acme.com',
+    adminEmails: ['plat@acme.com', 'gold@acme.com', 'corp@acme.com'],
+    adminTiers: {
+      'plat@acme.com': 'PLATINUM',
+      'gold@acme.com': 'NORMAL',
+      'corp@acme.com': 'CORPORATE',
+    },
+    bodegueroEmails: ['bod@acme.com'],
+    supervisorEmails: ['sup@acme.com'],
+    editorEmails: ['tec@acme.com'],
+    memberEmails: ['plat@acme.com', 'gold@acme.com', 'corp@acme.com', 'bod@acme.com', 'sup@acme.com', 'tec@acme.com', 'view@acme.com'],
+    deleted: false,
+  };
+  const projOther = {
+    id: 'p_other',
+    name: 'Parque Otro',
+    code: 'PO-02',
+    ownerId: 'u_plat',
+    ownerEmail: 'plat@acme.com',
+    adminEmails: ['plat@acme.com'],
+    adminTiers: { 'plat@acme.com': 'PLATINUM' },
+    memberEmails: ['plat@acme.com', 'tec@acme.com'],
+    deleted: false,
+  };
+  const allProjs = [projGold, projOther];
+  const profiles = [
+    { email: 'plat@acme.com', displayName: 'Plat', role: 'ADMIN', adminTier: 'PLATINUM' },
+    { email: 'gold@acme.com', displayName: 'Gold', role: 'ADMIN', adminTier: 'NORMAL' },
+    { email: 'bod@acme.com', displayName: 'Bod', role: 'BODEGUERO' },
+    { email: 'corp@acme.com', displayName: 'Corp', role: 'ADMIN', adminTier: 'CORPORATE' },
+    { email: 'sup@acme.com', displayName: 'Sup', role: 'SUPERVISOR' },
+    { email: 'tec@acme.com', displayName: 'Tec', role: 'EDITOR' },
+    { email: 'view@acme.com', displayName: 'View', role: 'VIEWER' },
+  ];
+
+  const profileFor = (email, uid) => {
+    const caps = computeEffectiveCapabilities(allProjs, profiles, email, uid, null);
+    return { caps, access: resolveInventoryAccessProfile(allProjs, caps, email, uid) };
+  };
+
+  // Bodeguero, Platinum, and Gold can direct-enter on their own authorized projects
+  const plat = profileFor('plat@acme.com', 'u_plat');
+  const bod = profileFor('bod@acme.com', 'u_bod');
+  const gold = profileFor('gold@acme.com', 'u_gold');
+  assert.equal(plat.access.canDirectProjectEntry, true);
+  assert.equal(canDirectProjectEntryOnProject(projGold, plat.caps, 'plat@acme.com', 'u_plat'), true);
+  assert.equal(canDirectProjectEntryOnProject(projOther, plat.caps, 'plat@acme.com', 'u_plat'), true);
+
+  assert.equal(bod.access.canDirectProjectEntry, true);
+  assert.equal(canDirectProjectEntryOnProject(projGold, bod.caps, 'bod@acme.com', 'u_bod'), true);
+
+  assert.equal(gold.access.canDirectProjectEntry, true);
+  assert.equal(canDirectProjectEntryOnProject(projGold, gold.caps, 'gold@acme.com', 'u_gold'), true);
+  assert.equal(canDirectProjectEntryOnProject(projOther, gold.caps, 'gold@acme.com', 'u_gold'), false);
+
+  // Corporate, Supervisor, Editor/Technician, Viewer strictly denied
+  for (const [email, uid] of [
+    ['corp@acme.com', 'u_corp'],
+    ['sup@acme.com', 'u_sup'],
+    ['tec@acme.com', 'u_tec'],
+    ['view@acme.com', 'u_view'],
+  ]) {
+    const p = profileFor(email, uid);
+    assert.equal(p.access.canDirectProjectEntry, false, `Expected canDirectProjectEntry=false for ${email}`);
+    assert.equal(canDirectProjectEntryOnProject(projGold, p.caps, email, uid), false);
+  }
+
+  // Core-Tec 37-item template & quick paste parser
+  assert.equal(BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE.items.length, 37);
+  const parsedLines = parseQuickConsumableTextLines('Peel ply 450mm | MTS\nDuko | C/U\nGuante Multiflex | PARES\nKit Epoxi | KIT');
+  assert.equal(parsedLines.length, 4);
+  assert.equal(parsedLines[0].unit, 'm');
+  assert.equal(parsedLines[1].unit, 'Unid');
+  assert.equal(parsedLines[2].unit, 'Par');
+  assert.equal(parsedLines[3].unit, 'set');
+
+  // Excel workbook respects section checklist flags & selectedProjectId
+  const wbBytes = buildInventoryWorkbookUint8Array(
+    {
+      inventoryItems: [
+        { id: 'w1', name: 'Resina', category: 'CONSUMIBLES', quantity: 5, unit: 'Unid' },
+        { id: 'w2', name: 'Agotado', category: 'CONSUMIBLES', quantity: 0, unit: 'Unid' },
+      ],
+      inventoryMovements: [
+        {
+          id: 'm1',
+          movementType: 'EGRESO',
+          movementReason: 'VENTA',
+          itemName: 'Resina',
+          quantity: 2,
+          unit: 'Unid',
+          projectId: 'p_gold',
+          projectName: 'Parque Chiloé',
+          documentRef: 'FAC-100',
+          counterparty: 'Cliente A',
+          createdAtMillis: Date.now(),
+        },
+        {
+          id: 'm2',
+          movementType: 'INGRESO',
+          movementReason: 'COMPRA',
+          itemName: 'Resina',
+          quantity: 4,
+          unit: 'Unid',
+          projectId: 'p_other',
+          projectName: 'Parque Otro',
+          createdAtMillis: Date.now(),
+        },
+      ],
+      projectInventoryItems: [
+        {
+          id: 'pi1',
+          projectId: 'p_gold',
+          projectName: 'Parque Chiloé',
+          name: 'Duko',
+          quantity: 3,
+          unit: 'Unid',
+          originType: 'BODEGA_SIN_DESCUENTO',
+          documentRef: 'GUIA-77',
+          supplierName: 'Bodega Central',
+          reconciledWithWarehouse: false,
+        },
+      ],
+      consumableLists: [
+        {
+          id: 'cl1',
+          projectId: 'p_gold',
+          projectName: 'Parque Chiloé',
+          turbineNumber: 'WTG-01',
+          name: 'Consumos Pala A',
+          items: [
+            {
+              id: 'li1',
+              name: 'Peel ply 450mm',
+              unit: 'm',
+              logs: [{ id: 'lg1', dateKey: '2026-12-15', quantity: 12, processName: 'Laminación' }],
+            },
+          ],
+        },
+      ],
+      projects: allProjs,
+    },
+    {
+      includeSummary: false,
+      includeWarehouseStock: true,
+      includeZeroStockItems: false,
+      includeMovements: true,
+      movementsLast30DaysOnly: false,
+      includeProjectInventory: true,
+      includeConsumables: true,
+      selectedProjectId: 'p_gold',
+    }
+  );
+  const xmlText = Buffer.from(wbBytes).toString('utf8');
+  assert.equal(xmlText.includes('Resumen Ejecutivo'), false);
+  assert.ok(xmlText.includes('Bodega Central'));
+  assert.equal(xmlText.includes('Agotado'), false);
+  assert.ok(xmlText.includes('FAC-100'));
+  assert.equal(xmlText.includes('Parque Otro'), false);
+  assert.ok(xmlText.includes('GUIA-77'));
+  assert.ok(xmlText.includes('Peel ply 450mm'));
+
+  // Checklist modal & UI integration checks
+  const modalsSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-inventory-modals.js'), 'utf8');
+  const invSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-inventory.js'), 'utf8');
+  const consSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'views-consumables.js'), 'utf8');
+  assert.ok(modalsSrc.includes('id="inv-excel-export-form"'));
+  assert.ok(invSrc.includes('openInventoryExcelExportModal'));
+  assert.ok(invSrc.includes('canDirectProjectEntryOnProject'));
+  assert.ok(consSrc.includes('Planilla del Día'));
+  assert.ok(consSrc.includes('recordConsumableUsageBatch'));
+  assert.equal(consSrc.includes('BORRADOR PROVISIONAL'), false);
+});
+
 
 
 

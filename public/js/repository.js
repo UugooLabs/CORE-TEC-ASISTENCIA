@@ -32,6 +32,7 @@ import {
   clampModalityForWorkType,
   codeForWorkType,
   computeProjectSummary,
+  currentTodayDateKey,
   defaultAttendanceMarkingSettings,
   inventoryAreaMeta,
   inventoryCategoryMeta,
@@ -56,6 +57,7 @@ import {
   normalizeStagesForSave,
   normalizeTimeHhMm,
   normalizeUserCode,
+  projectInventoryOriginMeta,
   recordBelongsToUser,
   resolveProfileDisplayName,
   resolveWorkerProfileForIdentity,
@@ -385,6 +387,22 @@ function collectWorkspaceBodegueros(projects = [], fichas = []) {
   for (const wp of fichas || []) {
     const clean = normalizeEmail(wp?.email);
     if (clean && clean.includes('@') && (String(wp?.role || '').toUpperCase() === 'BODEGUERO' || !!wp?.temporaryWarehouseKeeper)) {
+      out.add(clean);
+    }
+  }
+  return [...out].sort().slice(0, 60);
+}
+
+function collectWorkspaceDisabledAttendanceApprovers(fichas = []) {
+  const out = new Set();
+  for (const wp of fichas || []) {
+    const clean = normalizeEmail(wp?.email);
+    if (
+      clean &&
+      (wp.role === 'ADMIN' || wp.role === 'OWNER') &&
+      String(wp.adminTier || '').toUpperCase() !== 'CORPORATE' &&
+      wp.canApproveAttendance === false
+    ) {
       out.add(clean);
     }
   }
@@ -883,7 +901,12 @@ export function observeWorkspaceAdmins(onData, onError) {
     doc(db, 'workspaceConfig', 'admins'),
     (snap) => {
       if (!snap.exists()) {
-        onData({ approverEmails: [], platinumEmails: [], bodegueroEmails: [] });
+        onData({
+          approverEmails: [],
+          platinumEmails: [],
+          bodegueroEmails: [],
+          disabledAttendanceApproverEmails: [],
+        });
         return;
       }
       const d = snap.data() || {};
@@ -896,7 +919,17 @@ export function observeWorkspaceAdmins(onData, onError) {
       const bodegueroEmails = (Array.isArray(d.bodegueroEmails) ? d.bodegueroEmails : [])
         .map(normalizeEmail)
         .filter(Boolean);
-      onData({ approverEmails, platinumEmails, bodegueroEmails });
+      const disabledAttendanceApproverEmails = (
+        Array.isArray(d.disabledAttendanceApproverEmails) ? d.disabledAttendanceApproverEmails : []
+      )
+        .map(normalizeEmail)
+        .filter(Boolean);
+      onData({
+        approverEmails,
+        platinumEmails,
+        bodegueroEmails,
+        disabledAttendanceApproverEmails,
+      });
     },
     (err) => {
       onError?.(err);
@@ -1004,14 +1037,16 @@ export function observeStandaloneApprovalRequests(
     return () => {};
   }
   const ownMap = new Map();
+  const targetMap = new Map();
   const adminMap = new Map();
   const allMap = new Map();
   let ownSettled = false;
+  let targetSettled = false;
   let adminSettled = !includeAdminManaged;
   let allSettled = !includeWorkspaceUnfiltered;
   const emit = () => {
-    if (!ownSettled || !adminSettled || !allSettled) return;
-    const merged = new Map([...allMap, ...adminMap, ...ownMap]);
+    if (!ownSettled || !targetSettled || !adminSettled || !allSettled) return;
+    const merged = new Map([...allMap, ...adminMap, ...targetMap, ...ownMap]);
     onData([...merged.values()]);
   };
   const unsubOwn = onSnapshot(
@@ -1027,6 +1062,23 @@ export function observeStandaloneApprovalRequests(
     },
     (err) => {
       ownSettled = true;
+      emit();
+      onError?.(err);
+    }
+  );
+  const unsubTarget = onSnapshot(
+    query(collection(db, 'standaloneApprovals'), where('targetUserEmail', '==', clean)),
+    { includeMetadataChanges: true },
+    (snap) => {
+      targetMap.clear();
+      snap.docs.forEach((d) =>
+        targetMap.set(d.id, { id: d.id, ...d.data(), _hasPendingWrites: !!d.metadata?.hasPendingWrites })
+      );
+      targetSettled = true;
+      emit();
+    },
+    (err) => {
+      targetSettled = true;
       emit();
       onError?.(err);
     }
@@ -1073,6 +1125,7 @@ export function observeStandaloneApprovalRequests(
   }
   return () => {
     unsubOwn();
+    unsubTarget();
     unsubAdmin();
     unsubAll();
   };
@@ -3568,6 +3621,28 @@ export async function upsertWorkerProfile(
   const targetRole = profile.role === 'OWNER' ? 'ADMIN' : profile.role || 'EDITOR';
   const targetTier = ADMIN_TIERS[profile.adminTier] ? profile.adminTier : 'NORMAL';
   const targetIsAdmin = targetRole === 'ADMIN' || targetRole === 'OWNER';
+  const isActorPlatinum =
+    eligible.some(
+      (p) =>
+        p.ownerId === uid ||
+        normalizeEmail(p.ownerEmail) === actorEmail ||
+        adminTierForEmail(p, actorEmail) === 'PLATINUM'
+    ) ||
+    (knownFichas || []).some(
+      (wp) =>
+        normalizeEmail(wp?.email) === actorEmail &&
+        (wp?.role === 'ADMIN' || wp?.role === 'OWNER') &&
+        String(wp?.adminTier || '').toUpperCase() === 'PLATINUM'
+    );
+  const existingCanApprove = snap?.exists?.()
+    ? snap.data()?.canApproveAttendance !== false
+    : true;
+  const targetEligibleApprover = targetIsAdmin && targetTier !== 'CORPORATE';
+  const resolvedCanApproveAttendance = targetEligibleApprover
+    ? isActorPlatinum
+      ? profile.canApproveAttendance !== false
+      : existingCanApprove
+    : true;
   const workspacePlatinumAdmins = collectWorkspacePlatinumAdmins(adminProjects, knownFichas);
   const rawAdminEmails = [
     actorEmail,
@@ -3640,6 +3715,7 @@ export async function upsertWorkerProfile(
     photoUrl: cleanPhoto,
     role: targetRole,
     adminTier: targetTier,
+    canApproveAttendance: resolvedCanApproveAttendance,
     temporaryWarehouseKeeper: !!profile.temporaryWarehouseKeeper,
     userCode: rawUserCode,
     irataLevel: String(profile.irataLevel || '').trim().slice(0, 40),
@@ -3856,6 +3932,7 @@ async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas
   const platinumAdmins = collectWorkspacePlatinumAdmins(eligible, currentFichas).slice(0, 50);
   const bodegueros = collectWorkspaceBodegueros(eligible, currentFichas);
   const approverAdmins = collectWorkspaceApproverAdmins(eligible, currentFichas);
+  const disabledAttendanceApprovers = collectWorkspaceDisabledAttendanceApprovers(currentFichas);
   const actorIsApprover = eligible.some((p) => adminTierForEmail(p, actorEmail) !== 'CORPORATE');
   if (!actorIsApprover || approverAdmins.length === 0) return;
 
@@ -3873,7 +3950,7 @@ async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas
         String(wp?.adminTier || '').toUpperCase() === 'PLATINUM'
     );
 
-  const adminsSig = `${eligible[0].id}|${platinumAdmins.join(',')}|${approverAdmins.join(',')}|${bodegueros.join(',')}|${isActorPlatinum}`;
+  const adminsSig = `${eligible[0].id}|${platinumAdmins.join(',')}|${approverAdmins.join(',')}|${bodegueros.join(',')}|${disabledAttendanceApprovers.join(',')}|${isActorPlatinum}`;
   if (adminsSig === lastWorkspaceAdminsSig) return;
   try {
     const adminsRef = doc(db, 'workspaceConfig', 'admins');
@@ -3892,6 +3969,9 @@ async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas
     const existingBod = snap?.exists?.()
       ? (snap.data()?.bodegueroEmails || []).map(normalizeEmail).filter(Boolean)
       : [];
+    const existingDisabled = snap?.exists?.()
+      ? (snap.data()?.disabledAttendanceApproverEmails || []).map(normalizeEmail).filter(Boolean)
+      : [];
     const finalApp = isActorPlatinum
       ? approverAdmins
       : [...new Set([...existingApp, ...approverAdmins])].sort().slice(0, 60);
@@ -3901,6 +3981,9 @@ async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas
     const finalBod = isActorPlatinum
       ? bodegueros
       : [...new Set([...existingBod, ...bodegueros])].sort().slice(0, 60);
+    const finalDisabled = isActorPlatinum
+      ? disabledAttendanceApprovers
+      : existingDisabled;
     const sameApp =
       existingApp.length === finalApp.length &&
       finalApp.every((em) => existingApp.includes(em));
@@ -3910,6 +3993,9 @@ async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas
     const sameBod =
       existingBod.length === finalBod.length &&
       finalBod.every((em) => existingBod.includes(em));
+    const sameDisabled =
+      existingDisabled.length === finalDisabled.length &&
+      finalDisabled.every((em) => existingDisabled.includes(em));
     if (snap?.exists?.() !== true) {
       await commitWriteQueued(
         setDoc(adminsRef, {
@@ -3918,18 +4004,20 @@ async function syncWorkspaceAdminsDocJs(uid, actorEmail, eligible, currentFichas
           approverEmails: approverAdmins,
           platinumEmails: platinumAdmins,
           bodegueroEmails: bodegueros,
+          disabledAttendanceApproverEmails: finalDisabled,
           updatedByEmail: actorEmail,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         })
       );
-    } else if (!sameApp || !samePlat || !sameBod) {
+    } else if (!sameApp || !samePlat || !sameBod || !sameDisabled) {
       await commitWriteQueued(
         updateDoc(adminsRef, {
           sourceProjectId: eligible[0].id,
           approverEmails: finalApp,
           platinumEmails: finalPlat,
           bodegueroEmails: finalBod,
+          disabledAttendanceApproverEmails: finalDisabled,
           updatedByEmail: actorEmail,
           updatedAt: serverTimestamp(),
         })
@@ -5185,11 +5273,16 @@ function buildProjectInventoryPayloadJs({
   notes,
   movementId,
   actorEmail,
+  originType = 'BODEGA_DESPACHO',
+  documentRef = '',
+  supplierName = '',
+  reconciledWithWarehouse = true,
   existingOwnerId = '',
   includeCreatedAt = true,
 }) {
   const catMeta = inventoryCategoryMeta(category);
   const unitMeta = inventoryUnitMeta(unit);
+  const originMeta = projectInventoryOriginMeta(originType);
   const payload = {
     ownerId: existingOwnerId || project.ownerId || uid,
     projectId: project.id,
@@ -5210,6 +5303,10 @@ function buildProjectInventoryPayloadJs({
     expiryDate: sanitizeIsoDateKey(expiryDate),
     expiryAlertDays: normalizeExpiryAlertDaysJs(expiryAlertDays),
     notes: String(notes || '').trim().slice(0, 200),
+    originType: originMeta.id,
+    documentRef: String(documentRef || '').trim().slice(0, 80),
+    supplierName: String(supplierName || '').trim().slice(0, 100),
+    reconciledWithWarehouse: !!reconciledWithWarehouse,
     memberEmails: (project.memberEmails && project.memberEmails.length ? project.memberEmails : [actorEmail]).slice(0, 30),
     editorEmails: (project.editorEmails && project.editorEmails.length ? project.editorEmails : [actorEmail]).slice(0, 30),
     bodegueroEmails: project.bodegueroEmails || [],
@@ -5229,6 +5326,9 @@ export async function registerWarehouseIngreso({
   item,
   addQuantity,
   newCondition = null,
+  reason = 'COMPRA',
+  documentRef = '',
+  counterparty = '',
   notes = '',
   actorName = '',
 }) {
@@ -5246,6 +5346,10 @@ export async function registerWarehouseIngreso({
   const prevCond = resolveConditionForCategoryJs(prev.condition || item.condition, catId);
   const nextCond = resolveConditionForCategoryJs(newCondition ?? prevCond, catId);
   const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+  const validReasons = ['COMPRA', 'DEVOLUCION_PROYECTO', 'CONTEO_INICIAL', 'AJUSTE_TRASPASO'];
+  const cleanReason = validReasons.includes(String(reason || '').toUpperCase())
+    ? String(reason || '').toUpperCase()
+    : 'COMPRA';
 
   const movRef = doc(db, 'inventoryMovements', makeSubId('mov'));
   const batch = writeBatch(db);
@@ -5277,6 +5381,11 @@ export async function registerWarehouseIngreso({
   batch.set(movRef, {
     ownerId: uid,
     movementType: 'INGRESO',
+    movementReason: cleanReason,
+    originType: 'BODEGA_CENTRAL',
+    affectWarehouseStock: true,
+    documentRef: String(documentRef || '').trim().slice(0, 80),
+    counterparty: String(counterparty || '').trim().slice(0, 100),
     inventoryItemId: item.id,
     itemName: String(prev.name || item.name || '').trim().slice(0, 80),
     itemCode: String(prev.code || item.code || '').trim().slice(0, 40),
@@ -5309,6 +5418,9 @@ export async function registerWarehouseEgreso({
   destinationType = 'PROYECTO',
   destinationDetail = '',
   outQuantity,
+  reason = '',
+  documentRef = '',
+  counterparty = '',
   notes = '',
   actorName = '',
 }) {
@@ -5320,6 +5432,11 @@ export async function registerWarehouseEgreso({
   if (cleanDestType === 'PROYECTO' && !project?.id) {
     throw new Error('Selecciona el proyecto destino del egreso.');
   }
+  const validReasons = ['DESPACHO_PROYECTO', 'VENTA', 'DEVOLUCION_PROVEEDOR', 'BAJA_MERMA', 'OTRO'];
+  const fallbackReason = cleanDestType === 'PROYECTO' ? 'DESPACHO_PROYECTO' : 'OTRO';
+  const cleanReason = validReasons.includes(String(reason || '').toUpperCase())
+    ? String(reason || '').toUpperCase()
+    : fallbackReason;
 
   const ref = doc(db, 'inventoryItems', item.id);
   const snap = await getDocCacheFirst(ref);
@@ -5387,6 +5504,10 @@ export async function registerWarehouseEgreso({
       notes: notes || prev.notes || item.notes || '',
       movementId: movId,
       actorEmail: email,
+      originType: 'BODEGA_DESPACHO',
+      documentRef,
+      supplierName: counterparty,
+      reconciledWithWarehouse: true,
       existingOwnerId: projSnap?.data()?.ownerId || '',
       includeCreatedAt: projSnap?.exists?.() !== true,
     });
@@ -5400,6 +5521,11 @@ export async function registerWarehouseEgreso({
   batch.set(movRef, {
     ownerId: uid,
     movementType: 'EGRESO',
+    movementReason: cleanReason,
+    originType: 'BODEGA_CENTRAL',
+    affectWarehouseStock: true,
+    documentRef: String(documentRef || '').trim().slice(0, 80),
+    counterparty: String(counterparty || '').trim().slice(0, 100),
     inventoryItemId: item.id,
     itemName: String(prev.name || item.name || '').trim().slice(0, 80),
     itemCode: String(prev.code || item.code || '').trim().slice(0, 40),
@@ -5414,7 +5540,7 @@ export async function registerWarehouseEgreso({
     destinationDetail:
       cleanDestType === 'PROYECTO'
         ? String(project.name || '').trim().slice(0, 120)
-        : String(destinationDetail || 'Otro destino').trim().slice(0, 120),
+        : String(destinationDetail || counterparty || 'Otro destino').trim().slice(0, 120),
     returnToTarget: '',
     previousCondition: cleanCond,
     newCondition: cleanCond,
@@ -5427,6 +5553,132 @@ export async function registerWarehouseEgreso({
     updatedAt: serverTimestamp(),
   });
   await commitWriteQueued(batch.commit());
+}
+
+export async function registerDirectProjectInventoryEntry({
+  project,
+  catalogItem = null,
+  name = '',
+  code = '',
+  category = 'CONSUMIBLES',
+  quantity,
+  unit = 'Unid',
+  brand = '',
+  condition = '',
+  originType = 'BODEGA_SIN_DESCUENTO',
+  documentRef = '',
+  supplierName = '',
+  notes = '',
+  actorName = '',
+}) {
+  const { uid, email, displayName } = requireUser();
+  if (!project?.id) throw new Error('Selecciona un proyecto destino.');
+  const cleanQty = roundQty2(quantity);
+  if (!(cleanQty > 0)) throw new Error('La cantidad de ingreso debe ser mayor a cero.');
+
+  const effOrigin = originType === 'COMPRA_DIRECTA' ? 'COMPRA_DIRECTA' : 'BODEGA_SIN_DESCUENTO';
+  const catId = inventoryCategoryMeta(catalogItem?.category || category).id;
+  const unitId = inventoryUnitMeta(catalogItem?.unit || unit).id;
+  const finalName = String(catalogItem?.name || name || '').trim().slice(0, 80);
+  if (!finalName) throw new Error('Ingresa el nombre del material o ítem.');
+  const invId = catalogItem?.id && isValidFirestoreId(catalogItem.id) ? catalogItem.id : makeSubId('dir');
+  const cleanCode = String(catalogItem?.code || code || '').trim().slice(0, 40);
+  const cleanBrand = String(catalogItem?.brand || brand || '').trim().slice(0, 60);
+  const cleanCond = resolveConditionForCategoryJs(condition || catalogItem?.condition, catId);
+  const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+  const movId = makeSubId('mov');
+
+  const projInvRef = doc(db, 'projects', project.id, 'projectInventory', invId);
+  const projSnap = await getDocCacheFirst(projInvRef);
+  const existingQty = projSnap?.exists?.() ? Math.max(0, Number(projSnap.data()?.quantity) || 0) : 0;
+  const nextQty = roundQty2(existingQty + cleanQty);
+  const reconciled = effOrigin === 'COMPRA_DIRECTA';
+  const originLabel = projectInventoryOriginMeta(effOrigin).label;
+
+  const payload = buildProjectInventoryPayloadJs({
+    uid,
+    project,
+    invId,
+    name: finalName,
+    code: cleanCode,
+    category: catId,
+    quantity: nextQty,
+    unit: unitId,
+    brand: cleanBrand,
+    photoUrl: catalogItem?.photoUrl || '',
+    condition: cleanCond,
+    controlType: catalogItem?.controlType || 'NORMAL',
+    controlReason: catalogItem?.controlReason || '',
+    manufacturingDate: catalogItem?.manufacturingDate || '',
+    expiryDate: catalogItem?.expiryDate || '',
+    expiryAlertDays: catalogItem?.expiryAlertDays ?? 30,
+    notes: String(notes || originLabel).trim().slice(0, 200),
+    movementId: movId,
+    actorEmail: email,
+    originType: effOrigin,
+    documentRef,
+    supplierName,
+    reconciledWithWarehouse: reconciled,
+    existingOwnerId: projSnap?.data()?.ownerId || '',
+    includeCreatedAt: projSnap?.exists?.() !== true,
+  });
+
+  const batch = writeBatch(db);
+  if (projSnap?.exists?.()) {
+    batch.update(projInvRef, payload);
+  } else {
+    batch.set(projInvRef, payload);
+  }
+
+  const movReason = effOrigin === 'COMPRA_DIRECTA' ? 'COMPRA_DIRECTA_PROYECTO' : 'BODEGA_SIN_DESCUENTO';
+  const counterpartyValue =
+    String(supplierName || '').trim().slice(0, 100) ||
+    (effOrigin === 'BODEGA_SIN_DESCUENTO' ? 'Bodega Central (s/desc)' : 'Proveedor directo');
+
+  batch.set(doc(db, 'inventoryMovements', movId), {
+    ownerId: uid,
+    movementType: 'INGRESO',
+    movementReason: movReason,
+    originType: effOrigin,
+    affectWarehouseStock: false,
+    documentRef: String(documentRef || '').trim().slice(0, 80),
+    counterparty: counterpartyValue,
+    inventoryItemId: invId,
+    itemName: finalName,
+    itemCode: cleanCode,
+    itemCategory: catId,
+    unit: unitId,
+    brand: cleanBrand,
+    quantity: cleanQty,
+    destinationType: 'PROYECTO',
+    projectId: project.id,
+    projectName: String(project.name || '').trim().slice(0, 120),
+    projectCode: String(project.code || '').trim().slice(0, 30),
+    destinationDetail: `${String(project.name || '').trim()} (${projectInventoryOriginMeta(effOrigin).shortBadge})`.slice(0, 120),
+    returnToTarget: '',
+    previousCondition: '',
+    newCondition: cleanCond,
+    relatedRequestId: '',
+    notes: String(notes || originLabel).trim().slice(0, 240),
+    performedByEmail: email,
+    performedByName: cleanActorName,
+    createdAtMillis: Date.now(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  await commitWriteQueued(batch.commit());
+}
+
+export async function toggleProjectInventoryReconciled(projectId, inventoryItemId, reconciled) {
+  const { email } = requireUser();
+  const ref = doc(db, 'projects', projectId, 'projectInventory', inventoryItemId);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      reconciledWithWarehouse: !!reconciled,
+      updatedByEmail: email.slice(0, 120),
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function registerWarehouseDevolucion({
@@ -6417,6 +6669,317 @@ export async function promoteConsumableListToOriginal({ list, resolvedLinksByLin
   }
 
   return { linkedLinesCount, deductedLinesCount, unlinkedLinesCount, totalUnitsDeducted };
+}
+
+export async function bulkAddConsumableLines(list, templateItems = [], catalogItems = []) {
+  const { email } = requireUser();
+  if (!list?.projectId || !list?.id) throw new Error('Planilla inválida.');
+  const currentItems = Array.isArray(list.items) ? list.items : [];
+  const existingNames = new Set(currentItems.map((it) => String(it.name || '').trim().toLowerCase()));
+  const catalogByName = new Map();
+  for (const inv of catalogItems || []) {
+    if (inv?.id && inv?.name) {
+      catalogByName.set(String(inv.name).trim().toLowerCase(), inv);
+    }
+  }
+  const remainingSlots = Math.max(0, 120 - currentItems.length);
+  if (remainingSlots === 0) return 0;
+
+  const additions = [];
+  for (const t of templateItems || []) {
+    if (additions.length >= remainingSlots) break;
+    const cleanName = String(t?.name || '').trim().slice(0, 80);
+    if (!cleanName) continue;
+    const key = cleanName.toLowerCase();
+    if (existingNames.has(key)) continue;
+    existingNames.add(key);
+    const matched = catalogByName.get(key) || null;
+    const rawPhoto = String(matched?.photoUrl || '').trim();
+    const compactPhoto =
+      rawPhoto.startsWith('http://') || rawPhoto.startsWith('https://')
+        ? rawPhoto.slice(0, 500)
+        : rawPhoto.length <= 15000
+        ? rawPhoto
+        : '';
+    additions.push({
+      id: makeSubId('cli'),
+      seqOrder: currentItems.length + additions.length + 1,
+      inventoryItemId: matched?.id || '',
+      name: cleanName,
+      code: String(t?.code || matched?.code || '').trim().slice(0, 40),
+      brand: String(t?.brand || matched?.brand || '').trim().slice(0, 60),
+      photoUrl: compactPhoto,
+      unit: inventoryUnitMeta(t?.unit || matched?.unit || 'Unid').id,
+      logs: [],
+    });
+  }
+  if (additions.length === 0) return 0;
+  const merged = normalizeConsumableLineSequence([...currentItems, ...additions].slice(0, 120));
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: merged,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  return additions.length;
+}
+
+export async function recordConsumableUsageBatch({
+  list,
+  dateKey,
+  displayDate,
+  defaultProcessName = '',
+  draftInputs = [],
+  actorName = '',
+}) {
+  const { email, displayName } = requireUser();
+  if (!list?.projectId || !list?.id) throw new Error('Planilla inválida.');
+  const cleanDate = sanitizeIsoDateKey(dateKey);
+  if (!cleanDate) throw new Error('Fecha inválida.');
+  const cleanDisplayDate = String(displayDate || cleanDate).trim().slice(0, 24);
+  const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+
+  const byLineId = new Map();
+  for (const inp of draftInputs || []) {
+    const q = roundQty2(inp?.quantity);
+    if (q > 0 && inp?.lineItemId) {
+      byLineId.set(inp.lineItemId, {
+        quantity: q,
+        processName: String(inp.processName || defaultProcessName || '').trim().slice(0, 80),
+        note: String(inp.note || '').trim().slice(0, 160),
+      });
+    }
+  }
+  if (byLineId.size === 0) throw new Error('Ingresa al menos una cantidad mayor a cero.');
+
+  const nowMillis = Date.now();
+  const qtyByInvId = new Map();
+  let recordedCount = 0;
+
+  const updated = normalizeConsumableLineSequence(
+    (Array.isArray(list.items) ? list.items : []).map((line) => {
+      const draft = byLineId.get(line.id);
+      if (!draft) return line;
+      recordedCount += 1;
+      const unitId = inventoryUnitMeta(line.unit).id;
+      const entry = {
+        id: makeSubId('log'),
+        dateKey: cleanDate,
+        displayDate: cleanDisplayDate,
+        quantity: draft.quantity,
+        unit: unitId,
+        processName: draft.processName,
+        ...(draft.note ? { note: draft.note } : {}),
+        recordedByEmail: email,
+        recordedByName: cleanActorName,
+        createdAtMillis: nowMillis,
+      };
+      const invId = String(line.inventoryItemId || '').trim();
+      if (!list.draft && invId && isValidFirestoreId(invId)) {
+        const prev = qtyByInvId.get(invId);
+        qtyByInvId.set(invId, { qty: roundQty2((prev?.qty || 0) + draft.quantity), unitId });
+      }
+      return {
+        ...line,
+        unit: unitId,
+        logs: [...(Array.isArray(line.logs) ? line.logs : []), entry].slice(-250),
+      };
+    })
+  );
+  if (recordedCount === 0) throw new Error('No se encontraron líneas válidas para guardar.');
+
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: updated,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  if (!list.draft && qtyByInvId.size > 0) {
+    for (const [invId, { qty, unitId }] of qtyByInvId.entries()) {
+      if (!(qty > 0)) continue;
+      const projInvRef = doc(db, 'projects', list.projectId, 'projectInventory', invId);
+      const projSnap = await getDocCacheFirst(projInvRef);
+      if (projSnap?.exists?.()) {
+        const baseStock = Math.max(0, Number(projSnap.data()?.quantity) || 0);
+        await commitWriteQueued(
+          updateDoc(projInvRef, {
+            quantity: roundQty2(Math.max(0, baseStock - qty)),
+            unit: unitId,
+            updatedByEmail: email,
+            updatedAt: serverTimestamp(),
+          })
+        ).catch(() => {});
+      } else {
+        const invRef = doc(db, 'inventoryItems', invId);
+        const snap = await getDocCacheFirst(invRef);
+        if (snap?.exists?.()) {
+          const baseStock = Math.max(0, Number(snap.data()?.quantity) || 0);
+          await commitWriteQueued(
+            updateDoc(invRef, {
+              quantity: roundQty2(Math.max(0, baseStock - qty)),
+              unit: unitId,
+              updatedByEmail: email,
+              updatedAt: serverTimestamp(),
+            })
+          ).catch(() => {});
+        }
+      }
+    }
+  }
+  return recordedCount;
+}
+
+export async function quickAddConsumableLineAndMaybeRecord({
+  list,
+  name,
+  unit = 'Unid',
+  initialQuantity = 0,
+  dateKey = currentTodayDateKey(),
+  displayDate = '',
+  processName = '',
+  note = '',
+  actorName = '',
+}) {
+  const { email, displayName } = requireUser();
+  if (!list?.projectId || !list?.id) throw new Error('Planilla inválida.');
+  const cleanName = String(name || '').trim().slice(0, 80);
+  if (!cleanName) throw new Error('Ingresa el nombre del material.');
+  const unitId = inventoryUnitMeta(unit).id;
+  const cleanQty = roundQty2(initialQuantity);
+  const cleanDate = sanitizeIsoDateKey(dateKey) || currentTodayDateKey();
+  const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+  const cleanNote = String(note || '').trim().slice(0, 160);
+  const logs =
+    cleanQty > 0
+      ? [
+          {
+            id: makeSubId('log'),
+            dateKey: cleanDate,
+            displayDate: String(displayDate || cleanDate).trim().slice(0, 24),
+            quantity: cleanQty,
+            unit: unitId,
+            processName: String(processName || '').trim().slice(0, 80),
+            ...(cleanNote ? { note: cleanNote } : {}),
+            recordedByEmail: email,
+            recordedByName: cleanActorName,
+            createdAtMillis: Date.now(),
+          },
+        ]
+      : [];
+  const currentItems = Array.isArray(list.items) ? list.items : [];
+  const newLine = {
+    id: makeSubId('cli'),
+    seqOrder: currentItems.length + 1,
+    inventoryItemId: '',
+    name: cleanName,
+    code: '',
+    brand: '',
+    photoUrl: '',
+    unit: unitId,
+    logs,
+  };
+  const merged = normalizeConsumableLineSequence([...currentItems, newLine].slice(0, 120));
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: merged,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export function observeConsumableTemplates(onData, onError) {
+  return onSnapshot(
+    collection(db, 'consumableTemplates'),
+    { includeMetadataChanges: true },
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, isBuiltIn: false, ...d.data() }))
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+      onData(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function saveConsumableTemplate({
+  templateId = '',
+  name,
+  description = '',
+  categoryLabel = '',
+  items = [],
+}) {
+  const { uid, email } = requireUser();
+  const cleanName = String(name || '').trim().slice(0, 100);
+  if (!cleanName) throw new Error('Ingresa un nombre para la plantilla.');
+  const seen = new Set();
+  const cleanItems = [];
+  for (const it of items || []) {
+    const nm = String(it?.name || '').trim().slice(0, 80);
+    if (!nm) continue;
+    const key = nm.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleanItems.push({
+      name: nm,
+      unit: inventoryUnitMeta(it?.unit || 'Unid').id,
+      code: String(it?.code || '').trim().slice(0, 40),
+      brand: String(it?.brand || '').trim().slice(0, 60),
+    });
+    if (cleanItems.length >= 80) break;
+  }
+  if (cleanItems.length === 0) throw new Error('La plantilla debe tener al menos un material.');
+
+  const cleanId = String(templateId || '').trim();
+  if (cleanId && !cleanId.startsWith('builtin_') && isValidFirestoreId(cleanId)) {
+    const ref = doc(db, 'consumableTemplates', cleanId);
+    const snap = await getDocCacheFirst(ref);
+    if (snap?.exists?.()) {
+      await commitWriteQueued(
+        updateDoc(ref, {
+          name: cleanName,
+          description: String(description || '').trim().slice(0, 200),
+          categoryLabel: String(categoryLabel || '').trim().slice(0, 60),
+          items: cleanItems,
+          updatedByEmail: email.slice(0, 120),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      return cleanId;
+    }
+  }
+  const newId = makeSubId('tpl');
+  await commitWriteQueued(
+    setDoc(doc(db, 'consumableTemplates', newId), {
+      ownerId: uid,
+      name: cleanName,
+      description: String(description || '').trim().slice(0, 200),
+      categoryLabel: String(categoryLabel || '').trim().slice(0, 60),
+      items: cleanItems,
+      createdByEmail: email.slice(0, 120),
+      updatedByEmail: email.slice(0, 120),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  return newId;
+}
+
+export async function deleteConsumableTemplate(templateId) {
+  requireUser();
+  const cleanId = String(templateId || '').trim();
+  if (!cleanId || cleanId.startsWith('builtin_') || !isValidFirestoreId(cleanId)) {
+    throw new Error('Plantilla inválida.');
+  }
+  await commitWriteQueued(deleteDoc(doc(db, 'consumableTemplates', cleanId)));
 }
 
 function normalizeVoiceNoteMimeType(rawMime) {

@@ -1,5 +1,9 @@
 package com.example.ui
 
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -50,7 +54,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -65,7 +68,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,7 +79,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -82,6 +90,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.model.CollaboratorRole
@@ -121,6 +132,8 @@ fun OverviewScreen(
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val isDark = LocalIsDarkTheme.current
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
 
   val snackbarHostState = remember { SnackbarHostState() }
 
@@ -129,6 +142,19 @@ fun OverviewScreen(
   var projectToRename by remember { mutableStateOf<Project?>(null) }
   var projectToTrash by remember { mutableStateOf<Project?>(null) }
   var projectIdForCollaborators by remember { mutableStateOf<String?>(null) }
+  var droneAppIconBitmap by remember { mutableStateOf(loadInstalledAppIconBitmap(context, COREINSIGHT_DRONE_PACKAGE)) }
+
+  DisposableEffect(lifecycleOwner, context) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        droneAppIconBitmap = loadInstalledAppIconBitmap(context, COREINSIGHT_DRONE_PACKAGE)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
 
   LaunchedEffect(feedback) {
     val msg = feedback ?: return@LaunchedEffect
@@ -217,17 +243,69 @@ fun OverviewScreen(
     },
     floatingActionButton = {
       if (isPlatinum) {
-        ExtendedFloatingActionButton(
-          onClick = {
-            createInitialType = selectedTypeFilter ?: ProjectType.POLIPASTO
-            showCreateSheet = true
-          },
-          icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
-          text = { Text(stringResource(R.string.overview_new_project)) },
-          containerColor = MaterialTheme.colorScheme.primary,
-          contentColor = MaterialTheme.colorScheme.onPrimary,
-          modifier = Modifier.testTag("new_project_fab"),
-        )
+        Surface(
+          shape = RoundedCornerShape(999.dp),
+          shadowElevation = 6.dp,
+          color = MaterialTheme.colorScheme.primaryContainer,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.height(56.dp),
+          ) {
+            Box(
+              modifier = Modifier
+                .height(56.dp)
+                .widthIn(min = 58.dp)
+                .background(MaterialTheme.colorScheme.primary)
+                .clickable {
+                  createInitialType = selectedTypeFilter ?: ProjectType.POLIPASTO
+                  showCreateSheet = true
+                }
+                .padding(horizontal = 18.dp)
+                .testTag("new_project_fab"),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = stringResource(R.string.overview_new_project),
+                tint = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size(26.dp),
+              )
+            }
+            VerticalDivider(
+              modifier = Modifier.height(30.dp),
+              thickness = 1.dp,
+              color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f),
+            )
+            Box(
+              modifier = Modifier
+                .height(56.dp)
+                .widthIn(min = 58.dp)
+                .clickable { launchCoreInsightDroneApp(context) }
+                .padding(start = 12.dp, end = 14.dp)
+                .testTag("launch_coreinsight_drone_fab"),
+              contentAlignment = Alignment.Center,
+            ) {
+              CoreInsightDroneIconVisual(installedIconBitmap = droneAppIconBitmap)
+            }
+          }
+        }
+      } else {
+        Surface(
+          shape = CircleShape,
+          shadowElevation = 6.dp,
+          color = MaterialTheme.colorScheme.primaryContainer,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+          modifier = Modifier
+            .size(56.dp)
+            .testTag("launch_coreinsight_drone_fab"),
+          onClick = { launchCoreInsightDroneApp(context) },
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            CoreInsightDroneIconVisual(installedIconBitmap = droneAppIconBitmap)
+          }
+        }
       }
     },
   ) { innerPadding ->
@@ -1063,6 +1141,64 @@ private fun RenameProjectDialog(
         }
         pickingDateTarget = null
       },
+    )
+  }
+}
+
+private const val COREINSIGHT_DRONE_PACKAGE = "com.coreinsight.drone"
+
+private fun loadInstalledAppIconBitmap(context: Context, packageName: String): ImageBitmap? = runCatching {
+  val drawable = context.packageManager.getApplicationIcon(packageName)
+  val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: 128
+  val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: 128
+  val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+  val canvas = android.graphics.Canvas(bitmap)
+  drawable.setBounds(0, 0, canvas.width, canvas.height)
+  drawable.draw(canvas)
+  bitmap.asImageBitmap()
+}.getOrNull()
+
+private fun launchCoreInsightDroneApp(context: Context) {
+  val launchIntent = context.packageManager.getLaunchIntentForPackage(COREINSIGHT_DRONE_PACKAGE)
+  if (launchIntent == null) {
+    Toast.makeText(
+      context,
+      "CoreInsight Drone no está instalada en este dispositivo.",
+      Toast.LENGTH_SHORT,
+    ).show()
+    return
+  }
+  launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+  runCatching {
+    context.startActivity(launchIntent)
+  }.onFailure {
+    Toast.makeText(
+      context,
+      "No se pudo abrir CoreInsight Drone.",
+      Toast.LENGTH_SHORT,
+    ).show()
+  }
+}
+
+@Composable
+private fun CoreInsightDroneIconVisual(installedIconBitmap: ImageBitmap?) {
+  if (installedIconBitmap != null) {
+    Image(
+      bitmap = installedIconBitmap,
+      contentDescription = "Abrir CoreInsight Drone",
+      contentScale = ContentScale.Crop,
+      modifier = Modifier
+        .size(34.dp)
+        .clip(CircleShape),
+    )
+  } else {
+    Image(
+      painter = painterResource(id = R.drawable.ic_coreinsight_drone),
+      contentDescription = "Abrir CoreInsight Drone",
+      contentScale = ContentScale.Crop,
+      modifier = Modifier
+        .size(34.dp)
+        .clip(CircleShape),
     )
   }
 }

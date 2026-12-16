@@ -4,6 +4,7 @@ import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -11,6 +12,8 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
+import com.example.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,12 +25,41 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+data class InstalledAppPackageInfo(
+  val versionCode: Int,
+  val versionName: String,
+  val lastUpdateTimeMillis: Long,
+)
+
+fun readInstalledAppPackageInfo(context: Context): InstalledAppPackageInfo {
+  val fallback = InstalledAppPackageInfo(
+    versionCode = BuildConfig.VERSION_CODE,
+    versionName = BuildConfig.VERSION_NAME,
+    lastUpdateTimeMillis = 0L,
+  )
+  return runCatching {
+    val pm = context.packageManager
+    val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
+    } else {
+      @Suppress("DEPRECATION")
+      pm.getPackageInfo(context.packageName, 0)
+    }
+    InstalledAppPackageInfo(
+      versionCode = PackageInfoCompat.getLongVersionCode(pkgInfo).toInt(),
+      versionName = pkgInfo.versionName?.trim()?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME,
+      lastUpdateTimeMillis = pkgInfo.lastUpdateTime,
+    )
+  }.getOrDefault(fallback)
+}
 
 sealed interface ApkDownloadState {
   data object Idle : ApkDownloadState
@@ -43,6 +75,10 @@ sealed interface ApkDownloadState {
     val file: File,
     val downloadsUri: Uri? = null,
     val versionName: String = "",
+    val releaseKey: String = "",
+    val archiveVersionCode: Int? = null,
+    val archiveVersionName: String = "",
+    val packageMismatch: Boolean = false,
   ) : ApkDownloadState
   data class Failed(val message: String) : ApkDownloadState {
     val reason: String
@@ -97,6 +133,7 @@ object ApkUpdateDownloader {
     context: Context,
     url: String,
     versionName: String,
+    releaseKey: String = "",
   ) {
     val cleanUrl = normalizeDirectDownloadUrl(url)
     if (!cleanUrl.startsWith("https://") || cleanUrl.any(Char::isWhitespace)) {
@@ -134,6 +171,9 @@ object ApkUpdateDownloader {
 
         val request = Request.Builder()
           .url(cleanUrl)
+          .cacheControl(CacheControl.FORCE_NETWORK)
+          .header("Cache-Control", "no-cache, no-store")
+          .header("Pragma", "no-cache")
           .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AvanceWTG-Updater")
           .header("Accept", "application/vnd.android.package-archive, application/octet-stream, */*")
           .get()
@@ -209,6 +249,19 @@ object ApkUpdateDownloader {
             runCatching { partFile.delete() }
           }
 
+          val archiveInfo = runCatching {
+            val pm = appCtx.packageManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+              pm.getPackageArchiveInfo(destFile.absolutePath, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+              @Suppress("DEPRECATION")
+              pm.getPackageArchiveInfo(destFile.absolutePath, 0)
+            }
+          }.getOrNull()
+          val archiveVersionCode = archiveInfo?.let { PackageInfoCompat.getLongVersionCode(it).toInt() }
+          val archiveVersionName = archiveInfo?.versionName?.trim().orEmpty()
+          val packageMismatch = archiveInfo != null && archiveInfo.packageName != appCtx.packageName
+
           val downloadsUri = runCatching {
             copyApkSilentlyToDownloads(appCtx, destFile, fileName)
           }.getOrNull()
@@ -217,10 +270,16 @@ object ApkUpdateDownloader {
             file = destFile,
             downloadsUri = downloadsUri,
             versionName = safeVer,
+            releaseKey = releaseKey,
+            archiveVersionCode = archiveVersionCode,
+            archiveVersionName = archiveVersionName,
+            packageMismatch = packageMismatch,
           )
 
-          withContext(Dispatchers.Main) {
-            installApk(appCtx, destFile)
+          if (!packageMismatch) {
+            withContext(Dispatchers.Main) {
+              installApk(appCtx, destFile)
+            }
           }
         }
       } catch (ce: CancellationException) {
@@ -318,6 +377,15 @@ object ApkUpdateDownloader {
     downloadJob?.cancel()
     downloadJob = null
     _state.value = ApkDownloadState.Idle
+  }
+
+  fun clearCachedUpdates(context: Context) {
+    runCatching {
+      val updatesDir = File(context.applicationContext.cacheDir, "updates")
+      if (updatesDir.exists()) {
+        updatesDir.listFiles()?.forEach { runCatching { it.delete() } }
+      }
+    }
   }
 
   fun openDownloads(context: Context) {

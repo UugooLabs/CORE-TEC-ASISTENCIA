@@ -582,6 +582,7 @@ export function computeEffectiveCapabilities(
     workerProfilesLoaded = true,
     backups = [],
     hasProjectLoadError = false,
+    workspaceAdmins = null,
   } = extra || {};
   const active = (projects || []).filter((p) => !p.deleted);
   const selfFicha = emailLower
@@ -625,11 +626,25 @@ export function computeEffectiveCapabilities(
   const isBodegueroSolo = isOfficialBodeguero && !effectiveAdmin && !effectiveSupervisor;
   const isSoloRestrictedAttendance = isCorporateSolo || isBodegueroSolo;
 
+  const disabledApproverSet = new Set(
+    (workspaceAdmins?.disabledAttendanceApproverEmails || []).map(normalizeEmail).filter(Boolean)
+  );
+  const realCanApproveAttendance =
+    realIsAdmin &&
+    realTier !== 'CORPORATE' &&
+    selfFicha?.canApproveAttendance !== false &&
+    (!emailLower || !disabledApproverSet.has(emailLower));
+  const canApproveAttendance = activePreview
+    ? (activePreview.role === 'ADMIN' || activePreview.role === 'OWNER') &&
+      activePreview.tier !== 'CORPORATE'
+    : realCanApproveAttendance;
+
   const hasBodegaNavTab = hasWorkspaceAccess && (isBodegueroSolo || (isCorporateSolo && effectiveBodeguero));
   const canSeeProjectsTab = hasWorkspaceAccess && effectiveTier !== 'CORPORATE' && !isBodegueroSolo;
-  const canApproveAllAttendanceRequests = effectiveAdmin && effectiveTier !== 'CORPORATE';
-  const canManageWorkerProfiles = canApproveAllAttendanceRequests;
-  const canApproveSupervisorInbox = canApproveAllAttendanceRequests;
+  const isNonCorporateAdmin = effectiveAdmin && effectiveTier !== 'CORPORATE';
+  const canManageWorkerProfiles = isNonCorporateAdmin;
+  const canApproveAllAttendanceRequests = isNonCorporateAdmin && canApproveAttendance;
+  const canApproveSupervisorInbox = isNonCorporateAdmin && canApproveAttendance;
 
   return {
     isWorkspaceLoading,
@@ -653,6 +668,8 @@ export function computeEffectiveCapabilities(
     isSoloRestrictedAttendance,
     hasBodegaNavTab,
     isPlatinumEffective: effectiveTier === 'PLATINUM',
+    isNonCorporateAdmin,
+    canApproveAttendance,
     canSeeProjectsTab,
     canApproveAllAttendanceRequests,
     canManageWorkerProfiles,
@@ -692,6 +709,7 @@ export function effectiveIsApproverAdmin(project, capabilities, emailLower, uid)
       capabilities.activePreview.tier !== 'CORPORATE'
     );
   }
+  if (capabilities && capabilities.canApproveAttendance === false) return false;
   return isProjectAdmin(project, emailLower, uid) && adminTierForEmail(project, emailLower) !== 'CORPORATE';
 }
 
@@ -2979,6 +2997,124 @@ export const INVENTORY_MOVEMENT_TYPES = [
   { id: 'DEVOLUCION', label: 'Devolución', icon: '↩️' },
 ];
 
+export const INVENTORY_INGRESO_REASONS = [
+  { id: 'COMPRA', label: 'Compra / Reposición' },
+  { id: 'DEVOLUCION_PROYECTO', label: 'Devolución proyecto' },
+  { id: 'CONTEO_INICIAL', label: 'Carga inicial' },
+  { id: 'AJUSTE_TRASPASO', label: 'Ajuste / Traspaso' },
+];
+
+export const INVENTORY_EGRESO_REASONS = [
+  { id: 'DESPACHO_PROYECTO', label: 'Despacho a proyecto', defaultDest: 'PROYECTO' },
+  { id: 'VENTA', label: 'Venta', defaultDest: 'OTRO' },
+  { id: 'DEVOLUCION_PROVEEDOR', label: 'Devolución a proveedor', defaultDest: 'OTRO' },
+  { id: 'BAJA_MERMA', label: 'Baja / Merma', defaultDest: 'OTRO' },
+  { id: 'OTRO', label: 'Otro egreso', defaultDest: 'OTRO' },
+];
+
+export const PROJECT_INVENTORY_ORIGINS = [
+  { id: 'BODEGA_DESPACHO', label: 'Despacho Bodega Central', shortBadge: 'Bodega' },
+  { id: 'BODEGA_SIN_DESCUENTO', label: 'Bodega (sin descontar Central)', shortBadge: 'Bodega s/desc' },
+  { id: 'COMPRA_DIRECTA', label: 'Compra directa a proyecto', shortBadge: 'Compra directa' },
+];
+
+export function projectInventoryOriginMeta(originType) {
+  const clean = String(originType || '').trim().toUpperCase();
+  return PROJECT_INVENTORY_ORIGINS.find((o) => o.id === clean) || PROJECT_INVENTORY_ORIGINS[0];
+}
+
+export function inventoryMovementReasonLabel(reason, movementType = 'INGRESO') {
+  const map = {
+    COMPRA: 'Compra',
+    DEVOLUCION_PROYECTO: 'Devolución proyecto',
+    CONTEO_INICIAL: 'Carga inicial',
+    AJUSTE_TRASPASO: 'Ajuste / Traspaso',
+    DESPACHO_PROYECTO: 'Despacho a proyecto',
+    VENTA: 'Venta',
+    DEVOLUCION_PROVEEDOR: 'Dev. a proveedor',
+    BAJA_MERMA: 'Baja / Merma',
+    COMPRA_DIRECTA_PROYECTO: 'Compra directa proyecto',
+    BODEGA_SIN_DESCUENTO: 'Bodega s/desc',
+    CONSUMO_PROYECTO: 'Consumo proyecto',
+    OTRO: 'Otro',
+  };
+  const key = String(reason || '').trim().toUpperCase();
+  if (map[key]) return map[key];
+  const mt = String(movementType || '').trim().toUpperCase();
+  return INVENTORY_MOVEMENT_TYPES.find((m) => m.id === mt)?.label || 'Movimiento';
+}
+
+export const BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE = {
+  id: 'builtin_coretec_palas',
+  name: 'Estándar Palas / Laminación',
+  description: 'Planilla estándar de consumibles para reparación de palas (37 ítems).',
+  categoryLabel: 'Laminación',
+  isBuiltIn: true,
+  items: [
+    { name: 'Peel ply 450mm', unit: 'm' },
+    { name: 'Breather Fab 400mm 150g', unit: 'm' },
+    { name: 'Release', unit: 'm' },
+    { name: 'TX 1199gms ancho 630mm', unit: 'm' },
+    { name: 'Biax 600grm', unit: 'm' },
+    { name: 'BIAX 1200 grm br 60mm', unit: 'm' },
+    { name: 'UD 600 grms 600mm', unit: 'm' },
+    { name: 'Fibra Curada Biax 600', unit: 'm' },
+    { name: 'NYLON PIPE 8MM', unit: 'm' },
+    { name: 'Rodillos aireadores', unit: 'Unid' },
+    { name: 'Lija 125 diam 60 gra sin agujeros', unit: 'Caja' },
+    { name: 'Lija 150 diam 60 gra con agujeros', unit: 'Caja' },
+    { name: 'Platos de respaldo lijas 125mm', unit: 'Unid' },
+    { name: 'Espátulas plásticas 400mm X 100mm', unit: 'Unid' },
+    { name: 'Espátulas plásticas 150mm X 100mm', unit: 'Unid' },
+    { name: 'BAGGINS FILM PA 1350mm 50MY', unit: 'm' },
+    { name: 'SEALANT TAPE HIGH TEM', unit: 'm' },
+    { name: 'KIT TOP COAT 12 RAL7035 1KG', unit: 'set' },
+    { name: 'KIT TOP COAT 12 RAL3020 1KG', unit: 'set' },
+    { name: 'TOP COAT THINNER FAST 1KG', unit: 'Unid' },
+    { name: 'SIKAFORCE 800 RED', unit: 'Unid' },
+    { name: 'SIKAFORCE 818 L07 195gsm', unit: 'Unid' },
+    { name: 'AMPREG 30 1,26KG PACK FAST', unit: 'set' },
+    { name: 'Ampreg 30 R/H STD 1.26', unit: 'set' },
+    { name: 'Ampreg 30 R/H STD 4.66', unit: 'set' },
+    { name: 'Flash tape 50mm', unit: 'Rollo' },
+    { name: 'Flash tape 30mm', unit: 'Rollo' },
+    { name: 'Trajes tyveks', unit: 'Unid' },
+    { name: 'Guantes de nitrilo', unit: 'Caja' },
+    { name: 'Mangas pasteleras', unit: 'Unid' },
+    { name: 'Cinta de Papel', unit: 'Rollo' },
+    { name: 'Duko', unit: 'Unid' },
+    { name: 'Paños', unit: 'Unid' },
+    { name: 'Lija Disco 1000 Hoja', unit: 'Unid' },
+    { name: 'Guante Multiflex', unit: 'Par' },
+    { name: 'Disco de Corte', unit: 'Unid' },
+    { name: 'Plumones', unit: 'Unid' },
+  ],
+};
+
+export function parseQuickConsumableTextLines(rawText) {
+  return String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const parts = line.split(/[|;\t]/);
+      const cleanName = String(parts[0] || '').trim().slice(0, 80);
+      if (!cleanName) return null;
+      const rawUnit = String(parts[1] || '').trim().toLowerCase();
+      let unit = 'Unid';
+      if (['mts', 'metro', 'metros', 'm'].includes(rawUnit)) unit = 'm';
+      else if (['c/u', 'cu', 'und', 'unidad', 'unidades', 'unid'].includes(rawUnit)) unit = 'Unid';
+      else if (['caja', 'cajas'].includes(rawUnit)) unit = 'Caja';
+      else if (['par', 'pares'].includes(rawUnit)) unit = 'Par';
+      else if (['rollo', 'rollos'].includes(rawUnit)) unit = 'Rollo';
+      else if (['kit', 'kits', 'set'].includes(rawUnit)) unit = 'set';
+      else if (rawUnit) unit = inventoryUnitMeta(rawUnit).id;
+      return { name: cleanName, unit, code: '', brand: '' };
+    })
+    .filter(Boolean)
+    .slice(0, 80);
+}
+
 export const INVENTORY_REQUEST_STATUSES = [
   { id: 'PENDING', label: 'Pendiente' },
   { id: 'APPROVED_DISPATCHED', label: 'Aprobada y despachada' },
@@ -3070,9 +3206,11 @@ export function resolveInventoryAccessProfile(projects, capabilities, emailLower
     const isViewer = preview.role === 'VIEWER';
     const isPlat = preview.tier === 'PLATINUM';
     const isBodOnly = preview.role === 'BODEGUERO';
+    const isGold = !isCorp && !isPlat && preview.role === 'ADMIN';
     const isMgr = !isCorp && (isPlat || isBodOnly);
     const hasProj = activeProjects.length > 0;
     const canProjView = !isCorp && !isViewer && !isBodOnly && hasProj;
+    const canDirectProj = !isCorp && (isPlat || isBodOnly || isGold) && hasProj;
     const canConsumablesView = !isCorp && !isViewer && hasProj;
     const canConsumablesEdit = !isCorp && !isViewer && !isBodOnly && hasProj;
     return {
@@ -3086,6 +3224,7 @@ export function resolveInventoryAccessProfile(projects, capabilities, emailLower
       canEditWarehouse: isMgr,
       canRegisterMovements: isMgr,
       canApproveRequests: isMgr,
+      canDirectProjectEntry: canDirectProj,
       canRequestViaCart: canProjView,
       canAccessConsumableLists: canConsumablesView,
       canEditConsumableLists: canConsumablesEdit,
@@ -3102,6 +3241,7 @@ export function resolveInventoryAccessProfile(projects, capabilities, emailLower
     !isBodOnly &&
     !isPureCorp &&
     (eligible.length > 0 || !!capabilities?.isPlatinumEffective || !!capabilities?.isTemporaryBodeguero);
+  const canDirectProj = (isBodegueroFull || !!capabilities?.isNonCorporateAdmin) && activeProjects.length > 0;
   const canConsumablesView = canUserAccessConsumableLists(activeProjects, capabilities, emailLower, uid);
   const canConsumablesEdit = !isBodOnly && !isPureCorp && eligible.length > 0;
   return {
@@ -3115,10 +3255,29 @@ export function resolveInventoryAccessProfile(projects, capabilities, emailLower
     canEditWarehouse: isMgr,
     canRegisterMovements: isMgr,
     canApproveRequests: isMgr,
+    canDirectProjectEntry: canDirectProj,
     canRequestViaCart: !isBodOnly && !isPureCorp && eligible.length > 0,
     canAccessConsumableLists: canConsumablesView,
     canEditConsumableLists: canConsumablesEdit,
   };
+}
+
+export function canDirectProjectEntryOnProject(project, capabilities, emailLower, uid) {
+  if (!project || project.deleted) return false;
+  const preview = capabilities?.activePreview;
+  if (preview) {
+    const isCorp = preview.tier === 'CORPORATE';
+    const isPlat = preview.tier === 'PLATINUM';
+    const isBodOnly = preview.role === 'BODEGUERO';
+    const isGold = !isCorp && !isPlat && preview.role === 'ADMIN';
+    return !isCorp && (isPlat || isBodOnly || isGold);
+  }
+  if (capabilities?.isBodegueroEffective || capabilities?.isPlatinumEffective) return true;
+  if (!capabilities?.isNonCorporateAdmin) return false;
+  const cleanEmail = normalizeEmail(emailLower);
+  const role = roleForProject(project, cleanEmail, uid);
+  const tier = adminTierForEmail(project, cleanEmail);
+  return role === 'OWNER' || (role === 'ADMIN' && tier !== 'CORPORATE') || role === 'BODEGUERO';
 }
 
 export function normalizeInventoryGroupKey(raw) {
@@ -3376,12 +3535,93 @@ export function hasPendingEntryApprovalForDate({
   const cleanCode = normalizeUserCode(userCode);
   if (!dateKey || (!cleanEmail && !cleanCode)) return false;
   return (approvalRequests || []).some((req) => {
+    if (!approvalRequestMatchesMemberOnDate(req, dateKey, cleanEmail, cleanCode)) return false;
+    const reqType = String(req.requestType || 'ENTRY').trim().toUpperCase();
+    const wt = String(req.workType || '').trim().toUpperCase();
+    if (wt === 'CASA') return true;
+    if (String(req.entryTime || '').trim()) return true;
+    return reqType === 'ENTRY' || reqType === 'MANUAL_ENTRY' || reqType === 'PAST_DATE';
+  });
+}
+
+export function resolveAttendanceDayReminderMarkStatus({
+  dateKey = '',
+  userUid = '',
+  userEmail = '',
+  allRecords = [],
+  allApprovalRequests = [],
+  workerProfiles = [],
+} = {}) {
+  const cleanEmail = normalizeEmail(userEmail);
+  if (!dateKey || (!cleanEmail && !userUid)) {
+    return {
+      hasEntryMarked: false,
+      hasExitMarked: false,
+      isHomeToday: false,
+      isOfficeToday: false,
+      isWarehouseToday: false,
+      matchedRecordProjectId: '',
+      matchedPendingProjectId: '',
+    };
+  }
+  const selfProfile = resolveWorkerProfileForIdentity(workerProfiles, cleanEmail);
+  const selfCode = normalizeUserCode(selfProfile?.userCode || '');
+
+  const myToday = (allRecords || []).filter(
+    (r) =>
+      r &&
+      r.dateKey === dateKey &&
+      !String(r.id || '').startsWith('auto_') &&
+      recordBelongsToUser(r, userUid, cleanEmail, selfCode, workerProfiles)
+  );
+
+  const myPendingToday = (allApprovalRequests || []).filter((req) => {
     if (!req || req.dateKey !== dateKey) return false;
     if (String(req.status || '').trim().toUpperCase() !== 'PENDING') return false;
     const reqType = String(req.requestType || 'ENTRY').trim().toUpperCase();
-    if (reqType !== 'ENTRY' && reqType !== 'MANUAL_ENTRY' && reqType !== 'PAST_DATE') return false;
-    return approvalRequestMatchesMemberOnDate(req, dateKey, cleanEmail, cleanCode);
+    if (reqType === 'DELETE_ATTENDANCE') return false;
+    const targetEmail = normalizeEmail(req.targetUserEmail);
+    const requesterEmail = normalizeEmail(req.requesterEmail);
+    const targetCode = normalizeUserCode(req.targetUserCode || req.userCode || '');
+    if (cleanEmail && targetEmail === cleanEmail) return true;
+    if (selfCode && targetCode && targetCode === selfCode) return true;
+    if (!targetEmail && cleanEmail && requesterEmail === cleanEmail) return true;
+    const resolved = resolveWorkerProfileForIdentity(workerProfiles, targetEmail || requesterEmail, targetCode);
+    if (resolved) {
+      if (cleanEmail && normalizeEmail(resolved.email) === cleanEmail) return true;
+      if (selfCode && normalizeUserCode(resolved.userCode || '') === selfCode) return true;
+    }
+    return false;
   });
+
+  const isHomeToday =
+    myToday.some((r) => (r.workType || '') === 'CASA') ||
+    myPendingToday.some((r) => (r.workType || '') === 'CASA');
+  const isOfficeToday =
+    myToday.some((r) => (r.workType || '') === 'OFICINA') ||
+    myPendingToday.some((r) => (r.workType || '') === 'OFICINA');
+  const isWarehouseToday =
+    myToday.some((r) => (r.workType || '') === 'BODEGA') ||
+    myPendingToday.some((r) => (r.workType || '') === 'BODEGA');
+
+  const hasEntryMarked =
+    isHomeToday ||
+    myToday.some((r) => !!String(r.entryTime || '').trim()) ||
+    myPendingToday.some((r) => !!String(r.entryTime || '').trim());
+  const hasExitMarked =
+    isHomeToday ||
+    myToday.some((r) => !!String(r.exitTime || '').trim()) ||
+    myPendingToday.some((r) => !!String(r.exitTime || '').trim());
+
+  return {
+    hasEntryMarked,
+    hasExitMarked,
+    isHomeToday,
+    isOfficeToday,
+    isWarehouseToday,
+    matchedRecordProjectId: myToday.find((r) => !!r.projectId)?.projectId || '',
+    matchedPendingProjectId: myPendingToday.find((r) => !!r.projectId)?.projectId || '',
+  };
 }
 
 export function resolveAssignedProjectForAttendanceMember(

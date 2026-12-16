@@ -21,7 +21,6 @@ import {
   defaultReminderConfig,
   effectiveIsApproverAdmin,
   evaluateAttendanceRemindersForDay,
-  hasPendingEntryApprovalForDate,
   isProjectAdmin,
   isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
@@ -29,11 +28,13 @@ import {
   normalizeEmail,
   normalizeReminderConfig,
   recordBelongsToUser,
+  resolveAttendanceDayReminderMarkStatus,
   resolveInventoryAccessProfile,
   scheduledWindowForPolicyDate,
 } from './models.js';
 import {
   observeBackups,
+  observeConsumableTemplates,
   observeInventoryBackups,
   observeInventoryBrands,
   observeInventoryItems,
@@ -160,7 +161,7 @@ const state = {
   userDisplayName: '',
   userPhotoUrl: '',
   themeMode: localStorage.getItem(THEME_KEY) || 'light',
-  activeTab: 'projects',
+  activeTab: 'attendance',
   selectedProjectId: null,
   projectTypeFilter: 'ALL',
   projectTaskSearch: '',
@@ -199,6 +200,7 @@ const state = {
   inventoryRequests: [],
   inventoryBrands: [],
   inventoryBackups: [],
+  consumableTemplates: [],
   inventoryGroupSimilar: true,
   expandedInventoryGroupKeys: [],
   inventoryCart: readStoredCart(),
@@ -252,6 +254,7 @@ let unsubInventoryMovements = () => {};
 let unsubInventoryRequests = () => {};
 let unsubInventoryBrands = () => {};
 let unsubInventoryBackups = () => {};
+let unsubConsumableTemplates = () => {};
 let unsubStandaloneAtt = () => {};
 let unsubStandaloneApp = () => {};
 let lastStandaloneAdminFlag = null;
@@ -282,13 +285,14 @@ function recomputeCapabilities() {
       workerProfilesLoaded: state.workerProfilesLoaded,
       backups: state.backups,
       hasProjectLoadError: !!state.errorMsg,
+      workspaceAdmins: state.workspaceAdmins,
     }
   );
   if (!state.capabilities.canSeeProjectsTab && state.activeTab === 'projects') {
     state.activeTab = 'attendance';
   }
   if (!state.capabilities.hasBodegaNavTab && state.activeTab === 'inventory') {
-    state.activeTab = state.capabilities.canSeeProjectsTab ? 'projects' : 'attendance';
+    state.activeTab = 'attendance';
   }
 }
 
@@ -347,50 +351,25 @@ function dispatchShiftReminderNotifications() {
       : activeProjects.find((p) => p.id === targetProjId)?.name || 'Parque';
 
   const allAtt = Object.values(state.attendanceByProject || {}).flat();
-  const myToday = allAtt.filter(
-    (r) => r.dateKey === todayKey && recordBelongsToUser(r, state.userUid, state.userEmail, '', state.workerProfiles)
-  );
   const allApps = Object.values(state.approvalsByProject || {}).flat();
-  const selfProfile = (state.workerProfiles || []).find((w) => normalizeEmail(w?.email) === state.userEmail);
-  const selfCode = String(selfProfile?.userCode || '').trim().toUpperCase();
-  const myPendingToday = allApps.filter((req) => {
-    if (!req || req.dateKey !== todayKey || req.status !== 'PENDING') return false;
-    const reqType = String(req.requestType || '').toUpperCase();
-    if (reqType !== 'ENTRY' && reqType !== 'MANUAL_ENTRY' && reqType !== 'PAST_DATE') return false;
-    const targetEmail = normalizeEmail(req.targetUserEmail || req.requesterEmail);
-    const targetCode = String(req.targetUserCode || req.userCode || '').trim().toUpperCase();
-    return (
-      (state.userEmail && targetEmail === state.userEmail) ||
-      (selfCode && targetCode && targetCode === selfCode)
-    );
-  });
-  const hasPendingEntryReq = hasPendingEntryApprovalForDate({
-    approvalRequests: allApps,
+  const markStatus = resolveAttendanceDayReminderMarkStatus({
     dateKey: todayKey,
+    userUid: state.userUid,
     userEmail: state.userEmail,
-    userCode: selfCode,
+    allRecords: allAtt,
+    allApprovalRequests: allApps,
+    workerProfiles: state.workerProfiles || [],
   });
-  const isHome = myToday.some((r) => (r.workType || '') === 'CASA')
-    || myPendingToday.some((r) => (r.workType || '') === 'CASA');
-  const hasEntry = isHome
-    || hasPendingEntryReq
-    || myToday.some((r) => !!String(r.entryTime || '').trim())
-    || myPendingToday.some((r) => !!String(r.entryTime || '').trim());
-  const hasExit = isHome
-    || myToday.some((r) => !!String(r.exitTime || '').trim())
-    || myPendingToday.some((r) => !!String(r.exitTime || '').trim());
+  const hasEntry = markStatus.hasEntryMarked;
+  const hasExit = markStatus.hasExitMarked;
 
   const effectivePolicyId =
-    caps.isCorporateSolo ||
-    myToday.some((r) => r.workType === 'OFICINA') ||
-    myPendingToday.some((r) => r.workType === 'OFICINA')
+    caps.isCorporateSolo || markStatus.isOfficeToday
       ? STANDALONE_OFICINA_PROJECT_ID
-      : caps.isBodegueroSolo ||
-        myToday.some((r) => r.workType === 'BODEGA') ||
-        myPendingToday.some((r) => r.workType === 'BODEGA')
+      : caps.isBodegueroSolo || markStatus.isWarehouseToday
       ? STANDALONE_BODEGA_PROJECT_ID
-      : myToday.find((r) => !!r.projectId)?.projectId ||
-        myPendingToday.find((r) => !!r.projectId)?.projectId ||
+      : markStatus.matchedRecordProjectId ||
+        markStatus.matchedPendingProjectId ||
         targetProjId;
 
   const matchedProj = activeProjects.find((p) => p.id === effectivePolicyId);
@@ -700,6 +679,7 @@ function refreshStandaloneSubscriptions() {
       realApproverAdmin,
       (items) => {
         state.attendanceByProject['__standalone__'] = items;
+        dispatchShiftReminderNotifications();
         render();
       },
       () => {},
@@ -734,6 +714,7 @@ function clearSubscriptions() {
   unsubInventoryRequests();
   unsubInventoryBrands();
   unsubInventoryBackups();
+  unsubConsumableTemplates();
   unsubStandaloneAtt();
   unsubStandaloneApp();
   for (const unsub of projectSubUnsubs.values()) unsub();
@@ -1252,6 +1233,7 @@ function startUserSubscriptions(user, email) {
       syncAdminFichasAccess(state.projects.filter((p) => !p.deleted), profiles).catch(() => {});
     }
     refreshStandaloneSubscriptions();
+    dispatchShiftReminderNotifications();
     render();
   });
 
@@ -1296,7 +1278,13 @@ function startUserSubscriptions(user, email) {
 
   unsubWorkspaceAdmins = observeWorkspaceAdmins(
     (adminsCfg) => {
-      state.workspaceAdmins = adminsCfg || { approverEmails: [], platinumEmails: [] };
+      state.workspaceAdmins = adminsCfg || {
+        approverEmails: [],
+        platinumEmails: [],
+        bodegueroEmails: [],
+        disabledAttendanceApproverEmails: [],
+      };
+      recomputeCapabilities();
       refreshStandaloneSubscriptions();
       render();
     },
@@ -1330,6 +1318,14 @@ function startUserSubscriptions(user, email) {
   unsubInventoryBrands = observeInventoryBrands(
     (brands) => {
       state.inventoryBrands = brands || [];
+      render();
+    },
+    () => {}
+  );
+
+  unsubConsumableTemplates = observeConsumableTemplates(
+    (templates) => {
+      state.consumableTemplates = templates || [];
       render();
     },
     () => {}
@@ -1371,6 +1367,7 @@ onAuthStateChanged(auth, (user) => {
       userEmail: '',
       userDisplayName: '',
       userPhotoUrl: '',
+      activeTab: 'attendance',
       projectsLoaded: false,
       workerProfilesLoaded: false,
       projects: [],
@@ -1382,13 +1379,19 @@ onAuthStateChanged(auth, (user) => {
       projectInventoryByProject: {},
       workspaceSchedules: {},
       workspaceCodeCatalog: null,
-      workspaceAdmins: { approverEmails: [], platinumEmails: [], bodegueroEmails: [] },
+      workspaceAdmins: {
+        approverEmails: [],
+        platinumEmails: [],
+        bodegueroEmails: [],
+        disabledAttendanceApproverEmails: [],
+      },
       appRelease: null,
       inventoryItems: [],
       inventoryMovements: [],
       inventoryRequests: [],
       inventoryBrands: [],
       inventoryBackups: [],
+      consumableTemplates: [],
       expandedInventoryGroupKeys: [],
       voiceNotesByTask: {},
       showInventoryView: false,
@@ -1419,6 +1422,7 @@ onAuthStateChanged(auth, (user) => {
     userEmail: email,
     userDisplayName: user.displayName || email.split('@')[0],
     userPhotoUrl: user.photoURL || '',
+    activeTab: 'attendance',
     projectsLoaded: false,
     workerProfilesLoaded: false,
     consumableListsByProject: {},
