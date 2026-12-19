@@ -647,23 +647,38 @@ export function buildExpenseReportWorkbookUint8Array(
   return buildStoredZip(entries);
 }
 
-export async function downloadExpenseReportExcel(
+export function buildExpenseReportExcelFile(
   report = {},
   signatureDataUrl = '',
-  { preferShare = false, authorization = null, extraFiles = [] } = {}
+  authorization = null
 ) {
   const bytes = buildExpenseReportWorkbookUint8Array(report, signatureDataUrl, authorization);
   const fileName = defaultExpenseReportFileName(report);
   const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   const blob = new Blob([bytes], { type: mime });
-  const excelFile = typeof File !== 'undefined' ? new File([blob], fileName, { type: mime }) : null;
+  const file = typeof File !== 'undefined' ? new File([blob], fileName, { type: mime }) : null;
+  return { bytes, fileName, mime, blob, file };
+}
+
+export async function downloadExpenseReportExcel(
+  report = {},
+  signatureDataUrl = '',
+  { preferShare = false, authorization = null, extraFiles = [], shareTitle = '', shareText = '' } = {}
+) {
+  const { fileName, blob, file: excelFile } = buildExpenseReportExcelFile(
+    report,
+    signatureDataUrl,
+    authorization
+  );
   const allShareFiles = [excelFile, ...(Array.isArray(extraFiles) ? extraFiles : [])].filter(Boolean);
 
   if (preferShare) {
     try {
       if (typeof navigator !== 'undefined' && navigator.canShare && allShareFiles.length > 0) {
         if (navigator.canShare({ files: allShareFiles })) {
-          await navigator.share({ files: allShareFiles, title: fileName });
+          const sharePayload = { files: allShareFiles, title: shareTitle || fileName };
+          if (shareText) sharePayload.text = shareText;
+          await navigator.share(sharePayload);
           return { fileName, shared: true, sharedFilesCount: allShareFiles.length };
         }
       }

@@ -4507,7 +4507,7 @@ test('Expense Report: exact 8 categories, totals, hidden col D, PNG signature em
   assert.ok(rawStr.includes('Firma del trabajador'));
 
   const swSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes('avance-wtg-pwa-v54'));
+  assert.ok(swSrc.includes('avance-wtg-pwa-v55'));
   assert.ok(swSrc.includes('/js/expense-report-excel.js'));
   assert.ok(swSrc.includes('/js/views-expenses.js'));
 });
@@ -4667,6 +4667,24 @@ test('Expense Report enhancements: Platinum docNumber toggle, superior resolutio
   assert.ok(androidDialogs.includes('ExpenseAuthorizationReviewDialog'));
   assert.ok(androidPhotoHelper.includes('stampCorrelativeCornerBadge'));
   assert.ok(rulesSrc.includes('match /expenseAuthorizations/{authId}'));
+
+  // 5. PWA Expense modal API, CSS parity & iPhone compatibility guards
+  assert.equal(/const\s+\w+\s*=\s*openModal\s*\(/.test(webExpenses), false);
+  assert.equal(/openModal\s*\(\s*`[\s\S]{0,80}<div/i.test(webExpenses), false);
+  assert.equal(webExpenses.includes('window.confirm('), false);
+  for (const staleCls of ['chip-active', 'badge-ok', 'badge-warn', 'badge-danger', 'field-label', 'modal-footer']) {
+    assert.equal(webExpenses.includes(staleCls), false, `Unexpected stale CSS class: ${staleCls}`);
+  }
+  assert.ok(webExpenses.includes('isIosDevice'));
+  assert.ok(webExpenses.includes("imageOrientation: 'from-image'"));
+  assert.ok(webExpenses.includes('buildExpenseReportExcelFile'));
+  assert.ok(webExpenses.includes('data-exp-action="save-photo"'));
+  assert.ok(webExpenses.includes('exp-mail-copy-to'));
+
+  const cssSrc = read('public', 'styles.css');
+  assert.ok(cssSrc.includes('.exp-hero'));
+  assert.ok(cssSrc.includes('.exp-photo-grid'));
+  assert.ok(cssSrc.includes('.exp-item-card'));
 });
 
 
