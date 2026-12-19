@@ -55,6 +55,7 @@ import {
   normalizeConsumableAssignedStages,
   normalizeConsumableLineSequence,
   normalizeEmail,
+  normalizeExpenseAuthorization,
   normalizeExpenseReport,
   normalizeExpenseReportItem,
   normalizeOptionalPercent,
@@ -7672,6 +7673,7 @@ export async function updateWorkspaceExpenseSettings(settings = {}, adminProject
     defaultRecipientEmail: cleanRecipient,
     defaultCcEmails: cleanCc,
     defaultSubjectPrefix: cleanPrefix,
+    showDocNumberInForm: settings.showDocNumberInForm !== false,
     updatedByEmail: email.slice(0, 120),
     updatedAt: serverTimestamp(),
   };
@@ -7798,6 +7800,8 @@ export async function saveExpenseReport(report = {}) {
     status,
     sentToEmail: String(report.sentToEmail || '').trim().slice(0, 160),
     sentAtMillis: Math.max(0, Number(report.sentAtMillis) || 0),
+    authorizationId: String(report.authorizationId || '').trim().slice(0, 128),
+    approverEmail: normalizeEmail(report.approverEmail || ''),
     updatedAt: serverTimestamp(),
   };
 
@@ -7820,6 +7824,206 @@ export async function deleteExpenseReport(reportId) {
   if (!cleanId) return;
   await commitWriteQueued(deleteDoc(doc(db, 'users', uid, 'expenseReports', cleanId)));
 }
+
+export function observeExpenseAuthorizations(uid, email, onData, onError) {
+  const cleanUid = String(uid || '').trim();
+  const cleanEmail = normalizeEmail(email || '');
+  if (!cleanUid || !cleanEmail) {
+    onData([]);
+    return () => {};
+  }
+
+  let sentDocs = [];
+  let incomingDocs = [];
+
+  const emitCombined = () => {
+    const map = new Map();
+    for (const item of [...incomingDocs, ...sentDocs]) {
+      if (item?.id) map.set(item.id, item);
+    }
+    const sorted = Array.from(map.values()).sort(
+      (a, b) =>
+        Math.max(b.resolvedAtMillis || 0, b.requestedAtMillis || 0) -
+        Math.max(a.resolvedAtMillis || 0, a.requestedAtMillis || 0)
+    );
+    onData(sorted);
+  };
+
+  const sentQ = query(
+    collection(db, 'expenseAuthorizations'),
+    where('requesterUid', '==', cleanUid)
+  );
+  const incomingQ = query(
+    collection(db, 'expenseAuthorizations'),
+    where('approverEmail', '==', cleanEmail)
+  );
+
+  const unsubSent = onSnapshot(
+    sentQ,
+    (snap) => {
+      sentDocs = snap.docs.map((d) => normalizeExpenseAuthorization(d.data() || {}, d.id));
+      emitCombined();
+    },
+    (err) => {
+      sentDocs = [];
+      emitCombined();
+      onError?.(err);
+    }
+  );
+
+  const unsubIncoming = onSnapshot(
+    incomingQ,
+    (snap) => {
+      incomingDocs = snap.docs.map((d) => normalizeExpenseAuthorization(d.data() || {}, d.id));
+      emitCombined();
+    },
+    (err) => {
+      incomingDocs = [];
+      emitCombined();
+      onError?.(err);
+    }
+  );
+
+  return () => {
+    unsubSent();
+    unsubIncoming();
+  };
+}
+
+export async function sendExpenseAuthorizationRequest(
+  report = {},
+  { approverEmail = '', approverName = '', approverRole = '' } = {}
+) {
+  const { uid, email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const targetEmail = normalizeEmail(approverEmail);
+  if (!targetEmail.includes('@')) {
+    throw new Error('Selecciona un superior válido con correo.');
+  }
+  if (targetEmail === actorEmail) {
+    throw new Error('No puedes seleccionarte a ti mismo para autorizar.');
+  }
+
+  let savedReportId = String(report.id || '').trim().slice(0, 128);
+  if (!savedReportId) {
+    savedReportId = await saveExpenseReport({ ...report, approverEmail: targetEmail });
+  }
+
+  const safeItems = (Array.isArray(report.items) ? report.items : [])
+    .slice(0, 100)
+    .map(normalizeExpenseReportItem);
+  const totalAmount = safeItems.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+  const nowMs = Date.now();
+  const authId = `expauth_${savedReportId.slice(0, 64)}_${String(nowMs).slice(-6)}`;
+
+  const payload = {
+    reportId: savedReportId,
+    requesterUid: uid,
+    requesterEmail: actorEmail.slice(0, 120),
+    requesterName: String(report.workerName || '').trim().slice(0, 100),
+    requesterRole: String(report.workerRole || '').trim().slice(0, 80),
+    projectId: String(report.projectId || '').trim().slice(0, 128),
+    projectName: String(report.projectName || '').trim().slice(0, 120),
+    periodFrom: sanitizeIsoDateKey(report.periodFrom),
+    periodTo: sanitizeIsoDateKey(report.periodTo),
+    submissionDate: sanitizeIsoDateKey(report.submissionDate),
+    totalAmount,
+    itemCount: safeItems.length,
+    items: safeItems,
+    approverEmail: targetEmail.slice(0, 120),
+    approverUid: '',
+    approverName: String(approverName || '').trim().slice(0, 100),
+    approverRole: String(approverRole || '').trim().slice(0, 80),
+    status: 'PENDIENTE',
+    approverSignatureDataUrl: '',
+    resolvedDateIso: '',
+    resolutionComment: '',
+    requestedAtMillis: nowMs,
+    resolvedAtMillis: 0,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  await commitWriteQueued(setDoc(doc(db, 'expenseAuthorizations', authId), payload));
+
+  try {
+    const repRef = doc(db, 'users', uid, 'expenseReports', savedReportId);
+    const repSnap = await getDocCacheFirst(repRef);
+    if (repSnap?.exists?.() === true) {
+      await commitWriteQueued(
+        updateDoc(repRef, {
+          authorizationId: authId,
+          approverEmail: targetEmail.slice(0, 120),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+  } catch {}
+
+  return normalizeExpenseAuthorization({ ...payload, id: authId }, authId);
+}
+
+export async function resolveExpenseAuthorization(
+  authorizationId,
+  {
+    status = 'APROBADA',
+    approverSignatureDataUrl = '',
+    resolutionComment = '',
+    approverName = '',
+    approverRole = '',
+  } = {}
+) {
+  const { uid, email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(authorizationId || '').trim();
+  if (!cleanId) throw new Error('Solicitud de autorización inválida.');
+
+  const cleanStatus = String(status || '').trim().toUpperCase();
+  if (!['APROBADA', 'OBSERVADA', 'RECHAZADA'].includes(cleanStatus)) {
+    throw new Error('Selecciona Aprobada, Observada o Rechazada.');
+  }
+
+  const cleanSig = String(approverSignatureDataUrl || '').trim().slice(0, 350000);
+  if (!cleanSig.startsWith('data:image/png;base64,') || cleanSig.length <= 40) {
+    throw new Error('Se requiere la firma del superior para autorizar.');
+  }
+
+  const cleanComment = String(resolutionComment || '').trim().slice(0, 400);
+  if ((cleanStatus === 'OBSERVADA' || cleanStatus === 'RECHAZADA') && !cleanComment) {
+    throw new Error('Ingresa un comentario al observar o rechazar.');
+  }
+
+  const ref = doc(db, 'expenseAuthorizations', cleanId);
+  const snap = await getDocCacheFirst(ref);
+  if (snap?.exists?.() === true) {
+    const existingApprover = normalizeEmail(snap.data()?.approverEmail || '');
+    if (existingApprover && existingApprover !== actorEmail) {
+      throw new Error('Solo el superior asignado puede firmar esta autorización.');
+    }
+  }
+
+  await commitWriteQueued(
+    updateDoc(ref, {
+      approverUid: uid,
+      approverName: String(approverName || '').trim().slice(0, 100),
+      approverRole: String(approverRole || '').trim().slice(0, 80),
+      status: cleanStatus,
+      approverSignatureDataUrl: cleanSig,
+      resolvedDateIso: currentTodayDateKey(),
+      resolutionComment: cleanComment,
+      resolvedAtMillis: Date.now(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export async function deleteExpenseAuthorization(authorizationId) {
+  requireUser();
+  const cleanId = String(authorizationId || '').trim();
+  if (!cleanId) return;
+  await commitWriteQueued(deleteDoc(doc(db, 'expenseAuthorizations', cleanId)));
+}
+
 
 
 

@@ -18,4 +18,14 @@ class ExampleRobolectricTest {
     val appName = context.getString(R.string.app_name)
     assertEquals("Avance WTG", appName)
   }
+
+  @Test
+  fun `stamp correlative corner badge preserves dimensions`() {
+    val src = android.graphics.Bitmap.createBitmap(400, 300, android.graphics.Bitmap.Config.ARGB_8888)
+    src.eraseColor(android.graphics.Color.LTGRAY)
+    val stamped = com.example.export.ExpensePhotoHelper.stampCorrelativeCornerBadge(src, 12)
+    assertEquals(400, stamped.width)
+    assertEquals(300, stamped.height)
+    assertEquals(false, stamped.isRecycled)
+  }
 }

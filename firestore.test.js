@@ -5202,7 +5202,123 @@ test("Rendición de Gastos: Platinum-only workspaceConfig/expenseSettings and pe
   await assertSucceeds(
     daveDb.collection("users").doc(DAVE_UID).collection("expenseReports").doc("rep_1").delete()
   );
+
+  // 4. Platinum toggle showDocNumberInForm on workspaceConfig/expenseSettings
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("expenseSettings").update({
+      showDocNumberInForm: false,
+      updatedByEmail: ALICE_EMAIL,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertFails(
+    bobDb.collection("workspaceConfig").doc("expenseSettings").update({
+      showDocNumberInForm: true,
+      updatedByEmail: BOB_EMAIL,
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  // 5. Cross-user expenseAuthorizations (no self-selection, pending create, assigned approver resolution)
+  const baseAuthPayload = {
+    reportId: "rep_auth_1",
+    requesterUid: DAVE_UID,
+    requesterEmail: DAVE_EMAIL,
+    requesterName: "Dave Técnico",
+    requesterRole: "Técnico",
+    projectId: "proj_exp_ref",
+    projectName: "Parque Norte",
+    periodFrom: "2026-12-01",
+    periodTo: "2026-12-19",
+    submissionDate: "2026-12-19",
+    totalAmount: 45000,
+    itemCount: 1,
+    items: validReport.items,
+    approverEmail: BOB_EMAIL,
+    approverUid: "",
+    approverName: "Bob Superior",
+    approverRole: "Administrativo Gold",
+    status: "PENDIENTE",
+    approverSignatureDataUrl: "",
+    resolvedDateIso: "",
+    resolutionComment: "",
+    requestedAtMillis: Date.now(),
+    resolvedAtMillis: 0,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  // Self-authorization must be denied
+  await assertFails(
+    daveDb.collection("expenseAuthorizations").doc("auth_self").set({
+      ...baseAuthPayload,
+      approverEmail: DAVE_EMAIL,
+    })
+  );
+
+  // Creating with pre-filled APROBADA or signature must be denied
+  await assertFails(
+    daveDb.collection("expenseAuthorizations").doc("auth_forged").set({
+      ...baseAuthPayload,
+      status: "APROBADA",
+      approverSignatureDataUrl: samplePng,
+      resolvedDateIso: "2026-12-19",
+    })
+  );
+
+  // Valid pending request targeting Bob succeeds
+  await assertSucceeds(
+    daveDb.collection("expenseAuthorizations").doc("auth_valid_1").set(baseAuthPayload)
+  );
+  await assertSucceeds(
+    bobDb.collection("expenseAuthorizations").doc("auth_valid_1").get()
+  );
+
+  // Unassigned user (Alice) cannot resolve Bob's authorization request
+  await assertFails(
+    aliceDb.collection("expenseAuthorizations").doc("auth_valid_1").update({
+      status: "APROBADA",
+      approverUid: ALICE_UID,
+      approverName: "Alice",
+      approverSignatureDataUrl: samplePng,
+      resolvedDateIso: "2026-12-19",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Requester cannot resolve own request
+  await assertFails(
+    daveDb.collection("expenseAuthorizations").doc("auth_valid_1").update({
+      status: "APROBADA",
+      approverSignatureDataUrl: samplePng,
+      resolvedDateIso: "2026-12-19",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Assigned approver (Bob) can resolve as OBSERVADA with PNG signature + YYYY-MM-DD date + comment
+  await assertSucceeds(
+    bobDb.collection("expenseAuthorizations").doc("auth_valid_1").update({
+      status: "OBSERVADA",
+      approverUid: BOB_UID,
+      approverName: "Bob Superior",
+      approverSignatureDataUrl: samplePng,
+      resolvedDateIso: "2026-12-19",
+      resolutionComment: "Adjuntar comprobante #1 más legible",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertSucceeds(
+    daveDb.collection("expenseAuthorizations").doc("auth_valid_1").get()
+  );
+  await assertSucceeds(
+    daveDb.collection("expenseAuthorizations").doc("auth_valid_1").delete()
+  );
 });
+
 
 
 

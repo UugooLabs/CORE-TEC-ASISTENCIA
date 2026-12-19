@@ -4941,5 +4941,232 @@ Lote</t></si>
     assertEquals(true, entries.containsKey("xl/drawings/_rels/drawing1.xml.rels"))
     assertEquals(true, entries.containsKey("xl/worksheets/_rels/sheet1.xml.rels"))
   }
+
+  @Test
+  fun expenseReport_superiorResolution_docNumberToggle_andDualSignatureExcel() {
+    // 1. Platinum toggle for N° de boleta/documento in form only
+    val defaultCfg = com.example.model.WorkspaceExpenseSettings()
+    assertEquals(true, defaultCfg.showDocNumberInForm)
+    val hiddenCfg = defaultCfg.copy(showDocNumberInForm = false)
+    assertEquals(false, hiddenCfg.showDocNumberInForm)
+
+    val platProfile = com.example.model.WorkerProfile(
+      id = "wp_plat",
+      email = "plat@acme.cl",
+      displayName = "Sofia Platinum",
+      role = com.example.model.CollaboratorRole.ADMIN.name,
+      adminTier = com.example.model.AdminTier.PLATINUM.name,
+    )
+    val goldProfile = com.example.model.WorkerProfile(
+      id = "wp_gold",
+      email = "gold@acme.cl",
+      displayName = "Andrés Gold",
+      role = com.example.model.CollaboratorRole.ADMIN.name,
+      adminTier = com.example.model.AdminTier.NORMAL.name,
+    )
+    val corpProfile = com.example.model.WorkerProfile(
+      id = "wp_corp",
+      email = "corp@acme.cl",
+      displayName = "Lucía Corporativa",
+      role = com.example.model.CollaboratorRole.ADMIN.name,
+      adminTier = com.example.model.AdminTier.CORPORATE.name,
+    )
+    val supProfile = com.example.model.WorkerProfile(
+      id = "wp_sup",
+      email = "sup@acme.cl",
+      displayName = "Marco Supervisor",
+      role = com.example.model.CollaboratorRole.SUPERVISOR.name,
+    )
+    val sup2Profile = com.example.model.WorkerProfile(
+      id = "wp_sup2",
+      email = "sup2@acme.cl",
+      displayName = "Elena Supervisora",
+      role = com.example.model.CollaboratorRole.SUPERVISOR.name,
+    )
+    val tecProfile = com.example.model.WorkerProfile(
+      id = "wp_tec",
+      email = "tec@acme.cl",
+      displayName = "Carlos Técnico",
+      role = com.example.model.CollaboratorRole.EDITOR.name,
+    )
+    val bodProfile = com.example.model.WorkerProfile(
+      id = "wp_bod",
+      email = "bod@acme.cl",
+      displayName = "Pedro Bodeguero",
+      role = com.example.model.CollaboratorRole.BODEGUERO.name,
+    )
+    val allProfiles = listOf(platProfile, goldProfile, corpProfile, supProfile, sup2Profile, tecProfile, bodProfile)
+    val adminsCfg = com.example.model.WorkspaceAdminsConfig(
+      approverEmails = listOf("plat@acme.cl", "gold@acme.cl"),
+      platinumEmails = listOf("plat@acme.cl"),
+    )
+
+    val projectWithSupervisor = com.example.model.Project(
+      id = "p_sup",
+      ownerEmail = "plat@acme.cl",
+      name = "Parque Eólico Norte",
+      adminEmails = listOf("plat@acme.cl", "gold@acme.cl", "corp@acme.cl"),
+      supervisorEmails = listOf("sup@acme.cl"),
+      editorEmails = listOf("tec@acme.cl"),
+      bodegueroEmails = listOf("bod@acme.cl"),
+      memberEmails = listOf("plat@acme.cl", "gold@acme.cl", "corp@acme.cl", "sup@acme.cl", "tec@acme.cl", "bod@acme.cl"),
+    )
+    val projectWithoutSupervisor = com.example.model.Project(
+      id = "p_no_sup",
+      ownerEmail = "plat@acme.cl",
+      name = "Parque Sin Supervisor",
+      adminEmails = listOf("plat@acme.cl", "gold@acme.cl", "corp@acme.cl"),
+      supervisorEmails = emptyList(),
+      editorEmails = listOf("tec@acme.cl"),
+      bodegueroEmails = listOf("bod@acme.cl"),
+      memberEmails = listOf("plat@acme.cl", "gold@acme.cl", "corp@acme.cl", "tec@acme.cl", "bod@acme.cl"),
+    )
+
+    // 2. Technician with project supervisor -> sees ONLY project supervisor(s), no fallback, no self
+    val tecWithSup = com.example.model.resolveExpenseSuperiorCandidates(
+      currentUserEmail = "tec@acme.cl",
+      currentUserUid = "u_tec",
+      effectiveRole = com.example.model.CollaboratorRole.EDITOR,
+      effectiveAdminTier = null,
+      isBodegueroEffective = false,
+      selectedProject = projectWithSupervisor,
+      allProjects = listOf(projectWithSupervisor, projectWithoutSupervisor),
+      workerProfiles = allProfiles,
+      workspaceAdminsConfig = adminsCfg,
+    )
+    assertEquals(true, tecWithSup.isWorkerOrWarehouse)
+    assertEquals(false, tecWithSup.usedAdminFallback)
+    assertEquals(listOf("sup@acme.cl"), tecWithSup.candidates.map { it.email })
+
+    // 3. Bodeguero without project supervisor -> falls back to Administrativos (Plat/Gold/Corp), never self
+    val bodFallback = com.example.model.resolveExpenseSuperiorCandidates(
+      currentUserEmail = "bod@acme.cl",
+      currentUserUid = "u_bod",
+      effectiveRole = com.example.model.CollaboratorRole.BODEGUERO,
+      effectiveAdminTier = null,
+      isBodegueroEffective = true,
+      selectedProject = projectWithoutSupervisor,
+      allProjects = listOf(projectWithSupervisor, projectWithoutSupervisor),
+      workerProfiles = allProfiles,
+      workspaceAdminsConfig = adminsCfg,
+    )
+    assertEquals(true, bodFallback.isWorkerOrWarehouse)
+    assertEquals(true, bodFallback.usedAdminFallback)
+    assertEquals(false, bodFallback.candidates.any { it.email == "bod@acme.cl" })
+    assertEquals(true, bodFallback.candidates.any { it.email == "plat@acme.cl" })
+    assertEquals(true, bodFallback.candidates.any { it.email == "gold@acme.cl" })
+    assertEquals(true, bodFallback.candidates.any { it.email == "corp@acme.cl" })
+
+    // 4. Supervisor or Admin -> sees Admins + other Supervisores, NEVER self
+    val supSelfExcluded = com.example.model.resolveExpenseSuperiorCandidates(
+      currentUserEmail = "sup@acme.cl",
+      currentUserUid = "u_sup",
+      effectiveRole = com.example.model.CollaboratorRole.SUPERVISOR,
+      effectiveAdminTier = null,
+      isBodegueroEffective = false,
+      selectedProject = projectWithSupervisor,
+      allProjects = listOf(projectWithSupervisor),
+      workerProfiles = allProfiles,
+      workspaceAdminsConfig = adminsCfg,
+    )
+    assertEquals(false, supSelfExcluded.isWorkerOrWarehouse)
+    assertEquals(false, supSelfExcluded.candidates.any { it.email == "sup@acme.cl" })
+    assertEquals(true, supSelfExcluded.candidates.any { it.email == "plat@acme.cl" })
+
+    val platSelfExcluded = com.example.model.resolveExpenseSuperiorCandidates(
+      currentUserEmail = "plat@acme.cl",
+      currentUserUid = "u_plat",
+      effectiveRole = com.example.model.CollaboratorRole.ADMIN,
+      effectiveAdminTier = com.example.model.AdminTier.PLATINUM,
+      isBodegueroEffective = false,
+      selectedProject = projectWithSupervisor,
+      allProjects = listOf(projectWithSupervisor),
+      workerProfiles = allProfiles,
+      workspaceAdminsConfig = adminsCfg,
+    )
+    assertEquals(false, platSelfExcluded.candidates.any { it.email == "plat@acme.cl" })
+    assertEquals(true, platSelfExcluded.candidates.any { it.email == "gold@acme.cl" })
+    assertEquals(true, platSelfExcluded.candidates.any { it.email == "sup@acme.cl" })
+
+    // 5. resolveEffectiveAuthorizationForReport links by authorizationId or latest reportId
+    val authObserved = com.example.model.ExpenseAuthorizationRequest(
+      id = "auth_2",
+      reportId = "rep_link",
+      requesterUid = "u_tec",
+      requesterEmail = "tec@acme.cl",
+      approverEmail = "sup@acme.cl",
+      approverName = "Marco Supervisor",
+      status = com.example.model.ExpenseAuthorizationStatus.OBSERVADA.name,
+      resolvedDateIso = "2026-12-19",
+      resolutionComment = "Falta boleta de peaje",
+      requestedAtMillis = 1000L,
+      resolvedAtMillis = 2000L,
+    )
+    val reportLinked = com.example.model.ExpenseReport(
+      id = "rep_link",
+      userId = "u_tec",
+      userEmail = "tec@acme.cl",
+      workerName = "Carlos Técnico",
+      projectName = "Parque Eólico Norte",
+      submissionDate = "2026-12-19",
+      includeSignature = true,
+      authorizationId = "auth_2",
+      approverEmail = "sup@acme.cl",
+      items = listOf(
+        com.example.model.ExpenseReportItem(
+          id = "i1",
+          date = "2026-12-18",
+          docType = "Boleta",
+          docNumber = "HIDDEN-COL-D-888",
+          vendor = "Shell",
+          category = "Combustible",
+          description = "Diésel",
+          amount = 35000.0,
+        ),
+      ),
+    )
+    assertEquals(
+      "auth_2",
+      com.example.model.resolveEffectiveAuthorizationForReport(reportLinked, listOf(authObserved))?.id,
+    )
+    assertEquals(
+      "auth_2",
+      com.example.model.resolveEffectiveAuthorizationForReport(reportLinked.copy(authorizationId = ""), listOf(authObserved))?.id,
+    )
+
+    // 6. Dual signatures (worker + supervisor), checked status box, auto date, observation row & preserved hidden Col D
+    val samplePngDataUrl =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    val pngBytes = com.example.export.ExpenseReportExcelExporter.decodePngDataUrl(samplePngDataUrl)!!
+    val xlsxBytes = com.example.export.ExpenseReportExcelExporter.buildWorkbookBytes(
+      report = reportLinked,
+      signaturePngBytes = pngBytes,
+      supervisorSignaturePngBytes = pngBytes,
+      authorizationStatus = authObserved.status,
+      authorizationDateIso = authObserved.resolvedDateIso,
+      authorizationComment = authObserved.resolutionComment,
+      approverName = authObserved.approverName,
+    )
+    val entries = linkedMapOf<String, ByteArray>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var e = zis.nextEntry
+      while (e != null) {
+        entries[e.name] = zis.readBytes()
+        e = zis.nextEntry
+      }
+    }
+    val sheetXml = entries["xl/worksheets/sheet1.xml"]?.toString(Charsets.UTF_8).orEmpty()
+    val drawingXml = entries["xl/drawings/drawing1.xml"]?.toString(Charsets.UTF_8).orEmpty()
+    assertEquals(true, entries.containsKey("xl/media/image1.png"))
+    assertEquals(true, entries.containsKey("xl/media/image2.png"))
+    assertEquals(true, drawingXml.contains("FirmaTrabajador") && drawingXml.contains("FirmaSupervisor"))
+    assertEquals(true, sheetXml.contains("19 / 12 / 2026"))
+    assertEquals(true, sheetXml.contains("☑ Observada"))
+    assertEquals(true, sheetXml.contains("☐ Aprobada") && sheetXml.contains("☐ Rechazada"))
+    assertEquals(true, sheetXml.contains("Falta boleta de peaje"))
+    assertEquals(true, sheetXml.contains("min=\"4\" max=\"4\"") && sheetXml.contains("hidden=\"1\""))
+    assertEquals(true, sheetXml.contains("HIDDEN-COL-D-888"))
+  }
 }
+
 

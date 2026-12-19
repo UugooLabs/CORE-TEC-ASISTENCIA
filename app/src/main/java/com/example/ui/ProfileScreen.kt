@@ -240,6 +240,14 @@ fun ProfileScreen(
   val savedExpenseReports by viewModel.expenseReportsState.collectAsStateWithLifecycle()
   val userExpenseProfile by viewModel.userExpenseProfileState.collectAsStateWithLifecycle()
   val workspaceExpenseSettings by viewModel.workspaceExpenseSettings.collectAsStateWithLifecycle()
+  val expenseAuthorizations by viewModel.expenseAuthorizationsState.collectAsStateWithLifecycle()
+  val pendingExpenseAuthCount = remember(expenseAuthorizations, userEmail) {
+    val cleanSelf = userEmail.trim().lowercase(Locale.ROOT)
+    expenseAuthorizations.count { auth ->
+      auth.approverEmail.equals(cleanSelf, ignoreCase = true) &&
+        auth.resolvedStatus == com.example.model.ExpenseAuthorizationStatus.PENDIENTE
+    }
+  }
 
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -876,10 +884,28 @@ fun ProfileScreen(
                   }
                 }
                 Column(modifier = Modifier.weight(1f)) {
-                  Text(
-                    text = "Rendición de Gastos",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                  )
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    Text(
+                      text = "Rendición de Gastos",
+                      style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    )
+                    if (pendingExpenseAuthCount > 0) {
+                      Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                      ) {
+                        Text(
+                          text = "$pendingExpenseAuthCount por firmar",
+                          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                          color = MaterialTheme.colorScheme.onSecondaryContainer,
+                          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                      }
+                    }
+                  }
                   val summaryParts = listOfNotNull(
                     "${savedExpenseReports.size} guardada(s)",
                     if (userExpenseProfile.hasSignature) "Firma guardada" else "Sin firma",

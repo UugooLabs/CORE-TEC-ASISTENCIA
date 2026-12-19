@@ -4051,6 +4051,13 @@ export const EXPENSE_REPORT_STATUSES = {
   ENVIADA: 'ENVIADA',
 };
 
+export const EXPENSE_AUTHORIZATION_STATUSES = {
+  PENDIENTE: 'PENDIENTE',
+  APROBADA: 'APROBADA',
+  OBSERVADA: 'OBSERVADA',
+  RECHAZADA: 'RECHAZADA',
+};
+
 export function resolveExpenseCategory(raw) {
   const clean = String(raw || '').trim();
   const exact = EXPENSE_CATEGORIES.find((c) => c.toLowerCase() === clean.toLowerCase());
@@ -4092,6 +4099,7 @@ export function normalizeWorkspaceExpenseSettings(raw = null) {
     defaultRecipientEmail: String(src.defaultRecipientEmail || '').trim().slice(0, 160),
     defaultCcEmails: String(src.defaultCcEmails || '').trim().slice(0, 240),
     defaultSubjectPrefix: String(src.defaultSubjectPrefix || 'Rendición de Gastos').trim().slice(0, 100) || 'Rendición de Gastos',
+    showDocNumberInForm: src.showDocNumberInForm !== false,
     updatedByEmail: String(src.updatedByEmail || '').trim(),
   };
 }
@@ -4155,8 +4163,220 @@ export function normalizeExpenseReport(raw = {}, docId = '') {
     status,
     sentToEmail: String(src.sentToEmail || '').trim().slice(0, 160),
     sentAtMillis: Number(src.sentAtMillis) || 0,
+    authorizationId: String(src.authorizationId || '').trim().slice(0, 128),
+    approverEmail: normalizeEmail(src.approverEmail || ''),
     updatedAtMillis: Number(src.updatedAtMillis) || (src.updatedAt?.toMillis?.() ?? 0),
   };
+}
+
+export function normalizeExpenseAuthorization(raw = {}, docId = '') {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const statusRaw = String(src.status || 'PENDIENTE').trim().toUpperCase();
+  const status = ['PENDIENTE', 'APROBADA', 'OBSERVADA', 'RECHAZADA'].includes(statusRaw)
+    ? statusRaw
+    : 'PENDIENTE';
+  const sig = String(src.approverSignatureDataUrl || '').trim();
+  const items = Array.isArray(src.items)
+    ? src.items.slice(0, 200).map(normalizeExpenseReportItem)
+    : [];
+  const totalNum = Number(src.totalAmount);
+  const totalAmount = Number.isFinite(totalNum)
+    ? Math.max(0, Math.min(1_000_000_000, totalNum))
+    : items.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+  return {
+    id: String(docId || src.id || '').trim(),
+    reportId: String(src.reportId || '').trim().slice(0, 128),
+    requesterUid: String(src.requesterUid || '').trim(),
+    requesterEmail: normalizeEmail(src.requesterEmail || ''),
+    requesterName: String(src.requesterName || '').trim().slice(0, 100),
+    requesterRole: String(src.requesterRole || '').trim().slice(0, 80),
+    projectId: String(src.projectId || '').trim().slice(0, 128),
+    projectName: String(src.projectName || '').trim().slice(0, 120),
+    periodFrom: sanitizeIsoDateKey(src.periodFrom),
+    periodTo: sanitizeIsoDateKey(src.periodTo),
+    submissionDate: sanitizeIsoDateKey(src.submissionDate),
+    totalAmount,
+    itemCount: Number.isFinite(Number(src.itemCount)) ? Math.max(0, Math.round(Number(src.itemCount))) : items.length,
+    items,
+    approverEmail: normalizeEmail(src.approverEmail || ''),
+    approverUid: String(src.approverUid || '').trim(),
+    approverName: String(src.approverName || '').trim().slice(0, 100),
+    approverRole: String(src.approverRole || '').trim().slice(0, 80),
+    status,
+    approverSignatureDataUrl: sig.startsWith('data:image/png;base64,') ? sig : '',
+    resolvedDateIso: sanitizeIsoDateKey(src.resolvedDateIso),
+    resolutionComment: String(src.resolutionComment || '').trim().slice(0, 400),
+    requestedAtMillis: Number(src.requestedAtMillis) || 0,
+    resolvedAtMillis: Number(src.resolvedAtMillis) || 0,
+    updatedAtMillis: Number(src.updatedAtMillis) || (src.updatedAt?.toMillis?.() ?? 0),
+  };
+}
+
+export function resolveExpenseSuperiorCandidates({
+  currentUserEmail = '',
+  currentUserUid = '',
+  effectiveRole = null,
+  effectiveAdminTier = null,
+  isBodegueroEffective = false,
+  selectedProject = null,
+  allProjects = [],
+  workerProfiles = [],
+  workspaceAdminsConfig = null,
+} = {}) {
+  const selfEmail = normalizeEmail(currentUserEmail);
+  const activeProjects = (allProjects || []).filter((p) => p && !p.deleted);
+  const selfFicha = (workerProfiles || []).find((w) => normalizeEmail(w.email) === selfEmail) || null;
+  const selectedProjRole = selectedProject ? roleForProject(selectedProject, selfEmail, currentUserUid) : null;
+
+  let isWorkerOrWarehouse = false;
+  if (effectiveAdminTier) {
+    isWorkerOrWarehouse = false;
+  } else if (effectiveRole === 'SUPERVISOR' || effectiveRole === 'OWNER' || effectiveRole === 'ADMIN') {
+    isWorkerOrWarehouse = false;
+  } else if (effectiveRole === 'EDITOR' || effectiveRole === 'BODEGUERO' || isBodegueroEffective) {
+    isWorkerOrWarehouse = true;
+  } else if (selectedProjRole === 'EDITOR' || selectedProjRole === 'BODEGUERO') {
+    isWorkerOrWarehouse = true;
+  } else if (
+    selfFicha &&
+    (selfFicha.role === 'EDITOR' || selfFicha.role === 'BODEGUERO' || selfFicha.temporaryWarehouseKeeper) &&
+    selfFicha.role !== 'ADMIN' &&
+    selfFicha.role !== 'OWNER' &&
+    selfFicha.role !== 'SUPERVISOR'
+  ) {
+    isWorkerOrWarehouse = true;
+  }
+
+  const nameCache = new Map();
+  for (const wp of workerProfiles || []) {
+    const em = normalizeEmail(wp?.email);
+    if (em && wp?.displayName) nameCache.set(em, String(wp.displayName).trim());
+  }
+  for (const proj of activeProjects) {
+    for (const mp of proj.memberProfiles || []) {
+      const em = normalizeEmail(mp?.email);
+      if (em && mp?.displayName && !nameCache.has(em)) {
+        nameCache.set(em, String(mp.displayName).trim());
+      }
+    }
+  }
+  const displayNameFor = (email) => nameCache.get(email) || email.split('@')[0] || email;
+
+  const supervisorCandidates = new Map();
+  const supervisorProjects = selectedProject ? [selectedProject] : activeProjects;
+  for (const proj of supervisorProjects) {
+    const supEmails = new Set();
+    for (const em of proj.supervisorEmails || []) {
+      const clean = normalizeEmail(em);
+      if (clean) supEmails.add(clean);
+    }
+    for (const mp of proj.memberProfiles || []) {
+      if (mp?.role === 'SUPERVISOR') {
+        const clean = normalizeEmail(mp.email);
+        if (clean) supEmails.add(clean);
+      }
+    }
+    for (const em of proj.memberEmails || []) {
+      const clean = normalizeEmail(em);
+      if (clean && (workerProfiles || []).some((w) => normalizeEmail(w.email) === clean && w.role === 'SUPERVISOR')) {
+        supEmails.add(clean);
+      }
+    }
+    for (const em of supEmails) {
+      if (em.includes('@') && em !== selfEmail && !supervisorCandidates.has(em)) {
+        supervisorCandidates.set(em, {
+          email: em,
+          displayName: displayNameFor(em),
+          roleLabel: 'Supervisor de proyecto',
+          isPrimarySupervisor: true,
+        });
+      }
+    }
+  }
+
+  const adminCandidates = new Map();
+  const putAdminCandidate = (email, tier) => {
+    const em = normalizeEmail(email);
+    if (!em.includes('@') || em === selfEmail) return;
+    const roleLabel =
+      tier === 'PLATINUM'
+        ? 'Administrativo Platinum'
+        : tier === 'CORPORATE'
+          ? 'Administrativo Corporativo'
+          : 'Administrativo Gold';
+    const prev = adminCandidates.get(em);
+    if (!prev || tier === 'PLATINUM') {
+      adminCandidates.set(em, {
+        email: em,
+        displayName: displayNameFor(em),
+        roleLabel,
+        isPrimarySupervisor: false,
+      });
+    }
+  };
+
+  for (const em of workspaceAdminsConfig?.platinumEmails || []) {
+    putAdminCandidate(em, 'PLATINUM');
+  }
+  for (const em of workspaceAdminsConfig?.approverEmails || []) {
+    const clean = normalizeEmail(em);
+    const fichaTier = (workerProfiles || []).find((w) => normalizeEmail(w.email) === clean)?.adminTier || 'NORMAL';
+    putAdminCandidate(clean, fichaTier);
+  }
+  for (const proj of activeProjects) {
+    if (proj.ownerEmail) {
+      putAdminCandidate(proj.ownerEmail, adminTierForEmail(proj, proj.ownerEmail) || 'PLATINUM');
+    }
+    for (const em of resolvedAdminEmails(proj)) {
+      putAdminCandidate(em, adminTierForEmail(proj, em));
+    }
+  }
+  for (const wp of workerProfiles || []) {
+    if (wp?.role === 'ADMIN' || wp?.role === 'OWNER') {
+      putAdminCandidate(wp.email, wp.adminTier || 'NORMAL');
+    }
+  }
+
+  const sortByName = (a, b) => a.displayName.localeCompare(b.displayName, 'es');
+  if (isWorkerOrWarehouse) {
+    if (supervisorCandidates.size > 0) {
+      return {
+        candidates: Array.from(supervisorCandidates.values()).sort(sortByName),
+        usedAdminFallback: false,
+        isWorkerOrWarehouse: true,
+      };
+    }
+    return {
+      candidates: Array.from(adminCandidates.values()).sort(sortByName),
+      usedAdminFallback: true,
+      isWorkerOrWarehouse: true,
+    };
+  }
+
+  const combined = new Map();
+  for (const [k, v] of adminCandidates.entries()) combined.set(k, v);
+  for (const [k, v] of supervisorCandidates.entries()) {
+    if (!combined.has(k)) combined.set(k, v);
+  }
+  return {
+    candidates: Array.from(combined.values()).sort(sortByName),
+    usedAdminFallback: false,
+    isWorkerOrWarehouse: false,
+  };
+}
+
+export function resolveEffectiveAuthorizationForReport(report, authorizations = []) {
+  if (!report) return null;
+  const authId = String(report.authorizationId || '').trim();
+  if (authId) {
+    const found = (authorizations || []).find((a) => a.id === authId);
+    if (found) return found;
+  }
+  const repId = String(report.id || '').trim();
+  if (!repId) return null;
+  const matching = (authorizations || []).filter((a) => a.reportId === repId);
+  matching.sort((a, b) => Math.max(b.resolvedAtMillis || 0, b.requestedAtMillis || 0) - Math.max(a.resolvedAtMillis || 0, a.requestedAtMillis || 0));
+  return matching[0] || null;
 }
 
 export function computeExpenseReportTotals(report = {}) {

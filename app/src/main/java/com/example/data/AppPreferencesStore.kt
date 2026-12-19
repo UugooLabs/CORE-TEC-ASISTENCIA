@@ -14,6 +14,7 @@ import com.example.model.ActivityCodeOverride
 import com.example.model.AttendanceMarkingSettings
 import com.example.model.AttendanceReminderConfig
 import com.example.model.CustomAttendanceActivity
+import com.example.model.ExpenseReceiptPhoto
 import com.example.model.HoistReportDefaults
 import com.example.model.OvertimePolicy
 import com.example.model.UserAttendanceMarkingSetting
@@ -900,6 +901,95 @@ class AppPreferencesStore(context: Context) {
     return root.toString()
   }
 
+  val expenseReceiptPhotosByReport: Flow<Map<String, List<ExpenseReceiptPhoto>>> = dataStore.data.map { prefs ->
+    parseExpenseReceiptPhotosJson(prefs[KEY_EXPENSE_RECEIPT_PHOTOS_JSON].orEmpty())
+  }
+
+  suspend fun saveExpenseReceiptPhotosForReport(reportKey: String, photos: List<ExpenseReceiptPhoto>) {
+    val cleanKey = reportKey.trim()
+    if (cleanKey.isBlank()) return
+    dataStore.edit { prefs ->
+      val current = parseExpenseReceiptPhotosJson(prefs[KEY_EXPENSE_RECEIPT_PHOTOS_JSON].orEmpty()).toMutableMap()
+      if (photos.isEmpty()) {
+        current.remove(cleanKey)
+      } else {
+        current[cleanKey] = photos.sortedWith(
+          compareBy<ExpenseReceiptPhoto> { it.itemNumber }.thenBy { it.capturedAtMillis }
+        )
+      }
+      prefs[KEY_EXPENSE_RECEIPT_PHOTOS_JSON] = encodeExpenseReceiptPhotosJson(current)
+    }
+  }
+
+  suspend fun migrateExpenseReceiptPhotos(fromKey: String, toKey: String) {
+    val src = fromKey.trim()
+    val dst = toKey.trim()
+    if (src.isBlank() || dst.isBlank() || src == dst) return
+    dataStore.edit { prefs ->
+      val current = parseExpenseReceiptPhotosJson(prefs[KEY_EXPENSE_RECEIPT_PHOTOS_JSON].orEmpty()).toMutableMap()
+      val existingSrc = current.remove(src)
+      if (!existingSrc.isNullOrEmpty()) {
+        val merged = ((current[dst] ?: emptyList()) + existingSrc)
+          .distinctBy { it.id }
+          .sortedWith(compareBy<ExpenseReceiptPhoto> { it.itemNumber }.thenBy { it.capturedAtMillis })
+        current[dst] = merged
+        prefs[KEY_EXPENSE_RECEIPT_PHOTOS_JSON] = encodeExpenseReceiptPhotosJson(current)
+      }
+    }
+  }
+
+  private fun parseExpenseReceiptPhotosJson(raw: String): Map<String, List<ExpenseReceiptPhoto>> {
+    if (raw.isBlank()) return emptyMap()
+    return runCatching {
+      val root = JSONObject(raw)
+      val out = linkedMapOf<String, List<ExpenseReceiptPhoto>>()
+      val keys = root.keys()
+      while (keys.hasNext()) {
+        val reportKey = keys.next()
+        val arr = root.optJSONArray(reportKey) ?: continue
+        val list = buildList {
+          for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val path = obj.optString("filePath", "").trim()
+            if (path.isNotBlank()) {
+              add(
+                ExpenseReceiptPhoto(
+                  id = obj.optString("id", "").ifBlank { "ph_$i" },
+                  itemNumber = obj.optInt("itemNumber", 1).coerceIn(1, 999),
+                  filePath = path,
+                  fileName = obj.optString("fileName", ""),
+                  capturedAtMillis = obj.optLong("capturedAtMillis", 0L),
+                )
+              )
+            }
+          }
+        }
+        if (list.isNotEmpty()) out[reportKey] = list
+      }
+      out
+    }.getOrDefault(emptyMap())
+  }
+
+  private fun encodeExpenseReceiptPhotosJson(map: Map<String, List<ExpenseReceiptPhoto>>): String {
+    val root = JSONObject()
+    map.forEach { (reportKey, photos) ->
+      val arr = JSONArray()
+      photos.forEach { p ->
+        arr.put(
+          JSONObject().apply {
+            put("id", p.id)
+            put("itemNumber", p.itemNumber)
+            put("filePath", p.filePath)
+            put("fileName", p.fileName)
+            put("capturedAtMillis", p.capturedAtMillis)
+          }
+        )
+      }
+      root.put(reportKey, arr)
+    }
+    return root.toString()
+  }
+
   private companion object {
     val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
     val KEY_LAST_AUTO_BACKUP_MS = longPreferencesKey("last_auto_backup_ms")
@@ -956,6 +1046,7 @@ class AppPreferencesStore(context: Context) {
     val KEY_COMPLETED_APP_RELEASE_KEY = stringPreferencesKey("completed_app_release_key")
     val KEY_PENDING_UPDATE_RELEASE_KEY = stringPreferencesKey("pending_update_release_key")
     val KEY_PENDING_UPDATE_PREV_LAST_UPDATE_MS = longPreferencesKey("pending_update_prev_last_update_ms")
+    val KEY_EXPENSE_RECEIPT_PHOTOS_JSON = stringPreferencesKey("expense_receipt_photos_by_report_json")
 
     val DEFAULT_REPORT_PROCEDURES = listOf(
       "Se realiza inducción de parque.",

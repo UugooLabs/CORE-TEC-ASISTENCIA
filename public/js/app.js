@@ -44,6 +44,7 @@ import {
   isTransientOfflineError,
   observeBackups,
   observeConsumableTemplates,
+  observeExpenseAuthorizations,
   observeInventoryBackups,
   observeInventoryBrands,
   observeInventoryItems,
@@ -218,6 +219,7 @@ const state = {
     defaultRecipientEmail: '',
     defaultCcEmails: '',
     defaultSubjectPrefix: 'Rendición de Gastos',
+    showDocNumberInForm: true,
     updatedByEmail: '',
   },
   userExpenseProfile: {
@@ -229,6 +231,9 @@ const state = {
     updatedAtMillis: 0,
   },
   expenseReports: [],
+  expenseAuthorizations: [],
+  expenseReceiptPhotosByReport: {},
+  expenseDraftPhotoSessionId: '',
   showExpenseReportsView: false,
   editingExpenseReport: null,
   inventoryItems: [],
@@ -291,6 +296,7 @@ let unsubAppRelease = () => {};
 let unsubExpenseSettings = () => {};
 let unsubUserExpenseProfile = () => {};
 let unsubUserExpenseReports = () => {};
+let unsubExpenseAuthorizations = () => {};
 let unsubInventory = () => {};
 let unsubInventoryMovements = () => {};
 let unsubInventoryRequests = () => {};
@@ -908,6 +914,7 @@ function clearSubscriptions() {
   unsubExpenseSettings();
   unsubUserExpenseProfile();
   unsubUserExpenseReports();
+  unsubExpenseAuthorizations();
   unsubInventory();
   unsubInventoryMovements();
   unsubInventoryRequests();
@@ -1533,6 +1540,7 @@ function startUserSubscriptions(user, email) {
         defaultRecipientEmail: '',
         defaultCcEmails: '',
         defaultSubjectPrefix: 'Rendición de Gastos',
+        showDocNumberInForm: true,
         updatedByEmail: '',
       };
       render();
@@ -1560,6 +1568,16 @@ function startUserSubscriptions(user, email) {
     user.uid,
     (reports) => {
       state.expenseReports = reports || [];
+      render();
+    },
+    () => {}
+  );
+
+  unsubExpenseAuthorizations = observeExpenseAuthorizations(
+    user.uid,
+    email,
+    (auths) => {
+      state.expenseAuthorizations = auths || [];
       render();
     },
     () => {}
@@ -1656,6 +1674,7 @@ onAuthStateChanged(auth, (user) => {
         defaultRecipientEmail: '',
         defaultCcEmails: '',
         defaultSubjectPrefix: 'Rendición de Gastos',
+        showDocNumberInForm: true,
         updatedByEmail: '',
       },
       userExpenseProfile: {
@@ -1667,6 +1686,9 @@ onAuthStateChanged(auth, (user) => {
         updatedAtMillis: 0,
       },
       expenseReports: [],
+      expenseAuthorizations: [],
+      expenseReceiptPhotosByReport: {},
+      expenseDraftPhotoSessionId: '',
       showExpenseReportsView: false,
       editingExpenseReport: null,
       inventoryItems: [],
@@ -1723,6 +1745,7 @@ onAuthStateChanged(auth, (user) => {
       defaultRecipientEmail: '',
       defaultCcEmails: '',
       defaultSubjectPrefix: 'Rendición de Gastos',
+      showDocNumberInForm: true,
       updatedByEmail: '',
     },
     userExpenseProfile: {
@@ -1734,6 +1757,9 @@ onAuthStateChanged(auth, (user) => {
       updatedAtMillis: 0,
     },
     expenseReports: [],
+    expenseAuthorizations: [],
+    expenseReceiptPhotosByReport: {},
+    expenseDraftPhotoSessionId: '',
     showExpenseReportsView: false,
     editingExpenseReport: null,
     inventoryItems: [],

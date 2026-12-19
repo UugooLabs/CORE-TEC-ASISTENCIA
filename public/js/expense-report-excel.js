@@ -173,9 +173,40 @@ function buildExpenseStylesXml() {
   );
 }
 
-export function buildExpenseReportWorkbookUint8Array(report = {}, signatureDataUrl = '') {
-  const sigBytes = report.includeSignature !== false ? decodePngDataUrlToBytes(signatureDataUrl) : null;
-  const hasSig = !!sigBytes;
+export function buildExpenseReportWorkbookUint8Array(
+  report = {},
+  signatureDataUrl = '',
+  authorization = null
+) {
+  const workerSigBytes = report.includeSignature !== false ? decodePngDataUrlToBytes(signatureDataUrl) : null;
+  const supSigBytes = authorization?.approverSignatureDataUrl
+    ? decodePngDataUrlToBytes(authorization.approverSignatureDataUrl)
+    : null;
+  const embeddedPics = [];
+  if (workerSigBytes) {
+    embeddedPics.push({
+      rId: 'rId1',
+      mediaFileName: 'image1.png',
+      picId: 2,
+      picName: 'FirmaTrabajador',
+      fromCol0: 0,
+      toCol0: 3,
+      bytes: workerSigBytes,
+    });
+  }
+  if (supSigBytes) {
+    const idx = embeddedPics.length + 1;
+    embeddedPics.push({
+      rId: `rId${idx}`,
+      mediaFileName: `image${idx}.png`,
+      picId: idx + 1,
+      picName: 'FirmaSupervisor',
+      fromCol0: 4,
+      toCol0: 6,
+      bytes: supSigBytes,
+    });
+  }
+  const hasSig = embeddedPics.length > 0;
   const items = Array.isArray(report.items) ? report.items : [];
   const rowCount = Math.max(25, items.length);
   const firstItemRow = 12;
@@ -434,15 +465,39 @@ export function buildExpenseReportWorkbookUint8Array(report = {}, signatureDataU
       '</row>'
   );
 
+  const normAuthStatus = String(authorization?.status || '').trim().toUpperCase();
+  const boxAprobada = normAuthStatus === 'APROBADA' ? '☑' : '☐';
+  const boxObservada = normAuthStatus === 'OBSERVADA' ? '☑' : '☐';
+  const boxRechazada = normAuthStatus === 'RECHAZADA' ? '☑' : '☐';
+  const rawFormattedAuthDate = formatIsoDateToDashDdMmYyyy(authorization?.resolvedDateIso || '');
+  const authDateText = rawFormattedAuthDate.includes('-')
+    ? rawFormattedAuthDate.replace(/-/g, ' / ')
+    : '____ / ____ / ________';
+
   merges.push(`A${rowFooter}:I${rowFooter}`);
   rows.push(
     `<row r="${rowFooter}" ht="22" customHeight="1">${inlineStrCell(
       1,
       rowFooter,
-      'Fecha de recepción: ____ / ____ / ________        Estado:  ☐ Aprobada   ☐ Observada   ☐ Rechazada',
+      `Fecha de recepción: ${authDateText}        Estado:  ${boxAprobada} Aprobada   ${boxObservada} Observada   ${boxRechazada} Rechazada`,
       S_FOOTER
     )}</row>`
   );
+
+  const cleanComment = String(authorization?.resolutionComment || '').trim();
+  if ((normAuthStatus === 'OBSERVADA' || normAuthStatus === 'RECHAZADA') && cleanComment) {
+    const rowComment = rowFooter + 1;
+    const reviewerSuffix = authorization?.approverName ? ` (${String(authorization.approverName).trim()})` : '';
+    merges.push(`A${rowComment}:I${rowComment}`);
+    rows.push(
+      `<row r="${rowComment}" ht="26" customHeight="1">${inlineStrCell(
+        1,
+        rowComment,
+        `Observación / Comentario${reviewerSuffix}: ${cleanComment}`,
+        S_FOOTER
+      )}</row>`
+    );
+  }
 
   const sheetXml =
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
@@ -554,46 +609,62 @@ export function buildExpenseReportWorkbookUint8Array(report = {}, signatureDataU
         content:
           '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
           '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
-          '<xdr:twoCellAnchor editAs="oneCell">' +
-          `<xdr:from><xdr:col>0</xdr:col><xdr:colOff>95250</xdr:colOff><xdr:row>${rowSigStart - 1}</xdr:row><xdr:rowOff>19050</xdr:rowOff></xdr:from>` +
-          `<xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${rowSignLine - 1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>` +
-          '<xdr:pic>' +
-          '<xdr:nvPicPr><xdr:cNvPr id="2" name="FirmaTrabajador"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>' +
-          '<xdr:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>' +
-          '<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="685800"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>' +
-          '</xdr:pic><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>',
+          embeddedPics
+            .map(
+              (pic) =>
+                '<xdr:twoCellAnchor editAs="oneCell">' +
+                `<xdr:from><xdr:col>${pic.fromCol0}</xdr:col><xdr:colOff>95250</xdr:colOff><xdr:row>${rowSigStart - 1}</xdr:row><xdr:rowOff>19050</xdr:rowOff></xdr:from>` +
+                `<xdr:to><xdr:col>${pic.toCol0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${rowSignLine - 1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>` +
+                '<xdr:pic>' +
+                `<xdr:nvPicPr><xdr:cNvPr id="${pic.picId}" name="${pic.picName}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>` +
+                `<xdr:blipFill><a:blip r:embed="${pic.rId}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>` +
+                '<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="685800"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>' +
+                '</xdr:pic><xdr:clientData/></xdr:twoCellAnchor>'
+            )
+            .join('') +
+          '</xdr:wsDr>',
       },
       {
         name: 'xl/drawings/_rels/drawing1.xml.rels',
         content:
           '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
           '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>' +
+          embeddedPics
+            .map(
+              (pic) =>
+                `<Relationship Id="${pic.rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${pic.mediaFileName}"/>`
+            )
+            .join('') +
           '</Relationships>',
       },
-      {
-        name: 'xl/media/image1.png',
-        content: sigBytes,
-      }
+      ...embeddedPics.map((pic) => ({
+        name: `xl/media/${pic.mediaFileName}`,
+        content: pic.bytes,
+      }))
     );
   }
 
   return buildStoredZip(entries);
 }
 
-export async function downloadExpenseReportExcel(report = {}, signatureDataUrl = '', { preferShare = false } = {}) {
-  const bytes = buildExpenseReportWorkbookUint8Array(report, signatureDataUrl);
+export async function downloadExpenseReportExcel(
+  report = {},
+  signatureDataUrl = '',
+  { preferShare = false, authorization = null, extraFiles = [] } = {}
+) {
+  const bytes = buildExpenseReportWorkbookUint8Array(report, signatureDataUrl, authorization);
   const fileName = defaultExpenseReportFileName(report);
   const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   const blob = new Blob([bytes], { type: mime });
+  const excelFile = typeof File !== 'undefined' ? new File([blob], fileName, { type: mime }) : null;
+  const allShareFiles = [excelFile, ...(Array.isArray(extraFiles) ? extraFiles : [])].filter(Boolean);
 
   if (preferShare) {
     try {
-      if (typeof navigator !== 'undefined' && navigator.canShare) {
-        const file = new File([blob], fileName, { type: mime });
-        if (navigator.canShare({ files: [file] })) {
-          await navigator.share({ files: [file], title: fileName });
-          return { fileName, shared: true };
+      if (typeof navigator !== 'undefined' && navigator.canShare && allShareFiles.length > 0) {
+        if (navigator.canShare({ files: allShareFiles })) {
+          await navigator.share({ files: allShareFiles, title: fileName });
+          return { fileName, shared: true, sharedFilesCount: allShareFiles.length };
         }
       }
     } catch (err) {
@@ -609,5 +680,5 @@ export async function downloadExpenseReportExcel(report = {}, signatureDataUrl =
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
-  return { fileName, shared: false };
+  return { fileName, shared: false, sharedFilesCount: 0 };
 }

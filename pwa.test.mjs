@@ -25,11 +25,16 @@ import {
   pastSelectableTypesFor,
   removePendingApprovalAction,
   resolveAttendanceApproverDisplay,
+  EXPENSE_AUTHORIZATION_STATUSES,
   EXPENSE_CATEGORIES,
   buildExpenseReportEmailBody,
   buildExpenseReportEmailSubject,
   computeExpenseReportTotals,
+  normalizeExpenseAuthorization,
+  normalizeWorkspaceExpenseSettings,
   resolveConsumableAssignableScope,
+  resolveEffectiveAuthorizationForReport,
+  resolveExpenseSuperiorCandidates,
   resolvedConsumableEntryAssignedLabels,
   resolvedConsumableLineAssignedStages,
   resolveQueuedApprovalCollision,
@@ -4502,10 +4507,168 @@ test('Expense Report: exact 8 categories, totals, hidden col D, PNG signature em
   assert.ok(rawStr.includes('Firma del trabajador'));
 
   const swSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes('avance-wtg-pwa-v53'));
+  assert.ok(swSrc.includes('avance-wtg-pwa-v54'));
   assert.ok(swSrc.includes('/js/expense-report-excel.js'));
   assert.ok(swSrc.includes('/js/views-expenses.js'));
 });
+
+test('Expense Report enhancements: Platinum docNumber toggle, superior resolution (no self), authorization Excel & photo badge parity', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1. Platinum showDocNumberInForm toggle
+  assert.equal(normalizeWorkspaceExpenseSettings({}).showDocNumberInForm, true);
+  assert.equal(normalizeWorkspaceExpenseSettings({ showDocNumberInForm: false }).showDocNumberInForm, false);
+
+  // 2. Superior candidate resolution:
+  const workerProfiles = [
+    { email: 'plat@acme.cl', displayName: 'Sofia Platinum', role: 'ADMIN', adminTier: 'PLATINUM' },
+    { email: 'gold@acme.cl', displayName: 'Andrés Gold', role: 'ADMIN', adminTier: 'NORMAL' },
+    { email: 'corp@acme.cl', displayName: 'Lucía Corporativa', role: 'ADMIN', adminTier: 'CORPORATE' },
+    { email: 'sup@acme.cl', displayName: 'Marco Supervisor', role: 'SUPERVISOR' },
+    { email: 'tec@acme.cl', displayName: 'Carlos Técnico', role: 'EDITOR' },
+    { email: 'bod@acme.cl', displayName: 'Pedro Bodeguero', role: 'BODEGUERO' },
+  ];
+  const workspaceAdminsConfig = {
+    approverEmails: ['plat@acme.cl', 'gold@acme.cl'],
+    platinumEmails: ['plat@acme.cl'],
+  };
+  const projWithSup = {
+    id: 'p_sup',
+    ownerEmail: 'plat@acme.cl',
+    name: 'Parque Norte',
+    adminEmails: ['plat@acme.cl', 'gold@acme.cl', 'corp@acme.cl'],
+    supervisorEmails: ['sup@acme.cl'],
+    editorEmails: ['tec@acme.cl'],
+    bodegueroEmails: ['bod@acme.cl'],
+    memberEmails: ['plat@acme.cl', 'gold@acme.cl', 'corp@acme.cl', 'sup@acme.cl', 'tec@acme.cl', 'bod@acme.cl'],
+    deleted: false,
+  };
+  const projNoSup = {
+    ...projWithSup,
+    id: 'p_no_sup',
+    supervisorEmails: [],
+    memberEmails: ['plat@acme.cl', 'gold@acme.cl', 'corp@acme.cl', 'tec@acme.cl', 'bod@acme.cl'],
+  };
+
+  // Technician with project supervisor -> Supervisor only
+  const tecRes = resolveExpenseSuperiorCandidates({
+    currentUserEmail: 'tec@acme.cl',
+    currentUserUid: 'u_tec',
+    effectiveRole: 'EDITOR',
+    selectedProject: projWithSup,
+    allProjects: [projWithSup, projNoSup],
+    workerProfiles,
+    workspaceAdminsConfig,
+  });
+  assert.equal(tecRes.isWorkerOrWarehouse, true);
+  assert.equal(tecRes.usedAdminFallback, false);
+  assert.deepEqual(tecRes.candidates.map((c) => c.email), ['sup@acme.cl']);
+
+  // Bodeguero without project supervisor -> Admin fallback (never self)
+  const bodRes = resolveExpenseSuperiorCandidates({
+    currentUserEmail: 'bod@acme.cl',
+    currentUserUid: 'u_bod',
+    effectiveRole: 'BODEGUERO',
+    isBodegueroEffective: true,
+    selectedProject: projNoSup,
+    allProjects: [projWithSup, projNoSup],
+    workerProfiles,
+    workspaceAdminsConfig,
+  });
+  assert.equal(bodRes.isWorkerOrWarehouse, true);
+  assert.equal(bodRes.usedAdminFallback, true);
+  assert.equal(bodRes.candidates.some((c) => c.email === 'bod@acme.cl'), false);
+  assert.equal(bodRes.candidates.some((c) => c.email === 'plat@acme.cl'), true);
+  assert.equal(bodRes.candidates.some((c) => c.email === 'corp@acme.cl'), true);
+
+  // Admin / Supervisor -> Admin + Supervisor excluding self
+  const platRes = resolveExpenseSuperiorCandidates({
+    currentUserEmail: 'plat@acme.cl',
+    currentUserUid: 'u_plat',
+    effectiveRole: 'ADMIN',
+    effectiveAdminTier: 'PLATINUM',
+    selectedProject: projWithSup,
+    allProjects: [projWithSup],
+    workerProfiles,
+    workspaceAdminsConfig,
+  });
+  assert.equal(platRes.candidates.some((c) => c.email === 'plat@acme.cl'), false);
+  assert.equal(platRes.candidates.some((c) => c.email === 'gold@acme.cl'), true);
+  assert.equal(platRes.candidates.some((c) => c.email === 'sup@acme.cl'), true);
+
+  // 3. Normalization & linking of authorization into dual-signature Excel workbook
+  const samplePng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const auth = normalizeExpenseAuthorization(
+    {
+      reportId: 'rep_1',
+      requesterUid: 'u_tec',
+      requesterEmail: 'tec@acme.cl',
+      approverEmail: 'sup@acme.cl',
+      approverName: 'Marco Supervisor',
+      status: EXPENSE_AUTHORIZATION_STATUSES.RECHAZADA,
+      approverSignatureDataUrl: samplePng,
+      resolvedDateIso: '2026-12-19',
+      resolutionComment: 'Monto no corresponde al comprobante',
+      requestedAtMillis: 1000,
+      resolvedAtMillis: 2000,
+    },
+    'auth_99'
+  );
+  const report = {
+    id: 'rep_1',
+    workerName: 'Carlos Técnico',
+    workerRole: 'Técnico',
+    projectName: 'Parque Norte',
+    submissionDate: '2026-12-19',
+    advanceAmount: 0,
+    includeSignature: true,
+    authorizationId: 'auth_99',
+    items: [
+      {
+        id: 'x1',
+        date: '2026-12-19',
+        docType: 'Boleta',
+        docNumber: 'KEEP-COL-D-555',
+        vendor: 'Estación Central',
+        category: 'Transporte / pasajes',
+        description: 'Pasaje bus',
+        amount: 12000,
+        hasReceipt: true,
+      },
+    ],
+  };
+  assert.equal(resolveEffectiveAuthorizationForReport(report, [auth])?.id, 'auth_99');
+
+  const wbBytes = buildExpenseReportWorkbookUint8Array(report, samplePng, auth);
+  const wbText = Buffer.from(wbBytes).toString('utf8');
+  assert.ok(wbText.includes('xl/media/image1.png'));
+  assert.ok(wbText.includes('xl/media/image2.png'));
+  assert.ok(wbText.includes('FirmaTrabajador') && wbText.includes('FirmaSupervisor'));
+  assert.ok(wbText.includes('19 / 12 / 2026'));
+  assert.ok(wbText.includes('☑ Rechazada'));
+  assert.ok(wbText.includes('Monto no corresponde al comprobante'));
+  assert.ok(wbText.includes('KEEP-COL-D-555'));
+  assert.ok(wbText.includes('min="4" max="4"') && wbText.includes('hidden="1"'));
+
+  // 4. Web & Android parity assertions
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
+  const webExpenses = read('public', 'js', 'views-expenses.js');
+  const androidDialogs = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'components', 'ExpenseReportDialogs.kt');
+  const androidPhotoHelper = read('app', 'src', 'main', 'java', 'com', 'example', 'export', 'ExpensePhotoHelper.kt');
+  const rulesSrc = read('firestore.rules');
+
+  assert.ok(webExpenses.includes('stampReceiptPhotoCornerBadge'));
+  assert.ok(webExpenses.includes('openAuthorizationReviewModal'));
+  assert.ok(webExpenses.includes('showDocNumberInForm'));
+  assert.ok(androidDialogs.includes('ACTION_SEND_MULTIPLE'));
+  assert.ok(androidDialogs.includes('showDocNumberInForm'));
+  assert.ok(androidDialogs.includes('ExpenseAuthorizationReviewDialog'));
+  assert.ok(androidPhotoHelper.includes('stampCorrelativeCornerBadge'));
+  assert.ok(rulesSrc.includes('match /expenseAuthorizations/{authId}'));
+});
+
 
 
 

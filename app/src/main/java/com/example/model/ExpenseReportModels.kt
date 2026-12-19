@@ -70,12 +70,25 @@ enum class ExpenseReportStatus(val label: String) {
   }
 }
 
+enum class ExpenseAuthorizationStatus(val label: String) {
+  PENDIENTE("Pendiente"),
+  APROBADA("Aprobada"),
+  OBSERVADA("Observada"),
+  RECHAZADA("Rechazada");
+
+  companion object {
+    fun fromRaw(raw: String): ExpenseAuthorizationStatus =
+      entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: PENDIENTE
+  }
+}
+
 @Keep
 @IgnoreExtraProperties
 data class WorkspaceExpenseSettings(
   val defaultRecipientEmail: String = "",
   val defaultCcEmails: String = "",
   val defaultSubjectPrefix: String = "Rendición de Gastos",
+  val showDocNumberInForm: Boolean = true,
   val updatedByEmail: String = "",
 )
 
@@ -152,6 +165,8 @@ data class ExpenseReport(
   val status: String = ExpenseReportStatus.BORRADOR.name,
   val sentToEmail: String = "",
   val sentAtMillis: Long = 0L,
+  val authorizationId: String = "",
+  val approverEmail: String = "",
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
   @get:Exclude val hasPendingWrites: Boolean = false,
@@ -188,6 +203,220 @@ data class ExpenseReport(
     }
     return map
   }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ExpenseAuthorizationRequest(
+  @DocumentId val id: String = "",
+  val reportId: String = "",
+  val requesterUid: String = "",
+  val requesterEmail: String = "",
+  val requesterName: String = "",
+  val requesterRole: String = "",
+  val projectId: String = "",
+  val projectName: String = "",
+  val periodFrom: String = "",
+  val periodTo: String = "",
+  val submissionDate: String = "",
+  val totalAmount: Double = 0.0,
+  val itemCount: Int = 0,
+  val items: List<ExpenseReportItem> = emptyList(),
+  val approverEmail: String = "",
+  val approverUid: String = "",
+  val approverName: String = "",
+  val approverRole: String = "",
+  val status: String = ExpenseAuthorizationStatus.PENDIENTE.name,
+  val approverSignatureDataUrl: String = "",
+  val resolvedDateIso: String = "", // yyyy-MM-dd
+  val resolutionComment: String = "",
+  val requestedAtMillis: Long = 0L,
+  val resolvedAtMillis: Long = 0L,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+  @get:Exclude val hasPendingWrites: Boolean = false,
+) {
+  @get:Exclude
+  val resolvedStatus: ExpenseAuthorizationStatus
+    get() = ExpenseAuthorizationStatus.fromRaw(status)
+
+  @get:Exclude
+  val hasSignature: Boolean
+    get() = approverSignatureDataUrl.startsWith("data:image/png;base64,") &&
+      approverSignatureDataUrl.length > 40
+}
+
+data class ExpenseSuperiorCandidate(
+  val email: String,
+  val displayName: String,
+  val roleLabel: String,
+  val isPrimarySupervisor: Boolean,
+)
+
+data class ExpenseSuperiorResolution(
+  val candidates: List<ExpenseSuperiorCandidate>,
+  val usedAdminFallback: Boolean,
+  val isWorkerOrWarehouse: Boolean,
+)
+
+data class ExpenseReceiptPhoto(
+  val id: String = UUID.randomUUID().toString().take(12),
+  val itemNumber: Int = 1,
+  val filePath: String = "",
+  val fileName: String = "",
+  val capturedAtMillis: Long = 0L,
+)
+
+fun resolveExpenseSuperiorCandidates(
+  currentUserEmail: String,
+  currentUserUid: String,
+  effectiveRole: CollaboratorRole?,
+  effectiveAdminTier: AdminTier?,
+  isBodegueroEffective: Boolean,
+  selectedProject: Project?,
+  allProjects: List<Project>,
+  workerProfiles: List<WorkerProfile>,
+  workspaceAdminsConfig: WorkspaceAdminsConfig?,
+): ExpenseSuperiorResolution {
+  val selfEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+  val activeProjects = allProjects.filter { !it.deleted }
+  val selfFicha = workerProfiles.firstOrNull { it.normalizedEmail == selfEmail }
+  val selectedProjRole = selectedProject?.roleFor(selfEmail, currentUserUid)
+
+  val isWorkerOrBodeguero = when {
+    effectiveAdminTier != null -> false
+    effectiveRole == CollaboratorRole.SUPERVISOR -> false
+    effectiveRole == CollaboratorRole.OWNER || effectiveRole == CollaboratorRole.ADMIN -> false
+    effectiveRole == CollaboratorRole.BODEGUERO || effectiveRole == CollaboratorRole.EDITOR -> true
+    isBodegueroEffective -> true
+    selectedProjRole == CollaboratorRole.EDITOR || selectedProjRole == CollaboratorRole.BODEGUERO -> true
+    selfFicha != null && (
+      selfFicha.resolvedRole == CollaboratorRole.EDITOR ||
+        selfFicha.resolvedRole == CollaboratorRole.BODEGUERO ||
+        selfFicha.temporaryWarehouseKeeper
+      ) && !selfFicha.resolvedRole.isAdminRole && !selfFicha.resolvedRole.isSupervisorRole -> true
+    else -> false
+  }
+
+  val nameCache = linkedMapOf<String, String>()
+  workerProfiles.forEach { wp ->
+    val em = wp.normalizedEmail
+    if (em.isNotBlank() && wp.displayName.isNotBlank()) {
+      nameCache[em] = wp.displayName.trim()
+    }
+  }
+  activeProjects.forEach { p ->
+    p.memberProfiles.forEach { mp ->
+      val em = mp.email.trim().lowercase(Locale.ROOT)
+      if (em.isNotBlank() && mp.displayName.isNotBlank() && em !in nameCache) {
+        nameCache[em] = mp.displayName.trim()
+      }
+    }
+  }
+
+  fun displayNameFor(email: String): String =
+    nameCache[email]?.takeIf { it.isNotBlank() } ?: email.substringBefore("@").ifBlank { email }
+
+  val supervisorCandidates = linkedMapOf<String, ExpenseSuperiorCandidate>()
+  val supervisorProjects = if (selectedProject != null) listOf(selectedProject) else activeProjects
+  supervisorProjects.forEach { proj ->
+    val emails = buildSet {
+      proj.supervisorEmails.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.forEach(::add)
+      proj.memberProfiles.filter { it.resolvedRole == CollaboratorRole.SUPERVISOR }
+        .map { it.email.trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.forEach(::add)
+      proj.memberEmails.map { it.trim().lowercase(Locale.ROOT) }.filter { em ->
+        workerProfiles.any { it.normalizedEmail == em && it.resolvedRole == CollaboratorRole.SUPERVISOR }
+      }.forEach(::add)
+    }
+    emails.filter { it.contains("@") && it != selfEmail }.forEach { em ->
+      if (em !in supervisorCandidates) {
+        supervisorCandidates[em] = ExpenseSuperiorCandidate(
+          email = em,
+          displayName = displayNameFor(em),
+          roleLabel = "Supervisor de proyecto",
+          isPrimarySupervisor = true,
+        )
+      }
+    }
+  }
+
+  val adminCandidates = linkedMapOf<String, ExpenseSuperiorCandidate>()
+  fun putAdminCandidate(email: String, tier: AdminTier?) {
+    val em = email.trim().lowercase(Locale.ROOT)
+    if (!em.contains("@") || em == selfEmail) return
+    val label = when (tier) {
+      AdminTier.PLATINUM -> "Administrativo Platinum"
+      AdminTier.CORPORATE -> "Administrativo Corporativo"
+      AdminTier.NORMAL, null -> "Administrativo Gold"
+    }
+    val existing = adminCandidates[em]
+    if (existing == null || tier == AdminTier.PLATINUM) {
+      adminCandidates[em] = ExpenseSuperiorCandidate(
+        email = em,
+        displayName = displayNameFor(em),
+        roleLabel = label,
+        isPrimarySupervisor = false,
+      )
+    }
+  }
+
+  workspaceAdminsConfig?.platinumEmails?.forEach { putAdminCandidate(it, AdminTier.PLATINUM) }
+  workspaceAdminsConfig?.approverEmails?.forEach { em ->
+    val clean = em.trim().lowercase(Locale.ROOT)
+    val fichaTier = workerProfiles.firstOrNull { it.normalizedEmail == clean }?.resolvedAdminTier
+    putAdminCandidate(clean, fichaTier ?: AdminTier.NORMAL)
+  }
+  activeProjects.forEach { proj ->
+    if (proj.ownerEmail.isNotBlank()) {
+      putAdminCandidate(proj.ownerEmail, proj.adminTierForEmail(proj.ownerEmail) ?: AdminTier.PLATINUM)
+    }
+    proj.resolvedAdminEmails().forEach { em ->
+      putAdminCandidate(em, proj.adminTierForEmail(em))
+    }
+  }
+  workerProfiles.filter { it.resolvedRole.isAdminRole }.forEach { wp ->
+    putAdminCandidate(wp.normalizedEmail, wp.resolvedAdminTier)
+  }
+
+  return if (isWorkerOrBodeguero) {
+    if (supervisorCandidates.isNotEmpty()) {
+      ExpenseSuperiorResolution(
+        candidates = supervisorCandidates.values.sortedBy { it.displayName.lowercase(Locale.ROOT) },
+        usedAdminFallback = false,
+        isWorkerOrWarehouse = true,
+      )
+    } else {
+      ExpenseSuperiorResolution(
+        candidates = adminCandidates.values.sortedBy { it.displayName.lowercase(Locale.ROOT) },
+        usedAdminFallback = true,
+        isWorkerOrWarehouse = true,
+      )
+    }
+  } else {
+    val combined = linkedMapOf<String, ExpenseSuperiorCandidate>()
+    adminCandidates.forEach { (k, v) -> combined[k] = v }
+    supervisorCandidates.forEach { (k, v) -> if (k !in combined) combined[k] = v }
+    ExpenseSuperiorResolution(
+      candidates = combined.values.sortedBy { it.displayName.lowercase(Locale.ROOT) },
+      usedAdminFallback = false,
+      isWorkerOrWarehouse = false,
+    )
+  }
+}
+
+fun resolveEffectiveAuthorizationForReport(
+  report: ExpenseReport,
+  authorizations: List<ExpenseAuthorizationRequest>,
+): ExpenseAuthorizationRequest? {
+  val byId = report.authorizationId.trim().takeIf { it.isNotBlank() }?.let { authId ->
+    authorizations.firstOrNull { it.id == authId }
+  }
+  if (byId != null) return byId
+  val repId = report.id.trim()
+  if (repId.isBlank()) return null
+  return authorizations
+    .filter { it.reportId == repId }
+    .maxByOrNull { maxOf(it.resolvedAtMillis, it.requestedAtMillis) }
 }
 
 fun formatClpCurrency(amount: Double): String {

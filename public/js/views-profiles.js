@@ -394,7 +394,20 @@ export function renderProfilesTab(state) {
           <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
             <span style="font-size:24px;">🧾</span>
             <div style="min-width:0;flex:1;">
-              <div style="font-weight:800;font-size:15px;">Rendición de Gastos</div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="font-weight:800;font-size:15px;">Rendición de Gastos</span>
+                ${
+                  (() => {
+                    const selfEm = normalizeEmail(state.userEmail);
+                    const pendingAuths = (state.expenseAuthorizations || []).filter(
+                      (a) => normalizeEmail(a.approverEmail) === selfEm && a.status === 'PENDIENTE'
+                    ).length;
+                    return pendingAuths > 0
+                      ? `<span class="badge badge-warn">${pendingAuths} por firmar</span>`
+                      : '';
+                  })()
+                }
+              </div>
               <div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(
                 [
                   `${(state.expenseReports || []).length} guardada(s)`,

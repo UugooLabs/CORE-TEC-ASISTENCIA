@@ -63,6 +63,11 @@ object ExpenseReportExcelExporter {
     context: Context,
     report: ExpenseReport,
     signaturePngBytes: ByteArray? = null,
+    supervisorSignaturePngBytes: ByteArray? = null,
+    authorizationStatus: String = "",
+    authorizationDateIso: String = "",
+    authorizationComment: String = "",
+    approverName: String = "",
     fileName: String = defaultExportFileName(report),
   ): File {
     val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
@@ -70,6 +75,11 @@ object ExpenseReportExcelExporter {
     val bytes = buildWorkbookBytes(
       report = report,
       signaturePngBytes = if (report.includeSignature) signaturePngBytes else null,
+      supervisorSignaturePngBytes = supervisorSignaturePngBytes,
+      authorizationStatus = authorizationStatus,
+      authorizationDateIso = authorizationDateIso,
+      authorizationComment = authorizationComment,
+      approverName = approverName,
     )
     outFile.writeBytes(bytes)
     return outFile
@@ -93,18 +103,35 @@ object ExpenseReportExcelExporter {
     return bytes
   }
 
+  private fun isValidPng(bytes: ByteArray?): Boolean =
+    bytes != null &&
+      bytes.size >= 8 &&
+      bytes[0] == 0x89.toByte() &&
+      bytes[1] == 0x50.toByte() &&
+      bytes[2] == 0x4E.toByte() &&
+      bytes[3] == 0x47.toByte()
+
+  private data class EmbeddedSignaturePic(
+    val rId: String,
+    val mediaFileName: String,
+    val picId: Int,
+    val picName: String,
+    val fromCol0: Int,
+    val toCol0: Int,
+    val pngBytes: ByteArray,
+  )
+
   fun buildWorkbookBytes(
     report: ExpenseReport,
     signaturePngBytes: ByteArray? = null,
+    supervisorSignaturePngBytes: ByteArray? = null,
+    authorizationStatus: String = "",
+    authorizationDateIso: String = "",
+    authorizationComment: String = "",
+    approverName: String = "",
   ): ByteArray {
-    val validSigBytes = signaturePngBytes?.takeIf {
-      it.size >= 8 &&
-        it[0] == 0x89.toByte() &&
-        it[1] == 0x50.toByte() &&
-        it[2] == 0x4E.toByte() &&
-        it[3] == 0x47.toByte()
-    }
-    val hasSignatureImage = report.includeSignature && validSigBytes != null
+    val validWorkerSigBytes = signaturePngBytes?.takeIf { isValidPng(it) }
+    val validSupSigBytes = supervisorSignaturePngBytes?.takeIf { isValidPng(it) }
 
     val rowCount = maxOf(25, report.items.size)
     val firstItemRow = 12
@@ -123,6 +150,38 @@ object ExpenseReportExcelExporter {
     val rowSigEnd = rowCatCheck + 3
     val rowSignLine = rowCatCheck + 4
     val rowFooter = rowCatCheck + 5
+
+    val embeddedPics = buildList {
+      var idx = 1
+      if (report.includeSignature && validWorkerSigBytes != null) {
+        add(
+          EmbeddedSignaturePic(
+            rId = "rId$idx",
+            mediaFileName = "image$idx.png",
+            picId = idx + 1,
+            picName = "FirmaTrabajador",
+            fromCol0 = 0,
+            toCol0 = 3,
+            pngBytes = validWorkerSigBytes,
+          )
+        )
+        idx += 1
+      }
+      if (validSupSigBytes != null) {
+        add(
+          EmbeddedSignaturePic(
+            rId = "rId$idx",
+            mediaFileName = "image$idx.png",
+            picId = idx + 1,
+            picName = "FirmaSupervisor",
+            fromCol0 = 4,
+            toCol0 = 6,
+            pngBytes = validSupSigBytes,
+          )
+        )
+      }
+    }
+    val hasSignatureImage = embeddedPics.isNotEmpty()
 
     val sheetXml = buildWorksheetXml(
       report = report,
@@ -144,6 +203,10 @@ object ExpenseReportExcelExporter {
       rowSignLine = rowSignLine,
       rowFooter = rowFooter,
       hasSignatureImage = hasSignatureImage,
+      authorizationStatus = authorizationStatus,
+      authorizationDateIso = authorizationDateIso,
+      authorizationComment = authorizationComment,
+      approverName = approverName,
     )
 
     val out = ByteArrayOutputStream()
@@ -156,18 +219,21 @@ object ExpenseReportExcelExporter {
       writeZipEntry(zip, "xl/_rels/workbook.xml.rels", buildWorkbookRelsXml())
       writeZipEntry(zip, "xl/styles.xml", buildStylesXml())
       writeZipEntry(zip, "xl/worksheets/sheet1.xml", sheetXml)
-      if (hasSignatureImage && validSigBytes != null) {
+      if (embeddedPics.isNotEmpty()) {
         writeZipEntry(zip, "xl/worksheets/_rels/sheet1.xml.rels", buildSheetRelsXml())
         writeZipEntry(
           zip,
           "xl/drawings/drawing1.xml",
           buildSignatureDrawingXml(
+            pics = embeddedPics,
             sigStartRow0 = rowSigStart - 1,
             sigEndRow0 = rowSignLine - 1,
           ),
         )
-        writeZipEntry(zip, "xl/drawings/_rels/drawing1.xml.rels", buildDrawingRelsXml())
-        writeZipBytes(zip, "xl/media/image1.png", validSigBytes)
+        writeZipEntry(zip, "xl/drawings/_rels/drawing1.xml.rels", buildDrawingRelsXml(embeddedPics))
+        embeddedPics.forEach { pic ->
+          writeZipBytes(zip, "xl/media/${pic.mediaFileName}", pic.pngBytes)
+        }
       }
     }
     return out.toByteArray()
@@ -193,6 +259,10 @@ object ExpenseReportExcelExporter {
     rowSignLine: Int,
     rowFooter: Int,
     hasSignatureImage: Boolean,
+    authorizationStatus: String = "",
+    authorizationDateIso: String = "",
+    authorizationComment: String = "",
+    approverName: String = "",
   ): String {
     val merges = mutableListOf<String>()
     val rows = StringBuilder()
@@ -483,17 +553,44 @@ object ExpenseReportExcelExporter {
     rows.append("</row>")
 
     // Row: Reception date & status checkboxes
+    val normAuthStatus = authorizationStatus.trim().uppercase(Locale.ROOT)
+    val boxAprobada = if (normAuthStatus == "APROBADA") "☑" else "☐"
+    val boxObservada = if (normAuthStatus == "OBSERVADA") "☑" else "☐"
+    val boxRechazada = if (normAuthStatus == "RECHAZADA") "☑" else "☐"
+    val rawFormattedAuthDate = formatIsoDateToDashDdMmYyyy(authorizationDateIso)
+    val authDateText = if (rawFormattedAuthDate.contains("-")) {
+      rawFormattedAuthDate.replace("-", " / ")
+    } else {
+      "____ / ____ / ________"
+    }
     merges += "A$rowFooter:I$rowFooter"
     rows.append("""<row r="$rowFooter" ht="22" customHeight="1">""")
     rows.append(
       inlineStrCell(
         1,
         rowFooter,
-        "Fecha de recepción: ____ / ____ / ________        Estado:  ☐ Aprobada   ☐ Observada   ☐ Rechazada",
+        "Fecha de recepción: $authDateText        Estado:  $boxAprobada Aprobada   $boxObservada Observada   $boxRechazada Rechazada",
         S_FOOTER,
       )
     )
     rows.append("</row>")
+
+    val cleanComment = authorizationComment.trim()
+    if ((normAuthStatus == "OBSERVADA" || normAuthStatus == "RECHAZADA") && cleanComment.isNotEmpty()) {
+      val rowComment = rowFooter + 1
+      val reviewerSuffix = approverName.trim().takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
+      merges += "A$rowComment:I$rowComment"
+      rows.append("""<row r="$rowComment" ht="26" customHeight="1">""")
+      rows.append(
+        inlineStrCell(
+          1,
+          rowComment,
+          "Observación / Comentario$reviewerSuffix: $cleanComment",
+          S_FOOTER,
+        )
+      )
+      rows.append("</row>")
+    }
 
     val docTypesList = ExpenseDocumentType.entries.joinToString(",") { it.label }
     val categoriesList = ExpenseCategory.entries.joinToString(",") { it.label }
@@ -604,26 +701,36 @@ object ExpenseReportExcelExporter {
       """<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>""" +
       """</Relationships>"""
 
-  private fun buildDrawingRelsXml(): String =
-    """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
-      """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""" +
-      """<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>""" +
-      """</Relationships>"""
+  private fun buildDrawingRelsXml(pics: List<EmbeddedSignaturePic>): String = buildString {
+    append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+    append("""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""")
+    pics.forEach { pic ->
+      append("""<Relationship Id="${pic.rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${pic.mediaFileName}"/>""")
+    }
+    append("</Relationships>")
+  }
 
-  private fun buildSignatureDrawingXml(sigStartRow0: Int, sigEndRow0: Int): String =
-    """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
-      """<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""" +
-      """<xdr:twoCellAnchor editAs="oneCell">""" +
-      """<xdr:from><xdr:col>0</xdr:col><xdr:colOff>95250</xdr:colOff><xdr:row>$sigStartRow0</xdr:row><xdr:rowOff>19050</xdr:rowOff></xdr:from>""" +
-      """<xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>$sigEndRow0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>""" +
-      """<xdr:pic>""" +
-      """<xdr:nvPicPr><xdr:cNvPr id="2" name="FirmaTrabajador"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>""" +
-      """<xdr:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>""" +
-      """<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="685800"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>""" +
-      """</xdr:pic>""" +
-      """<xdr:clientData/>""" +
-      """</xdr:twoCellAnchor>""" +
-      """</xdr:wsDr>"""
+  private fun buildSignatureDrawingXml(
+    pics: List<EmbeddedSignaturePic>,
+    sigStartRow0: Int,
+    sigEndRow0: Int,
+  ): String = buildString {
+    append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+    append("""<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""")
+    pics.forEach { pic ->
+      append("""<xdr:twoCellAnchor editAs="oneCell">""")
+      append("""<xdr:from><xdr:col>${pic.fromCol0}</xdr:col><xdr:colOff>95250</xdr:colOff><xdr:row>$sigStartRow0</xdr:row><xdr:rowOff>19050</xdr:rowOff></xdr:from>""")
+      append("""<xdr:to><xdr:col>${pic.toCol0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>$sigEndRow0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>""")
+      append("""<xdr:pic>""")
+      append("""<xdr:nvPicPr><xdr:cNvPr id="${pic.picId}" name="${pic.picName}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>""")
+      append("""<xdr:blipFill><a:blip r:embed="${pic.rId}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>""")
+      append("""<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="685800"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>""")
+      append("""</xdr:pic>""")
+      append("""<xdr:clientData/>""")
+      append("""</xdr:twoCellAnchor>""")
+    }
+    append("</xdr:wsDr>")
+  }
 
   private fun buildStylesXml(): String =
     """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +

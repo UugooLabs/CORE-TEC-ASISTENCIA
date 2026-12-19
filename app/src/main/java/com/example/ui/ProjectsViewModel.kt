@@ -58,6 +58,9 @@ import com.example.model.ProjectType
 import com.example.model.RolePreviewOption
 import com.example.model.STANDALONE_BODEGA_PROJECT_ID
 import com.example.model.STANDALONE_OFICINA_PROJECT_ID
+import com.example.model.ExpenseAuthorizationRequest
+import com.example.model.ExpenseAuthorizationStatus
+import com.example.model.ExpenseReceiptPhoto
 import com.example.model.ExpenseReport
 import com.example.model.UserExpenseProfile
 import com.example.model.WorkerProfile
@@ -505,6 +508,26 @@ class ProjectsViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = emptyList(),
+      )
+
+  val expenseAuthorizationsState: StateFlow<List<ExpenseAuthorizationRequest>> =
+    repository.observeExpenseAuthorizations(currentUserId, currentUserEmail)
+      .catch { error ->
+        Log.w(TAG, "Error observing expense authorizations", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val expenseReceiptPhotosState: StateFlow<Map<String, List<ExpenseReceiptPhoto>>> =
+    preferencesStore.expenseReceiptPhotosByReport
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyMap(),
       )
 
   private val _rolePreviewOption = MutableStateFlow<RolePreviewOption?>(null)
@@ -5603,10 +5626,11 @@ class ProjectsViewModel(
     defaultRecipientEmail: String,
     defaultCcEmails: String,
     defaultSubjectPrefix: String,
+    showDocNumberInForm: Boolean,
     onSuccess: () -> Unit = {},
   ) {
     if (!effectiveCapabilities.value.isPlatinumEffective) {
-      _feedbackMessage.value = "Solo Administrativo Platinum puede configurar el correo por defecto."
+      _feedbackMessage.value = "Solo Administrativo Platinum puede configurar estas opciones."
       return
     }
     val allProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
@@ -5617,13 +5641,14 @@ class ProjectsViewModel(
           defaultRecipientEmail = defaultRecipientEmail,
           defaultCcEmails = defaultCcEmails,
           defaultSubjectPrefix = defaultSubjectPrefix,
+          showDocNumberInForm = showDocNumberInForm,
         ),
         adminProjects = allProjects,
       )
       _isMutating.value = false
       result
         .onSuccess {
-          _feedbackMessage.value = "Correo destino de rendiciones guardado"
+          _feedbackMessage.value = "Configuración de rendiciones guardada"
           onSuccess()
         }
         .onFailure { error ->
@@ -5690,6 +5715,87 @@ class ProjectsViewModel(
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo eliminar la rendición"
         }
+    }
+  }
+
+  fun sendExpenseAuthorizationRequest(
+    report: ExpenseReport,
+    approverEmail: String,
+    approverName: String,
+    approverRole: String,
+    localPhotoKey: String = "",
+    onSuccess: (ExpenseAuthorizationRequest) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.sendExpenseAuthorizationRequest(
+        report = report,
+        approverEmail = approverEmail,
+        approverName = approverName,
+        approverRole = approverRole,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess { created ->
+          if (localPhotoKey.isNotBlank() && created.reportId.isNotBlank()) {
+            preferencesStore.migrateExpenseReceiptPhotos(localPhotoKey, created.reportId)
+          }
+          _feedbackMessage.value = "Solicitud de autorización enviada a ${created.approverName.ifBlank { created.approverEmail }}"
+          onSuccess(created)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo enviar la solicitud de autorización"
+        }
+    }
+  }
+
+  fun resolveExpenseAuthorization(
+    authorizationId: String,
+    status: ExpenseAuthorizationStatus,
+    approverSignatureDataUrl: String,
+    resolutionComment: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val profile = userExpenseProfileState.value
+    val resolvedName = profile.workerName.ifBlank { currentUserDisplayName }
+    val resolvedRole = profile.workerRole.ifBlank { effectiveCapabilities.value.statusLabel.ifBlank { "Supervisor" } }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.resolveExpenseAuthorization(
+        authorizationId = authorizationId,
+        status = status,
+        approverSignatureDataUrl = approverSignatureDataUrl,
+        resolutionComment = resolutionComment,
+        approverName = resolvedName,
+        approverRole = resolvedRole,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          val verb = when (status) {
+            ExpenseAuthorizationStatus.APROBADA -> "aprobada"
+            ExpenseAuthorizationStatus.OBSERVADA -> "marcada con observaciones"
+            ExpenseAuthorizationStatus.RECHAZADA -> "rechazada"
+            ExpenseAuthorizationStatus.PENDIENTE -> "actualizada"
+          }
+          _feedbackMessage.value = "Rendición $verb con firma y fecha automática"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo registrar la autorización"
+        }
+    }
+  }
+
+  fun saveExpenseReceiptPhotos(reportKey: String, photos: List<ExpenseReceiptPhoto>) {
+    viewModelScope.launch {
+      preferencesStore.saveExpenseReceiptPhotosForReport(reportKey, photos)
+    }
+  }
+
+  fun migrateExpenseReceiptPhotos(fromKey: String, toKey: String) {
+    viewModelScope.launch {
+      preferencesStore.migrateExpenseReceiptPhotos(fromKey, toKey)
     }
   }
 

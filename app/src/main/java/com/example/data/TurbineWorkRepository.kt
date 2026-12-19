@@ -61,6 +61,8 @@ import com.example.model.TaskVoiceNote
 import com.example.model.UserAttendanceMarkingSetting
 import com.example.model.WorkerProfile
 import com.example.model.WorkerProjectAssignment
+import com.example.model.ExpenseAuthorizationRequest
+import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseCategory
 import com.example.model.ExpenseDocumentType
 import com.example.model.ExpenseReport
@@ -70,6 +72,7 @@ import com.example.model.UserExpenseProfile
 import com.example.model.WorkspaceAdminsConfig
 import com.example.model.WorkspaceCodeCatalog
 import com.example.model.WorkspaceExpenseSettings
+import com.example.model.currentTodayDateKey
 import com.example.model.attendanceDocId
 import com.example.model.attendanceMemberKeyId
 import com.example.model.calculateHoistPercent
@@ -10367,6 +10370,9 @@ class TurbineWorkRepository(
   private fun userExpenseReportsCollection(uid: String) =
     db.collection("users").document(uid).collection("expenseReports")
 
+  private fun expenseAuthorizationsCollection() =
+    db.collection("expenseAuthorizations")
+
   fun observeWorkspaceExpenseSettings(): Flow<WorkspaceExpenseSettings> = flow {
     val uid = auth.currentUser?.uid
     if (uid.isNullOrBlank()) {
@@ -10387,6 +10393,7 @@ class TurbineWorkRepository(
               defaultCcEmails = snapshot.getString("defaultCcEmails").orEmpty().trim(),
               defaultSubjectPrefix = snapshot.getString("defaultSubjectPrefix").orEmpty().trim()
                 .ifBlank { "Rendición de Gastos" },
+              showDocNumberInForm = snapshot.getBoolean("showDocNumberInForm") ?: true,
               updatedByEmail = snapshot.getString("updatedByEmail").orEmpty().trim(),
             )
           }
@@ -10433,6 +10440,7 @@ class TurbineWorkRepository(
           "defaultRecipientEmail" to cleanRecipient,
           "defaultCcEmails" to cleanCc,
           "defaultSubjectPrefix" to cleanPrefix,
+          "showDocNumberInForm" to settings.showDocNumberInForm,
           "updatedByEmail" to actorEmail.take(120),
           "createdAt" to FieldValue.serverTimestamp(),
           "updatedAt" to FieldValue.serverTimestamp(),
@@ -10444,6 +10452,7 @@ class TurbineWorkRepository(
           "defaultRecipientEmail" to cleanRecipient,
           "defaultCcEmails" to cleanCc,
           "defaultSubjectPrefix" to cleanPrefix,
+          "showDocNumberInForm" to settings.showDocNumberInForm,
           "updatedByEmail" to actorEmail.take(120),
           "updatedAt" to FieldValue.serverTimestamp(),
         )
@@ -10454,6 +10463,7 @@ class TurbineWorkRepository(
           defaultRecipientEmail = cleanRecipient,
           defaultCcEmails = cleanCc,
           defaultSubjectPrefix = cleanPrefix,
+          showDocNumberInForm = settings.showDocNumberInForm,
           updatedByEmail = actorEmail.take(120),
         )
       )
@@ -10605,6 +10615,8 @@ class TurbineWorkRepository(
                 status = ExpenseReportStatus.fromRaw(doc.getString("status").orEmpty()).name,
                 sentToEmail = doc.getString("sentToEmail").orEmpty(),
                 sentAtMillis = (doc.get("sentAtMillis") as? Number)?.toLong() ?: 0L,
+                authorizationId = doc.getString("authorizationId").orEmpty(),
+                approverEmail = doc.getString("approverEmail").orEmpty(),
                 createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
                 updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
                 hasPendingWrites = doc.metadata.hasPendingWrites(),
@@ -10652,6 +10664,8 @@ class TurbineWorkRepository(
         "status" to report.resolvedStatus.name,
         "sentToEmail" to report.sentToEmail.trim().take(120),
         "sentAtMillis" to report.sentAtMillis.coerceAtLeast(0L),
+        "authorizationId" to report.authorizationId.trim().take(128),
+        "approverEmail" to report.approverEmail.trim().lowercase(Locale.ROOT).take(120),
         "updatedAt" to FieldValue.serverTimestamp(),
       )
       if (existing?.exists() != true) {
@@ -10675,6 +10689,261 @@ class TurbineWorkRepository(
     val path = "users/$uid/expenseReports/$cleanId"
     return try {
       userExpenseReportsCollection(uid).document(cleanId).delete().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  private fun parseExpenseAuthorizationSnapshot(doc: DocumentSnapshot): ExpenseAuthorizationRequest? =
+    runCatching {
+      @Suppress("UNCHECKED_CAST")
+      val rawItems = (doc.get("items") as? List<*>) ?: emptyList<Any>()
+      val parsedItems = rawItems.mapNotNull { entry ->
+        val map = entry as? Map<*, *> ?: return@mapNotNull null
+        ExpenseReportItem(
+          id = (map["id"] as? String).orEmpty().ifBlank { UUID.randomUUID().toString().take(12) },
+          date = (map["date"] as? String).orEmpty(),
+          docType = ExpenseDocumentType.fromRaw((map["docType"] as? String).orEmpty()).label,
+          docNumber = (map["docNumber"] as? String).orEmpty(),
+          vendor = (map["vendor"] as? String).orEmpty(),
+          category = ExpenseCategory.fromRaw((map["category"] as? String).orEmpty()).label,
+          description = (map["description"] as? String).orEmpty(),
+          amount = (map["amount"] as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+          hasReceipt = (map["hasReceipt"] as? Boolean) ?: true,
+        )
+      }
+      ExpenseAuthorizationRequest(
+        id = doc.id,
+        reportId = doc.getString("reportId").orEmpty(),
+        requesterUid = doc.getString("requesterUid").orEmpty(),
+        requesterEmail = doc.getString("requesterEmail").orEmpty(),
+        requesterName = doc.getString("requesterName").orEmpty(),
+        requesterRole = doc.getString("requesterRole").orEmpty(),
+        projectId = doc.getString("projectId").orEmpty(),
+        projectName = doc.getString("projectName").orEmpty(),
+        periodFrom = doc.getString("periodFrom").orEmpty(),
+        periodTo = doc.getString("periodTo").orEmpty(),
+        submissionDate = doc.getString("submissionDate").orEmpty(),
+        totalAmount = (doc.get("totalAmount") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+        itemCount = (doc.get("itemCount") as? Number)?.toInt() ?: parsedItems.size,
+        items = parsedItems,
+        approverEmail = doc.getString("approverEmail").orEmpty(),
+        approverUid = doc.getString("approverUid").orEmpty(),
+        approverName = doc.getString("approverName").orEmpty(),
+        approverRole = doc.getString("approverRole").orEmpty(),
+        status = ExpenseAuthorizationStatus.fromRaw(doc.getString("status").orEmpty()).name,
+        approverSignatureDataUrl = doc.getString("approverSignatureDataUrl").orEmpty(),
+        resolvedDateIso = doc.getString("resolvedDateIso").orEmpty(),
+        resolutionComment = doc.getString("resolutionComment").orEmpty(),
+        requestedAtMillis = (doc.get("requestedAtMillis") as? Number)?.toLong() ?: 0L,
+        resolvedAtMillis = (doc.get("resolvedAtMillis") as? Number)?.toLong() ?: 0L,
+        createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+        updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+        hasPendingWrites = doc.metadata.hasPendingWrites(),
+      )
+    }.getOrNull()
+
+  fun observeExpenseAuthorizations(uid: String, email: String): Flow<List<ExpenseAuthorizationRequest>> {
+    val cleanUid = uid.trim()
+    val cleanEmail = email.trim().lowercase(Locale.ROOT)
+    if (cleanUid.isBlank() || cleanEmail.isBlank() || auth.currentUser?.uid != cleanUid) {
+      return flow { emit(emptyList()) }
+    }
+    val sentFlow = expenseAuthorizationsCollection()
+      .whereEqualTo("requesterUid", cleanUid)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap -> snap.documents.mapNotNull(::parseExpenseAuthorizationSnapshot) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, "expenseAuthorizations(sent)", cleanUid)
+        emit(emptyList())
+      }
+
+    val incomingFlow = expenseAuthorizationsCollection()
+      .whereEqualTo("approverEmail", cleanEmail)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap -> snap.documents.mapNotNull(::parseExpenseAuthorizationSnapshot) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, "expenseAuthorizations(incoming)", cleanUid)
+        emit(emptyList())
+      }
+
+    return combine(sentFlow, incomingFlow) { sent, incoming ->
+      (incoming + sent)
+        .distinctBy { it.id }
+        .sortedByDescending { maxOf(it.resolvedAtMillis, it.requestedAtMillis) }
+    }
+  }
+
+  suspend fun sendExpenseAuthorizationRequest(
+    report: ExpenseReport,
+    approverEmail: String,
+    approverName: String,
+    approverRole: String,
+  ): Result<ExpenseAuthorizationRequest> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val targetEmail = approverEmail.trim().lowercase(Locale.ROOT)
+    if (!targetEmail.contains("@")) {
+      return Result.failure(IllegalArgumentException("Selecciona un superior válido con correo."))
+    }
+    if (targetEmail == actorEmail) {
+      return Result.failure(IllegalArgumentException("No puedes seleccionarte a ti mismo para autorizar."))
+    }
+
+    val savedReportId = if (report.id.isNotBlank()) {
+      report.id.trim().take(128)
+    } else {
+      val saveRes = saveExpenseReport(report.copy(approverEmail = targetEmail))
+      saveRes.getOrElse { return Result.failure(it) }
+    }
+
+    val authId = "expauth_${savedReportId.take(64)}_${System.currentTimeMillis().toString().takeLast(6)}"
+    val path = "expenseAuthorizations/$authId"
+    return try {
+      val cleanItems = report.items.take(100)
+      val total = cleanItems.sumOf { it.amount.coerceIn(0.0, 1_000_000_000.0) }
+      val nowMs = System.currentTimeMillis()
+      val payload = mapOf(
+        "reportId" to savedReportId,
+        "requesterUid" to uid,
+        "requesterEmail" to actorEmail.take(120),
+        "requesterName" to report.workerName.trim().take(100),
+        "requesterRole" to report.workerRole.trim().take(80),
+        "projectId" to report.projectId.trim().take(128),
+        "projectName" to report.projectName.trim().take(120),
+        "periodFrom" to sanitizeIsoDateKey(report.periodFrom),
+        "periodTo" to sanitizeIsoDateKey(report.periodTo),
+        "submissionDate" to sanitizeIsoDateKey(report.submissionDate),
+        "totalAmount" to total,
+        "itemCount" to cleanItems.size,
+        "items" to cleanItems.map { it.toMap() },
+        "approverEmail" to targetEmail.take(120),
+        "approverUid" to "",
+        "approverName" to approverName.trim().take(100),
+        "approverRole" to approverRole.trim().take(80),
+        "status" to ExpenseAuthorizationStatus.PENDIENTE.name,
+        "approverSignatureDataUrl" to "",
+        "resolvedDateIso" to "",
+        "resolutionComment" to "",
+        "requestedAtMillis" to nowMs,
+        "resolvedAtMillis" to 0L,
+        "createdAt" to FieldValue.serverTimestamp(),
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      expenseAuthorizationsCollection().document(authId).set(payload).awaitQueued()
+      // Link authorizationId onto requester's own report
+      val reportDocRef = userExpenseReportsCollection(uid).document(savedReportId)
+      val repExisting = getDocumentCacheFirstOrNull(reportDocRef)
+      if (repExisting?.exists() == true) {
+        reportDocRef.update(
+          mapOf(
+            "authorizationId" to authId,
+            "approverEmail" to targetEmail.take(120),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+      }
+      Result.success(
+        ExpenseAuthorizationRequest(
+          id = authId,
+          reportId = savedReportId,
+          requesterUid = uid,
+          requesterEmail = actorEmail,
+          requesterName = report.workerName.trim(),
+          requesterRole = report.workerRole.trim(),
+          projectId = report.projectId.trim(),
+          projectName = report.projectName.trim(),
+          periodFrom = sanitizeIsoDateKey(report.periodFrom),
+          periodTo = sanitizeIsoDateKey(report.periodTo),
+          submissionDate = sanitizeIsoDateKey(report.submissionDate),
+          totalAmount = total,
+          itemCount = cleanItems.size,
+          items = cleanItems,
+          approverEmail = targetEmail,
+          approverName = approverName.trim(),
+          approverRole = approverRole.trim(),
+          status = ExpenseAuthorizationStatus.PENDIENTE.name,
+          requestedAtMillis = nowMs,
+        )
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun resolveExpenseAuthorization(
+    authorizationId: String,
+    status: ExpenseAuthorizationStatus,
+    approverSignatureDataUrl: String,
+    resolutionComment: String,
+    approverName: String,
+    approverRole: String,
+  ): Result<Unit> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val cleanId = authorizationId.trim()
+    if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Solicitud inválida."))
+    if (status == ExpenseAuthorizationStatus.PENDIENTE) {
+      return Result.failure(IllegalArgumentException("Selecciona Aprobada, Observada o Rechazada."))
+    }
+    val cleanSig = approverSignatureDataUrl.trim().take(350_000)
+    if (!cleanSig.startsWith("data:image/png;base64,") || cleanSig.length <= 40) {
+      return Result.failure(IllegalArgumentException("Se requiere la firma del superior para autorizar."))
+    }
+    val cleanComment = resolutionComment.trim().take(400)
+    if ((status == ExpenseAuthorizationStatus.OBSERVADA || status == ExpenseAuthorizationStatus.RECHAZADA) &&
+      cleanComment.isBlank()
+    ) {
+      return Result.failure(IllegalArgumentException("Ingresa un comentario al observar o rechazar."))
+    }
+
+    val path = "expenseAuthorizations/$cleanId"
+    return try {
+      val docRef = expenseAuthorizationsCollection().document(cleanId)
+      val snap = getDocumentCacheFirstOrNull(docRef)
+      val existingApprover = snap?.getString("approverEmail")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+      if (snap != null && snap.exists() && existingApprover != actorEmail) {
+        return Result.failure(IllegalStateException("Solo el superior asignado puede firmar esta autorización."))
+      }
+      val todayIso = currentTodayDateKey()
+      val nowMs = System.currentTimeMillis()
+      val updates = mapOf(
+        "approverUid" to uid,
+        "approverName" to approverName.trim().take(100),
+        "approverRole" to approverRole.trim().take(80),
+        "status" to status.name,
+        "approverSignatureDataUrl" to cleanSig,
+        "resolvedDateIso" to todayIso,
+        "resolutionComment" to cleanComment,
+        "resolvedAtMillis" to nowMs,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      docRef.update(updates).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteExpenseAuthorization(authorizationId: String): Result<Unit> {
+    runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val cleanId = authorizationId.trim()
+    if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("ID inválido."))
+    val path = "expenseAuthorizations/$cleanId"
+    return try {
+      expenseAuthorizationsCollection().document(cleanId).delete().awaitQueued()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e

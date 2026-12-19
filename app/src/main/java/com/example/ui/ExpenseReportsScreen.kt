@@ -1,10 +1,14 @@
 package com.example.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -35,14 +39,17 @@ import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -70,9 +77,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -81,20 +90,31 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import com.example.export.ExpensePhotoHelper
 import com.example.export.ExpenseReportExcelExporter
+import com.example.model.ExpenseAuthorizationRequest
+import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseCategory
+import com.example.model.ExpenseReceiptPhoto
 import com.example.model.ExpenseReport
 import com.example.model.ExpenseReportItem
 import com.example.model.ExpenseReportStatus
+import com.example.model.ExpenseSuperiorCandidate
+import com.example.model.ExpenseSuperiorResolution
 import com.example.model.Project
 import com.example.model.UserExpenseProfile
 import com.example.model.WorkspaceExpenseSettings
 import com.example.model.currentTodayDateKey
 import com.example.model.formatClpCurrency
 import com.example.model.formatIsoDateToDashDdMmYyyy
+import com.example.model.resolveEffectiveAuthorizationForReport
+import com.example.model.resolveExpenseSuperiorCandidates
 import com.example.model.resolveWorkerProfileForIdentity
+import com.example.ui.components.ExpenseAuthorizationReviewDialog
 import com.example.ui.components.ExpenseExcelReadyDialog
 import com.example.ui.components.ExpenseItemEditorDialog
 import com.example.ui.components.ExpenseSendEmailDialog
@@ -106,8 +126,13 @@ import com.example.ui.components.formatUtcMillisToIsoDateKey
 import com.example.ui.components.isoDateKeyToUtcMillis
 import com.example.ui.components.parseClpInputAmount
 import java.io.File
+import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.roundToLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class ExpenseDateTarget {
   PERIOD_FROM,
@@ -134,11 +159,15 @@ fun ExpenseReportsScreen(
     ((projectsState as? UiState.Success)?.data ?: emptyList()).filter { !it.deleted }
   }
   val workerProfiles by viewModel.workerProfilesState.collectAsStateWithLifecycle()
+  val workspaceAdminsConfig by viewModel.workspaceAdminsConfig.collectAsStateWithLifecycle()
   val expenseSettings by viewModel.workspaceExpenseSettings.collectAsStateWithLifecycle()
   val userExpenseProfile by viewModel.userExpenseProfileState.collectAsStateWithLifecycle()
   val savedReports by viewModel.expenseReportsState.collectAsStateWithLifecycle()
+  val authorizations by viewModel.expenseAuthorizationsState.collectAsStateWithLifecycle()
+  val receiptPhotosMap by viewModel.expenseReceiptPhotosState.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
+  val coroutineScope = rememberCoroutineScope()
 
   val myWorkerProfile = remember(workerProfiles, userEmail) {
     resolveWorkerProfileForIdentity(workerProfiles, userEmail, userDisplayName)
@@ -146,8 +175,18 @@ fun ExpenseReportsScreen(
   val signatureBitmap = remember(userExpenseProfile.signatureDataUrl) {
     decodeSignatureDataUrlToImageBitmap(userExpenseProfile.signatureDataUrl)
   }
+  val incomingAuthorizations = remember(authorizations, userEmail) {
+    authorizations
+      .filter { it.approverEmail.equals(userEmail.trim(), ignoreCase = true) }
+      .sortedWith(
+        compareBy<ExpenseAuthorizationRequest> {
+          if (it.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE) 0 else 1
+        }.thenByDescending { maxOf(it.resolvedAtMillis, it.requestedAtMillis) },
+      )
+  }
 
   var editingReport by remember { mutableStateOf<ExpenseReport?>(null) }
+  var localDraftPhotoSessionId by remember { mutableStateOf(UUID.randomUUID().toString().take(8)) }
   var advanceInputText by remember { mutableStateOf("") }
   var showSignatureDialog by remember { mutableStateOf(false) }
   var showPlatinumSettingsDialog by remember { mutableStateOf(false) }
@@ -158,6 +197,111 @@ fun ExpenseReportsScreen(
   var generatedExcelForDialog by remember { mutableStateOf<File?>(null) }
   var generatedExcelForEmail by remember { mutableStateOf<File?>(null) }
   var pendingSaveToDeviceBytes by remember { mutableStateOf<ByteArray?>(null) }
+  var reviewingAuthorization by remember { mutableStateOf<ExpenseAuthorizationRequest?>(null) }
+  var selectedSuperiorEmail by remember { mutableStateOf("") }
+  var selectedPhotoItemNumber by remember { mutableStateOf(1) }
+  var isProcessingPhoto by remember { mutableStateOf(false) }
+  var pendingCameraTempFile by remember { mutableStateOf<File?>(null) }
+  var pendingCameraTempUri by remember { mutableStateOf<Uri?>(null) }
+  var pendingCameraItemNumber by remember { mutableStateOf(1) }
+
+  val localDraftPhotoKey = remember(localDraftPhotoSessionId) { "draft_$localDraftPhotoSessionId" }
+  val activePhotoKey = editingReport?.id?.takeIf { it.isNotBlank() } ?: localDraftPhotoKey
+  val activeReportPhotos = remember(receiptPhotosMap, activePhotoKey) {
+    (receiptPhotosMap[activePhotoKey] ?: emptyList())
+      .sortedWith(compareBy<ExpenseReceiptPhoto> { it.itemNumber }.thenBy { it.capturedAtMillis })
+  }
+
+  fun processSelectedPhotoUri(sourceUri: Uri, itemNumber: Int, tempCameraFile: File?) {
+    val active = editingReport ?: return
+    val photoKey = active.id.ifBlank { localDraftPhotoKey }
+    isProcessingPhoto = true
+    coroutineScope.launch {
+      val result = withContext(Dispatchers.IO) {
+        ExpensePhotoHelper.stampAndSaveReceiptPhoto(
+          context = context,
+          sourceUri = sourceUri,
+          itemNumber = itemNumber,
+          reportSlug = active.projectName.ifBlank { active.workerName },
+          tempCameraFileToDelete = tempCameraFile,
+        )
+      }
+      isProcessingPhoto = false
+      result.onSuccess { stamped ->
+        val existingList = receiptPhotosMap[photoKey] ?: emptyList()
+        val updatedList = existingList + stamped.photo
+        viewModel.saveExpenseReceiptPhotos(photoKey, updatedList)
+        val nextNum = ((updatedList.maxOfOrNull { it.itemNumber } ?: itemNumber) + 1)
+          .coerceAtMost(maxOf(active.items.size + 1, itemNumber + 1))
+        selectedPhotoItemNumber = nextNum
+        val galleryMsg = if (stamped.savedToGallery) " y guardada en galería" else ""
+        Toast.makeText(
+          context,
+          "Foto #${stamped.photo.itemNumber} numerada$galleryMsg",
+          Toast.LENGTH_SHORT,
+        ).show()
+      }.onFailure { err ->
+        Toast.makeText(
+          context,
+          "Error al procesar la foto: ${err.localizedMessage ?: "error"}",
+          Toast.LENGTH_LONG,
+        ).show()
+      }
+    }
+  }
+
+  val takePictureLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.TakePicture(),
+  ) { success ->
+    val tempFile = pendingCameraTempFile
+    val tempUri = pendingCameraTempUri
+    val capturedItemNum = pendingCameraItemNumber
+    pendingCameraTempFile = null
+    pendingCameraTempUri = null
+    if (success && tempUri != null) {
+      processSelectedPhotoUri(tempUri, capturedItemNum, tempFile)
+    } else if (tempFile != null && tempFile.exists()) {
+      runCatching { tempFile.delete() }
+    }
+  }
+
+  fun launchCameraCapture(itemNumber: Int) {
+    runCatching {
+      val (tempFile, uri) = ExpensePhotoHelper.createTempCameraUri(context)
+      pendingCameraTempFile = tempFile
+      pendingCameraTempUri = uri
+      pendingCameraItemNumber = itemNumber
+      takePictureLauncher.launch(uri)
+    }.onFailure { err ->
+      Toast.makeText(
+        context,
+        "No se pudo abrir la cámara: ${err.localizedMessage ?: "error"}",
+        Toast.LENGTH_LONG,
+      ).show()
+    }
+  }
+
+  val cameraPermissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) { granted ->
+    if (granted) {
+      launchCameraCapture(selectedPhotoItemNumber)
+    } else {
+      Toast.makeText(
+        context,
+        "Se requiere permiso de cámara para fotografiar boletas",
+        Toast.LENGTH_LONG,
+      ).show()
+    }
+  }
+
+  val pickPhotoLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) {
+      processSelectedPhotoUri(uri, selectedPhotoItemNumber, null)
+    }
+  }
 
   val createDocumentLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.CreateDocument(ExpenseReportExcelExporter.XLSX_MIME_TYPE),
@@ -216,6 +360,9 @@ fun ExpenseReportsScreen(
       includeSignature = userExpenseProfile.hasSignature,
       status = ExpenseReportStatus.BORRADOR.name,
     )
+    localDraftPhotoSessionId = UUID.randomUUID().toString().take(8)
+    selectedSuperiorEmail = ""
+    selectedPhotoItemNumber = 1
     advanceInputText = ""
     editingReport = fresh
   }
@@ -226,6 +373,10 @@ fun ExpenseReportsScreen(
     } else {
       ""
     }
+    selectedSuperiorEmail = report.approverEmail
+    val existingPhotos = receiptPhotosMap[report.id] ?: emptyList()
+    selectedPhotoItemNumber = ((existingPhotos.maxOfOrNull { it.itemNumber } ?: 0) + 1)
+      .coerceIn(1, maxOf(1, report.items.size + 1))
     editingReport = report
   }
 
@@ -234,6 +385,7 @@ fun ExpenseReportsScreen(
     showFeedback: Boolean = true,
     onSaved: (ExpenseReport) -> Unit = {},
   ) {
+    val wasBlankId = report.id.isBlank()
     // Sync worker's default name/RUT/cargo to profile if updated
     if (report.workerName != userExpenseProfile.workerName ||
       report.workerRut != userExpenseProfile.workerRut ||
@@ -251,6 +403,9 @@ fun ExpenseReportsScreen(
       report = report,
       showFeedback = showFeedback,
       onSuccess = { savedId ->
+        if (wasBlankId && savedId.isNotBlank()) {
+          viewModel.migrateExpenseReceiptPhotos(localDraftPhotoKey, savedId)
+        }
         val updated = report.copy(id = savedId)
         editingReport = updated
         onSaved(updated)
@@ -259,16 +414,23 @@ fun ExpenseReportsScreen(
   }
 
   fun buildExcelFileFor(report: ExpenseReport): File? {
+    val effectiveAuth = resolveEffectiveAuthorizationForReport(report, authorizations)
     return runCatching {
       val sigBytes = if (report.includeSignature && userExpenseProfile.hasSignature) {
         ExpenseReportExcelExporter.decodePngDataUrl(userExpenseProfile.signatureDataUrl)
       } else {
         null
       }
+      val supSigBytes = ExpenseReportExcelExporter.decodePngDataUrl(effectiveAuth?.approverSignatureDataUrl)
       ExpenseReportExcelExporter.writeWorkbookToCache(
         context = context,
         report = report,
         signaturePngBytes = sigBytes,
+        supervisorSignaturePngBytes = supSigBytes,
+        authorizationStatus = effectiveAuth?.status.orEmpty(),
+        authorizationDateIso = effectiveAuth?.resolvedDateIso.orEmpty(),
+        authorizationComment = effectiveAuth?.resolutionComment.orEmpty(),
+        approverName = effectiveAuth?.approverName.orEmpty(),
       )
     }.onFailure { err ->
       Toast.makeText(
@@ -339,12 +501,16 @@ fun ExpenseReportsScreen(
     if (currentReport == null) {
       ExpenseReportsListContent(
         savedReports = savedReports,
+        authorizations = authorizations,
+        incomingAuthorizations = incomingAuthorizations,
+        receiptPhotosMap = receiptPhotosMap,
         userExpenseProfile = userExpenseProfile,
         signatureBitmap = signatureBitmap,
         expenseSettings = expenseSettings,
         isPlatinum = capabilities.isPlatinumEffective,
         onOpenSignatureDialog = { showSignatureDialog = true },
         onOpenPlatinumSettings = { showPlatinumSettingsDialog = true },
+        onOpenReviewAuthorization = { reviewingAuthorization = it },
         onNewReport = { startNewReport() },
         onSelectReport = { openExistingReport(it) },
         onDeleteReport = { deleteTarget = it },
@@ -353,6 +519,36 @@ fun ExpenseReportsScreen(
           .padding(innerPadding),
       )
     } else {
+      val selectedProjForReport = remember(activeProjects, currentReport.projectId, currentReport.projectName) {
+        activeProjects.firstOrNull { it.id == currentReport.projectId }
+          ?: activeProjects.firstOrNull { it.name.equals(currentReport.projectName, ignoreCase = true) }
+      }
+      val superiorResolution = remember(
+        userEmail,
+        userId,
+        capabilities.activePreview,
+        capabilities.effectiveAdminTier,
+        capabilities.isBodegueroEffective,
+        selectedProjForReport,
+        activeProjects,
+        workerProfiles,
+        workspaceAdminsConfig,
+      ) {
+        resolveExpenseSuperiorCandidates(
+          currentUserEmail = userEmail,
+          currentUserUid = userId,
+          effectiveRole = capabilities.activePreview?.simulatedRole,
+          effectiveAdminTier = capabilities.effectiveAdminTier,
+          isBodegueroEffective = capabilities.isBodegueroEffective,
+          selectedProject = selectedProjForReport,
+          allProjects = activeProjects,
+          workerProfiles = workerProfiles,
+          workspaceAdminsConfig = workspaceAdminsConfig,
+        )
+      }
+      val effectiveAuth = remember(currentReport, authorizations) {
+        resolveEffectiveAuthorizationForReport(currentReport, authorizations)
+      }
       ExpenseReportEditorContent(
         report = currentReport,
         advanceInputText = advanceInputText,
@@ -360,6 +556,16 @@ fun ExpenseReportsScreen(
         userExpenseProfile = userExpenseProfile,
         signatureBitmap = signatureBitmap,
         expenseSettings = expenseSettings,
+        superiorResolution = superiorResolution,
+        selectedSuperiorEmail = selectedSuperiorEmail.ifBlank {
+          currentReport.approverEmail.ifBlank {
+            superiorResolution.candidates.firstOrNull()?.email.orEmpty()
+          }
+        },
+        effectiveAuthorization = effectiveAuth,
+        reportPhotos = activeReportPhotos,
+        selectedPhotoItemNumber = selectedPhotoItemNumber,
+        isProcessingPhoto = isProcessingPhoto,
         isMutating = isMutating,
         onUpdateReport = { editingReport = it },
         onAdvanceInputChange = { raw ->
@@ -380,6 +586,45 @@ fun ExpenseReportsScreen(
           editingReport = currentReport.copy(
             items = currentReport.items.filterNot { it.id == item.id },
           )
+        },
+        onSelectSuperior = { selectedSuperiorEmail = it.email },
+        onRequestAuthorization = { candidate ->
+          persistCurrentReport(currentReport, showFeedback = false) { saved ->
+            viewModel.sendExpenseAuthorizationRequest(
+              report = saved,
+              approverEmail = candidate.email,
+              approverName = candidate.displayName,
+              approverRole = candidate.roleLabel,
+              localPhotoKey = activePhotoKey,
+              onSuccess = { created ->
+                editingReport = saved.copy(
+                  authorizationId = created.id,
+                  approverEmail = created.approverEmail,
+                )
+              },
+            )
+          }
+        },
+        onSelectPhotoItemNumber = { selectedPhotoItemNumber = it },
+        onCapturePhoto = {
+          val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA,
+          ) == PackageManager.PERMISSION_GRANTED
+          if (granted) {
+            launchCameraCapture(selectedPhotoItemNumber)
+          } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+          }
+        },
+        onPickGalleryPhoto = {
+          pickPhotoLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+          )
+        },
+        onDeletePhoto = { photo ->
+          val updated = activeReportPhotos.filterNot { it.id == photo.id }
+          viewModel.saveExpenseReceiptPhotos(activePhotoKey, updated)
         },
         onOpenSignatureDialog = { showSignatureDialog = true },
         onClearSavedSignature = {
@@ -446,12 +691,32 @@ fun ExpenseReportsScreen(
       currentSettings = expenseSettings,
       isSaving = isMutating,
       onDismiss = { showPlatinumSettingsDialog = false },
-      onSave = { recipient, cc, prefix ->
+      onSave = { recipient, cc, prefix, showDocNumber ->
         viewModel.saveWorkspaceExpenseSettings(
           defaultRecipientEmail = recipient,
           defaultCcEmails = cc,
           defaultSubjectPrefix = prefix,
+          showDocNumberInForm = showDocNumber,
           onSuccess = { showPlatinumSettingsDialog = false },
+        )
+      },
+    )
+  }
+
+  val authToReview = reviewingAuthorization
+  if (authToReview != null) {
+    ExpenseAuthorizationReviewDialog(
+      request = authToReview,
+      savedApproverSignatureDataUrl = userExpenseProfile.signatureDataUrl,
+      isSaving = isMutating,
+      onDismiss = { reviewingAuthorization = null },
+      onSubmit = { status, sigUrl, comment ->
+        viewModel.resolveExpenseAuthorization(
+          authorizationId = authToReview.id,
+          status = status,
+          approverSignatureDataUrl = sigUrl,
+          resolutionComment = comment,
+          onSuccess = { reviewingAuthorization = null },
         )
       },
     )
@@ -521,6 +786,7 @@ fun ExpenseReportsScreen(
     ExpenseItemEditorDialog(
       initialItem = editingItem,
       defaultDateIso = active.submissionDate.ifBlank { currentTodayDateKey() },
+      showDocNumberField = expenseSettings.showDocNumberInForm,
       onDismiss = {
         showItemEditor = false
         editingItem = null
@@ -576,10 +842,14 @@ fun ExpenseReportsScreen(
   val emailFile = generatedExcelForEmail
   val activeForEmail = editingReport
   if (emailFile != null && activeForEmail != null) {
+    val attachedPhotoFiles = remember(activeReportPhotos) {
+      ExpensePhotoHelper.existingPhotoFiles(activeReportPhotos)
+    }
     ExpenseSendEmailDialog(
       report = activeForEmail,
       settings = expenseSettings,
       excelFile = emailFile,
+      photoFiles = attachedPhotoFiles,
       hasEmbeddedSignature = activeForEmail.includeSignature && userExpenseProfile.hasSignature,
       onDismiss = { generatedExcelForEmail = null },
       onEmailLaunched = { sentTo ->
@@ -598,12 +868,16 @@ fun ExpenseReportsScreen(
 @Composable
 private fun ExpenseReportsListContent(
   savedReports: List<ExpenseReport>,
+  authorizations: List<ExpenseAuthorizationRequest>,
+  incomingAuthorizations: List<ExpenseAuthorizationRequest>,
+  receiptPhotosMap: Map<String, List<ExpenseReceiptPhoto>>,
   userExpenseProfile: UserExpenseProfile,
   signatureBitmap: androidx.compose.ui.graphics.ImageBitmap?,
   expenseSettings: WorkspaceExpenseSettings,
   isPlatinum: Boolean,
   onOpenSignatureDialog: () -> Unit,
   onOpenPlatinumSettings: () -> Unit,
+  onOpenReviewAuthorization: (ExpenseAuthorizationRequest) -> Unit,
   onNewReport: () -> Unit,
   onSelectReport: (ExpenseReport) -> Unit,
   onDeleteReport: (ExpenseReport) -> Unit,
@@ -736,6 +1010,120 @@ private fun ExpenseReportsListContent(
       }
     }
 
+    if (incomingAuthorizations.isNotEmpty()) {
+      item {
+        val pendingAuths = incomingAuthorizations.filter { it.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE }
+        Card(
+          shape = RoundedCornerShape(18.dp),
+          colors = CardDefaults.cardColors(
+            containerColor = if (pendingAuths.isNotEmpty()) {
+              MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+            } else {
+              MaterialTheme.colorScheme.surfaceContainerLow
+            },
+          ),
+          border = BorderStroke(
+            1.dp,
+            if (pendingAuths.isNotEmpty()) MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+          ),
+        ) {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.VerifiedUser,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                  text = "Autorizaciones por firmar (${pendingAuths.size} pend.)",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                )
+              }
+            }
+            incomingAuthorizations.take(10).forEach { auth ->
+              val isPend = auth.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE
+              Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clickable { onOpenReviewAuthorization(auth) }
+                  .testTag("expense_auth_inbox_card_${auth.id}"),
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                  ) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                      Text(
+                        text = auth.requesterName.ifBlank { auth.requesterEmail },
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                      )
+                      ExpenseAuthStatusPill(auth.resolvedStatus)
+                    }
+                    Text(
+                      text = listOfNotNull(
+                        auth.projectName.takeIf { it.isNotBlank() },
+                        "${auth.itemCount} doc(s)",
+                        formatClpCurrency(auth.totalAmount),
+                      ).joinToString(" · "),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!isPend && auth.resolvedDateIso.isNotBlank()) {
+                      Text(
+                        text = "Resuelta: ${formatIsoDateToDashDdMmYyyy(auth.resolvedDateIso)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                      )
+                    }
+                  }
+                  FilledTonalButton(
+                    onClick = { onOpenReviewAuthorization(auth) },
+                    modifier = Modifier
+                      .height(48.dp)
+                      .testTag("expense_auth_review_button_${auth.id}"),
+                  ) {
+                    Text(if (isPend) "Revisar" else "Ver")
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     if (savedReports.isEmpty()) {
       item {
         Card(
@@ -788,6 +1176,8 @@ private fun ExpenseReportsListContent(
       }
       items(savedReports, key = { it.id }) { report ->
         val isSent = report.resolvedStatus == ExpenseReportStatus.ENVIADA
+        val linkedAuth = resolveEffectiveAuthorizationForReport(report, authorizations)
+        val localPhotoCount = receiptPhotosMap[report.id]?.size ?: 0
         Card(
           shape = RoundedCornerShape(16.dp),
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -838,12 +1228,16 @@ private fun ExpenseReportsListContent(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                   )
                 }
+                if (linkedAuth != null) {
+                  ExpenseAuthStatusPill(linkedAuth.resolvedStatus)
+                }
               }
-              val dateSubtitle = listOf(
+              val dateSubtitle = listOfNotNull(
                 formatIsoDateToDashDdMmYyyy(report.submissionDate).takeIf { it.isNotBlank() },
                 "${report.items.size} doc(s)",
+                localPhotoCount.takeIf { it > 0 }?.let { "$it foto(s)" },
                 report.sentToEmail.takeIf { it.isNotBlank() }?.let { "Enviada a $it" },
-              ).filterNotNull().joinToString(" · ")
+              ).joinToString(" · ")
               Text(
                 text = dateSubtitle,
                 style = MaterialTheme.typography.bodySmall,
@@ -874,6 +1268,27 @@ private fun ExpenseReportsListContent(
   }
 }
 
+@Composable
+private fun ExpenseAuthStatusPill(status: ExpenseAuthorizationStatus) {
+  val (bg, fg) = when (status) {
+    ExpenseAuthorizationStatus.APROBADA -> Color(0xFFD1FAE5) to Color(0xFF065F46)
+    ExpenseAuthorizationStatus.OBSERVADA -> Color(0xFFFEF3C7) to Color(0xFF92400E)
+    ExpenseAuthorizationStatus.RECHAZADA -> Color(0xFFFEE2E2) to Color(0xFF991B1B)
+    ExpenseAuthorizationStatus.PENDIENTE -> Color(0xFFE0E7FF) to Color(0xFF1E40AF)
+  }
+  Surface(
+    shape = RoundedCornerShape(999.dp),
+    color = bg,
+  ) {
+    Text(
+      text = "V°B° ${status.label}",
+      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+      color = fg,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+    )
+  }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ExpenseReportEditorContent(
@@ -883,6 +1298,12 @@ private fun ExpenseReportEditorContent(
   userExpenseProfile: UserExpenseProfile,
   signatureBitmap: androidx.compose.ui.graphics.ImageBitmap?,
   expenseSettings: WorkspaceExpenseSettings,
+  superiorResolution: ExpenseSuperiorResolution,
+  selectedSuperiorEmail: String,
+  effectiveAuthorization: ExpenseAuthorizationRequest?,
+  reportPhotos: List<ExpenseReceiptPhoto>,
+  selectedPhotoItemNumber: Int,
+  isProcessingPhoto: Boolean,
   isMutating: Boolean,
   onUpdateReport: (ExpenseReport) -> Unit,
   onAdvanceInputChange: (String) -> Unit,
@@ -890,6 +1311,12 @@ private fun ExpenseReportEditorContent(
   onAddItem: () -> Unit,
   onEditItem: (ExpenseReportItem) -> Unit,
   onDeleteItem: (ExpenseReportItem) -> Unit,
+  onSelectSuperior: (ExpenseSuperiorCandidate) -> Unit,
+  onRequestAuthorization: (ExpenseSuperiorCandidate) -> Unit,
+  onSelectPhotoItemNumber: (Int) -> Unit,
+  onCapturePhoto: () -> Unit,
+  onPickGalleryPhoto: () -> Unit,
+  onDeletePhoto: (ExpenseReceiptPhoto) -> Unit,
   onOpenSignatureDialog: () -> Unit,
   onClearSavedSignature: () -> Unit,
   onSaveDraft: () -> Unit,
@@ -1440,6 +1867,359 @@ private fun ExpenseReportEditorContent(
               Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(8.dp))
               Text("Dibujar y guardar firma")
+            }
+          }
+        }
+      }
+    }
+
+    // Superior Authorization Card
+    item {
+      val selectedCandidate = superiorResolution.candidates.firstOrNull {
+        it.email.equals(selectedSuperiorEmail, ignoreCase = true)
+      } ?: superiorResolution.candidates.firstOrNull()
+      val authSigBitmap = remember(effectiveAuthorization?.approverSignatureDataUrl) {
+        decodeSignatureDataUrlToImageBitmap(effectiveAuthorization?.approverSignatureDataUrl.orEmpty())
+      }
+      Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+      ) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(14.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              modifier = Modifier.weight(1f),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.VerifiedUser,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+              )
+              Text(
+                text = "Autorización de superior (V°B°)",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+              )
+            }
+            if (effectiveAuthorization != null) {
+              ExpenseAuthStatusPill(effectiveAuthorization.resolvedStatus)
+            }
+          }
+
+          if (effectiveAuthorization != null) {
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Text(
+                  text = "Destinatario: ${effectiveAuthorization.approverName.ifBlank { effectiveAuthorization.approverEmail }} (${effectiveAuthorization.approverRole})",
+                  style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                )
+                if (effectiveAuthorization.resolvedDateIso.isNotBlank()) {
+                  Text(
+                    text = "Fecha autorización: ${formatIsoDateToDashDdMmYyyy(effectiveAuthorization.resolvedDateIso)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                  )
+                }
+                if (effectiveAuthorization.resolutionComment.isNotBlank()) {
+                  Text(
+                    text = "Observación: ${effectiveAuthorization.resolutionComment}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                  )
+                }
+                if (authSigBitmap != null) {
+                  Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .height(64.dp),
+                  ) {
+                    Image(
+                      bitmap = authSigBitmap,
+                      contentDescription = "Firma V°B° Supervisor",
+                      contentScale = ContentScale.Fit,
+                      modifier = Modifier
+                        .fillMaxSize()
+                        .padding(4.dp),
+                    )
+                  }
+                }
+              }
+            }
+          }
+
+          if (superiorResolution.usedAdminFallback && superiorResolution.candidates.isNotEmpty()) {
+            Text(
+              text = "Este proyecto no tiene Supervisor asignado; se habilitan Administrativos disponibles como respaldo.",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+
+          if (superiorResolution.candidates.isEmpty()) {
+            Text(
+              text = "No hay otros superiores disponibles para seleccionar en este momento (no está permitido seleccionarse a sí mismo).",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          } else {
+            Text(
+              text = if (superiorResolution.isWorkerOrWarehouse) {
+                "Selecciona a tu supervisor o superior para solicitar firma y V°B°:"
+              } else {
+                "Selecciona a otro administrativo o supervisor para autorización:"
+              },
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              superiorResolution.candidates.forEach { cand ->
+                val isSelected = cand.email.equals(selectedCandidate?.email, ignoreCase = true)
+                FilterChip(
+                  selected = isSelected,
+                  onClick = { onSelectSuperior(cand) },
+                  label = {
+                    Text(
+                      text = "${cand.displayName} · ${cand.roleLabel}",
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  },
+                  modifier = Modifier.testTag("expense_superior_chip_${cand.email}"),
+                )
+              }
+            }
+            FilledTonalButton(
+              onClick = { if (selectedCandidate != null) onRequestAuthorization(selectedCandidate) },
+              enabled = !isMutating && selectedCandidate != null,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("expense_request_authorization_button"),
+            ) {
+              Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                if (effectiveAuthorization == null) {
+                  "Enviar solicitud de autorización"
+                } else {
+                  "Reenviar solicitud a ${selectedCandidate?.displayName ?: "superior"}"
+                },
+              )
+            }
+          }
+        }
+      }
+    }
+
+    // Bottom Correlative Receipt Photos Card (Camera & Gallery -> Saved in Gallery & Email, NOT in Excel)
+    item {
+      val maxCorrelative = maxOf(report.items.size, 1) + 1
+      Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+      ) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(14.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Fotos de respaldo (boletas / comprobantes)",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+              )
+              Text(
+                text = "Se numeran en la esquina superior (#N), se guardan en tu galería y se adjuntan al correo (NO van dentro del Excel).",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            if (reportPhotos.isNotEmpty()) {
+              Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+              ) {
+                Text(
+                  text = "${reportPhotos.size} foto(s)",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                  color = MaterialTheme.colorScheme.onPrimaryContainer,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+              }
+            }
+          }
+
+          Text(
+            text = "Número correlativo en el Excel para la próxima foto:",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            (1..maxCorrelative.coerceAtMost(30)).forEach { num ->
+              val matchingItem = report.items.getOrNull(num - 1)
+              val chipText = if (matchingItem != null) {
+                "#$num · ${matchingItem.vendor.ifBlank { matchingItem.resolvedDocType.label }.take(14)}"
+              } else {
+                "#$num"
+              }
+              FilterChip(
+                selected = selectedPhotoItemNumber == num,
+                onClick = { onSelectPhotoItemNumber(num) },
+                label = { Text(chipText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                modifier = Modifier.testTag("expense_photo_correlative_chip_$num"),
+              )
+            }
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            FilledTonalButton(
+              onClick = onCapturePhoto,
+              enabled = !isProcessingPhoto && !isMutating,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("expense_take_photo_button"),
+            ) {
+              Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Tomar foto #$selectedPhotoItemNumber", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+              onClick = onPickGalleryPhoto,
+              enabled = !isProcessingPhoto && !isMutating,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("expense_pick_gallery_photo_button"),
+            ) {
+              Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Galería #$selectedPhotoItemNumber", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+          }
+
+          if (isProcessingPhoto) {
+            Text(
+              text = "Estampando etiqueta #$selectedPhotoItemNumber y guardando en galería…",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+
+          if (reportPhotos.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+              reportPhotos.forEach { photo ->
+                val file = remember(photo.filePath) { File(photo.filePath) }
+                Surface(
+                  shape = RoundedCornerShape(12.dp),
+                  color = MaterialTheme.colorScheme.surfaceContainerLow,
+                  border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Row(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    Box(
+                      modifier = Modifier
+                        .size(64.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    ) {
+                      if (file.exists()) {
+                        AsyncImage(
+                          model = file,
+                          contentDescription = "Comprobante correlativo #${photo.itemNumber}",
+                          contentScale = ContentScale.Crop,
+                          modifier = Modifier.fillMaxSize(),
+                        )
+                      }
+                      Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFF1B365D),
+                        border = BorderStroke(1.dp, Color.White),
+                        modifier = Modifier
+                          .align(Alignment.TopEnd)
+                          .padding(4.dp),
+                      ) {
+                        Text(
+                          text = "#${photo.itemNumber}",
+                          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                          color = Color.White,
+                          modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                      }
+                    }
+                    Column(
+                      modifier = Modifier.weight(1f),
+                      verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                      Text(
+                        text = "Boleta / respaldo #${photo.itemNumber}",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                      )
+                      Text(
+                        text = photo.fileName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+                    IconButton(
+                      onClick = { onDeletePhoto(photo) },
+                      modifier = Modifier.testTag("expense_delete_photo_${photo.id}"),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Quitar foto #${photo.itemNumber}",
+                        tint = MaterialTheme.colorScheme.error,
+                      )
+                    }
+                  }
+                }
+              }
             }
           }
         }

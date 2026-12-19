@@ -129,6 +129,9 @@ private fun renderSignatureStrokesToPngDataUrl(
 fun SignaturePadDialog(
   onDismiss: () -> Unit,
   onSaveSignature: (pngDataUrl: String) -> Unit,
+  titleText: String = "Firma del trabajador",
+  subtitleText: String = "Dibuja tu firma con el dedo dentro del recuadro. Se guardará para insertarla automáticamente sobre \"Firma del trabajador\" en el Excel.",
+  confirmButtonText: String = "Guardar firma",
 ) {
   val strokes = remember { mutableStateListOf<List<Offset>>() }
   var activeStroke by remember { mutableStateOf<List<Offset>>(emptyList()) }
@@ -147,7 +150,7 @@ fun SignaturePadDialog(
     },
     title = {
       Text(
-        text = "Firma del trabajador",
+        text = titleText,
         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
       )
     },
@@ -157,7 +160,7 @@ fun SignaturePadDialog(
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Text(
-          text = "Dibuja tu firma con el dedo dentro del recuadro. Se guardará para insertarla automáticamente sobre \"Firma del trabajador\" en el Excel.",
+          text = subtitleText,
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -304,7 +307,7 @@ fun SignaturePadDialog(
       ) {
         Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(modifier = Modifier.width(6.dp))
-        Text("Guardar firma")
+        Text(confirmButtonText)
       }
     },
     dismissButton = {

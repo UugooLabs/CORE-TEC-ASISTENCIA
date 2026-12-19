@@ -744,7 +744,7 @@
       "description": "Fichas de perfil administradas por Administrativos y legibles por su titular."
     },
     "/workspaceConfig/{configId}": {
-      "description": "Configuración compartida de jornadas laborales, catálogo de códigos, despacho diario Telegram, versión APK (appRelease) y directorio de administradores/bodegueros (admins)."
+      "description": "Configuración compartida de jornadas laborales, catálogo de códigos, despacho diario Telegram, versión APK (appRelease), directorio de administradores/bodegueros (admins) y ajustes globales de rendición de gastos (expenseSettings)."
     },
     "/inventoryItems/{itemId}": {
       "schema": { "$ref": "#/entities/InventoryItem" },
@@ -789,7 +789,10 @@
       "description": "Perfil personal de rendición de gastos del trabajador (RUT, cargo y firma manuscrita PNG guardada)."
     },
     "/users/{userId}/expenseReports/{reportId}": {
-      "description": "Rendiciones de gastos por usuario con boletas/facturas, totales y estado de envío."
+      "description": "Rendiciones de gastos por usuario con boletas/facturas, totales, vínculo de autorización superior y estado de envío."
+    },
+    "/expenseAuthorizations/{authId}": {
+      "description": "Solicitudes de V°B° y firma de superior inmediato para rendiciones de gastos (aprobada, observada o rechazada con fecha y firma)."
     }
   }
 }

@@ -4,10 +4,14 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -29,14 +33,17 @@ import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.MarkEmailRead
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -52,13 +59,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
-import com.example.export.ExpenseReportExcelExporter
+import com.example.model.ExpenseAuthorizationRequest
+import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseCategory
 import com.example.model.ExpenseDocumentType
 import com.example.model.ExpenseReport
@@ -85,9 +95,10 @@ fun parseClpInputAmount(raw: String): Double {
   return cleaned.toDoubleOrNull()?.coerceIn(0.0, 1_000_000_000.0) ?: 0.0
 }
 
-private fun launchEmailWithExcelAttachment(
+private fun launchEmailWithAttachments(
   context: Context,
   excelFile: File,
+  photoFiles: List<File>,
   toEmail: String,
   ccEmails: String,
   subject: String,
@@ -95,11 +106,16 @@ private fun launchEmailWithExcelAttachment(
   targetPackage: String?,
 ): Boolean {
   return try {
-    val uri: Uri = FileProvider.getUriForFile(
-      context,
-      "${context.packageName}.fileprovider",
-      excelFile,
-    )
+    val allFiles = buildList {
+      add(excelFile)
+      photoFiles.filter { it.exists() && it.length() > 0L }.forEach(::add)
+    }
+    val authority = "${context.packageName}.fileprovider"
+    val uriList = ArrayList<Uri>(allFiles.size)
+    allFiles.forEach { file ->
+      uriList.add(FileProvider.getUriForFile(context, authority, file))
+    }
+
     val toArray = toEmail
       .split(",", ";")
       .map { it.trim() }
@@ -111,19 +127,49 @@ private fun launchEmailWithExcelAttachment(
       .filter { it.isNotBlank() }
       .toTypedArray()
 
-    val baseIntent = Intent(Intent.ACTION_SEND).apply {
-      type = ExpenseReportExcelExporter.XLSX_MIME_TYPE
-      putExtra(Intent.EXTRA_STREAM, uri)
+    // Use ACTION_SEND_MULTIPLE + */* + ClipData + explicit grantUriPermission so Gmail, Outlook,
+    // and any mail app reliably receive the Excel workbook and every stamped receipt photo.
+    val baseIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+      type = "*/*"
+      putParcelableArrayListExtra(Intent.EXTRA_STREAM, uriList)
       if (toArray.isNotEmpty()) putExtra(Intent.EXTRA_EMAIL, toArray)
       if (ccArray.isNotEmpty()) putExtra(Intent.EXTRA_CC, ccArray)
       putExtra(Intent.EXTRA_SUBJECT, subject)
       putExtra(Intent.EXTRA_TEXT, body)
-      clipData = ClipData.newUri(context.contentResolver, excelFile.name, uri)
+      if (uriList.isNotEmpty()) {
+        val clip = ClipData.newUri(context.contentResolver, allFiles.first().name, uriList.first())
+        for (i in 1 until uriList.size) {
+          clip.addItem(ClipData.Item(uriList[i]))
+        }
+        clipData = clip
+      }
       addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+
+    fun grantUrisToResolvedHandlers(intent: Intent, explicitPkg: String?) {
+      if (!explicitPkg.isNullOrBlank()) {
+        uriList.forEach { u ->
+          runCatching {
+            context.grantUriPermission(explicitPkg, u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          }
+        }
+      }
+      val resolved = runCatching {
+        context.packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+      }.getOrDefault(emptyList())
+      resolved.forEach { info ->
+        val pkg = info.activityInfo?.packageName ?: return@forEach
+        uriList.forEach { u ->
+          runCatching {
+            context.grantUriPermission(pkg, u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          }
+        }
+      }
     }
 
     if (!targetPackage.isNullOrBlank()) {
       val targeted = Intent(baseIntent).apply { setPackage(targetPackage) }
+      grantUrisToResolvedHandlers(targeted, targetPackage)
       try {
         context.startActivity(targeted)
         true
@@ -138,10 +184,12 @@ private fun launchEmailWithExcelAttachment(
           "$appLabel no está instalado. Elige otra app de correo.",
           Toast.LENGTH_SHORT,
         ).show()
+        grantUrisToResolvedHandlers(baseIntent, null)
         context.startActivity(Intent.createChooser(baseIntent, "Enviar rendición por correo"))
         true
       }
     } else {
+      grantUrisToResolvedHandlers(baseIntent, null)
       context.startActivity(Intent.createChooser(baseIntent, "Enviar rendición por correo"))
       true
     }
@@ -160,6 +208,7 @@ private fun launchEmailWithExcelAttachment(
 fun ExpenseItemEditorDialog(
   initialItem: ExpenseReportItem?,
   defaultDateIso: String = currentTodayDateKey(),
+  showDocNumberField: Boolean = true,
   onDismiss: () -> Unit,
   onConfirm: (ExpenseReportItem) -> Unit,
 ) {
@@ -248,16 +297,18 @@ fun ExpenseItemEditorDialog(
           }
         }
 
-        OutlinedTextField(
-          value = docNumber,
-          onValueChange = { docNumber = it.take(40) },
-          label = { Text("N° de documento (opcional)") },
-          supportingText = { Text("Se guarda en la columna oculta D del Excel") },
-          singleLine = true,
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("expense_item_doc_number_input"),
-        )
+        if (showDocNumberField || docNumber.isNotBlank()) {
+          OutlinedTextField(
+            value = docNumber,
+            onValueChange = { docNumber = it.take(40) },
+            label = { Text("N° de documento (opcional)") },
+            supportingText = { Text("Se guarda en la columna oculta D del Excel") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("expense_item_doc_number_input"),
+          )
+        }
 
         OutlinedTextField(
           value = vendor,
@@ -480,6 +531,7 @@ fun ExpenseSendEmailDialog(
   report: ExpenseReport,
   settings: WorkspaceExpenseSettings,
   excelFile: File,
+  photoFiles: List<File> = emptyList(),
   hasEmbeddedSignature: Boolean,
   onDismiss: () -> Unit,
   onEmailLaunched: (sentToEmail: String) -> Unit,
@@ -498,9 +550,10 @@ fun ExpenseSendEmailDialog(
 
   fun sendVia(pkg: String?) {
     val cleanTo = toEmail.trim()
-    val launched = launchEmailWithExcelAttachment(
+    val launched = launchEmailWithAttachments(
       context = context,
       excelFile = excelFile,
+      photoFiles = photoFiles,
       toEmail = cleanTo,
       ccEmails = ccEmails.trim(),
       subject = subject.trim(),
@@ -545,7 +598,7 @@ fun ExpenseSendEmailDialog(
             verticalArrangement = Arrangement.spacedBy(2.dp),
           ) {
             Text(
-              text = "Adjunto: ${excelFile.name}",
+              text = "Adjunto: ${excelFile.name}" + if (photoFiles.isNotEmpty()) " + ${photoFiles.size} foto(s) de boleta" else "",
               style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
               color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
@@ -661,13 +714,14 @@ fun PlatinumExpenseSettingsDialog(
   currentSettings: WorkspaceExpenseSettings,
   isSaving: Boolean,
   onDismiss: () -> Unit,
-  onSave: (defaultRecipient: String, defaultCc: String, subjectPrefix: String) -> Unit,
+  onSave: (defaultRecipient: String, defaultCc: String, subjectPrefix: String, showDocNumberInForm: Boolean) -> Unit,
 ) {
   var recipient by remember(currentSettings) { mutableStateOf(currentSettings.defaultRecipientEmail) }
   var cc by remember(currentSettings) { mutableStateOf(currentSettings.defaultCcEmails) }
   var subjectPrefix by remember(currentSettings) {
     mutableStateOf(currentSettings.defaultSubjectPrefix.ifBlank { "Rendición de Gastos" })
   }
+  var showDocNumberInForm by remember(currentSettings) { mutableStateOf(currentSettings.showDocNumberInForm) }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -680,24 +734,26 @@ fun PlatinumExpenseSettingsDialog(
     },
     title = {
       Text(
-        text = "Correo destino por defecto",
+        text = "Configuración de rendiciones",
         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
       )
     },
     text = {
       Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Text(
-          text = "Configuración exclusiva Administrativo Platinum. Todos los usuarios verán este correo precargado al enviar sus rendiciones.",
+          text = "Configuración exclusiva Administrativo Platinum. El correo destino y la visibilidad de campos se aplican a todos los usuarios.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         OutlinedTextField(
           value = recipient,
           onValueChange = { recipient = it.take(160) },
-          label = { Text("Correo receptor por defecto") },
+          label = { Text("Correo destino por defecto") },
           placeholder = { Text("rendiciones@empresa.cl") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
           singleLine = true,
@@ -705,6 +761,44 @@ fun PlatinumExpenseSettingsDialog(
             .fillMaxWidth()
             .testTag("platinum_expense_recipient_input"),
         )
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(
+              modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
+            ) {
+              Text(
+                text = "Mostrar N° de boleta / documento en formulario",
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+              )
+              Text(
+                text = if (showDocNumberInForm) {
+                  "Visible al ingresar documentos. En el Excel la columna D oculta siempre se conserva."
+                } else {
+                  "Oculto en el formulario móvil para agilizar carga. El Excel mantiene intacta su columna D."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = showDocNumberInForm,
+              onCheckedChange = { showDocNumberInForm = it },
+              modifier = Modifier.testTag("platinum_expense_show_doc_number_switch"),
+            )
+          }
+        }
         OutlinedTextField(
           value = cc,
           onValueChange = { cc = it.take(240) },
@@ -730,13 +824,279 @@ fun PlatinumExpenseSettingsDialog(
     },
     confirmButton = {
       Button(
-        onClick = { onSave(recipient.trim(), cc.trim(), subjectPrefix.trim()) },
+        onClick = { onSave(recipient.trim(), cc.trim(), subjectPrefix.trim(), showDocNumberInForm) },
         enabled = !isSaving,
         modifier = Modifier
           .height(48.dp)
           .testTag("platinum_expense_settings_save_button"),
       ) {
         Text("Guardar")
+      }
+    },
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.height(48.dp),
+      ) {
+        Text("Cancelar")
+      }
+    },
+  )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ExpenseAuthorizationReviewDialog(
+  request: ExpenseAuthorizationRequest,
+  savedApproverSignatureDataUrl: String,
+  isSaving: Boolean,
+  onDismiss: () -> Unit,
+  onSubmit: (
+    status: ExpenseAuthorizationStatus,
+    signatureDataUrl: String,
+    comment: String,
+  ) -> Unit,
+) {
+  var selectedStatus by remember(request.id) {
+    mutableStateOf(
+      if (request.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE) {
+        ExpenseAuthorizationStatus.APROBADA
+      } else {
+        request.resolvedStatus
+      }
+    )
+  }
+  var signatureDataUrl by remember(request.id, savedApproverSignatureDataUrl) {
+    mutableStateOf(
+      request.approverSignatureDataUrl.ifBlank { savedApproverSignatureDataUrl }
+    )
+  }
+  var comment by remember(request.id) { mutableStateOf(request.resolutionComment) }
+  var showSignaturePad by remember { mutableStateOf(false) }
+
+  val sigBitmap = remember(signatureDataUrl) {
+    decodeSignatureDataUrlToImageBitmap(signatureDataUrl)
+  }
+  val needsComment = selectedStatus == ExpenseAuthorizationStatus.OBSERVADA ||
+    selectedStatus == ExpenseAuthorizationStatus.RECHAZADA
+  val canSubmit = !isSaving &&
+    sigBitmap != null &&
+    (!needsComment || comment.isNotBlank())
+
+  if (showSignaturePad) {
+    SignaturePadDialog(
+      titleText = "Firma de V°B° Superior",
+      subtitleText = "Esta firma se estampará sobre \"V°B° Supervisor\" junto con la fecha de hoy y el estado elegido.",
+      confirmButtonText = "Usar firma",
+      onDismiss = { showSignaturePad = false },
+      onSaveSignature = { newSig ->
+        signatureDataUrl = newSig
+        showSignaturePad = false
+      },
+    )
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    icon = {
+      Icon(
+        imageVector = Icons.Rounded.VerifiedUser,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.primary,
+      )
+    },
+    title = {
+      Text(
+        text = "Autorizar rendición",
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+      )
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+          ) {
+            Text(
+              text = request.requesterName.ifBlank { request.requesterEmail },
+              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            )
+            if (request.projectName.isNotBlank()) {
+              Text(
+                text = "Proyecto: ${request.projectName}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Text(
+              text = "${request.itemCount} doc(s) · Total ${formatClpCurrency(request.totalAmount)}",
+              style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+              color = MaterialTheme.colorScheme.primary,
+            )
+            val pFrom = formatIsoDateToDashDdMmYyyy(request.periodFrom)
+            val pTo = formatIsoDateToDashDdMmYyyy(request.periodTo)
+            if (pFrom.isNotBlank() || pTo.isNotBlank()) {
+              Text(
+                text = "Período: ${pFrom.ifBlank { "—" }} al ${pTo.ifBlank { "—" }}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+
+        if (request.items.isNotEmpty()) {
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(
+              modifier = Modifier.padding(10.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text(
+                text = "Detalle incluido (${request.items.size})",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+              )
+              request.items.take(8).forEachIndexed { idx, it ->
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  Text(
+                    text = "#${idx + 1} ${it.vendor.ifBlank { it.resolvedCategory.label }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier
+                      .weight(1f)
+                      .padding(end = 6.dp),
+                  )
+                  Text(
+                    text = formatClpCurrency(it.amount),
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                  )
+                }
+                if (idx < minOf(7, request.items.lastIndex)) {
+                  HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                }
+              }
+              if (request.items.size > 8) {
+                Text(
+                  text = "+ ${request.items.size - 8} documento(s) más…",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+          }
+        }
+
+        Text(
+          text = "Resolución (fecha automática: ${formatIsoDateToDashDdMmYyyy(currentTodayDateKey())})",
+          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+        )
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          listOf(
+            ExpenseAuthorizationStatus.APROBADA,
+            ExpenseAuthorizationStatus.OBSERVADA,
+            ExpenseAuthorizationStatus.RECHAZADA,
+          ).forEach { st ->
+            FilterChip(
+              selected = selectedStatus == st,
+              onClick = { selectedStatus = st },
+              label = { Text(st.label) },
+              modifier = Modifier.testTag("auth_status_chip_${st.name.lowercase()}"),
+            )
+          }
+        }
+
+        OutlinedTextField(
+          value = comment,
+          onValueChange = { comment = it.take(400) },
+          label = {
+            Text(
+              if (needsComment) "Comentario / observación (obligatorio)" else "Comentario (opcional)",
+            )
+          },
+          placeholder = { Text("Ej. Falta boleta #3 o monto verificado") },
+          minLines = 2,
+          maxLines = 4,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("auth_comment_input"),
+        )
+
+        Text(
+          text = "Firma de V°B° Supervisor",
+          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+        )
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+          color = Color.White,
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(92.dp),
+        ) {
+          Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center,
+          ) {
+            if (sigBitmap != null) {
+              Image(
+                bitmap = sigBitmap,
+                contentDescription = "Firma del superior",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(8.dp),
+              )
+            } else {
+              Text(
+                text = "Sin firma cargada",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF64748B),
+              )
+            }
+          }
+        }
+        OutlinedButton(
+          onClick = { showSignaturePad = true },
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("auth_draw_signature_button"),
+        ) {
+          Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(if (sigBitmap == null) "Dibujar firma" else "Cambiar firma")
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onSubmit(selectedStatus, signatureDataUrl, comment.trim()) },
+        enabled = canSubmit,
+        modifier = Modifier
+          .height(48.dp)
+          .testTag("auth_submit_button"),
+      ) {
+        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Firmar y guardar")
       }
     },
     dismissButton = {
