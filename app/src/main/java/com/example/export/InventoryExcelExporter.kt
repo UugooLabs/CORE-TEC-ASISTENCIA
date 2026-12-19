@@ -706,7 +706,7 @@ object InventoryExcelExporter {
     val headers = listOf(
       "Parque / Proyecto", "N° Turbina", "Planilla", "Modalidad",
       "Ítem #", "Descripción Material", "Unidad", "Fecha", "Cantidad",
-      "Proceso", "Comentario", "Registrado por",
+      "Etapa / Parte (Proceso)", "Comentario", "Registrado por",
     )
     val colCount = headers.size
 
@@ -741,6 +741,7 @@ object InventoryExcelExporter {
       val modeStyle = if (list.draft) STYLE_INFO_CENTER else STYLE_GOOD_CENTER
 
       list.items.sortedBy { it.seqOrder }.forEach { line ->
+        val lineStagesLabel = line.resolvedAssignedStages.joinToString(" · ")
         if (line.logs.isEmpty()) {
           rowsXml.append("""<row r="$r" ht="20" customHeight="1">""")
           rowsXml.append(inlineStrCell(1, r, pName, STYLE_BODY_WRAP))
@@ -752,7 +753,7 @@ object InventoryExcelExporter {
           rowsXml.append(inlineStrCell(7, r, line.resolvedUnit.shortLabel, STYLE_BODY_CENTER))
           rowsXml.append(inlineStrCell(8, r, "Sin registros", STYLE_BODY_CENTER))
           rowsXml.append(numberCell(9, r, 0.0, STYLE_BODY_NUM))
-          rowsXml.append(inlineStrCell(10, r, "—", STYLE_BODY_CENTER))
+          rowsXml.append(inlineStrCell(10, r, lineStagesLabel.ifBlank { "—" }, STYLE_BODY_CENTER))
           rowsXml.append(inlineStrCell(11, r, "", STYLE_BODY_WRAP))
           rowsXml.append(inlineStrCell(12, r, "—", STYLE_BODY_CENTER))
           rowsXml.append("</row>")
@@ -761,6 +762,10 @@ object InventoryExcelExporter {
         } else {
           line.logs.sortedByDescending { it.dateKey }.forEach { entry ->
             totalQty += entry.quantity.coerceAtLeast(0.0)
+            val entryStageLabel = entry.processName.trim()
+              .ifBlank { entry.resolvedAssignedLabels.joinToString(" · ") }
+              .ifBlank { lineStagesLabel }
+              .ifBlank { "General" }
             rowsXml.append("""<row r="$r" ht="21" customHeight="1">""")
             rowsXml.append(inlineStrCell(1, r, pName, STYLE_BODY_WRAP))
             rowsXml.append(inlineStrCell(2, r, list.turbineNumber.ifBlank { "—" }, STYLE_BODY_CENTER))
@@ -771,7 +776,7 @@ object InventoryExcelExporter {
             rowsXml.append(inlineStrCell(7, r, entry.resolvedUnit.shortLabel, STYLE_BODY_CENTER))
             rowsXml.append(inlineStrCell(8, r, entry.displayDate.ifBlank { entry.dateKey }, STYLE_BODY_CENTER))
             rowsXml.append(numberCell(9, r, entry.quantity, STYLE_GOOD_NUM))
-            rowsXml.append(inlineStrCell(10, r, entry.processName.ifBlank { "General" }, STYLE_BODY_CENTER))
+            rowsXml.append(inlineStrCell(10, r, entryStageLabel, STYLE_BODY_CENTER))
             rowsXml.append(inlineStrCell(11, r, entry.note, STYLE_BODY_WRAP))
             rowsXml.append(inlineStrCell(12, r, entry.recordedByName.ifBlank { entry.recordedByEmail }, STYLE_BODY_WRAP))
             rowsXml.append("</row>")

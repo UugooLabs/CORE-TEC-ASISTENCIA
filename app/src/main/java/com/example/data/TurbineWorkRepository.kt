@@ -61,8 +61,15 @@ import com.example.model.TaskVoiceNote
 import com.example.model.UserAttendanceMarkingSetting
 import com.example.model.WorkerProfile
 import com.example.model.WorkerProjectAssignment
+import com.example.model.ExpenseCategory
+import com.example.model.ExpenseDocumentType
+import com.example.model.ExpenseReport
+import com.example.model.ExpenseReportItem
+import com.example.model.ExpenseReportStatus
+import com.example.model.UserExpenseProfile
 import com.example.model.WorkspaceAdminsConfig
 import com.example.model.WorkspaceCodeCatalog
+import com.example.model.WorkspaceExpenseSettings
 import com.example.model.attendanceDocId
 import com.example.model.attendanceMemberKeyId
 import com.example.model.calculateHoistPercent
@@ -71,6 +78,7 @@ import com.example.model.computeProjectSummary
 import com.example.model.formatInventoryQuantity
 import com.example.model.isOfficialBodegueroMember
 import com.example.model.isStandaloneAttendanceProjectId
+import com.example.model.normalizeConsumableAssignedStages
 import com.example.model.normalizePersonNameForDedup
 import com.example.model.normalizeTaskStagesForSave
 import com.example.model.normalizeTimeHhMm
@@ -109,9 +117,22 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 
+import com.example.model.ApprovalResolutionStatus
+
 data class ApprovedAttendanceOutcome(
   val upsertedRecords: List<AttendanceRecord> = emptyList(),
   val deletedRecord: AttendanceRecord? = null,
+  val status: ApprovalResolutionStatus = ApprovalResolutionStatus.RESOLVED,
+  val resolvedByEmail: String = "",
+  val resolvedByName: String = "",
+  val existingStatusLabel: String = "",
+)
+
+data class RejectAttendanceOutcome(
+  val status: ApprovalResolutionStatus = ApprovalResolutionStatus.RESOLVED,
+  val resolvedByEmail: String = "",
+  val resolvedByName: String = "",
+  val existingStatusLabel: String = "",
 )
 
 class TurbineWorkRepository(
@@ -141,6 +162,8 @@ class TurbineWorkRepository(
   }.getOrDefault(true)
 
   fun isDeviceOnlineNow(): Boolean = isDeviceOnline()
+
+  fun isTransientOfflineException(error: Throwable): Boolean = isOfflineFirestoreError(error)
 
   private fun isOfflineFirestoreError(error: Throwable): Boolean {
     var cursor: Throwable? = error
@@ -927,6 +950,7 @@ class TurbineWorkRepository(
         role = targetRole.name,
         adminTier = targetAdminTier.name,
         temporaryWarehouseKeeper = profile.temporaryWarehouseKeeper,
+        canApproveAttendance = resolvedCanApproveForSave,
         userCode = rawUserCode,
         contractEndDate = cleanContractEndDate,
         projectAssignments = cleanProjectAssignments,
@@ -937,6 +961,7 @@ class TurbineWorkRepository(
             wp.normalizedEmail == cleanEmail ||
             (isEmailMigration && cleanPrevEmail.isNotBlank() && wp.normalizedEmail == cleanPrevEmail)
         } + savedFichaSnapshot
+      lastSyncedWorkspaceAdminsSignature = null
       runCatching {
         syncWorkspaceAdminsConfig(effectiveSyncProjects, mergedFichasForAdminsSync)
       }
@@ -4640,6 +4665,7 @@ class TurbineWorkRepository(
                       showViaje = (m["showViaje"] as? Boolean) ?: true,
                       showCongreso = (m["showCongreso"] as? Boolean) ?: true,
                       showCurso = (m["showCurso"] as? Boolean) ?: true,
+                      showOficina = (m["showOficina"] as? Boolean) ?: true,
                     ),
                   )
                 }
@@ -4649,6 +4675,7 @@ class TurbineWorkRepository(
               showViaje = snapshot.getBoolean("showViaje") ?: true,
               showCongreso = snapshot.getBoolean("showCongreso") ?: true,
               showCurso = snapshot.getBoolean("showCurso") ?: true,
+              showOficina = snapshot.getBoolean("showOficina") ?: true,
               userSettings = parsedUserSettings,
             )
           }
@@ -4710,6 +4737,7 @@ class TurbineWorkRepository(
         put("showViaje", settings.showViaje)
         put("showCongreso", settings.showCongreso)
         put("showCurso", settings.showCurso)
+        put("showOficina", settings.showOficina)
         put("userSettings", cleanUserSettings)
         put("updatedByEmail", actorEmail)
         put("updatedAt", FieldValue.serverTimestamp())
@@ -6711,11 +6739,13 @@ class TurbineWorkRepository(
   suspend fun addItemsToConsumableList(
     list: ConsumableList,
     selectedItems: List<InventoryItem>,
+    assignedStages: List<String> = emptyList(),
   ): Result<Unit> {
     val path = "projects/${list.projectId}/consumableLists/${list.id}"
     return try {
       requireUserId()
       val actorEmail = requireUserEmail()
+      val cleanStages = normalizeConsumableAssignedStages(assignedStages)
       val existingInvIds = list.items.map { it.inventoryItemId }.toSet()
       val additions = selectedItems
         .filter { it.id.isNotBlank() && it.id !in existingInvIds }
@@ -6736,6 +6766,7 @@ class TurbineWorkRepository(
             brand = inv.brand.trim().take(60),
             photoUrl = compactPhoto,
             unit = inv.resolvedUnit.code,
+            assignedStages = cleanStages,
             logs = emptyList(),
           )
         }
@@ -6765,6 +6796,7 @@ class TurbineWorkRepository(
     code: String = "",
     brand: String = "",
     unit: InventoryUnit = InventoryUnit.UNID,
+    assignedStages: List<String> = emptyList(),
   ): Result<Unit> {
     val path = "projects/${list.projectId}/consumableLists/${list.id}"
     return try {
@@ -6772,6 +6804,7 @@ class TurbineWorkRepository(
       val actorEmail = requireUserEmail()
       val cleanName = name.trim().take(80)
       require(cleanName.isNotEmpty()) { "Ingresa el nombre del material o consumible." }
+      val cleanStages = normalizeConsumableAssignedStages(assignedStages)
       val newLine = ConsumableListLineItem(
         id = UUID.randomUUID().toString().replace("-", "").take(16),
         seqOrder = list.items.size + 1,
@@ -6781,6 +6814,7 @@ class TurbineWorkRepository(
         brand = brand.trim().take(60),
         photoUrl = "",
         unit = unit.code,
+        assignedStages = cleanStages,
         logs = emptyList(),
       )
       val merged = (list.items + newLine).take(120).mapIndexed { index, line ->
@@ -6892,6 +6926,39 @@ class TurbineWorkRepository(
     }
   }
 
+  suspend fun updateConsumableLineAssignedStages(
+    list: ConsumableList,
+    lineItemId: String,
+    assignedStages: List<String>,
+  ): Result<Unit> {
+    val path = "projects/${list.projectId}/consumableLists/${list.id}"
+    return try {
+      requireUserId()
+      val actorEmail = requireUserEmail()
+      val cleanStages = normalizeConsumableAssignedStages(assignedStages)
+      val updated = list.items.mapIndexed { index, line ->
+        if (line.id == lineItemId) {
+          line.copy(seqOrder = index + 1, assignedStages = cleanStages)
+        } else {
+          line.copy(seqOrder = index + 1)
+        }
+      }
+      consumableListsCollection(list.projectId).document(list.id).update(
+        mapOf(
+          "items" to updated.map { it.toMap() },
+          "updatedByEmail" to actorEmail,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
   suspend fun recordConsumableUsage(
     list: ConsumableList,
     lineItemId: String,
@@ -6902,6 +6969,7 @@ class TurbineWorkRepository(
     processName: String,
     actorName: String,
     currentInventoryQtyHint: Double? = null,
+    assignedStages: List<String> = emptyList(),
   ): Result<Unit> {
     val path = "projects/${list.projectId}/consumableLists/${list.id}"
     return try {
@@ -6911,13 +6979,21 @@ class TurbineWorkRepository(
       require(cleanQty > 0.0) { "Ingresa una cantidad mayor a cero." }
       val cleanDateKey = sanitizeIsoDateKey(dateKey)
       require(cleanDateKey.isNotBlank()) { "Fecha inválida." }
+      val targetLine = list.items.firstOrNull { it.id == lineItemId }
+      val effectiveStages = normalizeConsumableAssignedStages(
+        assignedStages.ifEmpty { targetLine?.assignedStages.orEmpty() }
+      )
+      val effectiveProcessName = processName.trim()
+        .ifBlank { effectiveStages.joinToString(" · ") }
+        .take(80)
       val entry = ConsumableUsageEntry(
         id = UUID.randomUUID().toString().replace("-", "").take(16),
         dateKey = cleanDateKey,
         displayDate = displayDate.trim().ifBlank { cleanDateKey }.take(24),
         quantity = cleanQty,
         unit = unit.code,
-        processName = processName.trim().take(80),
+        processName = effectiveProcessName,
+        assignedStages = effectiveStages,
         recordedByEmail = actorEmail,
         recordedByName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100),
         createdAtMillis = System.currentTimeMillis(),
@@ -7187,11 +7263,13 @@ class TurbineWorkRepository(
     list: ConsumableList,
     templateItems: List<ConsumableTemplateItem>,
     catalogItems: List<InventoryItem> = emptyList(),
+    assignedStages: List<String> = emptyList(),
   ): Result<Int> {
     val path = "projects/${list.projectId}/consumableLists/${list.id}"
     return try {
       requireUserId()
       val actorEmail = requireUserEmail()
+      val cleanStages = normalizeConsumableAssignedStages(assignedStages)
       val existingNames = list.items.map { it.name.trim().lowercase(Locale.ROOT) }.toMutableSet()
       val catalogByName = catalogItems
         .filter { it.id.isNotBlank() && it.name.isNotBlank() }
@@ -7224,6 +7302,7 @@ class TurbineWorkRepository(
             brand = t.brand.ifBlank { matched?.brand.orEmpty() }.trim().take(60),
             photoUrl = compactPhoto,
             unit = t.resolvedUnit.code,
+            assignedStages = cleanStages,
             logs = emptyList(),
           )
         )
@@ -7282,13 +7361,21 @@ class TurbineWorkRepository(
           line.copy(seqOrder = index + 1)
         } else {
           recordedCount++
+          val effectiveStages = normalizeConsumableAssignedStages(
+            draft.assignedStages.ifEmpty { line.assignedStages }
+          )
+          val effectiveProcess = draft.processName.trim()
+            .ifBlank { defaultProcessName.trim() }
+            .ifBlank { effectiveStages.joinToString(" · ") }
+            .take(80)
           val entry = ConsumableUsageEntry(
             id = UUID.randomUUID().toString().replace("-", "").take(16),
             dateKey = cleanDateKey,
             displayDate = cleanDisplayDate,
             quantity = draft.quantity,
             unit = line.resolvedUnit.code,
-            processName = draft.processName.ifBlank { defaultProcessName }.trim().take(80),
+            processName = effectiveProcess,
+            assignedStages = effectiveStages,
             note = draft.note.trim().take(160),
             recordedByEmail = actorEmail,
             recordedByName = cleanActorName,
@@ -7373,6 +7460,7 @@ class TurbineWorkRepository(
     processName: String = "",
     note: String = "",
     actorName: String = "",
+    assignedStages: List<String> = emptyList(),
   ): Result<Unit> {
     val path = "projects/${list.projectId}/consumableLists/${list.id}"
     return try {
@@ -7380,6 +7468,8 @@ class TurbineWorkRepository(
       val actorEmail = requireUserEmail()
       val cleanName = name.trim().take(80)
       require(cleanName.isNotEmpty()) { "Ingresa el nombre del material." }
+      val cleanStages = normalizeConsumableAssignedStages(assignedStages)
+      val effectiveProcess = processName.trim().ifBlank { cleanStages.joinToString(" · ") }.take(80)
       val cleanQty = initialQuantity?.let { roundQty2(it) } ?: 0.0
       val logs = if (cleanQty > 0.0) {
         val cleanDate = sanitizeIsoDateKey(dateKey).ifBlank { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
@@ -7390,7 +7480,8 @@ class TurbineWorkRepository(
             displayDate = displayDate.trim().ifBlank { cleanDate }.take(24),
             quantity = cleanQty,
             unit = unit.code,
-            processName = processName.trim().take(80),
+            processName = effectiveProcess,
+            assignedStages = cleanStages,
             note = note.trim().take(160),
             recordedByEmail = actorEmail,
             recordedByName = actorName.trim().ifBlank { actorEmail.substringBefore("@") }.take(100),
@@ -7409,6 +7500,7 @@ class TurbineWorkRepository(
         brand = "",
         photoUrl = "",
         unit = unit.code,
+        assignedStages = cleanStages,
         logs = logs,
       )
       val merged = (list.items + newLine).take(120).mapIndexed { index, line ->
@@ -9828,20 +9920,38 @@ class TurbineWorkRepository(
       val outcome = when (type) {
         ApprovalRequestType.DELETE_ATTENDANCE -> {
           val targetId = request.targetRecordId.trim()
-          val deletedRecord = if (targetId.isNotBlank()) {
-            getDocumentCacheFirstOrNull(attendanceCollection(project.id).document(targetId))
-              ?.toObject(AttendanceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-              ?.copy(id = targetId, projectId = project.id)
-          } else {
-            null
-          }
-          val batch = db.batch()
-          if (targetId.isNotBlank()) {
-            batch.delete(attendanceCollection(project.id).document(targetId))
-          }
-          batch.update(reqRef, approvalUpdates)
-          batch.commit().awaitQueued()
-          ApprovedAttendanceOutcome(deletedRecord = deletedRecord)
+          val attRef = targetId.takeIf { it.isNotBlank() }?.let { attendanceCollection(project.id).document(it) }
+          withTimeoutOrNull(5000L) {
+            db.runTransaction { tx ->
+              val reqSnap = tx.get(reqRef)
+              val attSnap = attRef?.let { tx.get(it) }
+              val currentStatus = reqSnap.getString("status").orEmpty().trim().uppercase(Locale.ROOT)
+              if (!reqSnap.exists() || currentStatus != ApprovalStatus.PENDING.name) {
+                return@runTransaction ApprovedAttendanceOutcome(
+                  status = ApprovalResolutionStatus.ALREADY_RESOLVED,
+                  resolvedByEmail = reqSnap.getString("resolvedByEmail").orEmpty(),
+                  resolvedByName = reqSnap.getString("resolvedByName").orEmpty(),
+                  existingStatusLabel = if (!reqSnap.exists()) {
+                    "eliminada o ya procesada"
+                  } else {
+                    ApprovalStatus.fromRaw(currentStatus).label
+                  },
+                )
+              }
+              val deletedRecord = attSnap
+                ?.takeIf { it.exists() }
+                ?.toObject(AttendanceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                ?.copy(id = targetId, projectId = project.id)
+              if (attRef != null && attSnap?.exists() == true) {
+                tx.delete(attRef)
+              }
+              tx.update(reqRef, approvalUpdates)
+              ApprovedAttendanceOutcome(deletedRecord = deletedRecord)
+            }.await()
+          } ?: throw FirebaseFirestoreException(
+            "Tiempo de espera agotado al sincronizar aprobación",
+            FirebaseFirestoreException.Code.DEADLINE_EXCEEDED,
+          )
         }
 
         ApprovalRequestType.EDIT_ATTENDANCE,
@@ -9853,7 +9963,6 @@ class TurbineWorkRepository(
           val docId = request.targetRecordId.trim().takeIf { it.isNotBlank() }
             ?: attendanceDocId(targetEmail, request.dateKey)
           val attRef = attendanceCollection(project.id).document(docId)
-          val snap = getDocumentCacheFirstOrNull(attRef)
 
           val wt = request.resolvedWorkType
           val cleanCustomId = if (wt == AttendanceWorkType.CUSTOM) request.customActivityId.trim().take(64) else ""
@@ -9886,17 +9995,6 @@ class TurbineWorkRepository(
             .take(30)
           val markerEmail = request.requesterEmail.trim().lowercase(Locale.ROOT).ifBlank { actorEmail }
           val markerName = request.requesterName.trim().ifBlank { actorName }.take(100)
-          val existingManualTime = snap?.getBoolean("manualTime") == true
-          val effectiveManualTime = if (wt == AttendanceWorkType.CASA) {
-            false
-          } else {
-            request.manualTime || type == ApprovalRequestType.MANUAL_ENTRY || existingManualTime
-          }
-          val existingTelegramEntryId = snap?.getLong("telegramEntryMessageId") ?: 0L
-          val existingTelegramExitId = snap?.getLong("telegramExitMessageId") ?: 0L
-
-          val targetUid = snap?.getString("userId")?.takeIf { it.isNotBlank() }
-            ?: if (targetEmail == actorEmail) uid else attendanceMemberKeyId(targetEmail)
           val isStandalone = isStandaloneAttendanceProjectId(project.id)
           val effectiveAdmins = project.adminEmails
             .map { it.trim().lowercase(Locale.ROOT) }
@@ -9914,154 +10012,230 @@ class TurbineWorkRepository(
             project.editorEmails.ifEmpty { listOf(targetEmail) }
           }
 
-          val batch = db.batch()
-          val resEntry: String
-          val resLunch: String
-          val resExit: String
-          var resEntryLat = snap?.getDouble("entryLat")
-          var resEntryLon = snap?.getDouble("entryLon")
-          var resExitLat = snap?.getDouble("exitLat")
-          var resExitLon = snap?.getDouble("exitLon")
-
-          if (snap?.exists() != true) {
-            resEntry = cleanEntry
-            resLunch = cleanLunch
-            resExit = cleanExit
-            val isExitOnlyReq = cleanEntry.isBlank() && cleanExit.isNotBlank() && wt != AttendanceWorkType.CASA
-            request.latitude?.let { lat ->
-              request.longitude?.let { lon ->
-                if (isExitOnlyReq) {
-                  resExitLat = lat
-                  resExitLon = lon
+          val txOutcome = withTimeoutOrNull(5000L) {
+            db.runTransaction { tx ->
+            val reqSnap = tx.get(reqRef)
+            val snap = tx.get(attRef)
+            val currentStatus = reqSnap.getString("status").orEmpty().trim().uppercase(Locale.ROOT)
+            if (!reqSnap.exists() || currentStatus != ApprovalStatus.PENDING.name) {
+              return@runTransaction ApprovedAttendanceOutcome(
+                status = ApprovalResolutionStatus.ALREADY_RESOLVED,
+                resolvedByEmail = reqSnap.getString("resolvedByEmail").orEmpty(),
+                resolvedByName = reqSnap.getString("resolvedByName").orEmpty(),
+                existingStatusLabel = if (!reqSnap.exists()) {
+                  "eliminada o ya procesada"
                 } else {
-                  resEntryLat = lat
-                  resEntryLon = lon
-                }
-              }
+                  ApprovalStatus.fromRaw(currentStatus).label
+                },
+              )
             }
-            val attPayload = buildMap<String, Any> {
-              put("ownerId", if (isStandalone) request.ownerId.ifBlank { project.ownerId.ifBlank { uid } } else project.ownerId.ifBlank { uid })
-              put("userId", targetUid)
-              put("userEmail", targetEmail)
-              if (resolvedTargetCode.isNotBlank()) {
-                put("userCode", resolvedTargetCode)
-              }
-              put("userName", resolvedTargetName)
-              put("markedByEmail", markerEmail)
-              put("markedByName", markerName)
-              put("markedAtMillis", nowMillis)
-              put("projectId", project.id)
-              put("projectCode", resolvedCode)
-              put("projectName", resolvedPlaceName)
-              put("workType", wt.name)
-              if (cleanCustomId.isNotBlank()) {
-                put("customActivityId", cleanCustomId)
-              }
-              put("modality", resolvedModality.name)
-              put("memberEmails", effectiveMembers)
-              put("editorEmails", effectiveEditors)
-              if (project.bodegueroEmails.isNotEmpty()) {
-                put("bodegueroEmails", project.bodegueroEmails)
-              }
-              if (project.supervisorEmails.isNotEmpty()) {
-                put("supervisorEmails", project.supervisorEmails)
-              }
-              if (effectiveAdmins.isNotEmpty()) {
-                put("adminEmails", effectiveAdmins)
-              }
-              if (isStandalone && project.adminTiers.isNotEmpty()) {
-                put("adminTiers", project.adminTiers)
-              }
-              put("dateKey", request.dateKey)
-              put("displayDate", request.displayDate.take(20))
-              put("monthKey", request.monthKey)
-              put("entryTime", cleanEntry)
-              put("lunchTime", cleanLunch)
-              put("exitTime", cleanExit)
+
+            val existingManualTime = snap.getBoolean("manualTime") == true
+            val effectiveManualTime = if (wt == AttendanceWorkType.CASA) {
+              false
+            } else {
+              request.manualTime || type == ApprovalRequestType.MANUAL_ENTRY || existingManualTime
+            }
+            val existingTelegramEntryId = snap.getLong("telegramEntryMessageId") ?: 0L
+            val existingTelegramExitId = snap.getLong("telegramExitMessageId") ?: 0L
+            val targetUid = snap.getString("userId")?.takeIf { it.isNotBlank() }
+              ?: if (targetEmail == actorEmail) uid else attendanceMemberKeyId(targetEmail)
+
+            val resEntry: String
+            val resLunch: String
+            val resExit: String
+            var resEntryLat = snap.getDouble("entryLat")
+            var resEntryLon = snap.getDouble("entryLon")
+            var resExitLat = snap.getDouble("exitLat")
+            var resExitLon = snap.getDouble("exitLon")
+
+            if (!snap.exists()) {
+              resEntry = cleanEntry
+              resLunch = cleanLunch
+              resExit = cleanExit
+              val isExitOnlyReq = cleanEntry.isBlank() && cleanExit.isNotBlank() && wt != AttendanceWorkType.CASA
               request.latitude?.let { lat ->
                 request.longitude?.let { lon ->
                   if (isExitOnlyReq) {
-                    put("exitLat", lat)
-                    put("exitLon", lon)
-                  } else {
-                    put("entryLat", lat)
-                    put("entryLon", lon)
-                  }
-                }
-              }
-              put("holiday", resolvedHoliday)
-              put("manualTime", effectiveManualTime)
-              put("note", request.note.trim().take(150))
-              put("createdAt", FieldValue.serverTimestamp())
-              put("updatedAt", FieldValue.serverTimestamp())
-            }
-            batch.set(attRef, attPayload)
-          } else {
-            val attUpdates = mutableMapOf<String, Any>(
-              "userName" to resolvedTargetName,
-              "markedByEmail" to markerEmail,
-              "markedByName" to markerName,
-              "markedAtMillis" to nowMillis,
-              "projectCode" to resolvedCode,
-              "projectName" to resolvedPlaceName,
-              "workType" to wt.name,
-              "customActivityId" to cleanCustomId,
-              "modality" to resolvedModality.name,
-              "holiday" to resolvedHoliday,
-              "manualTime" to effectiveManualTime,
-              "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            if (resolvedTargetCode.isNotBlank()) {
-              attUpdates["userCode"] = resolvedTargetCode
-            }
-            if (wt == AttendanceWorkType.CASA) {
-              resEntry = ""
-              resLunch = ""
-              resExit = ""
-              attUpdates["entryTime"] = ""
-              attUpdates["lunchTime"] = ""
-              attUpdates["exitTime"] = ""
-            } else {
-              if (type == ApprovalRequestType.EDIT_ATTENDANCE) {
-                resEntry = cleanEntry
-                resLunch = cleanLunch
-                resExit = cleanExit
-                attUpdates["entryTime"] = cleanEntry
-                attUpdates["lunchTime"] = cleanLunch
-                attUpdates["exitTime"] = cleanExit
-              } else {
-                resEntry = cleanEntry.ifBlank { snap.getString("entryTime").orEmpty() }
-                resLunch = cleanLunch.ifBlank { snap.getString("lunchTime").orEmpty() }
-                resExit = cleanExit.ifBlank { snap.getString("exitTime").orEmpty() }
-                if (cleanEntry.isNotBlank()) attUpdates["entryTime"] = cleanEntry
-                if (cleanLunch.isNotBlank()) attUpdates["lunchTime"] = cleanLunch
-                if (cleanExit.isNotBlank()) attUpdates["exitTime"] = cleanExit
-              }
-              request.latitude?.let { lat ->
-                request.longitude?.let { lon ->
-                  if (cleanExit.isNotBlank()) {
                     resExitLat = lat
                     resExitLon = lon
-                    attUpdates["exitLat"] = lat
-                    attUpdates["exitLon"] = lon
                   } else {
                     resEntryLat = lat
                     resEntryLon = lon
-                    attUpdates["entryLat"] = lat
-                    attUpdates["entryLon"] = lon
                   }
                 }
               }
+              val attPayload = buildMap<String, Any> {
+                put("ownerId", if (isStandalone) request.ownerId.ifBlank { project.ownerId.ifBlank { uid } } else project.ownerId.ifBlank { uid })
+                put("userId", targetUid)
+                put("userEmail", targetEmail)
+                if (resolvedTargetCode.isNotBlank()) {
+                  put("userCode", resolvedTargetCode)
+                }
+                put("userName", resolvedTargetName)
+                put("markedByEmail", markerEmail)
+                put("markedByName", markerName)
+                put("markedAtMillis", nowMillis)
+                put("approvedByEmail", actorEmail)
+                put("approvedByName", actorName)
+                put("projectId", project.id)
+                put("projectCode", resolvedCode)
+                put("projectName", resolvedPlaceName)
+                put("workType", wt.name)
+                if (cleanCustomId.isNotBlank()) {
+                  put("customActivityId", cleanCustomId)
+                }
+                put("modality", resolvedModality.name)
+                put("memberEmails", effectiveMembers)
+                put("editorEmails", effectiveEditors)
+                if (project.bodegueroEmails.isNotEmpty()) {
+                  put("bodegueroEmails", project.bodegueroEmails)
+                }
+                if (project.supervisorEmails.isNotEmpty()) {
+                  put("supervisorEmails", project.supervisorEmails)
+                }
+                if (effectiveAdmins.isNotEmpty()) {
+                  put("adminEmails", effectiveAdmins)
+                }
+                if (isStandalone && project.adminTiers.isNotEmpty()) {
+                  put("adminTiers", project.adminTiers)
+                }
+                put("dateKey", request.dateKey)
+                put("displayDate", request.displayDate.take(20))
+                put("monthKey", request.monthKey)
+                put("entryTime", cleanEntry)
+                put("lunchTime", cleanLunch)
+                put("exitTime", cleanExit)
+                request.latitude?.let { lat ->
+                  request.longitude?.let { lon ->
+                    if (isExitOnlyReq) {
+                      put("exitLat", lat)
+                      put("exitLon", lon)
+                    } else {
+                      put("entryLat", lat)
+                      put("entryLon", lon)
+                    }
+                  }
+                }
+                put("holiday", resolvedHoliday)
+                put("manualTime", effectiveManualTime)
+                put("note", request.note.trim().take(150))
+                put("createdAt", FieldValue.serverTimestamp())
+                put("updatedAt", FieldValue.serverTimestamp())
+              }
+              tx.set(attRef, attPayload)
+            } else {
+              val attUpdates = mutableMapOf<String, Any>(
+                "userName" to resolvedTargetName,
+                "markedByEmail" to markerEmail,
+                "markedByName" to markerName,
+                "markedAtMillis" to nowMillis,
+                "approvedByEmail" to actorEmail,
+                "approvedByName" to actorName,
+                "projectCode" to resolvedCode,
+                "projectName" to resolvedPlaceName,
+                "workType" to wt.name,
+                "customActivityId" to cleanCustomId,
+                "modality" to resolvedModality.name,
+                "holiday" to resolvedHoliday,
+                "manualTime" to effectiveManualTime,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+              if (resolvedTargetCode.isNotBlank()) {
+                attUpdates["userCode"] = resolvedTargetCode
+              }
+              if (wt == AttendanceWorkType.CASA) {
+                resEntry = ""
+                resLunch = ""
+                resExit = ""
+                attUpdates["entryTime"] = ""
+                attUpdates["lunchTime"] = ""
+                attUpdates["exitTime"] = ""
+              } else {
+                if (type == ApprovalRequestType.EDIT_ATTENDANCE) {
+                  resEntry = cleanEntry
+                  resLunch = cleanLunch
+                  resExit = cleanExit
+                  attUpdates["entryTime"] = cleanEntry
+                  attUpdates["lunchTime"] = cleanLunch
+                  attUpdates["exitTime"] = cleanExit
+                } else {
+                  resEntry = cleanEntry.ifBlank { snap.getString("entryTime").orEmpty() }
+                  resLunch = cleanLunch.ifBlank { snap.getString("lunchTime").orEmpty() }
+                  resExit = cleanExit.ifBlank { snap.getString("exitTime").orEmpty() }
+                  if (cleanEntry.isNotBlank()) attUpdates["entryTime"] = cleanEntry
+                  if (cleanLunch.isNotBlank()) attUpdates["lunchTime"] = cleanLunch
+                  if (cleanExit.isNotBlank()) attUpdates["exitTime"] = cleanExit
+                }
+                request.latitude?.let { lat ->
+                  request.longitude?.let { lon ->
+                    if (cleanExit.isNotBlank()) {
+                      resExitLat = lat
+                      resExitLon = lon
+                      attUpdates["exitLat"] = lat
+                      attUpdates["exitLon"] = lon
+                    } else {
+                      resEntryLat = lat
+                      resEntryLon = lon
+                      attUpdates["entryLat"] = lat
+                      attUpdates["entryLon"] = lon
+                    }
+                  }
+                }
+              }
+              if (request.note.isNotBlank()) {
+                attUpdates["note"] = request.note.trim().take(150)
+              }
+              tx.update(attRef, attUpdates)
             }
-            if (request.note.isNotBlank()) {
-              attUpdates["note"] = request.note.trim().take(150)
-            }
-            batch.update(attRef, attUpdates)
-          }
-          batch.update(reqRef, approvalUpdates)
-          batch.commit().awaitQueued()
+            tx.update(reqRef, approvalUpdates)
 
-          if (!isStandaloneAttendanceProjectId(project.id)) {
+            val resultingRecord = AttendanceRecord(
+              id = docId,
+              ownerId = project.ownerId.ifBlank { uid },
+              userId = targetUid,
+              userEmail = targetEmail,
+              userName = resolvedTargetName,
+              markedByEmail = markerEmail,
+              markedByName = markerName,
+              markedAtMillis = nowMillis,
+              approvedByEmail = actorEmail,
+              approvedByName = actorName,
+              projectId = project.id,
+              projectCode = resolvedCode,
+              projectName = resolvedPlaceName,
+              customActivityId = cleanCustomId,
+              workType = wt.name,
+              modality = resolvedModality.name,
+              memberEmails = effectiveMembers,
+              editorEmails = effectiveEditors,
+              bodegueroEmails = project.bodegueroEmails,
+              supervisorEmails = project.supervisorEmails,
+              adminEmails = effectiveAdmins,
+              dateKey = request.dateKey,
+              displayDate = request.displayDate.take(20),
+              monthKey = request.monthKey,
+              entryTime = resEntry,
+              lunchTime = resLunch,
+              exitTime = resExit,
+              entryLat = resEntryLat,
+              entryLon = resEntryLon,
+              exitLat = resExitLat,
+              exitLon = resExitLon,
+              holiday = resolvedHoliday,
+              manualTime = effectiveManualTime,
+              telegramEntryMessageId = existingTelegramEntryId,
+              telegramExitMessageId = existingTelegramExitId,
+              note = request.note.trim().take(150).ifBlank { snap.getString("note").orEmpty() },
+            )
+            ApprovedAttendanceOutcome(upsertedRecords = listOf(resultingRecord))
+            }.await()
+          } ?: throw FirebaseFirestoreException(
+            "Tiempo de espera agotado al sincronizar aprobación",
+            FirebaseFirestoreException.Code.DEADLINE_EXCEEDED,
+          )
+
+          if (txOutcome.status == ApprovalResolutionStatus.RESOLVED && !isStandaloneAttendanceProjectId(project.id)) {
             val knownKeys = (project.memberEmails.map { it.trim().lowercase(Locale.ROOT) } +
               project.crewRoster.map { it.normalizedEmail }).toSet()
             if (targetEmail.isNotBlank() && targetEmail !in knownKeys) {
@@ -10070,43 +10244,7 @@ class TurbineWorkRepository(
               }
             }
           }
-          val resultingRecord = AttendanceRecord(
-            id = docId,
-            ownerId = project.ownerId.ifBlank { uid },
-            userId = targetUid,
-            userEmail = targetEmail,
-            userName = resolvedTargetName,
-            markedByEmail = markerEmail,
-            markedByName = markerName,
-            markedAtMillis = nowMillis,
-            projectId = project.id,
-            projectCode = resolvedCode,
-            projectName = resolvedPlaceName,
-            customActivityId = cleanCustomId,
-            workType = wt.name,
-            modality = resolvedModality.name,
-            memberEmails = effectiveMembers,
-            editorEmails = effectiveEditors,
-            bodegueroEmails = project.bodegueroEmails,
-            supervisorEmails = project.supervisorEmails,
-            adminEmails = effectiveAdmins,
-            dateKey = request.dateKey,
-            displayDate = request.displayDate.take(20),
-            monthKey = request.monthKey,
-            entryTime = resEntry,
-            lunchTime = resLunch,
-            exitTime = resExit,
-            entryLat = resEntryLat,
-            entryLon = resEntryLon,
-            exitLat = resExitLat,
-            exitLon = resExitLon,
-            holiday = resolvedHoliday,
-            manualTime = effectiveManualTime,
-            telegramEntryMessageId = existingTelegramEntryId,
-            telegramExitMessageId = existingTelegramExitId,
-            note = request.note.trim().take(150).ifBlank { snap?.getString("note").orEmpty() },
-          )
-          ApprovedAttendanceOutcome(upsertedRecords = listOf(resultingRecord))
+          txOutcome
         }
       }
 
@@ -10124,14 +10262,13 @@ class TurbineWorkRepository(
     request: AttendanceApprovalRequest,
     reason: String = "",
     knownWorkerProfiles: List<WorkerProfile> = emptyList(),
-  ): Result<Unit> {
+  ): Result<RejectAttendanceOutcome> {
     val uid = auth.currentUser?.uid
       ?: return Result.failure(IllegalStateException("Debes iniciar sesión con Google para continuar."))
     val path = "projects/${project.id}/approvalRequests/${request.id}"
     return try {
       val actorEmail = requireUserEmail()
       val actorName = resolveActorProfileName(actorEmail, project, knownWorkerProfiles)
-      val type = request.resolvedType
       val isAdmin = project.isAdmin(actorEmail, uid)
       val isCorporateAdmin = isAdmin && project.adminTierForEmail(actorEmail) == AdminTier.CORPORATE
       require(!isCorporateAdmin) {
@@ -10143,19 +10280,41 @@ class TurbineWorkRepository(
       }
       require(request.id.isNotBlank()) { "Solicitud inválida." }
       val resolvedByRole = CollaboratorRole.ADMIN.name
+      val reqRef = approvalsCollection(project.id).document(request.id)
+      val updates = mapOf(
+        "status" to ApprovalStatus.REJECTED.name,
+        "resolvedByEmail" to actorEmail,
+        "resolvedByName" to actorName,
+        "resolvedByRole" to resolvedByRole,
+        "resolutionNote" to reason.trim().take(150),
+        "resolvedAtMillis" to System.currentTimeMillis(),
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
 
-      approvalsCollection(project.id).document(request.id).update(
-        mapOf(
-          "status" to ApprovalStatus.REJECTED.name,
-          "resolvedByEmail" to actorEmail,
-          "resolvedByName" to actorName,
-          "resolvedByRole" to resolvedByRole,
-          "resolutionNote" to reason.trim().take(150),
-          "resolvedAtMillis" to System.currentTimeMillis(),
-          "updatedAt" to FieldValue.serverTimestamp(),
-        )
-      ).awaitQueued()
-      Result.success(Unit)
+      val outcome = withTimeoutOrNull(5000L) {
+        db.runTransaction { tx ->
+          val reqSnap = tx.get(reqRef)
+          val currentStatus = reqSnap.getString("status").orEmpty().trim().uppercase(Locale.ROOT)
+          if (!reqSnap.exists() || currentStatus != ApprovalStatus.PENDING.name) {
+            return@runTransaction RejectAttendanceOutcome(
+              status = ApprovalResolutionStatus.ALREADY_RESOLVED,
+              resolvedByEmail = reqSnap.getString("resolvedByEmail").orEmpty(),
+              resolvedByName = reqSnap.getString("resolvedByName").orEmpty(),
+              existingStatusLabel = if (!reqSnap.exists()) {
+                "eliminada o ya procesada"
+              } else {
+                ApprovalStatus.fromRaw(currentStatus).label
+              },
+            )
+          }
+          tx.update(reqRef, updates)
+          RejectAttendanceOutcome(status = ApprovalResolutionStatus.RESOLVED)
+        }.await()
+      } ?: throw FirebaseFirestoreException(
+        "Tiempo de espera agotado al sincronizar rechazo",
+        FirebaseFirestoreException.Code.DEADLINE_EXCEEDED,
+      )
+      Result.success(outcome)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -10201,6 +10360,329 @@ class TurbineWorkRepository(
     "progressPercent" to summary.progressPercent,
     "updatedAt" to FieldValue.serverTimestamp(),
   )
+
+  private fun userExpenseProfileDoc(uid: String) =
+    db.collection("users").document(uid).collection("expenseProfile").document("default")
+
+  private fun userExpenseReportsCollection(uid: String) =
+    db.collection("users").document(uid).collection("expenseReports")
+
+  fun observeWorkspaceExpenseSettings(): Flow<WorkspaceExpenseSettings> = flow {
+    val uid = auth.currentUser?.uid
+    if (uid.isNullOrBlank()) {
+      emit(WorkspaceExpenseSettings())
+      return@flow
+    }
+    val path = "workspaceConfig/expenseSettings"
+    emitAll(
+      workspaceConfigCollection()
+        .document("expenseSettings")
+        .snapshots()
+        .map { snapshot ->
+          if (!snapshot.exists()) {
+            WorkspaceExpenseSettings()
+          } else {
+            WorkspaceExpenseSettings(
+              defaultRecipientEmail = snapshot.getString("defaultRecipientEmail").orEmpty().trim(),
+              defaultCcEmails = snapshot.getString("defaultCcEmails").orEmpty().trim(),
+              defaultSubjectPrefix = snapshot.getString("defaultSubjectPrefix").orEmpty().trim()
+                .ifBlank { "Rendición de Gastos" },
+              updatedByEmail = snapshot.getString("updatedByEmail").orEmpty().trim(),
+            )
+          }
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.GET, path, uid)
+          emit(WorkspaceExpenseSettings())
+        }
+    )
+  }
+
+  suspend fun updateWorkspaceExpenseSettings(
+    settings: WorkspaceExpenseSettings,
+    adminProjects: List<Project>,
+  ): Result<WorkspaceExpenseSettings> {
+    val path = "workspaceConfig/expenseSettings"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val sourceProject = adminProjects.firstOrNull { proj ->
+        !proj.deleted && (
+          proj.ownerId == uid ||
+            proj.ownerEmail.equals(actorEmail, ignoreCase = true) ||
+            proj.adminTierForEmail(actorEmail) == AdminTier.PLATINUM
+          )
+      } ?: adminProjects.firstOrNull { !it.deleted }
+        ?: return Result.failure(
+          IllegalStateException("Solo Administrativo Platinum con proyecto activo puede guardar el correo por defecto.")
+        )
+
+      val cleanRecipient = settings.defaultRecipientEmail.trim().lowercase(Locale.ROOT).take(120)
+      if (cleanRecipient.isNotEmpty() && (!cleanRecipient.contains("@") || cleanRecipient.any(Char::isWhitespace))) {
+        return Result.failure(IllegalArgumentException("Ingresa un correo destinatario válido."))
+      }
+      val cleanCc = settings.defaultCcEmails.trim().take(300)
+      val cleanPrefix = settings.defaultSubjectPrefix.trim().take(80).ifBlank { "Rendición de Gastos" }
+
+      val docRef = workspaceConfigCollection().document("expenseSettings")
+      val existing = getDocumentCacheFirstOrNull(docRef)
+      if (existing?.exists() != true) {
+        val payload = mapOf(
+          "ownerId" to uid,
+          "sourceProjectId" to sourceProject.id,
+          "defaultRecipientEmail" to cleanRecipient,
+          "defaultCcEmails" to cleanCc,
+          "defaultSubjectPrefix" to cleanPrefix,
+          "updatedByEmail" to actorEmail.take(120),
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        docRef.set(payload).awaitQueued()
+      } else {
+        val updates = mapOf(
+          "sourceProjectId" to sourceProject.id,
+          "defaultRecipientEmail" to cleanRecipient,
+          "defaultCcEmails" to cleanCc,
+          "defaultSubjectPrefix" to cleanPrefix,
+          "updatedByEmail" to actorEmail.take(120),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        docRef.update(updates).awaitQueued()
+      }
+      Result.success(
+        WorkspaceExpenseSettings(
+          defaultRecipientEmail = cleanRecipient,
+          defaultCcEmails = cleanCc,
+          defaultSubjectPrefix = cleanPrefix,
+          updatedByEmail = actorEmail.take(120),
+        )
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  fun observeUserExpenseProfile(uid: String): Flow<UserExpenseProfile> = flow {
+    val cleanUid = uid.trim()
+    if (cleanUid.isBlank() || auth.currentUser?.uid != cleanUid) {
+      emit(UserExpenseProfile())
+      return@flow
+    }
+    val path = "users/$cleanUid/expenseProfile/default"
+    emitAll(
+      userExpenseProfileDoc(cleanUid)
+        .snapshots()
+        .map { snapshot ->
+          if (!snapshot.exists()) {
+            UserExpenseProfile(userId = cleanUid)
+          } else {
+            UserExpenseProfile(
+              userId = cleanUid,
+              workerName = snapshot.getString("workerName").orEmpty(),
+              workerRut = snapshot.getString("workerRut").orEmpty(),
+              workerRole = snapshot.getString("workerRole").orEmpty(),
+              signatureDataUrl = snapshot.getString("signatureDataUrl").orEmpty(),
+              updatedAtMillis = (snapshot.get("updatedAtMillis") as? Number)?.toLong() ?: 0L,
+              createdAt = snapshot.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+              updatedAt = snapshot.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+            )
+          }
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.GET, path, cleanUid)
+          emit(UserExpenseProfile(userId = cleanUid))
+        }
+    )
+  }
+
+  suspend fun saveUserExpenseProfile(
+    workerName: String,
+    workerRut: String,
+    workerRole: String,
+    signatureDataUrl: String,
+  ): Result<UserExpenseProfile> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val path = "users/$uid/expenseProfile/default"
+    return try {
+      val cleanName = workerName.trim().take(100)
+      val cleanRut = workerRut.trim().take(30)
+      val cleanRole = workerRole.trim().take(80)
+      val cleanSig = signatureDataUrl.trim().take(350_000)
+      val nowMs = System.currentTimeMillis()
+      val docRef = userExpenseProfileDoc(uid)
+      val existing = getDocumentCacheFirstOrNull(docRef)
+      if (existing?.exists() != true) {
+        val payload = mapOf(
+          "userId" to uid,
+          "workerName" to cleanName,
+          "workerRut" to cleanRut,
+          "workerRole" to cleanRole,
+          "signatureDataUrl" to cleanSig,
+          "updatedAtMillis" to nowMs,
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        docRef.set(payload).awaitQueued()
+      } else {
+        val updates = mapOf(
+          "workerName" to cleanName,
+          "workerRut" to cleanRut,
+          "workerRole" to cleanRole,
+          "signatureDataUrl" to cleanSig,
+          "updatedAtMillis" to nowMs,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        docRef.update(updates).awaitQueued()
+      }
+      Result.success(
+        UserExpenseProfile(
+          userId = uid,
+          workerName = cleanName,
+          workerRut = cleanRut,
+          workerRole = cleanRole,
+          signatureDataUrl = cleanSig,
+          updatedAtMillis = nowMs,
+        )
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  fun observeUserExpenseReports(uid: String): Flow<List<ExpenseReport>> = flow {
+    val cleanUid = uid.trim()
+    if (cleanUid.isBlank() || auth.currentUser?.uid != cleanUid) {
+      emit(emptyList())
+      return@flow
+    }
+    val path = "users/$cleanUid/expenseReports"
+    emitAll(
+      userExpenseReportsCollection(cleanUid)
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snapshot ->
+          snapshot.documents.mapNotNull { doc ->
+            runCatching {
+              @Suppress("UNCHECKED_CAST")
+              val rawItems = (doc.get("items") as? List<*>) ?: emptyList<Any>()
+              val parsedItems = rawItems.mapNotNull { entry ->
+                val map = entry as? Map<*, *> ?: return@mapNotNull null
+                ExpenseReportItem(
+                  id = (map["id"] as? String).orEmpty().ifBlank { UUID.randomUUID().toString().take(12) },
+                  date = (map["date"] as? String).orEmpty(),
+                  docType = ExpenseDocumentType.fromRaw((map["docType"] as? String).orEmpty()).label,
+                  docNumber = (map["docNumber"] as? String).orEmpty(),
+                  vendor = (map["vendor"] as? String).orEmpty(),
+                  category = ExpenseCategory.fromRaw((map["category"] as? String).orEmpty()).label,
+                  description = (map["description"] as? String).orEmpty(),
+                  amount = (map["amount"] as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+                  hasReceipt = (map["hasReceipt"] as? Boolean) ?: true,
+                )
+              }
+              ExpenseReport(
+                id = doc.id,
+                userId = doc.getString("userId").orEmpty().ifBlank { cleanUid },
+                userEmail = doc.getString("userEmail").orEmpty(),
+                workerName = doc.getString("workerName").orEmpty(),
+                workerRut = doc.getString("workerRut").orEmpty(),
+                workerRole = doc.getString("workerRole").orEmpty(),
+                projectId = doc.getString("projectId").orEmpty(),
+                projectName = doc.getString("projectName").orEmpty(),
+                periodFrom = doc.getString("periodFrom").orEmpty(),
+                periodTo = doc.getString("periodTo").orEmpty(),
+                submissionDate = doc.getString("submissionDate").orEmpty(),
+                advanceAmount = (doc.get("advanceAmount") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+                items = parsedItems,
+                includeSignature = doc.getBoolean("includeSignature") ?: true,
+                totalAmount = (doc.get("totalAmount") as? Number)?.toDouble()?.coerceAtLeast(0.0)
+                  ?: parsedItems.sumOf { it.amount },
+                itemCount = (doc.get("itemCount") as? Number)?.toInt() ?: parsedItems.size,
+                status = ExpenseReportStatus.fromRaw(doc.getString("status").orEmpty()).name,
+                sentToEmail = doc.getString("sentToEmail").orEmpty(),
+                sentAtMillis = (doc.get("sentAtMillis") as? Number)?.toLong() ?: 0L,
+                createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+                updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+                hasPendingWrites = doc.metadata.hasPendingWrites(),
+              )
+            }.getOrNull()
+          }.sortedByDescending { rep ->
+            rep.updatedAt?.toDate()?.time ?: rep.sentAtMillis
+          }
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.LIST, path, cleanUid)
+          emit(emptyList())
+        }
+    )
+  }
+
+  suspend fun saveExpenseReport(report: ExpenseReport): Result<String> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+    val docId = report.id.trim().take(128).ifBlank { "exp_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}" }
+    val path = "users/$uid/expenseReports/$docId"
+    return try {
+      val cleanItems = report.items.take(100)
+      val total = cleanItems.sumOf { it.amount.coerceIn(0.0, 1_000_000_000.0) }
+      val advance = report.advanceAmount.coerceIn(0.0, 1_000_000_000.0)
+      val docRef = userExpenseReportsCollection(uid).document(docId)
+      val existing = if (report.id.isNotBlank()) getDocumentCacheFirstOrNull(docRef) else null
+
+      val baseFields = mapOf(
+        "userId" to uid,
+        "userEmail" to actorEmail.take(120),
+        "workerName" to report.workerName.trim().take(100),
+        "workerRut" to report.workerRut.trim().take(30),
+        "workerRole" to report.workerRole.trim().take(80),
+        "projectId" to report.projectId.trim().take(128),
+        "projectName" to report.projectName.trim().take(120),
+        "periodFrom" to sanitizeIsoDateKey(report.periodFrom),
+        "periodTo" to sanitizeIsoDateKey(report.periodTo),
+        "submissionDate" to sanitizeIsoDateKey(report.submissionDate),
+        "advanceAmount" to advance,
+        "items" to cleanItems.map { it.toMap() },
+        "includeSignature" to report.includeSignature,
+        "totalAmount" to total,
+        "itemCount" to cleanItems.size,
+        "status" to report.resolvedStatus.name,
+        "sentToEmail" to report.sentToEmail.trim().take(120),
+        "sentAtMillis" to report.sentAtMillis.coerceAtLeast(0L),
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      if (existing?.exists() != true) {
+        docRef.set(baseFields + ("createdAt" to FieldValue.serverTimestamp())).awaitQueued()
+      } else {
+        docRef.update(baseFields).awaitQueued()
+      }
+      Result.success(docId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteExpenseReport(reportId: String): Result<Unit> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val cleanId = reportId.trim()
+    if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("ID de rendición inválido."))
+    val path = "users/$uid/expenseReports/$cleanId"
+    return try {
+      userExpenseReportsCollection(uid).document(cleanId).delete().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
 
   private fun logFlowError(
     error: Throwable,

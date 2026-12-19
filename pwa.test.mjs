@@ -1,22 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  APPROVAL_RESOLUTION_STATUS,
   autoMatchConsumableLineToInventory,
   clampModalityForWorkType,
   computeEffectiveCapabilities,
   computeRecordOvertimeMap,
   countPendingSyncWrites,
+  defaultAttendanceMarkingSettings,
+  disableMarkingSettingsForAll,
   buildAttendanceWhatsAppMessage,
   buildInventoryItemGroups,
+  enqueuePendingApprovalAction,
   evaluateAttendanceRemindersForDay,
   filterProjectTasksForUi,
   formatMonthTitleEs,
+  getPendingApprovalQueue,
+  isWorkTypeEnabledBySettings,
+  normalizeAttendanceMarkingSettings,
   normalizePolicy,
   normalizeReminderConfig,
   normalizeTimeHhMm,
   parseTimeToMinutes,
+  pastSelectableTypesFor,
+  removePendingApprovalAction,
+  resolveAttendanceApproverDisplay,
+  EXPENSE_CATEGORIES,
+  buildExpenseReportEmailBody,
+  buildExpenseReportEmailSubject,
+  computeExpenseReportTotals,
+  resolveConsumableAssignableScope,
+  resolvedConsumableEntryAssignedLabels,
+  resolvedConsumableLineAssignedStages,
+  resolveQueuedApprovalCollision,
+  selectableWorkTypesFor,
   sortHoistTasksBySecondDateDesc,
 } from './public/js/models.js';
+import {
+  buildExpenseReportWorkbookUint8Array,
+  decodePngDataUrlToBytes,
+} from './public/js/expense-report-excel.js';
 import { parseInventoryExcelBuffer } from './public/js/inventory-excel.js';
 import {
   clearCachedGpsCoordinates,
@@ -2690,7 +2713,7 @@ test('Standalone attendance project and normalizeTimeHhMm enforce 30-member caps
   assert.ok(proj.memberEmails.includes('user@example.com'));
 
   // Regression guard for JS approver inbox & chunked sync
-  assert.ok(read('public', 'js', 'app.js').includes('const standaloneSubKey = `${realApproverAdmin}|${workspaceApprover}`'));
+  assert.ok(read('public', 'js', 'app.js').includes('standaloneSubKey: `${realApproverAdmin}|${workspaceApprover}|${canApproveSelf}|${isDisabledInWorkspace}|${refreshSeq}`'));
   assert.ok(read('public', 'js', 'repository.js').includes('getDocCacheFirst'));
   assert.ok(read('public', 'js', 'repository.js').includes('childRefs.slice(i, i + 350)'));
 });
@@ -3333,9 +3356,9 @@ test('General calendar, marking settings toggles, PROJECT_CASA_SPLIT, official b
   const fs = (await import('node:fs')).default;
   const path = (await import('node:path')).default;
 
-  // 1. Marking settings toggles control VIAJE, CONGRESO, CURSO visibility
+  // 1. Marking settings toggles control VIAJE, CONGRESO, CURSO, OFICINA visibility
   const defSettings = defaultAttendanceMarkingSettings();
-  assert.deepEqual(defSettings, { showViaje: true, showCongreso: true, showCurso: true, userSettings: {} });
+  assert.deepEqual(defSettings, { showViaje: true, showCongreso: true, showCurso: true, showOficina: true, userSettings: {} });
   const hiddenSettings = { showViaje: false, showCongreso: false, showCurso: false };
   assert.deepEqual(
     selectableWorkTypesFor(false, false, true, hiddenSettings),
@@ -3775,7 +3798,7 @@ test('5-point attendance reliability hardening keeps parity across Web PWA, Andr
   assert.ok(ktRepo.includes('fallbackPendingMembers'));
   assert.ok(ktRepo.includes('var attachedCount = 0'));
   assert.ok(ktRepo.includes('withTimeoutOrNull(3500L)'));
-  assert.ok(rulesSrc.includes('resource.data.exitTime == \'\' && request.resource.data.exitTime != \'\''));
+  assert.ok(rulesSrc.includes("res.exitTime == ''") && rulesSrc.includes("req.exitTime != ''"));
 
   // 3. Fast GPS & Marcar sin ubicación + non-blocking Fecha Anterior
   assert.ok(pwaUi.includes('GPS_CACHE_MAX_AGE_MS = 300_000'));
@@ -4117,10 +4140,374 @@ test('Direct project entry role gating, Core-Tec 37-item template, quick paste p
   assert.ok(modalsSrc.includes('id="inv-excel-export-form"'));
   assert.ok(invSrc.includes('openInventoryExcelExportModal'));
   assert.ok(invSrc.includes('canDirectProjectEntryOnProject'));
-  assert.ok(consSrc.includes('Planilla del Día'));
+  assert.ok(consSrc.includes('Modo Agregar'));
   assert.ok(consSrc.includes('recordConsumableUsageBatch'));
   assert.equal(consSrc.includes('BORRADOR PROVISIONAL'), false);
 });
+
+test('Excel attendance export includes Aprobado por column, approver lookup, offline approval collision safety, and PWA listener parity', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const workerProfiles = [
+    { email: 'sup@acme.com', displayName: 'Laura Supervisor', role: 'ADMIN', adminTier: 'GOLD', userCode: '01' },
+    { email: 'tec@acme.com', displayName: 'Carlos Técnico', role: 'EDITOR', userCode: '02' },
+    { email: 'leg@acme.com', displayName: 'Ana Histórica', role: 'ADMIN', adminTier: 'PLATINUM', userCode: '03' },
+  ];
+  const projects = [
+    {
+      id: 'p1',
+      code: 'P-01',
+      name: 'Parque Sur',
+      ownerEmail: 'leg@acme.com',
+      adminEmails: ['leg@acme.com', 'sup@acme.com'],
+      memberEmails: ['leg@acme.com', 'sup@acme.com', 'tec@acme.com'],
+      deleted: false,
+    },
+  ];
+
+  // 1. Direct approvedByEmail resolution + legacy approvalRequests fallback + empty
+  assert.equal(
+    resolveAttendanceApproverDisplay(
+      { id: 'att_1', projectId: 'p1', userEmail: 'tec@acme.com', dateKey: '2026-12-15', approvedByEmail: 'sup@acme.com', approvedByName: 'Fallback' },
+      [],
+      workerProfiles,
+      projects
+    ),
+    'Laura Supervisor'
+  );
+  assert.equal(
+    resolveAttendanceApproverDisplay(
+      { id: 'att_2', projectId: 'p1', userEmail: 'tec@acme.com', dateKey: '2026-12-14' },
+      [
+        {
+          id: 'req_legacy',
+          projectId: 'p1',
+          status: 'APPROVED',
+          targetRecordId: 'att_2',
+          targetUserEmail: 'tec@acme.com',
+          dateKey: '2026-12-14',
+          resolvedByEmail: 'leg@acme.com',
+          resolvedByName: 'Ana',
+          resolvedAtMillis: 1734200000000,
+        },
+      ],
+      workerProfiles,
+      projects
+    ),
+    'Ana Histórica'
+  );
+  assert.equal(
+    resolveAttendanceApproverDisplay(
+      { id: 'att_3', projectId: 'p1', userEmail: 'tec@acme.com', dateKey: '2026-12-13' },
+      [],
+      workerProfiles,
+      projects
+    ),
+    '—'
+  );
+
+  // 2. Monthly Excel sheet exports Aprobado por header & resolved approver names
+  const xlsxBytes = buildWorkbookUint8Array({
+    records: [
+      {
+        id: 'att_1',
+        projectId: 'p1',
+        projectCode: 'P-01',
+        projectName: 'Parque Sur',
+        workType: 'PROYECTO',
+        modality: 'NORMAL',
+        userEmail: 'tec@acme.com',
+        userName: 'Carlos Técnico',
+        userCode: '02',
+        dateKey: '2026-12-15',
+        displayDate: '15/12/2026',
+        monthKey: '2026-12',
+        entryTime: '08:00',
+        exitTime: '17:00',
+        markedByEmail: 'tec@acme.com',
+        markedByName: 'Carlos Técnico',
+        markedAtMillis: 1734264000000,
+        approvedByEmail: 'sup@acme.com',
+        approvedByName: 'Laura Supervisor',
+      },
+    ],
+    projects,
+    workerProfiles,
+    asOfDateKey: '2026-12-16',
+  });
+  const xlsxXml = Buffer.from(xlsxBytes).toString('utf8');
+  assert.ok(xlsxXml.includes('>Aprobado por<'));
+  assert.ok(xlsxXml.includes('>Ubicación GPS (Lat, Lon)<'));
+  assert.ok(xlsxXml.includes('>Laura Supervisor<'));
+
+  // 3. Offline queue + online-first collision safety (offline action never overwrites already-resolved online request)
+  const memStorage = new Map();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (memStorage.has(k) ? memStorage.get(k) : null),
+    setItem: (k, v) => memStorage.set(k, String(v)),
+    removeItem: (k) => memStorage.delete(k),
+  };
+  try {
+    enqueuePendingApprovalAction({
+      requestId: 'req_col_1',
+      projectId: 'p1',
+      projectName: 'Parque Sur',
+      action: 'APPROVE',
+      actorEmail: 'sup@acme.com',
+      actorName: 'Laura Supervisor',
+    });
+    assert.equal(getPendingApprovalQueue().length, 1);
+
+    const colOnlineRejected = resolveQueuedApprovalCollision(getPendingApprovalQueue()[0], {
+      id: 'req_col_1',
+      status: 'REJECTED',
+      resolvedByEmail: 'leg@acme.com',
+      resolvedByName: 'Ana Histórica',
+    });
+    assert.equal(colOnlineRejected.status, APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED);
+    assert.equal(colOnlineRejected.shouldWrite, false);
+    assert.equal(colOnlineRejected.resolvedByName, 'Ana Histórica');
+
+    const colPending = resolveQueuedApprovalCollision(getPendingApprovalQueue()[0], {
+      id: 'req_col_1',
+      status: 'PENDING',
+    });
+    assert.equal(colPending.status, APPROVAL_RESOLUTION_STATUS.RESOLVED);
+    assert.equal(colPending.shouldWrite, true);
+
+    removePendingApprovalAction('req_col_1', 'p1');
+    assert.equal(getPendingApprovalQueue().length, 0);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+
+  // 4. Web PWA source parity checks
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
+  const appSrc = read('public', 'js', 'app.js');
+  const repoSrc = read('public', 'js', 'repository.js');
+  const attSrc = read('public', 'js', 'views-attendance.js');
+  const profSrc = read('public', 'js', 'views-profiles.js');
+  const swSrc = read('public', 'sw.js');
+
+  assert.ok(appSrc.includes('platinumEmails'));
+  assert.ok(appSrc.includes('canApproveSelf'));
+  assert.ok(appSrc.includes('flushPendingApprovalQueue'));
+  assert.ok(appSrc.includes("avance:ficha-saved"));
+  assert.ok(repoSrc.includes('runTransactionWithTimeout'));
+  assert.ok(repoSrc.includes('lastWorkspaceAdminsSig = \'\';'));
+  assert.ok(repoSrc.includes('approvedByEmail: actorEmail'));
+  assert.ok(attSrc.includes('Solicitudes por aprobar'));
+  assert.ok(attSrc.includes('Fecha anterior'));
+  assert.ok(attSrc.includes('att-approve-req'));
+  assert.ok(profSrc.includes('Fecha anterior'));
+  assert.ok(profSrc.includes('avance:ficha-saved'));
+  assert.ok(/avance-wtg-pwa-v\d+/.test(swSrc));
+});
+
+test('Attendance Oficina option for Gold/Platinum/Corporate and Consumables two modes + repair stage / cleaning part assignment', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1. AttendanceMarkingSettings showOficina parity
+  const defSettings = defaultAttendanceMarkingSettings();
+  assert.equal(defSettings.showOficina, true);
+  assert.equal(isWorkTypeEnabledBySettings('OFICINA', defSettings, 'gold@acme.com'), true);
+
+  const adminTypes = selectableWorkTypesFor(false, false, true, defSettings, 'gold@acme.com', true);
+  assert.deepEqual(adminTypes, ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO']);
+
+  const techTypes = selectableWorkTypesFor(false, false, true, defSettings, 'tec@acme.com', false);
+  assert.equal(techTypes.includes('OFICINA'), false);
+
+  const norm = normalizeAttendanceMarkingSettings({
+    showOficina: true,
+    userSettings: {
+      'GOLD@ACME.COM': { showViaje: true, showCongreso: true, showCurso: true, showOficina: false },
+    },
+  });
+  assert.equal(isWorkTypeEnabledBySettings('OFICINA', norm, 'gold@acme.com'), false);
+  assert.equal(isWorkTypeEnabledBySettings('OFICINA', norm, 'plat@acme.com'), true);
+  assert.equal(pastSelectableTypesFor(norm, 'gold@acme.com', false, false, true).includes('OFICINA'), false);
+  assert.equal(pastSelectableTypesFor(norm, 'plat@acme.com', false, false, true).includes('OFICINA'), true);
+
+  const allOff = disableMarkingSettingsForAll(norm, ['plat@acme.com']);
+  assert.equal(allOff.showOficina, false);
+  assert.equal(isWorkTypeEnabledBySettings('OFICINA', allOff, 'plat@acme.com'), false);
+
+  // 2. Consumables scope resolution for LIMPIEZA, REPARACION, and fallback
+  const cleanScope = resolveConsumableAssignableScope(
+    { id: 'p_c', projectType: 'LIMPIEZA' },
+    [{ id: 't1', deleted: false, stages: [{ name: 'Hub Exterior' }] }]
+  );
+  assert.equal(cleanScope.categoryTitle, 'Partes de la turbina');
+  assert.equal(cleanScope.itemSingular, 'Parte');
+  assert.ok(cleanScope.options.includes('Hub Exterior'));
+
+  const repairScope = resolveConsumableAssignableScope(
+    { id: 'p_r', projectType: 'REPARACION' },
+    [{ id: 't2', deleted: false, stages: [{ name: 'Lijado Base' }] }]
+  );
+  assert.equal(repairScope.categoryTitle, 'Etapas de reparación');
+  assert.equal(repairScope.itemSingular, 'Etapa');
+  assert.ok(repairScope.options.includes('Lijado Base'));
+
+  const fallbackScope = resolveConsumableAssignableScope(null, []);
+  assert.equal(fallbackScope.categoryTitle, 'Etapas / Procesos');
+
+  assert.deepEqual(
+    resolvedConsumableLineAssignedStages({ assignedStages: ['Laminado', 'laminado', ' Infusión '] }),
+    ['Laminado', 'Infusión']
+  );
+  assert.deepEqual(
+    resolvedConsumableEntryAssignedLabels({ assignedStages: [], processName: 'Gelcoat' }),
+    ['Gelcoat']
+  );
+
+  // 3. Excel exporter includes Etapa / Parte (Proceso) header and assignedStages fallback
+  const { buildInventoryWorkbookUint8Array } = await import('./public/js/inventory-excel-export.js');
+  const wbBytes = buildInventoryWorkbookUint8Array(
+    {
+      inventoryItems: [],
+      inventoryMovements: [],
+      projectInventoryItems: [],
+      projects: [{ id: 'p_r', name: 'Parque Sur', projectType: 'REPARACION', deleted: false }],
+      consumableLists: [
+        {
+          id: 'cl_stage',
+          projectId: 'p_r',
+          projectName: 'Parque Sur',
+          turbineNumber: 'WTG-09',
+          name: 'Lista Reparación',
+          items: [
+            {
+              id: 'li_1',
+              name: 'Fibra 600g',
+              unit: 'm2',
+              assignedStages: ['Laminado', 'Acabado'],
+              logs: [
+                {
+                  id: 'lg_1',
+                  dateKey: '2026-12-17',
+                  quantity: 6,
+                  assignedStages: ['Laminado', 'Infusión'],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      includeSummary: false,
+      includeWarehouseStock: false,
+      includeMovements: false,
+      includeProjectInventory: false,
+      includeConsumables: true,
+      selectedProjectId: 'p_r',
+    }
+  );
+  const xmlText = Buffer.from(wbBytes).toString('utf8');
+  assert.ok(xmlText.includes('Etapa / Parte (Proceso)'));
+  assert.ok(xmlText.includes('Laminado · Infusión'));
+
+  // 4. Web PWA UI markers
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
+  const attSrc = read('public', 'js', 'views-attendance.js');
+  const consSrc = read('public', 'js', 'views-consumables.js');
+  assert.ok(attSrc.includes('gs-show-oficina'));
+  assert.ok(attSrc.includes('(Admin · Gold · Platinum)'));
+  assert.ok(consSrc.includes('Modo Lista'));
+  assert.ok(consSrc.includes('Modo Agregar'));
+  assert.ok(consSrc.includes('Totales consumidos hasta el momento'));
+  assert.ok(consSrc.includes('updateConsumableLineAssignedStages'));
+});
+
+test('Expense Report: exact 8 categories, totals, hidden col D, PNG signature embedding, email & SW v53', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  assert.deepEqual(EXPENSE_CATEGORIES, [
+    'Alimentación',
+    'Alojamiento',
+    'Combustible',
+    'Peajes y estacionamiento',
+    'Transporte / pasajes',
+    'Materiales y herramientas',
+    'Insumos de oficina',
+    'Otros',
+  ]);
+
+  const report = {
+    workerName: 'María López',
+    workerRut: '15.222.333-4',
+    workerRole: 'Supervisora',
+    projectName: 'Parque Norte',
+    periodFrom: '2026-12-01',
+    periodTo: '2026-12-19',
+    submissionDate: '2026-12-19',
+    advanceAmount: 30000,
+    includeSignature: true,
+    items: [
+      {
+        id: 'a1',
+        date: '2026-12-10',
+        docType: 'Boleta',
+        docNumber: 'DOC-7788',
+        vendor: 'Copec',
+        category: 'Combustible',
+        description: 'Bencina terreno',
+        amount: 42000,
+        hasReceipt: true,
+      },
+      {
+        id: 'a2',
+        date: '2026-12-12',
+        docType: 'Factura',
+        docNumber: 'FAC-900',
+        vendor: 'Librería Central',
+        category: 'indumos de oficina',
+        description: 'Carpeta y lápices',
+        amount: 8000,
+        hasReceipt: true,
+      },
+    ],
+  };
+
+  const totals = computeExpenseReportTotals(report);
+  assert.equal(totals.totalAmount, 50000);
+  assert.equal(totals.differenceAmount, 20000);
+  assert.equal(totals.differenceLabel, 'Saldo a reembolsar al trabajador');
+  assert.equal(totals.categoryTotals['Combustible'], 42000);
+  assert.equal(totals.categoryTotals['Insumos de oficina'], 8000);
+
+  const subject = buildExpenseReportEmailSubject(report, 'Rendición de Gastos');
+  assert.ok(subject.includes('María López') && subject.includes('Parque Norte') && subject.includes('19-12-2026'));
+  const body = buildExpenseReportEmailBody(report);
+  assert.ok(body.includes('$50,000') && body.includes('$30,000') && body.includes('Insumos de oficina'));
+
+  const samplePng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  assert.ok(decodePngDataUrlToBytes(samplePng)?.length > 8);
+
+  const xlsxBytes = buildExpenseReportWorkbookUint8Array(report, samplePng);
+  const rawStr = Buffer.from(xlsxBytes).toString('utf8');
+  assert.ok(rawStr.includes('RENDICIÓN DE GASTOS – BOLETAS Y DOCUMENTOS'));
+  assert.ok(rawStr.includes('min="4" max="4"') && rawStr.includes('hidden="1"'));
+  assert.ok(rawStr.includes('DOC-7788') && rawStr.includes('FAC-900'));
+  assert.ok(rawStr.includes('SUM(H12:H36)'));
+  assert.ok(rawStr.includes('xl/media/image1.png'));
+  assert.ok(rawStr.includes('xl/drawings/drawing1.xml'));
+  assert.ok(rawStr.includes('Firma del trabajador'));
+
+  const swSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
+  assert.ok(swSrc.includes('avance-wtg-pwa-v53'));
+  assert.ok(swSrc.includes('/js/expense-report-excel.js'));
+  assert.ok(swSrc.includes('/js/views-expenses.js'));
+});
+
+
 
 
 

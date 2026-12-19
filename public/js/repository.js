@@ -19,6 +19,7 @@ import {
 import { auth, db } from './firebase-config.js';
 import {
   ADMIN_TIERS,
+  APPROVAL_RESOLUTION_STATUS,
   APPROVAL_TYPES,
   DEFAULT_CLEANING_PARTS,
   DEFAULT_REPAIR_STAGES,
@@ -34,6 +35,8 @@ import {
   computeProjectSummary,
   currentTodayDateKey,
   defaultAttendanceMarkingSettings,
+  enqueuePendingApprovalAction,
+  getPendingApprovalQueue,
   inventoryAreaMeta,
   inventoryCategoryMeta,
   inventoryCategorySupportsCondition,
@@ -49,16 +52,22 @@ import {
   normalizeAppRelease,
   normalizeAttendanceMarkingSettings,
   normalizeCodeCatalog,
+  normalizeConsumableAssignedStages,
   normalizeConsumableLineSequence,
   normalizeEmail,
+  normalizeExpenseReport,
+  normalizeExpenseReportItem,
   normalizeOptionalPercent,
   normalizePersonNameForDedup,
   normalizeStageWorkDays,
   normalizeStagesForSave,
   normalizeTimeHhMm,
   normalizeUserCode,
+  normalizeUserExpenseProfile,
+  normalizeWorkspaceExpenseSettings,
   projectInventoryOriginMeta,
   recordBelongsToUser,
+  removePendingApprovalAction,
   resolveProfileDisplayName,
   resolveWorkerProfileForIdentity,
   resolvedAdminEmails,
@@ -74,6 +83,8 @@ import {
   summarizeBackupBundle,
 } from './backup.js';
 
+export { enqueuePendingApprovalAction, getPendingApprovalQueue, removePendingApprovalAction };
+
 function requireUser() {
   const user = auth.currentUser;
   if (!user || !user.uid) throw new Error('Debes iniciar sesión con Google para continuar.');
@@ -82,11 +93,11 @@ function requireUser() {
   return { uid: user.uid, email, displayName: user.displayName || '', photoURL: user.photoURL || '' };
 }
 
-function isDeviceOnline() {
+export function isDeviceOnline() {
   return typeof navigator === 'undefined' ? true : navigator.onLine !== false;
 }
 
-function isOfflineFirestoreError(err) {
+export function isOfflineFirestoreError(err) {
   const code = String(err?.code || '').toLowerCase();
   const msg = String(err?.message || '').toLowerCase();
   return (
@@ -97,6 +108,10 @@ function isOfflineFirestoreError(err) {
     msg.includes('failed to get document') ||
     msg.includes('network')
   );
+}
+
+export function isTransientOfflineError(err) {
+  return !isDeviceOnline() || isOfflineFirestoreError(err);
 }
 
 async function getDocCacheFirst(ref, timeoutMs = 1500) {
@@ -781,6 +796,7 @@ export async function updateWorkspaceAttendanceSettings(settings, adminProjects)
     showViaje: clean.showViaje,
     showCongreso: clean.showCongreso,
     showCurso: clean.showCurso,
+    showOficina: clean.showOficina,
     userSettings: clean.userSettings || {},
     updatedByEmail: email,
     updatedAt: serverTimestamp(),
@@ -2631,6 +2647,11 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
   if (!isApproverAdmin) {
     throw new Error('Solo Administrativo Gold o Platinum puede autorizar esta solicitud.');
   }
+  if (!isDeviceOnline()) {
+    const err = new Error('Sin conexión a internet');
+    err.code = 'unavailable';
+    throw err;
+  }
 
   const actorName = resolveActorName(actorEmail, project, knownWorkerProfiles);
   const resolvedByRole = 'ADMIN';
@@ -2649,17 +2670,28 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
     updatedAt: serverTimestamp(),
   };
 
-  const batch = writeBatch(db);
   if (request.requestType === 'DELETE_ATTENDANCE') {
-    if (request.targetRecordId) {
-      const delRef = isStandalone
-        ? doc(db, 'standaloneAttendance', request.targetRecordId)
-        : doc(db, 'projects', project.id, 'attendance', request.targetRecordId);
-      batch.delete(delRef);
-    }
-    batch.update(reqRef, approvalUpdates);
-    await commitWriteQueued(batch.commit());
-    return;
+    return runTransactionWithTimeout(async (tx) => {
+      const reqSnap = await tx.get(reqRef);
+      const reqData = reqSnap.exists() ? reqSnap.data() : null;
+      const liveStatus = String(reqData?.status || '').trim().toUpperCase();
+      if (!reqSnap.exists() || liveStatus !== 'PENDING') {
+        return {
+          status: APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED,
+          resolvedByEmail: normalizeEmail(reqData?.resolvedByEmail || ''),
+          resolvedByName: String(reqData?.resolvedByName || reqData?.resolvedByEmail || '').trim(),
+          existingStatus: liveStatus || 'MISSING',
+        };
+      }
+      if (request.targetRecordId) {
+        const delRef = isStandalone
+          ? doc(db, 'standaloneAttendance', request.targetRecordId)
+          : doc(db, 'projects', project.id, 'attendance', request.targetRecordId);
+        tx.delete(delRef);
+      }
+      tx.update(reqRef, approvalUpdates);
+      return { status: APPROVAL_RESOLUTION_STATUS.RESOLVED };
+    }, 5000);
   }
 
   const targetEmail = normalizeEmail(request.targetUserEmail || request.requesterEmail);
@@ -2672,7 +2704,6 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
   const attRef = isStandalone
     ? doc(db, 'standaloneAttendance', docId)
     : doc(db, 'projects', project.id, 'attendance', docId);
-  const snap = await getDocCacheFirst(attRef);
   const wt = String(request.workType || 'PROYECTO').toUpperCase();
   const cleanCustomId = wt === 'CUSTOM' ? String(request.customActivityId || '').trim().slice(0, 64) : '';
   const resolvedCode =
@@ -2694,98 +2725,116 @@ export async function approveAttendanceRequest(project, request, knownWorkerProf
   const markerEmail = normalizeEmail(request.requesterEmail) || actorEmail;
   const markerName = String(request.requesterName || actorName).slice(0, 100);
 
-  if (snap?.exists?.() !== true) {
-    const attPayload = {
-      ownerId: isStandalone ? (request.ownerId || project.ownerId || uid) : (project.ownerId || request.ownerId || uid),
-      userId: targetEmail === actorEmail ? uid : attendanceMemberKeyId(targetEmail),
-      userEmail: targetEmail,
-      ...(targetUserCode ? { userCode: targetUserCode } : {}),
-      userName: resolvedTargetUserName,
-      markedByEmail: markerEmail,
-      markedByName: markerName,
-      markedAtMillis: nowMillis,
-      projectId: project.id,
-      projectCode: resolvedCode,
-      projectName: resolvedPlace,
-      workType: wt,
-      customActivityId: cleanCustomId,
-      modality: resolvedModality,
-      memberEmails: project.memberEmails?.length ? project.memberEmails : [targetEmail],
-      editorEmails: project.editorEmails?.length ? project.editorEmails : [targetEmail],
-      dateKey: request.dateKey,
-      displayDate: String(request.displayDate || '').slice(0, 20),
-      monthKey: request.monthKey,
-      entryTime: cleanEntry,
-      lunchTime: cleanLunch,
-      exitTime: cleanExit,
-      holiday: wt === 'CASA' ? false : !!request.holiday,
-      manualTime: wt === 'CASA' ? false : !!(request.manualTime || request.requestType === 'MANUAL_ENTRY'),
-      note: String(request.note || '').trim().slice(0, 150),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if ((project.bodegueroEmails || []).length > 0) attPayload.bodegueroEmails = project.bodegueroEmails;
-    if ((project.supervisorEmails || []).length > 0) attPayload.supervisorEmails = project.supervisorEmails;
-    if ((project.adminEmails || []).length > 0) attPayload.adminEmails = project.adminEmails;
-    if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
-      attPayload.adminTiers = project.adminTiers;
+  return runTransactionWithTimeout(async (tx) => {
+    const reqSnap = await tx.get(reqRef);
+    const reqData = reqSnap.exists() ? reqSnap.data() : null;
+    const liveStatus = String(reqData?.status || '').trim().toUpperCase();
+    if (!reqSnap.exists() || liveStatus !== 'PENDING') {
+      return {
+        status: APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED,
+        resolvedByEmail: normalizeEmail(reqData?.resolvedByEmail || ''),
+        resolvedByName: String(reqData?.resolvedByName || reqData?.resolvedByEmail || '').trim(),
+        existingStatus: liveStatus || 'MISSING',
+      };
     }
-    if (typeof request.latitude === 'number' && Number.isFinite(request.latitude) && typeof request.longitude === 'number' && Number.isFinite(request.longitude)) {
-      if (cleanEntry || wt === 'CASA') {
-        attPayload.entryLat = request.latitude;
-        attPayload.entryLon = request.longitude;
+    const snap = await tx.get(attRef);
+    if (!snap.exists()) {
+      const attPayload = {
+        ownerId: isStandalone ? (request.ownerId || project.ownerId || uid) : (project.ownerId || request.ownerId || uid),
+        userId: targetEmail === actorEmail ? uid : attendanceMemberKeyId(targetEmail),
+        userEmail: targetEmail,
+        ...(targetUserCode ? { userCode: targetUserCode } : {}),
+        userName: resolvedTargetUserName,
+        markedByEmail: markerEmail,
+        markedByName: markerName,
+        markedAtMillis: nowMillis,
+        approvedByEmail: actorEmail,
+        approvedByName: actorName,
+        projectId: project.id,
+        projectCode: resolvedCode,
+        projectName: resolvedPlace,
+        workType: wt,
+        customActivityId: cleanCustomId,
+        modality: resolvedModality,
+        memberEmails: project.memberEmails?.length ? project.memberEmails : [targetEmail],
+        editorEmails: project.editorEmails?.length ? project.editorEmails : [targetEmail],
+        dateKey: request.dateKey,
+        displayDate: String(request.displayDate || '').slice(0, 20),
+        monthKey: request.monthKey,
+        entryTime: cleanEntry,
+        lunchTime: cleanLunch,
+        exitTime: cleanExit,
+        holiday: wt === 'CASA' ? false : !!request.holiday,
+        manualTime: wt === 'CASA' ? false : !!(request.manualTime || request.requestType === 'MANUAL_ENTRY'),
+        note: String(request.note || '').trim().slice(0, 150),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if ((project.bodegueroEmails || []).length > 0) attPayload.bodegueroEmails = project.bodegueroEmails;
+      if ((project.supervisorEmails || []).length > 0) attPayload.supervisorEmails = project.supervisorEmails;
+      if ((project.adminEmails || []).length > 0) attPayload.adminEmails = project.adminEmails;
+      if (isStandalone && project.adminTiers && Object.keys(project.adminTiers).length > 0) {
+        attPayload.adminTiers = project.adminTiers;
       }
-      if (cleanExit && wt !== 'CASA') {
-        attPayload.exitLat = request.latitude;
-        attPayload.exitLon = request.longitude;
+      if (typeof request.latitude === 'number' && Number.isFinite(request.latitude) && typeof request.longitude === 'number' && Number.isFinite(request.longitude)) {
+        if (cleanEntry || wt === 'CASA') {
+          attPayload.entryLat = request.latitude;
+          attPayload.entryLon = request.longitude;
+        }
+        if (cleanExit && wt !== 'CASA') {
+          attPayload.exitLat = request.latitude;
+          attPayload.exitLon = request.longitude;
+        }
       }
-    }
-    batch.set(attRef, attPayload);
-  } else {
-    const attUpdates = {
-      userName: resolvedTargetUserName,
-      markedByEmail: markerEmail,
-      markedByName: markerName,
-      markedAtMillis: nowMillis,
-      projectCode: resolvedCode,
-      projectName: resolvedPlace,
-      workType: wt,
-      customActivityId: cleanCustomId,
-      modality: resolvedModality,
-      holiday: wt === 'CASA' ? false : !!request.holiday,
-      updatedAt: serverTimestamp(),
-    };
-    if (targetUserCode) attUpdates.userCode = targetUserCode;
-    if (wt === 'CASA') {
-      attUpdates.entryTime = '';
-      attUpdates.lunchTime = '';
-      attUpdates.exitTime = '';
-      attUpdates.manualTime = false;
-    } else if (request.requestType === 'EDIT_ATTENDANCE') {
-      attUpdates.entryTime = cleanEntry;
-      attUpdates.lunchTime = cleanLunch;
-      attUpdates.exitTime = cleanExit;
-      if (request.manualTime) attUpdates.manualTime = true;
+      tx.set(attRef, attPayload);
     } else {
-      if (cleanEntry) attUpdates.entryTime = cleanEntry;
-      if (cleanLunch) attUpdates.lunchTime = cleanLunch;
-      if (cleanExit) attUpdates.exitTime = cleanExit;
-      if (request.manualTime || request.requestType === 'MANUAL_ENTRY') attUpdates.manualTime = true;
-    }
-    if (typeof request.latitude === 'number' && Number.isFinite(request.latitude) && typeof request.longitude === 'number' && Number.isFinite(request.longitude)) {
-      if (cleanExit && wt !== 'CASA') {
-        attUpdates.exitLat = request.latitude;
-        attUpdates.exitLon = request.longitude;
-      } else if (cleanEntry || wt === 'CASA') {
-        attUpdates.entryLat = request.latitude;
-        attUpdates.entryLon = request.longitude;
+      const attUpdates = {
+        userName: resolvedTargetUserName,
+        markedByEmail: markerEmail,
+        markedByName: markerName,
+        markedAtMillis: nowMillis,
+        approvedByEmail: actorEmail,
+        approvedByName: actorName,
+        projectCode: resolvedCode,
+        projectName: resolvedPlace,
+        workType: wt,
+        customActivityId: cleanCustomId,
+        modality: resolvedModality,
+        holiday: wt === 'CASA' ? false : !!request.holiday,
+        updatedAt: serverTimestamp(),
+      };
+      if (targetUserCode) attUpdates.userCode = targetUserCode;
+      if (wt === 'CASA') {
+        attUpdates.entryTime = '';
+        attUpdates.lunchTime = '';
+        attUpdates.exitTime = '';
+        attUpdates.manualTime = false;
+      } else if (request.requestType === 'EDIT_ATTENDANCE') {
+        attUpdates.entryTime = cleanEntry;
+        attUpdates.lunchTime = cleanLunch;
+        attUpdates.exitTime = cleanExit;
+        if (request.manualTime) attUpdates.manualTime = true;
+      } else {
+        if (cleanEntry) attUpdates.entryTime = cleanEntry;
+        if (cleanLunch) attUpdates.lunchTime = cleanLunch;
+        if (cleanExit) attUpdates.exitTime = cleanExit;
+        if (request.manualTime || request.requestType === 'MANUAL_ENTRY') attUpdates.manualTime = true;
       }
+      if (typeof request.latitude === 'number' && Number.isFinite(request.latitude) && typeof request.longitude === 'number' && Number.isFinite(request.longitude)) {
+        if (cleanExit && wt !== 'CASA') {
+          attUpdates.exitLat = request.latitude;
+          attUpdates.exitLon = request.longitude;
+        } else if (cleanEntry || wt === 'CASA') {
+          attUpdates.entryLat = request.latitude;
+          attUpdates.entryLon = request.longitude;
+        }
+      }
+      if (request.note) attUpdates.note = String(request.note).trim().slice(0, 150);
+      tx.update(attRef, attUpdates);
     }
-    if (request.note) attUpdates.note = String(request.note).trim().slice(0, 150);
-    batch.update(attRef, attUpdates);
-  }
-  batch.update(reqRef, approvalUpdates);
-  await commitWriteQueued(batch.commit());
+    tx.update(reqRef, approvalUpdates);
+    return { status: APPROVAL_RESOLUTION_STATUS.RESOLVED };
+  }, 5000);
 }
 
 export async function rejectAttendanceRequest(project, request, reason = '', knownWorkerProfiles = []) {
@@ -2799,14 +2848,30 @@ export async function rejectAttendanceRequest(project, request, reason = '', kno
   if (!isApproverAdmin) {
     throw new Error('Solo Administrativo Gold o Platinum puede gestionar esta solicitud.');
   }
+  if (!isDeviceOnline()) {
+    const err = new Error('Sin conexión a internet');
+    err.code = 'unavailable';
+    throw err;
+  }
 
   const actorName = resolveActorName(actorEmail, project, knownWorkerProfiles);
   const resolvedByRole = 'ADMIN';
   const reqRef = isStandaloneAttendanceProjectId(project.id)
     ? doc(db, 'standaloneApprovals', request.id)
     : doc(db, 'projects', project.id, 'approvalRequests', request.id);
-  await commitWriteQueued(
-    updateDoc(reqRef, {
+  return runTransactionWithTimeout(async (tx) => {
+    const reqSnap = await tx.get(reqRef);
+    const reqData = reqSnap.exists() ? reqSnap.data() : null;
+    const liveStatus = String(reqData?.status || '').trim().toUpperCase();
+    if (!reqSnap.exists() || liveStatus !== 'PENDING') {
+      return {
+        status: APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED,
+        resolvedByEmail: normalizeEmail(reqData?.resolvedByEmail || ''),
+        resolvedByName: String(reqData?.resolvedByName || reqData?.resolvedByEmail || '').trim(),
+        existingStatus: liveStatus || 'MISSING',
+      };
+    }
+    tx.update(reqRef, {
       status: 'REJECTED',
       resolvedByEmail: actorEmail,
       resolvedByName: actorName,
@@ -2814,8 +2879,9 @@ export async function rejectAttendanceRequest(project, request, reason = '', kno
       resolutionNote: String(reason || '').trim().slice(0, 150),
       resolvedAtMillis: Date.now(),
       updatedAt: serverTimestamp(),
-    })
-  );
+    });
+    return { status: APPROVAL_RESOLUTION_STATUS.RESOLVED };
+  }, 5000);
 }
 
 function replaceEmailInListJs(list, oldEmail, newEmail, maxLen = 100) {
@@ -3887,6 +3953,7 @@ export async function upsertWorkerProfile(
     photoUrl: cleanPhoto,
     role: targetRole,
     adminTier: targetTier,
+    canApproveAttendance: resolvedCanApproveAttendance,
     temporaryWarehouseKeeper: !!profile.temporaryWarehouseKeeper,
     userCode: rawUserCode,
     contractEndDate: cleanContractEndDate,
@@ -3901,6 +3968,7 @@ export async function upsertWorkerProfile(
     ),
     savedFichaSnapshot,
   ];
+  lastWorkspaceAdminsSig = '';
   await syncWorkspaceAdminsDocJs(uid, actorEmail, effectiveEligible, mergedFichasForAdminsSync);
 
   return docId;
@@ -6282,11 +6350,12 @@ export async function deleteConsumableList(projectId, listId) {
   await commitWriteQueued(deleteDoc(ref));
 }
 
-export async function addItemsToConsumableList(list, selectedInventoryItems) {
+export async function addItemsToConsumableList(list, selectedInventoryItems, assignedStages = []) {
   const { email } = requireUser();
   if (!list?.projectId || !list?.id) throw new Error('Lista inválida.');
   const currentItems = Array.isArray(list.items) ? list.items : [];
   const existingInvIds = new Set(currentItems.map((it) => it.inventoryItemId));
+  const cleanStages = normalizeConsumableAssignedStages(assignedStages);
   const additions = (selectedInventoryItems || [])
     .filter((inv) => inv?.id && !existingInvIds.has(inv.id))
     .map((inv) => {
@@ -6306,6 +6375,7 @@ export async function addItemsToConsumableList(list, selectedInventoryItems) {
         brand: String(inv.brand || '').trim().slice(0, 60),
         photoUrl: compactPhoto,
         unit: inventoryUnitMeta(inv.unit).id,
+        ...(cleanStages.length > 0 ? { assignedStages: cleanStages } : {}),
         logs: [],
       };
     });
@@ -6321,11 +6391,12 @@ export async function addItemsToConsumableList(list, selectedInventoryItems) {
   );
 }
 
-export async function addManualItemToConsumableList(list, { name, code = '', brand = '', unitId = 'UNID' }) {
+export async function addManualItemToConsumableList(list, { name, code = '', brand = '', unitId = 'UNID', assignedStages = [] }) {
   const { email } = requireUser();
   if (!list?.projectId || !list?.id) throw new Error('Lista inválida.');
   const cleanName = String(name || '').trim().slice(0, 80);
   if (!cleanName) throw new Error('Ingresa el nombre del material.');
+  const cleanStages = normalizeConsumableAssignedStages(assignedStages);
   const currentItems = Array.isArray(list.items) ? list.items : [];
   const newLine = {
     id: makeSubId('cli'),
@@ -6336,6 +6407,7 @@ export async function addManualItemToConsumableList(list, { name, code = '', bra
     brand: String(brand || '').trim().slice(0, 60),
     photoUrl: '',
     unit: inventoryUnitMeta(unitId).id,
+    ...(cleanStages.length > 0 ? { assignedStages: cleanStages } : {}),
     logs: [],
   };
   const merged = normalizeConsumableLineSequence([...currentItems, newLine].slice(0, 120));
@@ -6412,6 +6484,32 @@ export async function changeConsumableLineUnit(list, lineItemId, newUnitId) {
   }
 }
 
+export async function updateConsumableLineAssignedStages(list, lineItemId, assignedStages = []) {
+  const { email } = requireUser();
+  if (!list?.projectId || !list?.id) throw new Error('Lista inválida.');
+  const cleanStages = normalizeConsumableAssignedStages(assignedStages);
+  const currentItems = Array.isArray(list?.items) ? list.items : [];
+  const updated = normalizeConsumableLineSequence(
+    currentItems.map((line) => {
+      if (line.id === lineItemId) {
+        const nextLine = { ...line };
+        if (cleanStages.length > 0) nextLine.assignedStages = cleanStages;
+        else delete nextLine.assignedStages;
+        return nextLine;
+      }
+      return line;
+    })
+  );
+  const ref = doc(db, 'projects', list.projectId, 'consumableLists', list.id);
+  await commitWriteQueued(
+    updateDoc(ref, {
+      items: updated,
+      updatedByEmail: email,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
 export async function recordConsumableUsage({
   list,
   lineItemId,
@@ -6420,6 +6518,7 @@ export async function recordConsumableUsage({
   quantity,
   unitId,
   processName = '',
+  assignedStages = [],
   actorName = '',
   currentInventoryQtyHint = null,
 }) {
@@ -6429,19 +6528,26 @@ export async function recordConsumableUsage({
   const cleanDate = sanitizeIsoDateKey(dateKey);
   if (!cleanDate) throw new Error('Fecha inválida.');
   const unitMeta = inventoryUnitMeta(unitId);
+  const currentItems = Array.isArray(list?.items) ? list.items : [];
+  const targetLine = currentItems.find((line) => line.id === lineItemId) || null;
+  const rawStages = Array.isArray(assignedStages) && assignedStages.length > 0
+    ? assignedStages
+    : (Array.isArray(targetLine?.assignedStages) ? targetLine.assignedStages : []);
+  const effectiveStages = normalizeConsumableAssignedStages(rawStages);
+  const effectiveProcess = (String(processName || '').trim() || effectiveStages.join(' · ')).slice(0, 80);
   const entry = {
     id: makeSubId('log'),
     dateKey: cleanDate,
     displayDate: String(displayDate || cleanDate).trim().slice(0, 24),
     quantity: cleanQty,
     unit: unitMeta.id,
-    processName: String(processName || '').trim().slice(0, 80),
+    processName: effectiveProcess,
+    ...(effectiveStages.length > 0 ? { assignedStages: effectiveStages } : {}),
     recordedByEmail: email,
     recordedByName: String(actorName || email.split('@')[0] || '').trim().slice(0, 100),
     createdAtMillis: Date.now(),
   };
   let targetInvId = '';
-  const currentItems = Array.isArray(list?.items) ? list.items : [];
   const updated = normalizeConsumableLineSequence(
     currentItems.map((line) => {
       if (line.id === lineItemId) {
@@ -6671,7 +6777,7 @@ export async function promoteConsumableListToOriginal({ list, resolvedLinksByLin
   return { linkedLinesCount, deductedLinesCount, unlinkedLinesCount, totalUnitsDeducted };
 }
 
-export async function bulkAddConsumableLines(list, templateItems = [], catalogItems = []) {
+export async function bulkAddConsumableLines(list, templateItems = [], catalogItems = [], assignedStages = []) {
   const { email } = requireUser();
   if (!list?.projectId || !list?.id) throw new Error('Planilla inválida.');
   const currentItems = Array.isArray(list.items) ? list.items : [];
@@ -6685,6 +6791,7 @@ export async function bulkAddConsumableLines(list, templateItems = [], catalogIt
   const remainingSlots = Math.max(0, 120 - currentItems.length);
   if (remainingSlots === 0) return 0;
 
+  const defaultStages = normalizeConsumableAssignedStages(assignedStages);
   const additions = [];
   for (const t of templateItems || []) {
     if (additions.length >= remainingSlots) break;
@@ -6701,6 +6808,9 @@ export async function bulkAddConsumableLines(list, templateItems = [], catalogIt
         : rawPhoto.length <= 15000
         ? rawPhoto
         : '';
+    const lineStages = normalizeConsumableAssignedStages(
+      Array.isArray(t?.assignedStages) && t.assignedStages.length > 0 ? t.assignedStages : defaultStages
+    );
     additions.push({
       id: makeSubId('cli'),
       seqOrder: currentItems.length + additions.length + 1,
@@ -6710,6 +6820,7 @@ export async function bulkAddConsumableLines(list, templateItems = [], catalogIt
       brand: String(t?.brand || matched?.brand || '').trim().slice(0, 60),
       photoUrl: compactPhoto,
       unit: inventoryUnitMeta(t?.unit || matched?.unit || 'Unid').id,
+      ...(lineStages.length > 0 ? { assignedStages: lineStages } : {}),
       logs: [],
     });
   }
@@ -6731,6 +6842,7 @@ export async function recordConsumableUsageBatch({
   dateKey,
   displayDate,
   defaultProcessName = '',
+  defaultAssignedStages = [],
   draftInputs = [],
   actorName = '',
 }) {
@@ -6740,14 +6852,19 @@ export async function recordConsumableUsageBatch({
   if (!cleanDate) throw new Error('Fecha inválida.');
   const cleanDisplayDate = String(displayDate || cleanDate).trim().slice(0, 24);
   const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
+  const cleanDefaultStages = normalizeConsumableAssignedStages(defaultAssignedStages);
 
   const byLineId = new Map();
   for (const inp of draftInputs || []) {
     const q = roundQty2(inp?.quantity);
     if (q > 0 && inp?.lineItemId) {
+      const inpStages = normalizeConsumableAssignedStages(
+        Array.isArray(inp.assignedStages) && inp.assignedStages.length > 0 ? inp.assignedStages : cleanDefaultStages
+      );
       byLineId.set(inp.lineItemId, {
         quantity: q,
         processName: String(inp.processName || defaultProcessName || '').trim().slice(0, 80),
+        assignedStages: inpStages,
         note: String(inp.note || '').trim().slice(0, 160),
       });
     }
@@ -6764,13 +6881,18 @@ export async function recordConsumableUsageBatch({
       if (!draft) return line;
       recordedCount += 1;
       const unitId = inventoryUnitMeta(line.unit).id;
+      const effectiveStages = normalizeConsumableAssignedStages(
+        draft.assignedStages.length > 0 ? draft.assignedStages : line.assignedStages
+      );
+      const effectiveProcess = (draft.processName || effectiveStages.join(' · ')).slice(0, 80);
       const entry = {
         id: makeSubId('log'),
         dateKey: cleanDate,
         displayDate: cleanDisplayDate,
         quantity: draft.quantity,
         unit: unitId,
-        processName: draft.processName,
+        processName: effectiveProcess,
+        ...(effectiveStages.length > 0 ? { assignedStages: effectiveStages } : {}),
         ...(draft.note ? { note: draft.note } : {}),
         recordedByEmail: email,
         recordedByName: cleanActorName,
@@ -6842,6 +6964,7 @@ export async function quickAddConsumableLineAndMaybeRecord({
   dateKey = currentTodayDateKey(),
   displayDate = '',
   processName = '',
+  assignedStages = [],
   note = '',
   actorName = '',
 }) {
@@ -6854,6 +6977,8 @@ export async function quickAddConsumableLineAndMaybeRecord({
   const cleanDate = sanitizeIsoDateKey(dateKey) || currentTodayDateKey();
   const cleanActorName = String(actorName || displayName || email.split('@')[0] || '').trim().slice(0, 100);
   const cleanNote = String(note || '').trim().slice(0, 160);
+  const cleanStages = normalizeConsumableAssignedStages(assignedStages);
+  const effectiveProcess = (String(processName || '').trim() || cleanStages.join(' · ')).slice(0, 80);
   const logs =
     cleanQty > 0
       ? [
@@ -6863,7 +6988,8 @@ export async function quickAddConsumableLineAndMaybeRecord({
             displayDate: String(displayDate || cleanDate).trim().slice(0, 24),
             quantity: cleanQty,
             unit: unitId,
-            processName: String(processName || '').trim().slice(0, 80),
+            processName: effectiveProcess,
+            ...(cleanStages.length > 0 ? { assignedStages: cleanStages } : {}),
             ...(cleanNote ? { note: cleanNote } : {}),
             recordedByEmail: email,
             recordedByName: cleanActorName,
@@ -6881,6 +7007,7 @@ export async function quickAddConsumableLineAndMaybeRecord({
     brand: '',
     photoUrl: '',
     unit: unitId,
+    ...(cleanStages.length > 0 ? { assignedStages: cleanStages } : {}),
     logs,
   };
   const merged = normalizeConsumableLineSequence([...currentItems, newLine].slice(0, 120));
@@ -7504,5 +7631,195 @@ export async function restoreInventoryBackup(backupId) {
 
   return restoredItems.length;
 }
+
+// ============================================================
+// Rendición de Gastos (Boletas y Documentos)
+// ============================================================
+
+export function observeWorkspaceExpenseSettings(onData, onError) {
+  return onSnapshot(
+    doc(db, 'workspaceConfig', 'expenseSettings'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(normalizeWorkspaceExpenseSettings(null));
+        return;
+      }
+      onData(normalizeWorkspaceExpenseSettings(snap.data() || {}));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function updateWorkspaceExpenseSettings(settings = {}, adminProjects = []) {
+  const { uid, email } = requireUser();
+  const sourceProj = (adminProjects || []).find(
+    (p) =>
+      !p.deleted &&
+      (p.ownerId === uid ||
+        normalizeEmail(p.ownerEmail) === email ||
+        adminTierForEmail(p, email) === ADMIN_TIERS.PLATINUM)
+  );
+  const cleanRecipient = String(settings.defaultRecipientEmail || '').trim().slice(0, 160);
+  const cleanCc = String(settings.defaultCcEmails || '').trim().slice(0, 240);
+  const cleanPrefix = String(settings.defaultSubjectPrefix || 'Rendición de Gastos').trim().slice(0, 100) || 'Rendición de Gastos';
+
+  const ref = doc(db, 'workspaceConfig', 'expenseSettings');
+  const snap = await getDocCacheFirst(ref);
+  const baseFields = {
+    sourceProjectId: sourceProj?.id || '',
+    defaultRecipientEmail: cleanRecipient,
+    defaultCcEmails: cleanCc,
+    defaultSubjectPrefix: cleanPrefix,
+    updatedByEmail: email.slice(0, 120),
+    updatedAt: serverTimestamp(),
+  };
+  if (snap?.exists?.() !== true) {
+    await commitWriteQueued(
+      setDoc(ref, {
+        ownerId: uid,
+        ...baseFields,
+        createdAt: serverTimestamp(),
+      })
+    );
+  } else {
+    await commitWriteQueued(updateDoc(ref, baseFields));
+  }
+}
+
+export function observeUserExpenseProfile(uid, onData, onError) {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) {
+    onData(normalizeUserExpenseProfile(null));
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'users', cleanUid, 'expenseProfile', 'default'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(normalizeUserExpenseProfile({ userId: cleanUid }));
+        return;
+      }
+      onData(normalizeUserExpenseProfile({ userId: cleanUid, ...(snap.data() || {}) }));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function saveUserExpenseProfile({
+  workerName = '',
+  workerRut = '',
+  workerRole = '',
+  signatureDataUrl = '',
+} = {}) {
+  const { uid } = requireUser();
+  const sig = String(signatureDataUrl || '').trim();
+  if (sig && (!sig.startsWith('data:image/png;base64,') || sig.length > 450000)) {
+    throw new Error('La firma excede el tamaño permitido o tiene un formato inválido.');
+  }
+  const ref = doc(db, 'users', uid, 'expenseProfile', 'default');
+  const snap = await getDocCacheFirst(ref);
+  const fields = {
+    userId: uid,
+    workerName: String(workerName || '').trim().slice(0, 100),
+    workerRut: String(workerRut || '').trim().slice(0, 24),
+    workerRole: String(workerRole || '').trim().slice(0, 80),
+    signatureDataUrl: sig,
+    updatedAtMillis: Date.now(),
+    updatedAt: serverTimestamp(),
+  };
+  if (snap?.exists?.() !== true) {
+    await commitWriteQueued(
+      setDoc(ref, {
+        ...fields,
+        createdAt: serverTimestamp(),
+      })
+    );
+  } else {
+    await commitWriteQueued(updateDoc(ref, fields));
+  }
+}
+
+export function observeUserExpenseReports(uid, onData, onError) {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) {
+    onData([]);
+    return () => {};
+  }
+  return onSnapshot(
+    collection(db, 'users', cleanUid, 'expenseReports'),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => normalizeExpenseReport(d.data() || {}, d.id))
+        .sort((a, b) =>
+          (b.updatedAtMillis || 0) - (a.updatedAtMillis || 0) ||
+          String(b.submissionDate || '').localeCompare(String(a.submissionDate || ''))
+        );
+      onData(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function saveExpenseReport(report = {}) {
+  const { uid, email } = requireUser();
+  const safeItems = (Array.isArray(report.items) ? report.items : [])
+    .slice(0, 200)
+    .map(normalizeExpenseReportItem);
+  const totalAmount = safeItems.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+  const advanceAmount = Math.max(0, Math.min(1_000_000_000, Number(report.advanceAmount) || 0));
+  const status = String(report.status || 'BORRADOR').trim().toUpperCase() === 'ENVIADA' ? 'ENVIADA' : 'BORRADOR';
+
+  const docId = isValidFirestoreId(report.id) ? report.id : makeSubId('exp');
+  const ref = doc(db, 'users', uid, 'expenseReports', docId);
+  const snap = await getDocCacheFirst(ref);
+
+  const fields = {
+    userId: uid,
+    userEmail: email.slice(0, 120),
+    workerName: String(report.workerName || '').trim().slice(0, 100),
+    workerRut: String(report.workerRut || '').trim().slice(0, 24),
+    workerRole: String(report.workerRole || '').trim().slice(0, 80),
+    projectId: String(report.projectId || '').trim().slice(0, 80),
+    projectName: String(report.projectName || '').trim().slice(0, 120),
+    periodFrom: sanitizeIsoDateKey(report.periodFrom),
+    periodTo: sanitizeIsoDateKey(report.periodTo),
+    submissionDate: sanitizeIsoDateKey(report.submissionDate),
+    advanceAmount,
+    items: safeItems,
+    includeSignature: report.includeSignature !== false,
+    totalAmount,
+    itemCount: safeItems.length,
+    status,
+    sentToEmail: String(report.sentToEmail || '').trim().slice(0, 160),
+    sentAtMillis: Math.max(0, Number(report.sentAtMillis) || 0),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (snap?.exists?.() !== true) {
+    await commitWriteQueued(
+      setDoc(ref, {
+        ...fields,
+        createdAt: serverTimestamp(),
+      })
+    );
+  } else {
+    await commitWriteQueued(updateDoc(ref, fields));
+  }
+  return docId;
+}
+
+export async function deleteExpenseReport(reportId) {
+  const { uid } = requireUser();
+  const cleanId = String(reportId || '').trim();
+  if (!cleanId) return;
+  await commitWriteQueued(deleteDoc(doc(db, 'users', uid, 'expenseReports', cleanId)));
+}
+
 
 

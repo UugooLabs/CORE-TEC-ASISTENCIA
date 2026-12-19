@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalLayoutApi::class)
+
 package com.example.ui
 
 import androidx.activity.compose.BackHandler
@@ -25,6 +27,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
@@ -36,6 +40,10 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FormatListBulleted
+import androidx.compose.material.icons.rounded.Label
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Widgets
@@ -65,6 +73,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -84,6 +93,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.model.ConsumableAssignableScope
 import com.example.model.ConsumableList
 import com.example.model.ConsumableListLineItem
 import com.example.model.ConsumableUsageEntry
@@ -94,6 +104,8 @@ import com.example.model.Project
 import com.example.model.ProjectInventoryItem
 import com.example.model.autoMatchConsumableLineToInventory
 import com.example.model.formatInventoryQuantity
+import com.example.model.normalizeConsumableAssignedStages
+import com.example.model.resolveConsumableAssignableScope
 import com.example.ui.theme.MonoMetricStyle
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -101,15 +113,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.max
-
-private val DEFAULT_PROCESS_SUGGESTIONS = listOf(
-  "Laminación de Pala",
-  "Inspección y lijado",
-  "Masilla y perfilado",
-  "Pintura / Gelcoat",
-  "Limpieza",
-  "Mantenimiento",
-)
 
 private fun currentIsoAndDisplayDates(offsetDays: Int = 0): Pair<String, String> {
   val cal = Calendar.getInstance()
@@ -124,7 +127,7 @@ private fun isoDateToDisplayDate(iso: String): String = runCatching {
   if (parsed != null) SimpleDateFormat("dd/MM/yyyy", Locale.US).format(parsed) else iso
 }.getOrDefault(iso)
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConsumableListsScreen(
   viewModel: ProjectsViewModel,
@@ -140,13 +143,15 @@ fun ConsumableListsScreen(
   val inventoryMovements by viewModel.inventoryMovementsState.collectAsStateWithLifecycle()
   val projectInventoryItems by viewModel.projectInventoryState.collectAsStateWithLifecycle()
   val customTemplates by viewModel.consumableTemplatesState.collectAsStateWithLifecycle()
+  val projectTasks by viewModel.consumableProjectTasksState.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
   val snackbarHostState = remember { SnackbarHostState() }
 
   var selectedProjectFilterId by remember { mutableStateOf("") }
   var selectedListId by remember { mutableStateOf<String?>(null) }
-  var detailTab by remember(selectedListId) { mutableStateOf(0) }
+  var detailTab by remember(selectedListId) { mutableStateOf(0) } // 0 = Modo Lista, 1 = Modo Agregar
+  var selectedStageFilter by remember(selectedListId) { mutableStateOf("") }
   var showCreateEditDialog by remember { mutableStateOf(false) }
   var editingMetaList by remember { mutableStateOf<ConsumableList?>(null) }
   var listToDelete by remember { mutableStateOf<ConsumableList?>(null) }
@@ -157,6 +162,7 @@ fun ConsumableListsScreen(
   var showPromoteDraftDialog by remember { mutableStateOf(false) }
   var lineForUsageDialog by remember { mutableStateOf<ConsumableListLineItem?>(null) }
   var lineForUnitDialog by remember { mutableStateOf<ConsumableListLineItem?>(null) }
+  var lineForStagesDialog by remember { mutableStateOf<ConsumableListLineItem?>(null) }
   var logPendingDelete by remember { mutableStateOf<Pair<ConsumableListLineItem, ConsumableUsageEntry>?>(null) }
 
   val editableProjectIds = remember(eligibleProjects, isReadOnlyRole) {
@@ -170,6 +176,18 @@ fun ConsumableListsScreen(
   val selectedList = remember(lists, selectedListId) {
     selectedListId?.let { target -> lists.firstOrNull { it.id == target } }
   }
+  val listProject = remember(selectedList?.projectId, viewableProjects, eligibleProjects) {
+    val pid = selectedList?.projectId.orEmpty()
+    if (pid.isBlank()) null
+    else (viewableProjects + eligibleProjects).firstOrNull { it.id == pid }
+  }
+  val assignableScope = remember(listProject, projectTasks) {
+    resolveConsumableAssignableScope(listProject, projectTasks)
+  }
+  LaunchedEffect(selectedList?.projectId) {
+    viewModel.setConsumableProjectTasksProjectId(selectedList?.projectId.orEmpty())
+  }
+
   val canEditSelectedList = selectedList != null && !isReadOnlyRole && selectedList.projectId in editableProjectIds
   val inventoryById = remember(inventoryItems) { inventoryItems.associateBy { it.id } }
   val projectStockByInvId = remember(projectInventoryItems, selectedList?.projectId) {
@@ -284,15 +302,6 @@ fun ConsumableListsScreen(
           containerColor = Color(0xFF059669),
           contentColor = Color.White,
           modifier = Modifier.testTag("create_consumable_list_fab"),
-        )
-      } else if (selectedList != null && canEditSelectedList && detailTab == 1) {
-        ExtendedFloatingActionButton(
-          onClick = { showPickConsumablesDialog = true },
-          icon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null) },
-          text = { Text("Agregar consumible") },
-          containerColor = Color(0xFF059669),
-          contentColor = Color.White,
-          modifier = Modifier.testTag("add_consumable_to_list_fab"),
         )
       }
     },
@@ -464,6 +473,33 @@ fun ConsumableListsScreen(
           line.copy(seqOrder = idx + 1)
         }
       }
+      val totalLogsCount = remember(orderedLines) { orderedLines.sumOf { it.logs.size } }
+      val consumedItemsCount = remember(orderedLines) { orderedLines.count { it.totalConsumed > 0.0 } }
+      val totalsByUnit = remember(orderedLines) {
+        orderedLines
+          .filter { it.totalConsumed > 0.0 }
+          .groupBy { it.resolvedUnit.shortLabel }
+          .mapValues { (_, group) -> group.sumOf { it.totalConsumed } }
+      }
+      val filterStageOptions = remember(assignableScope, orderedLines) {
+        (orderedLines.flatMap { it.resolvedAssignedStages } + assignableScope.options)
+          .map { it.trim() }
+          .filter { it.isNotBlank() }
+          .distinctBy { it.lowercase(Locale.ROOT) }
+      }
+      val unassignedCount = remember(orderedLines) {
+        orderedLines.count { it.resolvedAssignedStages.isEmpty() }
+      }
+      val filteredListLines = remember(orderedLines, selectedStageFilter) {
+        when {
+          selectedStageFilter.isBlank() -> orderedLines
+          selectedStageFilter == "__UNASSIGNED__" -> orderedLines.filter { it.resolvedAssignedStages.isEmpty() }
+          else -> orderedLines.filter { line ->
+            line.resolvedAssignedStages.any { it.equals(selectedStageFilter, ignoreCase = true) }
+          }
+        }
+      }
+
       Column(
         modifier = Modifier
           .fillMaxSize()
@@ -478,115 +514,116 @@ fun ConsumableListsScreen(
           FilterChip(
             selected = detailTab == 0,
             onClick = { detailTab = 0 },
-            label = { Text("Planilla del Día (${orderedLines.size})") },
+            leadingIcon = {
+              Icon(Icons.Rounded.FormatListBulleted, contentDescription = null, modifier = Modifier.size(16.dp))
+            },
+            label = { Text("Modo Lista (${orderedLines.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             modifier = Modifier
               .weight(1f)
-              .testTag("consumable_detail_tab_daily"),
+              .testTag("consumable_mode_list"),
           )
           FilterChip(
             selected = detailTab == 1,
             onClick = { detailTab = 1 },
-            label = { Text("Historial") },
+            leadingIcon = {
+              Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+            },
+            label = { Text("Modo Agregar", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             modifier = Modifier
               .weight(1f)
-              .testTag("consumable_detail_tab_history"),
+              .testTag("consumable_mode_add"),
           )
         }
 
         if (detailTab == 0) {
-          ConsumableDailySheetView(
-            list = selectedList,
-            orderedLines = orderedLines,
-            inventoryById = inventoryById,
-            projectStockByInvId = projectStockByInvId,
-            canEdit = canEditSelectedList,
-            isMutating = isMutating,
-            onSaveBatch = { dateKey, displayDate, defaultProcessName, draftInputs, onCleared ->
-              viewModel.recordConsumableUsageBatch(
-                list = selectedList,
-                dateKey = dateKey,
-                displayDate = displayDate,
-                defaultProcessName = defaultProcessName,
-                draftInputs = draftInputs,
-              ) {
-                onCleared()
-              }
-            },
-            onQuickAddMaterial = { name, unit, initialQty, dateKey, displayDate, processName, note, onDone ->
-              viewModel.quickAddConsumableLineAndMaybeRecord(
-                list = selectedList,
-                name = name,
-                unit = unit,
-                initialQuantity = initialQty,
-                dateKey = dateKey,
-                displayDate = displayDate,
-                processName = processName,
-                note = note,
-              ) {
-                onDone()
-              }
-            },
-            onOpenTemplatesDialog = { showTemplatesDialog = true },
-            onOpenPickFromWarehouse = { showPickConsumablesDialog = true },
-            onChangeUnit = { line -> lineForUnitDialog = line },
-            onEditListMeta = {
-              editingMetaList = selectedList
-              showCreateEditDialog = true
-            },
-            onPromoteToStock = { showPromoteDraftDialog = true },
-          )
-        } else {
           LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            if (selectedList.draft) {
-              item {
-                Surface(
-                  color = Color(0xFFF59E0B).copy(alpha = 0.14f),
-                  shape = RoundedCornerShape(16.dp),
-                  border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f)),
+            // Consolidated totals summary card
+            item {
+              Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, Color(0xFF059669).copy(alpha = 0.35f)),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("consumable_list_totals_summary"),
+              ) {
+                Column(
                   modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("consumable_draft_banner"),
+                    .padding(14.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                  Column(
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                   ) {
                     Text(
-                      text = "Control en Terreno · Sin descuento automático",
-                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold),
-                      color = Color(0xFFB45309),
+                      text = "Totales consumidos hasta el momento",
+                      style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                     )
-                    Text(
-                      text = "Registra consumos diarios sin descontar de Bodega Central. Cuando cargues o concilies stock, toca \"Vincular con stock\".",
-                      style = MaterialTheme.typography.bodySmall,
-                      color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    if (canEditSelectedList) {
-                      Button(
-                        onClick = { showPromoteDraftDialog = true },
-                        enabled = !isMutating,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706), contentColor = Color.White),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                          .fillMaxWidth()
-                          .height(48.dp)
-                          .testTag("promote_draft_consumable_list_button"),
-                      ) {
-                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Vincular con stock")
+                    Surface(
+                      color = if (selectedList.draft) Color(0xFFD97706).copy(alpha = 0.14f) else Color(0xFF059669).copy(alpha = 0.14f),
+                      shape = RoundedCornerShape(999.dp),
+                    ) {
+                      Text(
+                        text = if (selectedList.draft) "En terreno" else "Con stock",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = if (selectedList.draft) Color(0xFFB45309) else Color(0xFF059669),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                      )
+                    }
+                  }
+                  Text(
+                    text = "${orderedLines.size} ítems · $consumedItemsCount con consumo · $totalLogsCount registro(s)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                  if (totalsByUnit.isNotEmpty()) {
+                    FlowRow(
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                      totalsByUnit.forEach { (unitLbl, sum) ->
+                        Surface(
+                          color = Color(0xFF059669).copy(alpha = 0.12f),
+                          shape = RoundedCornerShape(8.dp),
+                          border = BorderStroke(1.dp, Color(0xFF059669).copy(alpha = 0.3f)),
+                        ) {
+                          Text(
+                            text = "${formatInventoryQuantity(sum)} $unitLbl",
+                            style = MonoMetricStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.ExtraBold),
+                            color = Color(0xFF059669),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                          )
+                        }
                       }
+                    }
+                  }
+                  if (selectedList.draft && canEditSelectedList) {
+                    Button(
+                      onClick = { showPromoteDraftDialog = true },
+                      enabled = !isMutating,
+                      colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706), contentColor = Color.White),
+                      shape = RoundedCornerShape(12.dp),
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("promote_draft_consumable_list_button"),
+                    ) {
+                      Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                      Spacer(modifier = Modifier.width(6.dp))
+                      Text("Vincular con stock de Bodega")
                     }
                   }
                 }
               }
             }
+
             if (!canEditSelectedList) {
               item {
                 Surface(
@@ -596,40 +633,56 @@ fun ConsumableListsScreen(
                   modifier = Modifier.fillMaxWidth(),
                 ) {
                   Text(
-                    text = "Modo solo lectura: el Bodeguero puede visualizar los consumos registrados, sin modificar ni marcar consumos del proyecto.",
+                    text = "Modo solo lectura: el Bodeguero puede consultar los totales y etapas asignadas sin modificar consumos.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier.padding(12.dp),
                   )
                 }
               }
-            } else {
+            }
+
+            if (orderedLines.isNotEmpty()) {
               item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                  FilledTonalButton(
-                    onClick = { showPickConsumablesDialog = true },
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                  Text(
+                    text = "Filtrar por ${assignableScope.categoryTitle.lowercase()}",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                  Row(
                     modifier = Modifier
                       .fillMaxWidth()
-                      .height(48.dp)
-                      .testTag("pick_consumables_top_button"),
-                    shape = RoundedCornerShape(14.dp),
+                      .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                   ) {
-                    Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Elegir consumibles de Bodega / Inventario")
-                  }
-                  if (selectedList.draft) {
-                    OutlinedButton(
-                      onClick = { showAddManualLineDialog = true },
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("add_manual_consumable_button"),
-                      shape = RoundedCornerShape(14.dp),
-                    ) {
-                      Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                      Spacer(modifier = Modifier.width(6.dp))
-                      Text("Agregar material rápido (sin estar en Bodega)")
+                    FilterChip(
+                      selected = selectedStageFilter.isBlank(),
+                      onClick = { selectedStageFilter = "" },
+                      label = { Text("Todos (${orderedLines.size})") },
+                    )
+                    filterStageOptions.forEach { st ->
+                      val count = orderedLines.count { line ->
+                        line.resolvedAssignedStages.any { it.equals(st, ignoreCase = true) }
+                      }
+                      if (count > 0 || assignableScope.options.any { it.equals(st, ignoreCase = true) }) {
+                        FilterChip(
+                          selected = selectedStageFilter.equals(st, ignoreCase = true),
+                          onClick = {
+                            selectedStageFilter = if (selectedStageFilter.equals(st, ignoreCase = true)) "" else st
+                          },
+                          label = { Text(if (count > 0) "$st ($count)" else st, maxLines = 1) },
+                        )
+                      }
+                    }
+                    if (unassignedCount > 0) {
+                      FilterChip(
+                        selected = selectedStageFilter == "__UNASSIGNED__",
+                        onClick = {
+                          selectedStageFilter = if (selectedStageFilter == "__UNASSIGNED__") "" else "__UNASSIGNED__"
+                        },
+                        label = { Text("Sin asignar ($unassignedCount)") },
+                      )
                     }
                   }
                 }
@@ -649,7 +702,7 @@ fun ConsumableListsScreen(
                       .fillMaxWidth()
                       .padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                   ) {
                     Icon(
                       imageVector = Icons.Rounded.Widgets,
@@ -658,28 +711,56 @@ fun ConsumableListsScreen(
                       modifier = Modifier.size(40.dp),
                     )
                     Text(
-                      text = "Lista vacía",
+                      text = "Sin consumibles registrados todavía",
                       style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                     )
                     Text(
-                      text = "Usa Planilla del Día para cargar la plantilla Core-Tec o agregar materiales rápidamente.",
+                      text = "Cambia a Modo Agregar para incorporar materiales y registrar consumos.",
                       style = MaterialTheme.typography.bodySmall,
                       color = MaterialTheme.colorScheme.onSurfaceVariant,
                       textAlign = TextAlign.Center,
                     )
+                    if (canEditSelectedList) {
+                      Button(
+                        onClick = { detailTab = 1 },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                        modifier = Modifier.height(48.dp),
+                      ) {
+                        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Ir a Modo Agregar")
+                      }
+                    }
                   }
                 }
               }
+            } else if (filteredListLines.isEmpty()) {
+              item {
+                Surface(
+                  color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                  shape = RoundedCornerShape(14.dp),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Text(
+                    text = "Ningún consumible coincide con el filtro seleccionado.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
+                  )
+                }
+              }
             } else {
-              items(orderedLines, key = { it.id }) { line ->
+              items(filteredListLines, key = { it.id }) { line ->
                 val liveInv = inventoryById[line.inventoryItemId]
                 val projInv = projectStockByInvId[line.inventoryItemId]
                 ConsumableListLineCard(
                   line = line,
+                  assignableScope = assignableScope,
                   isDraftList = selectedList.draft,
                   liveInventoryItem = liveInv,
                   projectInventoryItem = projInv,
                   canEdit = canEditSelectedList,
+                  onAssignStages = { lineForStagesDialog = line },
                   onRecordUsage = { lineForUsageDialog = line },
                   onChangeUnit = { lineForUnitDialog = line },
                   onRemoveLine = { viewModel.removeItemFromConsumableList(selectedList, line.id) },
@@ -688,6 +769,51 @@ fun ConsumableListsScreen(
               }
             }
           }
+        } else {
+          ConsumableDailySheetView(
+            list = selectedList,
+            orderedLines = orderedLines,
+            assignableScope = assignableScope,
+            inventoryById = inventoryById,
+            projectStockByInvId = projectStockByInvId,
+            canEdit = canEditSelectedList,
+            isMutating = isMutating,
+            onSaveBatch = { dateKey, displayDate, defaultProcessName, draftInputs, onCleared ->
+              viewModel.recordConsumableUsageBatch(
+                list = selectedList,
+                dateKey = dateKey,
+                displayDate = displayDate,
+                defaultProcessName = defaultProcessName,
+                draftInputs = draftInputs,
+              ) {
+                onCleared()
+              }
+            },
+            onQuickAddMaterial = { name, unit, initialQty, dateKey, displayDate, processName, note, stages, onDone ->
+              viewModel.quickAddConsumableLineAndMaybeRecord(
+                list = selectedList,
+                name = name,
+                unit = unit,
+                initialQuantity = initialQty,
+                dateKey = dateKey,
+                displayDate = displayDate,
+                processName = processName,
+                note = note,
+                assignedStages = stages,
+              ) {
+                onDone()
+              }
+            },
+            onAssignLineStages = { line -> lineForStagesDialog = line },
+            onOpenTemplatesDialog = { showTemplatesDialog = true },
+            onOpenPickFromWarehouse = { showPickConsumablesDialog = true },
+            onChangeUnit = { line -> lineForUnitDialog = line },
+            onEditListMeta = {
+              editingMetaList = selectedList
+              showCreateEditDialog = true
+            },
+            onPromoteToStock = { showPromoteDraftDialog = true },
+          )
         }
       }
     }
@@ -710,6 +836,7 @@ fun ConsumableListsScreen(
             showCreateEditDialog = false
             editingMetaList = null
             selectedListId = createdId
+            detailTab = 1
           }
         } else if (editing != null) {
           viewModel.updateConsumableListMeta(editing.projectId, editing.id, name, turbine) {
@@ -747,10 +874,11 @@ fun ConsumableListsScreen(
     PickConsumablesForListDialog(
       inventoryItems = inventoryItems,
       alreadyAddedInventoryIds = selectedList.items.map { it.inventoryItemId }.toSet(),
+      assignableScope = assignableScope,
       isMutating = isMutating,
       onDismiss = { showPickConsumablesDialog = false },
-      onConfirmAdd = { chosen ->
-        viewModel.addItemsToConsumableList(selectedList, chosen) {
+      onConfirmAdd = { chosen, chosenStages ->
+        viewModel.addItemsToConsumableList(selectedList, chosen, chosenStages) {
           showPickConsumablesDialog = false
         }
       },
@@ -761,21 +889,15 @@ fun ConsumableListsScreen(
   if (usageTarget != null && selectedList != null) {
     val liveInv = inventoryById[usageTarget.inventoryItemId]
     val projInv = projectStockByInvId[usageTarget.inventoryItemId]
-    val existingProcesses = remember(selectedList) {
-      selectedList.items
-        .flatMap { it.logs }
-        .mapNotNull { it.processName.trim().takeIf { p -> p.isNotBlank() } }
-        .distinct()
-    }
     RecordConsumableUsageDialog(
       line = usageTarget,
+      assignableScope = assignableScope,
       isDraftList = selectedList.draft,
       liveInventoryItem = liveInv,
       projectInventoryItem = projInv,
-      recentProcesses = existingProcesses,
       isMutating = isMutating,
       onDismiss = { lineForUsageDialog = null },
-      onSave = { dateKey, displayDate, qty, unit, processName ->
+      onSave = { dateKey, displayDate, qty, unit, processName, chosenStages ->
         viewModel.recordConsumableUsage(
           list = selectedList,
           lineItemId = usageTarget.id,
@@ -785,6 +907,7 @@ fun ConsumableListsScreen(
           unit = unit,
           processName = processName,
           currentInventoryQtyHint = projInv?.quantity ?: liveInv?.quantity,
+          assignedStages = chosenStages,
         ) {
           lineForUsageDialog = null
         }
@@ -792,12 +915,28 @@ fun ConsumableListsScreen(
     )
   }
 
+  val stageAssignTarget = lineForStagesDialog
+  if (stageAssignTarget != null && selectedList != null) {
+    AssignConsumableStagesDialog(
+      line = stageAssignTarget,
+      assignableScope = assignableScope,
+      isMutating = isMutating,
+      onDismiss = { lineForStagesDialog = null },
+      onSave = { nextStages ->
+        viewModel.updateConsumableLineAssignedStages(selectedList, stageAssignTarget.id, nextStages) {
+          lineForStagesDialog = null
+        }
+      },
+    )
+  }
+
   if (showAddManualLineDialog && selectedList != null) {
     AddManualConsumableLineDialog(
+      assignableScope = assignableScope,
       isMutating = isMutating,
       onDismiss = { showAddManualLineDialog = false },
-      onAdd = { name, code, brand, unit ->
-        viewModel.addManualItemToConsumableList(selectedList, name, code, brand, unit) {
+      onAdd = { name, code, brand, unit, chosenStages ->
+        viewModel.addManualItemToConsumableList(selectedList, name, code, brand, unit, chosenStages) {
           showAddManualLineDialog = false
         }
       },
@@ -1025,12 +1164,12 @@ private fun ConsumableListSummaryCard(
         if (canEdit || canDelete) {
           Row {
             if (canEdit) {
-              IconButton(onClick = onEdit, modifier = Modifier.size(40.dp)) {
+              IconButton(onClick = onEdit) {
                 Icon(Icons.Rounded.Edit, contentDescription = "Editar lista", modifier = Modifier.size(18.dp))
               }
             }
             if (canDelete) {
-              IconButton(onClick = onDelete, modifier = Modifier.size(40.dp)) {
+              IconButton(onClick = onDelete) {
                 Icon(Icons.Rounded.DeleteOutline, contentDescription = "Eliminar lista", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
               }
             }
@@ -1057,18 +1196,22 @@ private fun ConsumableListSummaryCard(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ConsumableListLineCard(
   line: ConsumableListLineItem,
+  assignableScope: ConsumableAssignableScope,
   isDraftList: Boolean,
   liveInventoryItem: InventoryItem?,
   projectInventoryItem: ProjectInventoryItem?,
   canEdit: Boolean,
+  onAssignStages: () -> Unit,
   onRecordUsage: () -> Unit,
   onChangeUnit: () -> Unit,
   onRemoveLine: () -> Unit,
   onRequestDeleteLog: (ConsumableUsageEntry) -> Unit,
 ) {
+  var showDailyDetails by remember(line.id) { mutableStateOf(false) }
   val effectivePhoto = projectInventoryItem?.photoUrl?.takeIf { it.isNotBlank() }
     ?: liveInventoryItem?.photoUrl?.takeIf { it.isNotBlank() }
     ?: line.photoUrl
@@ -1084,6 +1227,7 @@ private fun ConsumableListLineCard(
   val currentStock = projectInventoryItem?.quantity ?: liveInventoryItem?.quantity
   val stockSourceLabel = if (projectInventoryItem != null) "Proyecto" else "Bodega"
   val unitMeta = line.resolvedUnit
+  val lineStages = line.resolvedAssignedStages
   val groupedDays = remember(line.logs) {
     line.logs
       .groupBy { it.dateKey.ifBlank { "sin-fecha" } }
@@ -1097,13 +1241,16 @@ private fun ConsumableListLineCard(
       .testTag("consumable_line_${line.id}"),
     shape = RoundedCornerShape(18.dp),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    border = BorderStroke(
+      1.dp,
+      if (line.totalConsumed > 0.0) Color(0xFF059669).copy(alpha = 0.35f) else MaterialTheme.colorScheme.outlineVariant,
+    ),
   ) {
     Column(
       modifier = Modifier
         .fillMaxWidth()
         .padding(12.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1128,7 +1275,7 @@ private fun ConsumableListLineCard(
           color = MaterialTheme.colorScheme.surfaceVariant,
           shape = RoundedCornerShape(10.dp),
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-          modifier = Modifier.size(44.dp),
+          modifier = Modifier.size(42.dp),
         ) {
           InventoryPhotoView(
             photoUrl = effectivePhoto,
@@ -1163,8 +1310,38 @@ private fun ConsumableListLineCard(
           }
         }
 
+        // Total consumed metric badge
+        Surface(
+          color = if (line.totalConsumed > 0.0) {
+            Color(0xFF059669).copy(alpha = 0.14f)
+          } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+          },
+          shape = RoundedCornerShape(12.dp),
+          border = BorderStroke(
+            1.dp,
+            if (line.totalConsumed > 0.0) Color(0xFF059669).copy(alpha = 0.4f) else MaterialTheme.colorScheme.outlineVariant,
+          ),
+        ) {
+          Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.End,
+          ) {
+            Text(
+              text = "${formatInventoryQuantity(line.totalConsumed)} ${unitMeta.shortLabel}",
+              style = MonoMetricStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.ExtraBold),
+              color = if (line.totalConsumed > 0.0) Color(0xFF059669) else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = "Total consumido",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+
         if (canEdit) {
-          IconButton(onClick = onRemoveLine, modifier = Modifier.size(36.dp)) {
+          IconButton(onClick = onRemoveLine) {
             Icon(
               imageVector = Icons.Rounded.DeleteOutline,
               contentDescription = "Quitar de la lista",
@@ -1175,16 +1352,17 @@ private fun ConsumableListLineCard(
         }
       }
 
-      Row(
+      FlowRow(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         if (canEdit) {
           Surface(
             onClick = onChangeUnit,
             color = MaterialTheme.colorScheme.secondaryContainer,
             shape = RoundedCornerShape(999.dp),
+            modifier = Modifier.minimumInteractiveComponentSize(),
           ) {
             Row(
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1241,82 +1419,153 @@ private fun ConsumableListLineCard(
         }
       }
 
+      // Assigned repair stages / turbine cleaning parts section
+      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+          text = "${assignableScope.categoryTitle}:",
+          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          if (lineStages.isEmpty()) {
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+              shape = RoundedCornerShape(999.dp),
+            ) {
+              Text(
+                text = "Sin asignar",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+              )
+            }
+          } else {
+            lineStages.forEach { st ->
+              Surface(
+                color = Color(0xFF0D9488).copy(alpha = 0.14f),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, Color(0xFF0D9488).copy(alpha = 0.35f)),
+              ) {
+                Text(
+                  text = st,
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                  color = Color(0xFF0F766E),
+                  modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                )
+              }
+            }
+          }
+          if (canEdit) {
+            Surface(
+              onClick = onAssignStages,
+              color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+              shape = RoundedCornerShape(999.dp),
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("assign_stages_button_${line.id}"),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Icon(Icons.Rounded.Label, contentDescription = null, modifier = Modifier.size(13.dp))
+                Text(
+                  text = if (lineStages.isEmpty()) "Asignar" else "Editar",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                )
+              }
+            }
+          }
+        }
+      }
+
       if (groupedDays.isNotEmpty()) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Text(
-              text = "Consumo por día",
-              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-              text = "Total acumulado: ${formatInventoryQuantity(line.totalConsumed)} ${unitMeta.shortLabel}",
-              style = MonoMetricStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
-              color = Color(0xFF059669),
-            )
-          }
-          groupedDays.forEach { (dateKey, dayEntries) ->
-            val dayTotal = dayEntries.sumOf { it.quantity }
-            val dayLabel = dayEntries.firstOrNull()?.displayDate?.takeIf { it.isNotBlank() } ?: isoDateToDisplayDate(dateKey)
-            Surface(
-              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-              shape = RoundedCornerShape(12.dp),
-              modifier = Modifier.fillMaxWidth(),
-            ) {
-              Column(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { showDailyDetails = !showDailyDetails }
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "Detalle por día (${line.logs.size} registro${if (line.logs.size == 1) "" else "s"})",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Icon(
+            imageVector = if (showDailyDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+            contentDescription = if (showDailyDetails) "Ocultar detalle" else "Ver detalle",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+          )
+        }
+        if (showDailyDetails) {
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            groupedDays.forEach { (dateKey, dayEntries) ->
+              val dayTotal = dayEntries.sumOf { it.quantity }
+              val dayLabel = dayEntries.firstOrNull()?.displayDate?.takeIf { it.isNotBlank() } ?: isoDateToDisplayDate(dateKey)
+              Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
               ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                  verticalAlignment = Alignment.CenterVertically,
+                Column(
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                  verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                  Text(
-                    text = dayLabel,
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                  )
-                  Text(
-                    text = "${formatInventoryQuantity(dayTotal)} ${unitMeta.shortLabel}",
-                    style = MonoMetricStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
-                    color = Color(0xFF059669),
-                  )
-                }
-                dayEntries.forEach { entry ->
                   Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                   ) {
-                    val desc = buildString {
-                      append("• ${formatInventoryQuantity(entry.quantity)} ${entry.resolvedUnit.shortLabel}")
-                      if (entry.processName.isNotBlank()) append(" · ${entry.processName}")
-                      if (entry.recordedByName.isNotBlank()) append(" (${entry.recordedByName})")
-                    }
                     Text(
-                      text = desc,
-                      style = MaterialTheme.typography.bodySmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      modifier = Modifier.weight(1f),
-                      maxLines = 2,
-                      overflow = TextOverflow.Ellipsis,
+                      text = dayLabel,
+                      style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                     )
-                    if (canEdit) {
-                      IconButton(
-                        onClick = { onRequestDeleteLog(entry) },
-                        modifier = Modifier.size(28.dp),
-                      ) {
-                        Icon(
-                          imageVector = Icons.Rounded.Close,
-                          contentDescription = "Eliminar registro",
-                          modifier = Modifier.size(14.dp),
-                          tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    Text(
+                      text = "${formatInventoryQuantity(dayTotal)} ${unitMeta.shortLabel}",
+                      style = MonoMetricStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                      color = Color(0xFF059669),
+                    )
+                  }
+                  dayEntries.forEach { entry ->
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                      val stageLabel = entry.processName.trim().ifBlank { entry.resolvedAssignedLabels.joinToString(" · ") }
+                      val desc = buildString {
+                        append("• ${formatInventoryQuantity(entry.quantity)} ${entry.resolvedUnit.shortLabel}")
+                        if (stageLabel.isNotBlank()) append(" · $stageLabel")
+                        if (entry.recordedByName.isNotBlank()) append(" (${entry.recordedByName})")
+                      }
+                      Text(
+                        text = desc,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      if (canEdit) {
+                        IconButton(onClick = { onRequestDeleteLog(entry) }) {
+                          Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Eliminar registro",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                          )
+                        }
                       }
                     }
                   }
@@ -1328,20 +1577,17 @@ private fun ConsumableListLineCard(
       }
 
       if (canEdit) {
-        Button(
+        OutlinedButton(
           onClick = onRecordUsage,
           modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(48.dp)
             .testTag("record_usage_button_${line.id}"),
           shape = RoundedCornerShape(12.dp),
-          colors = ButtonDefaults.buttonColors(
-            containerColor = if (isDraftList) Color(0xFFD97706) else Color(0xFF059669),
-          ),
         ) {
           Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(modifier = Modifier.width(6.dp))
-          Text(if (isDraftList) "Registrar consumo (Borrador)" else "Registrar consumo del día")
+          Text(if (isDraftList) "Registrar consumo rápido" else "Registrar consumo y descontar")
         }
       }
     }
@@ -1490,13 +1736,143 @@ private fun CreateOrEditConsumableListDialog(
   )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AssignConsumableStagesDialog(
+  line: ConsumableListLineItem,
+  assignableScope: ConsumableAssignableScope,
+  isMutating: Boolean,
+  onDismiss: () -> Unit,
+  onSave: (List<String>) -> Unit,
+) {
+  var selectedStages by remember(line.id) { mutableStateOf(line.resolvedAssignedStages) }
+  var customStageInput by remember(line.id) { mutableStateOf("") }
+  val allOptions = remember(assignableScope, selectedStages) {
+    (assignableScope.options + selectedStages)
+      .map { it.trim() }
+      .filter { it.isNotBlank() }
+      .distinctBy { it.lowercase(Locale.ROOT) }
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(assignableScope.categoryTitle)
+        Text(
+          text = line.name,
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.primary,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Text(
+          text = "Marca una o varias opciones donde se utiliza este consumible:",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        allOptions.forEach { option ->
+          val checked = selectedStages.any { it.equals(option, ignoreCase = true) }
+          Surface(
+            onClick = {
+              selectedStages = if (checked) {
+                selectedStages.filterNot { it.equals(option, ignoreCase = true) }
+              } else {
+                normalizeConsumableAssignedStages(selectedStages + option)
+              }
+            },
+            color = if (checked) Color(0xFF0D9488).copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            shape = RoundedCornerShape(10.dp),
+            border = if (checked) BorderStroke(1.dp, Color(0xFF0D9488)) else null,
+            modifier = Modifier
+              .fillMaxWidth()
+              .minimumInteractiveComponentSize(),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Checkbox(
+                checked = checked,
+                onCheckedChange = {
+                  selectedStages = if (checked) {
+                    selectedStages.filterNot { it.equals(option, ignoreCase = true) }
+                  } else {
+                    normalizeConsumableAssignedStages(selectedStages + option)
+                  }
+                },
+              )
+              Text(
+                text = option,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+              )
+            }
+          }
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          OutlinedTextField(
+            value = customStageInput,
+            onValueChange = { customStageInput = it.take(80) },
+            label = { Text("Agregar otra ${assignableScope.itemSingular.lowercase()}") },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+          )
+          FilledTonalButton(
+            onClick = {
+              val clean = customStageInput.trim()
+              if (clean.isNotBlank()) {
+                selectedStages = normalizeConsumableAssignedStages(selectedStages + clean)
+                customStageInput = ""
+              }
+            },
+            enabled = customStageInput.trim().isNotBlank(),
+            modifier = Modifier.height(48.dp),
+          ) {
+            Icon(Icons.Rounded.Add, contentDescription = "Añadir")
+          }
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onSave(selectedStages) },
+        enabled = !isMutating,
+        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+        modifier = Modifier.testTag("confirm_assign_stages_button"),
+      ) {
+        Text("Guardar (${selectedStages.size})")
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text("Cancelar") }
+    },
+  )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PickConsumablesForListDialog(
   inventoryItems: List<InventoryItem>,
   alreadyAddedInventoryIds: Set<String>,
+  assignableScope: ConsumableAssignableScope,
   isMutating: Boolean,
   onDismiss: () -> Unit,
-  onConfirmAdd: (List<InventoryItem>) -> Unit,
+  onConfirmAdd: (List<InventoryItem>, List<String>) -> Unit,
 ) {
   var searchQuery by remember { mutableStateOf("") }
   val hasConsumiblesCategory = remember(inventoryItems, alreadyAddedInventoryIds) {
@@ -1504,6 +1880,7 @@ private fun PickConsumablesForListDialog(
   }
   var showAllCategories by remember(hasConsumiblesCategory) { mutableStateOf(!hasConsumiblesCategory) }
   var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+  var selectedStages by remember { mutableStateOf<List<String>>(emptyList()) }
 
   val filtered = remember(inventoryItems, alreadyAddedInventoryIds, searchQuery, showAllCategories) {
     val cleanQuery = searchQuery.trim().lowercase(Locale.ROOT)
@@ -1548,10 +1925,36 @@ private fun PickConsumablesForListDialog(
             label = { Text("Todo el inventario") },
           )
         }
+        Text(
+          text = "Asignar a ${assignableScope.categoryTitle.lowercase()} (opcional):",
+          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          assignableScope.options.forEach { st ->
+            val checked = selectedStages.any { it.equals(st, ignoreCase = true) }
+            FilterChip(
+              selected = checked,
+              onClick = {
+                selectedStages = if (checked) {
+                  selectedStages.filterNot { it.equals(st, ignoreCase = true) }
+                } else {
+                  selectedStages + st
+                }
+              },
+              label = { Text(st, maxLines = 1) },
+            )
+          }
+        }
         Column(
           modifier = Modifier
             .fillMaxWidth()
-            .height(290.dp)
+            .height(250.dp)
             .verticalScroll(rememberScrollState()),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -1625,7 +2028,7 @@ private fun PickConsumablesForListDialog(
     confirmButton = {
       val chosen = inventoryItems.filter { it.id in selectedIds }
       Button(
-        onClick = { onConfirmAdd(chosen) },
+        onClick = { onConfirmAdd(chosen, selectedStages) },
         enabled = !isMutating && chosen.isNotEmpty(),
         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
       ) {
@@ -1638,17 +2041,24 @@ private fun PickConsumablesForListDialog(
   )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun RecordConsumableUsageDialog(
   line: ConsumableListLineItem,
+  assignableScope: ConsumableAssignableScope,
   isDraftList: Boolean,
   liveInventoryItem: InventoryItem?,
   projectInventoryItem: ProjectInventoryItem?,
-  recentProcesses: List<String>,
   isMutating: Boolean,
   onDismiss: () -> Unit,
-  onSave: (dateKey: String, displayDate: String, qty: Double, unit: InventoryUnit, processName: String) -> Unit,
+  onSave: (
+    dateKey: String,
+    displayDate: String,
+    qty: Double,
+    unit: InventoryUnit,
+    processName: String,
+    assignedStages: List<String>,
+  ) -> Unit,
 ) {
   val (todayIso, todayDisplay) = remember { currentIsoAndDisplayDates(0) }
   var dateKey by remember(line.id) { mutableStateOf(todayIso) }
@@ -1657,13 +2067,17 @@ private fun RecordConsumableUsageDialog(
 
   var qtyText by remember(line.id) { mutableStateOf("1") }
   var selectedUnit by remember(line.id) { mutableStateOf(line.resolvedUnit) }
+  var selectedStages by remember(line.id) { mutableStateOf(line.resolvedAssignedStages) }
   var processName by remember(line.id) { mutableStateOf("") }
 
   val parsedQty = qtyText.replace(',', '.').toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
   val currentStock = projectInventoryItem?.quantity ?: liveInventoryItem?.quantity
   val stockScopeLabel = if (projectInventoryItem != null) "en Proyecto" else "en Bodega"
-  val processSuggestions = remember(recentProcesses) {
-    (recentProcesses + DEFAULT_PROCESS_SUGGESTIONS).distinct()
+  val stageOptions = remember(assignableScope, selectedStages) {
+    (assignableScope.options + selectedStages)
+      .map { it.trim() }
+      .filter { it.isNotBlank() }
+      .distinctBy { it.lowercase(Locale.ROOT) }
   }
 
   AlertDialog(
@@ -1695,7 +2109,7 @@ private fun RecordConsumableUsageDialog(
           OutlinedButton(
             onClick = { showDatePicker = true },
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-            modifier = Modifier.height(32.dp),
+            modifier = Modifier.height(48.dp),
           ) {
             Icon(Icons.Rounded.CalendarToday, contentDescription = null, modifier = Modifier.size(14.dp))
             Spacer(modifier = Modifier.width(6.dp))
@@ -1738,31 +2152,41 @@ private fun RecordConsumableUsageDialog(
           }
         }
 
+        Text(
+          text = "${assignableScope.categoryTitle} (selección múltiple)",
+          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+        )
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          stageOptions.forEach { st ->
+            val checked = selectedStages.any { it.equals(st, ignoreCase = true) }
+            FilterChip(
+              selected = checked,
+              onClick = {
+                selectedStages = if (checked) {
+                  selectedStages.filterNot { it.equals(st, ignoreCase = true) }
+                } else {
+                  selectedStages + st
+                }
+              },
+              label = { Text(st) },
+            )
+          }
+        }
+
         OutlinedTextField(
           value = processName,
           onValueChange = { if (it.length <= 80) processName = it },
-          label = { Text("Proceso / etapa (opcional)") },
-          placeholder = { Text("Ej. Laminación de Pala") },
+          label = { Text("Detalle / observación de etapa (opcional)") },
+          placeholder = { Text(selectedStages.joinToString(" · ").ifBlank { "Ej. Pala A" }) },
           singleLine = true,
           modifier = Modifier
             .fillMaxWidth()
             .testTag("usage_process_input"),
         )
-
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          processSuggestions.forEach { proc ->
-            FilterChip(
-              selected = processName.equals(proc, ignoreCase = true),
-              onClick = { processName = if (processName.equals(proc, ignoreCase = true)) "" else proc },
-              label = { Text(proc) },
-            )
-          }
-        }
 
         if (isDraftList) {
           Surface(
@@ -1796,7 +2220,10 @@ private fun RecordConsumableUsageDialog(
     },
     confirmButton = {
       Button(
-        onClick = { onSave(dateKey, displayDate, parsedQty, selectedUnit, processName.trim()) },
+        onClick = {
+          val finalProc = processName.trim().ifBlank { selectedStages.joinToString(" · ") }.take(80)
+          onSave(dateKey, displayDate, parsedQty, selectedUnit, finalProc, selectedStages)
+        },
         enabled = !isMutating && parsedQty > 0.0,
         colors = ButtonDefaults.buttonColors(
           containerColor = if (isDraftList) Color(0xFFD97706) else Color(0xFF059669),
@@ -1845,14 +2272,16 @@ private fun RecordConsumableUsageDialog(
 
 @Composable
 private fun AddManualConsumableLineDialog(
+  assignableScope: ConsumableAssignableScope,
   isMutating: Boolean,
   onDismiss: () -> Unit,
-  onAdd: (name: String, code: String, brand: String, unit: InventoryUnit) -> Unit,
+  onAdd: (name: String, code: String, brand: String, unit: InventoryUnit, assignedStages: List<String>) -> Unit,
 ) {
   var name by remember { mutableStateOf("") }
   var brand by remember { mutableStateOf("") }
   var code by remember { mutableStateOf("") }
   var unit by remember { mutableStateOf(InventoryUnit.UNID) }
+  var selectedStages by remember { mutableStateOf<List<String>>(emptyList()) }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -1913,11 +2342,36 @@ private fun AddManualConsumableLineDialog(
             )
           }
         }
+        Text(
+          text = "${assignableScope.categoryTitle} (opcional)",
+          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+        )
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          assignableScope.options.forEach { st ->
+            val checked = selectedStages.any { it.equals(st, ignoreCase = true) }
+            FilterChip(
+              selected = checked,
+              onClick = {
+                selectedStages = if (checked) {
+                  selectedStages.filterNot { it.equals(st, ignoreCase = true) }
+                } else {
+                  selectedStages + st
+                }
+              },
+              label = { Text(st) },
+            )
+          }
+        }
       }
     },
     confirmButton = {
       Button(
-        onClick = { onAdd(name.trim(), code.trim(), brand.trim(), unit) },
+        onClick = { onAdd(name.trim(), code.trim(), brand.trim(), unit, selectedStages) },
         enabled = !isMutating && name.trim().isNotEmpty(),
         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706)),
         modifier = Modifier.testTag("confirm_add_manual_consumable_button"),

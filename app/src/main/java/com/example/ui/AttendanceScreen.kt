@@ -4,6 +4,7 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.rounded.FreeBreakfast
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Login
@@ -58,6 +60,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -66,6 +69,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -74,6 +78,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -120,6 +125,7 @@ import com.example.model.buildGeneralCalendarMonthSummary
 import com.example.model.computeMonthlyAttendanceSummary
 import com.example.model.computeUserMonthlyProfileStats
 import com.example.model.filterMyAndMarkedAttendanceRecords
+import com.example.model.formatCoordinatesLabel
 import com.example.model.formatIsoDateShortDisplay
 import com.example.model.formatLunchWindow
 import com.example.model.formatRecordLocationSummary
@@ -186,6 +192,7 @@ fun AttendanceScreen(
   val allRecords by viewModel.allAttendanceState.collectAsStateWithLifecycle()
   val allCrews by viewModel.allCrewsState.collectAsStateWithLifecycle()
   val allApprovalRequests by viewModel.allApprovalRequestsState.collectAsStateWithLifecycle()
+  val pendingApprovalQueue by viewModel.pendingApprovalQueue.collectAsStateWithLifecycle()
   val acknowledgedApprovalKeys by viewModel.acknowledgedApprovalKeys.collectAsStateWithLifecycle()
   val workerProfiles by viewModel.workerProfilesState.collectAsStateWithLifecycle()
   val collaboratorDirectory by viewModel.collaboratorDirectory.collectAsStateWithLifecycle()
@@ -201,6 +208,10 @@ fun AttendanceScreen(
   val capabilities by viewModel.effectiveCapabilities.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
+
+  val queuedApprovalKeys = remember(pendingApprovalQueue) {
+    pendingApprovalQueue.map { "${it.projectId}_${it.requestId}" }.toSet()
+  }
 
   val unreadApprovalConfirmations = remember(allApprovalRequests, acknowledgedApprovalKeys, currentUserEmail) {
     val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
@@ -265,13 +276,14 @@ fun AttendanceScreen(
   var selectedTodayCustomActivityId by remember { mutableStateOf("") }
   var selectedTodayModality by remember { mutableStateOf(AttendanceModality.NORMAL) }
 
-  LaunchedEffect(isCorporateSolo, isBodegueroSolo, attendanceMarkingSettings, currentUserEmail) {
+  LaunchedEffect(isCorporateSolo, isBodegueroSolo, isAdminPlatinumOrGold, attendanceMarkingSettings, currentUserEmail) {
     val allowed = AttendanceWorkType.selectableTypesFor(
       isCorporateSolo = isCorporateSolo,
       isBodegueroSolo = isBodegueroSolo,
       includeProyecto = !isSoloRestricted,
       markingSettings = attendanceMarkingSettings,
       userEmail = currentUserEmail,
+      includeOficina = isAdminPlatinumOrGold,
     )
     if (selectedTodayWorkType != AttendanceWorkType.CUSTOM && selectedTodayWorkType !in allowed) {
       selectedTodayWorkType = allowed.firstOrNull() ?: AttendanceWorkType.PROYECTO
@@ -301,6 +313,9 @@ fun AttendanceScreen(
   var recordToDelete by remember { mutableStateOf<AttendanceRecord?>(null) }
   var linkMemberTarget by remember { mutableStateOf<LinkMemberTarget?>(null) }
   var profileStatsTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+  var approverPendingExpanded by remember { mutableStateOf(true) }
+  var attendanceRejectTarget by remember { mutableStateOf<AttendanceApprovalRequest?>(null) }
+  var attendanceRejectReason by remember { mutableStateOf("") }
 
   var currentCoords by remember { mutableStateOf<DeviceCoordinates?>(null) }
   var isLocatingLocation by remember { mutableStateOf(false) }
@@ -542,6 +557,23 @@ fun AttendanceScreen(
   }
 
   val isRecordsCollapsed = SECTION_RECORDS in collapsedSections
+  val actionablePendingApprovals = remember(
+    allApprovalRequests,
+    activeProjects,
+    capabilities.activePreview,
+    capabilities.canApproveSupervisorInbox,
+    queuedApprovalKeys,
+  ) {
+    if (!capabilities.canApproveSupervisorInbox) emptyList()
+    else allApprovalRequests.filter { req ->
+      req.isPending &&
+        "${req.projectId}_${req.id}" !in queuedApprovalKeys &&
+        run {
+          val proj = viewModel.resolveProjectForRecordOrRequest(req.projectId, req.adminEmails)
+          proj != null && viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
+        }
+    }.sortedByDescending { it.requestedAtMillis }
+  }
 
   Scaffold(
     modifier = modifier,
@@ -619,6 +651,7 @@ fun AttendanceScreen(
               pendingUploadCountToday = pendingUploadCountToday,
               isCorporateSolo = isCorporateSolo,
               isBodegueroSolo = isBodegueroSolo,
+              includeOficina = isAdminPlatinumOrGold,
               isAttendanceExempt = !isSoloRestricted && effectiveClockProject.isAttendanceExempt(currentUserEmail),
               isApproverForSelected = viewModel.effectiveIsApproverAdmin(effectiveClockProject, capabilities.activePreview),
               currentUserEmail = currentUserEmail,
@@ -829,6 +862,24 @@ fun AttendanceScreen(
                 }
               }
             }
+          }
+        }
+
+        if (capabilities.canApproveSupervisorInbox) {
+          item {
+            AttendancePendingApprovalsCard(
+              pendingRequests = actionablePendingApprovals,
+              todayDateKey = todayKey,
+              offlineQueuedCount = pendingApprovalQueue.size,
+              expanded = approverPendingExpanded,
+              onToggleExpanded = { approverPendingExpanded = !approverPendingExpanded },
+              isMutating = isMutating,
+              onApprove = { viewModel.approveAttendanceRequest(it) },
+              onReject = { req ->
+                attendanceRejectReason = ""
+                attendanceRejectTarget = req
+              },
+            )
           }
         }
 
@@ -2158,6 +2209,49 @@ fun AttendanceScreen(
       },
     )
   }
+
+  attendanceRejectTarget?.let { targetReq ->
+    AlertDialog(
+      onDismissRequest = { attendanceRejectTarget = null },
+      title = { Text("Rechazar solicitud") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(
+            text = "${targetReq.resolvedType.label} · ${targetReq.targetUserName.ifBlank { targetReq.targetUserEmail }} · ${targetReq.displayDate}",
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+          )
+          OutlinedTextField(
+            value = attendanceRejectReason,
+            onValueChange = { if (it.length <= 150) attendanceRejectReason = it },
+            label = { Text("Motivo del rechazo (opcional)") },
+            placeholder = { Text("Ej. Horario fuera de turno o parque incorrecto") },
+            maxLines = 3,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("attendance_reject_reason_input"),
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            viewModel.rejectAttendanceRequest(targetReq, attendanceRejectReason)
+            attendanceRejectTarget = null
+            attendanceRejectReason = ""
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+          modifier = Modifier.testTag("attendance_confirm_reject_button"),
+        ) {
+          Text("Confirmar rechazo")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { attendanceRejectTarget = null }) {
+          Text("Cancelar")
+        }
+      },
+    )
+  }
 }
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
@@ -3456,6 +3550,252 @@ private fun AttendanceResolutionBanner(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.error,
               )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AttendancePendingApprovalsCard(
+  pendingRequests: List<AttendanceApprovalRequest>,
+  todayDateKey: String,
+  offlineQueuedCount: Int,
+  expanded: Boolean,
+  onToggleExpanded: () -> Unit,
+  isMutating: Boolean,
+  onApprove: (AttendanceApprovalRequest) -> Unit,
+  onReject: (AttendanceApprovalRequest) -> Unit,
+) {
+  val isDark = LocalIsDarkTheme.current
+  val amberColor = if (isDark) SafetyAmberDark else SafetyAmber
+  val pastDateCount = pendingRequests.count { it.dateKey.isNotBlank() && it.dateKey < todayDateKey }
+  Card(
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("attendance_pending_approvals_card"),
+    shape = RoundedCornerShape(18.dp),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    border = BorderStroke(
+      width = if (pendingRequests.isNotEmpty()) 1.5.dp else 1.dp,
+      color = if (pendingRequests.isNotEmpty()) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant,
+    ),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .minimumInteractiveComponentSize()
+          .clickable(onClick = onToggleExpanded)
+          .testTag("toggle_attendance_pending_approvals"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Inbox,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+          )
+          Text(
+            text = "Solicitudes por aprobar (${pendingRequests.size})",
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          if (pastDateCount > 0) {
+            Surface(
+              color = amberColor.copy(alpha = 0.16f),
+              shape = RoundedCornerShape(8.dp),
+            ) {
+              Text(
+                text = "$pastDateCount ant.",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = amberColor,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+              )
+            }
+          }
+          Icon(
+            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+            contentDescription = if (expanded) "Plegar solicitudes por aprobar" else "Desplegar solicitudes por aprobar",
+          )
+        }
+      }
+
+      AnimatedVisibility(visible = expanded) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (offlineQueuedCount > 0) {
+            Surface(
+              color = amberColor.copy(alpha = 0.14f),
+              shape = RoundedCornerShape(10.dp),
+              border = BorderStroke(1.dp, amberColor.copy(alpha = 0.35f)),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text(
+                text = "$offlineQueuedCount resolución(es) en cola offline · prevalecerá quien apruebe primero con red",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = amberColor,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+              )
+            }
+          }
+          if (pendingRequests.isEmpty()) {
+            Text(
+              text = "Sin solicitudes pendientes por aprobar.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          } else {
+            pendingRequests.forEach { req ->
+              val isPastDate = req.dateKey.isNotBlank() && req.dateKey < todayDateKey
+              val isEditOrDelete = req.resolvedType.requiresAdminOnly
+              val gpsLabel = formatCoordinatesLabel(req.latitude, req.longitude)
+              val projLabel = listOfNotNull(
+                req.projectCode.takeIf { it.isNotBlank() },
+                req.projectName.takeIf { it.isNotBlank() },
+              ).joinToString(" · ")
+              Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("attendance_pending_request_${req.id}"),
+              ) {
+                Column(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                  ) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                      Surface(
+                        color = if (isEditOrDelete) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(6.dp),
+                      ) {
+                        Text(
+                          text = req.resolvedType.label,
+                          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                          color = if (isEditOrDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
+                          modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                      }
+                      if (isPastDate) {
+                        Surface(
+                          color = amberColor.copy(alpha = 0.16f),
+                          shape = RoundedCornerShape(6.dp),
+                        ) {
+                          Text(
+                            text = "Fecha anterior",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = amberColor,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                          )
+                        }
+                      }
+                    }
+                    Text(
+                      text = req.displayDate.ifBlank { req.dateKey },
+                      style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    )
+                  }
+                  Text(
+                    text = "${req.targetUserName.ifBlank { req.targetUserEmail }} · $projLabel",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  if (req.resolvedWorkType == AttendanceWorkType.CASA) {
+                    Text(
+                      text = "001 · En casa",
+                      style = MaterialTheme.typography.bodySmall,
+                    )
+                  } else {
+                    HighlightedEntryExitRow(
+                      entryTime = req.entryTime,
+                      exitTime = req.exitTime,
+                      lunchTime = req.lunchTime,
+                    )
+                  }
+                  if (req.originalSummary.isNotBlank()) {
+                    Text(
+                      text = req.originalSummary,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.primary,
+                    )
+                  }
+                  if (req.note.isNotBlank()) {
+                    Text(
+                      text = req.note,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  Text(
+                    text = buildString {
+                      append("${req.requesterName.ifBlank { req.requesterEmail }} (${req.resolvedRequesterRole.shortLabel})")
+                      if (gpsLabel != null) append(" · GPS: $gpsLabel")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    OutlinedButton(
+                      onClick = { onReject(req) },
+                      enabled = !isMutating,
+                      colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                      modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("attendance_reject_request_${req.id}"),
+                    ) {
+                      Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                      Spacer(modifier = Modifier.width(4.dp))
+                      Text("Rechazar")
+                    }
+                    Button(
+                      onClick = { onApprove(req) },
+                      enabled = !isMutating,
+                      modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("attendance_approve_request_${req.id}"),
+                    ) {
+                      Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                      Spacer(modifier = Modifier.width(4.dp))
+                      Text("Aprobar")
+                    }
+                  }
+                }
+              }
             }
           }
         }

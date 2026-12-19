@@ -1,5 +1,7 @@
 import {
   ADMIN_TIERS,
+  APPROVAL_RESOLUTION_STATUS,
+  APPROVAL_TYPES,
   STANDALONE_BODEGA_PROJECT_ID,
   STANDALONE_OFICINA_PROJECT_ID,
   TODAY_FIXED_WORK_TYPES,
@@ -42,6 +44,7 @@ import {
   normalizeUserCode,
   parseTimeToMinutes,
   pastSelectableTypesFor,
+  pendingApprovalQueueKeySet,
   pillLabelForWorkType,
   predefinedProjectCrewMembers,
   recordBelongsToUser,
@@ -53,8 +56,12 @@ import {
   selectableWorkTypesFor,
 } from './models.js';
 import {
+  approveAttendanceRequest,
   attachExitToPendingApprovalRequest,
   deleteAttendanceRecord,
+  enqueuePendingApprovalAction,
+  isTransientOfflineError,
+  rejectAttendanceRequest,
   submitAttendanceApprovalRequests,
   updateProjectOvertimePolicy,
   updateWorkspaceAttendanceSettings,
@@ -284,17 +291,19 @@ export function renderAttendanceTab(state) {
   const customActivities = codeCatalog.customActivities || [];
   const clockProject = resolveClockTargetProject(state, activeProjects, codeCatalog);
 
+  const isAdminPlatinumOrGold = !!state.capabilities?.isNonCorporateAdmin;
   const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
   const allowedWorkTypes = selectableWorkTypesFor(
     isCorporateSolo,
     isBodegueroSolo,
     !!selectedProject,
     markingSettings,
-    state.userEmail
+    state.userEmail,
+    isAdminPlatinumOrGold
   );
   const visibleTodayFixedTypes = isSoloRestricted
     ? allowedWorkTypes
-    : TODAY_FIXED_WORK_TYPES.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings, state.userEmail));
+    : allowedWorkTypes.filter((wt) => wt !== 'PROYECTO');
   const fallbackWt = isCorporateSolo ? 'OFICINA' : isBodegueroSolo ? 'BODEGA' : 'PROYECTO';
   const selectedCustomId =
     state.attWorkType === 'CUSTOM' && customActivities.some((a) => a.id === state.attCustomActivityId)
@@ -316,8 +325,6 @@ export function renderAttendanceTab(state) {
   const allRecords = Object.values(state.attendanceByProject).flat();
   const allApprovals = Object.values(state.approvalsByProject).flat();
   const policyByProject = buildPolicyByProjectMap(activeProjects, state.workspaceSchedules);
-
-  const isAdminPlatinumOrGold = !!state.capabilities?.isNonCorporateAdmin;
 
   const matchesProjectScopeRecord = (rec) => {
     const recWt = String(rec?.workType || 'PROYECTO').toUpperCase();
@@ -349,6 +356,24 @@ export function renderAttendanceTab(state) {
           normalizeEmail(r.targetUserEmail) === state.userEmail)
     )
     .sort((a, b) => (b.requestedAtMillis || 0) - (a.requestedAtMillis || 0));
+
+  const queuedApprovalKeys = pendingApprovalQueueKeySet();
+  const offlineQueuedCount = queuedApprovalKeys.size;
+  const actionablePendingApprovals = !state.capabilities?.canApproveSupervisorInbox
+    ? []
+    : allApprovals
+        .filter(
+          (r) =>
+            r.status === 'PENDING' &&
+            !queuedApprovalKeys.has(`${r.projectId}_${r.id}`) &&
+            (isStandaloneAttendanceProjectId(r.projectId) ||
+              activeProjects.some(
+                (p) =>
+                  p.id === r.projectId &&
+                  effectiveIsApproverAdmin(p, state.capabilities, state.userEmail, state.userUid)
+              ))
+        )
+        .sort((a, b) => Number(b.requestedAtMillis || 0) - Number(a.requestedAtMillis || 0));
 
   const pendingUploadCount =
     allRecords.filter((r) => r._hasPendingWrites).length +
@@ -629,6 +654,18 @@ export function renderAttendanceTab(state) {
       }
 
       ${
+        state.capabilities?.canApproveSupervisorInbox
+          ? renderInlinePendingApprovalsCard({
+              pendingRequests: actionablePendingApprovals,
+              todayKey,
+              offlineQueuedCount,
+              expanded: state.attApprovalsExpanded !== false,
+              state,
+            })
+          : ''
+      }
+
+      ${
         isAdminPlatinumOrGold
           ? `<div class="card att-excel-card">
               <div class="row-between" style="gap:12px;">
@@ -715,6 +752,79 @@ export function renderAttendanceTab(state) {
                 </span>
                 <span class="muted" style="font-size:14px;font-weight:800;">›</span>
               </button>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function renderInlinePendingApprovalsCard({
+  pendingRequests = [],
+  todayKey = currentTodayDateKey(),
+  offlineQueuedCount = 0,
+  expanded = true,
+  state,
+}) {
+  const pastDateCount = pendingRequests.filter((r) => r.dateKey && r.dateKey < todayKey).length;
+  return `
+    <div class="card" id="att-pending-approvals-card" style="${pendingRequests.length > 0 ? 'border-color:var(--primary);' : ''}">
+      <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-att-pending-approvals">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+          <div class="section-title">Solicitudes por aprobar (${pendingRequests.length})</div>
+          ${pastDateCount > 0 ? `<span class="badge badge-amber">${pastDateCount} ant.</span>` : ''}
+        </div>
+        <span style="font-size:14px;font-weight:800;flex-shrink:0;margin-left:8px;">${expanded ? '▲' : '▼'}</span>
+      </button>
+      ${
+        expanded
+          ? `<div style="margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;" class="list-stack">
+              ${
+                offlineQueuedCount > 0
+                  ? `<div class="card-subtle" style="border-color:#d97706;background:rgba(217,119,6,0.1);font-size:12px;font-weight:600;color:#b45309;">
+                      ${offlineQueuedCount} resolución(es) en cola offline · prevalecerá quien apruebe primero con red
+                    </div>`
+                  : ''
+              }
+              ${
+                pendingRequests.length === 0
+                  ? `<div class="muted" style="text-align:center;padding:8px;">Sin solicitudes pendientes por aprobar.</div>`
+                  : pendingRequests
+                      .map((req) => {
+                        const typeMeta = APPROVAL_TYPES[req.requestType] || APPROVAL_TYPES.ENTRY;
+                        const isPastDate = !!(req.dateKey && req.dateKey < todayKey);
+                        const projLabel = [req.projectCode, req.projectName].filter(Boolean).join(' · ');
+                        const targetLabel = req.targetUserName || req.targetUserEmail || '';
+                        const requesterLabel = req.requesterName || req.requesterEmail || '';
+                        const showRequester =
+                          requesterLabel && requesterLabel.toLowerCase() !== targetLabel.toLowerCase();
+                        const gps = formatRecordLocationSummary(req);
+                        return `
+                          <div class="card-subtle">
+                            <div class="row-between" style="gap:6px;margin-bottom:4px;flex-wrap:wrap;">
+                              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                <span class="badge ${typeMeta.requiresAdminOnly ? 'badge-red' : 'badge-green'}">${esc(typeMeta.label)}</span>
+                                ${isPastDate ? `<span class="badge badge-amber">Fecha anterior</span>` : ''}
+                              </div>
+                              <span style="font-size:12px;font-weight:700;">${esc(req.displayDate || req.dateKey)}</span>
+                            </div>
+                            <div style="font-size:13px;font-weight:700;">${esc(targetLabel)}${projLabel ? ` · ${esc(projLabel)}` : ''}</div>
+                            ${showRequester ? `<div class="muted" style="font-size:11.5px;">Enviado por: ${esc(requesterLabel)}</div>` : ''}
+                            ${
+                              req.workType === 'CASA'
+                                ? `<div class="att-time-pills"><span class="att-time-pill">🏠 001 · En casa</span></div>`
+                                : renderTimePillsHtml({ entryTime: req.entryTime, exitTime: req.exitTime, lunchTime: req.lunchTime })
+                            }
+                            ${gps ? `<div class="muted" style="font-size:11.5px;margin-top:3px;">📍 ${esc(gps)}</div>` : ''}
+                            <div class="grid-2" style="margin-top:8px;">
+                              <button class="btn btn-primary btn-sm" data-action="att-approve-req" data-project="${esc(req.projectId)}" data-req="${esc(req.id)}">Aprobar</button>
+                              <button class="btn btn-danger btn-sm" data-action="att-reject-req" data-project="${esc(req.projectId)}" data-req="${esc(req.id)}">Rechazar</button>
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join('')
+              }
             </div>`
           : ''
       }
@@ -1011,6 +1121,125 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
       ackApprovalKey(btn.dataset.key);
       return;
     }
+    if (action === 'toggle-att-pending-approvals') {
+      setState({ attApprovalsExpanded: state.attApprovalsExpanded === false });
+      return;
+    }
+    if (action === 'att-approve-req' || action === 'att-reject-req') {
+      const allApprovals = Object.values(state.approvalsByProject || {}).flat();
+      const req = allApprovals.find((r) => r.id === btn.dataset.req && r.projectId === btn.dataset.project);
+      if (!req) return;
+      let targetProj = activeProjects.find((p) => p.id === req.projectId);
+      if (!targetProj && isStandaloneAttendanceProjectId(req.projectId)) {
+        const ctx = resolveStandaloneAdminContext(state, activeProjects);
+        targetProj = createStandaloneAttendanceProject({
+          isCorporate: req.projectId === STANDALONE_OFICINA_PROJECT_ID,
+          ownerId: req.ownerId || state.userUid,
+          ownerEmail: req.requesterEmail || state.userEmail,
+          adminEmails: [...new Set([...(req.adminEmails || []), ...ctx.adminEmails])].slice(0, 100),
+          adminTiers: { ...ctx.adminTiers, ...(req.adminTiers || {}) },
+          codeCatalog,
+        });
+      }
+      if (!targetProj) return;
+      const runApprove = async () => {
+        try {
+          if (!state.isOnline) {
+            enqueuePendingApprovalAction({
+              requestId: req.id,
+              projectId: req.projectId,
+              projectName: req.projectName,
+              action: 'APPROVE',
+              actorEmail: state.userEmail,
+              actorName: state.userDisplayName,
+            });
+            setState({});
+            showToast('Sin conexión · aprobación en cola offline (prevalece quien apruebe primero con red)');
+            return;
+          }
+          const res = await approveAttendanceRequest(targetProj, req, state.workerProfiles, codeCatalog);
+          if (res?.status === APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED) {
+            showToast(`Ya fue resuelta online por ${res.resolvedByName || res.resolvedByEmail || 'otro administrador'}`);
+          } else {
+            showToast('Solicitud aprobada');
+          }
+        } catch (err) {
+          if (isTransientOfflineError(err)) {
+            enqueuePendingApprovalAction({
+              requestId: req.id,
+              projectId: req.projectId,
+              projectName: req.projectName,
+              action: 'APPROVE',
+              actorEmail: state.userEmail,
+              actorName: state.userDisplayName,
+            });
+            setState({});
+            showToast('Sin conexión · aprobación en cola offline (prevalece quien apruebe primero con red)');
+          } else {
+            showToast(err?.message || 'No se pudo aprobar la solicitud');
+          }
+        }
+      };
+      if (action === 'att-approve-req') {
+        await runApprove();
+        return;
+      }
+      openModal(
+        'Rechazar solicitud',
+        `<form id="att-reject-form">
+          <div class="field"><label>Motivo del rechazo (opcional)</label><textarea class="textarea" id="att-rj-reason" placeholder="Ej. Horario fuera de turno asignado"></textarea></div>
+          <button class="btn btn-danger btn-block" type="submit">Confirmar rechazo</button>
+        </form>`,
+        (body, close) => {
+          body.querySelector('#att-reject-form').onsubmit = async (ev) => {
+            ev.preventDefault();
+            const reason = body.querySelector('#att-rj-reason')?.value || '';
+            try {
+              if (!state.isOnline) {
+                enqueuePendingApprovalAction({
+                  requestId: req.id,
+                  projectId: req.projectId,
+                  projectName: req.projectName,
+                  action: 'REJECT',
+                  reason,
+                  actorEmail: state.userEmail,
+                  actorName: state.userDisplayName,
+                });
+                close();
+                setState({});
+                showToast('Sin conexión · rechazo en cola offline (prevalece quien resuelva primero con red)');
+                return;
+              }
+              const res = await rejectAttendanceRequest(targetProj, req, reason, state.workerProfiles);
+              close();
+              if (res?.status === APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED) {
+                showToast(`Ya fue resuelta online por ${res.resolvedByName || res.resolvedByEmail || 'otro administrador'}`);
+              } else {
+                showToast('Solicitud rechazada');
+              }
+            } catch (err) {
+              if (isTransientOfflineError(err)) {
+                enqueuePendingApprovalAction({
+                  requestId: req.id,
+                  projectId: req.projectId,
+                  projectName: req.projectName,
+                  action: 'REJECT',
+                  reason,
+                  actorEmail: state.userEmail,
+                  actorName: state.userDisplayName,
+                });
+                close();
+                setState({});
+                showToast('Sin conexión · rechazo en cola offline (prevalece quien resuelva primero con red)');
+              } else {
+                showToast(err?.message || 'No se pudo rechazar la solicitud');
+              }
+            }
+          };
+        }
+      );
+      return;
+    }
     if (action === 'prev-att-month') {
       setState({ attSelectedMonth: shiftMonthKey(state.attSelectedMonth || currentTodayDateKey().slice(0, 7), -1) });
       return;
@@ -1164,7 +1393,14 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
     if (!project) return;
 
     const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
-    const allowedWorkTypes = selectableWorkTypesFor(isCorporateSolo, isBodegueroSolo, !!selectedRealProject, markingSettings, state.userEmail);
+    const allowedWorkTypes = selectableWorkTypesFor(
+      isCorporateSolo,
+      isBodegueroSolo,
+      !!selectedRealProject,
+      markingSettings,
+      state.userEmail,
+      !!state.capabilities?.isNonCorporateAdmin
+    );
     const fallbackWt = isCorporateSolo ? 'OFICINA' : isBodegueroSolo ? 'BODEGA' : 'PROYECTO';
     const customActivities = codeCatalog.customActivities || [];
     const customActivityId =
@@ -2452,7 +2688,8 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
     markingSettings,
     state.userEmail,
     isCorpTarget,
-    isBodTarget
+    isBodTarget,
+    !!state.capabilities?.isNonCorporateAdmin
   );
   const requestedWt =
     opts.initialWorkType ||
@@ -2811,7 +3048,14 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
   const customActivities = codeCatalog.customActivities || [];
   const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
-  const allowedTypes = selectableWorkTypesFor(isCorpSolo, isBodSolo, !hideProyectoOpt, markingSettings, state.userEmail);
+  const allowedTypes = selectableWorkTypesFor(
+    isCorpSolo,
+    isBodSolo,
+    !hideProyectoOpt,
+    markingSettings,
+    state.userEmail,
+    !!state.capabilities?.isNonCorporateAdmin
+  );
   const rawWt = isCorpSolo && rec.workType === 'PROYECTO' ? 'OFICINA' : (rec.workType || 'PROYECTO');
   const initialChoice =
     rawWt === 'CUSTOM' && customActivities.some((a) => a.id === rec.customActivityId)
@@ -2979,8 +3223,12 @@ function openGeneralAttendanceSettingsModal({
   let activeTab = 'marking';
 
   const statusColorFor = (vals) => {
-    const count = (vals.showViaje ? 1 : 0) + (vals.showCongreso ? 1 : 0) + (vals.showCurso ? 1 : 0);
-    if (count === 3) return '#15803d';
+    const count =
+      (vals.showViaje ? 1 : 0) +
+      (vals.showCongreso ? 1 : 0) +
+      (vals.showCurso ? 1 : 0) +
+      (vals.showOficina !== false ? 1 : 0);
+    if (count === 4) return '#15803d';
     if (count === 0) return '#64748b';
     return '#d97706';
   };
@@ -2990,6 +3238,7 @@ function openGeneralAttendanceSettingsModal({
           showViaje: workingSettings.showViaje,
           showCongreso: workingSettings.showCongreso,
           showCurso: workingSettings.showCurso,
+          showOficina: workingSettings.showOficina !== false,
         }
       : resolveMarkingSettingsForUser(workingSettings, selectedProfileEmail);
 
@@ -3034,6 +3283,16 @@ function openGeneralAttendanceSettingsModal({
             <span class="gs-switch-track" aria-hidden="true"></span>
           </span>
         </label>
+        <label class="gs-switch-row ${currentToggleValues().showOficina ? 'is-active' : ''}">
+          <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <span class="gs-code-badge">${esc(codeForWorkType(codeCatalog, 'OFICINA') || '005')}</span>
+            <strong style="font-size:13.5px;">${esc(labelForWorkType(codeCatalog, 'OFICINA'))} (Admin · Gold · Platinum)</strong>
+          </span>
+          <span class="gs-switch-control">
+            <input type="checkbox" class="gs-switch-input" id="gs-show-oficina" ${canEdit ? '' : 'disabled'} />
+            <span class="gs-switch-track" aria-hidden="true"></span>
+          </span>
+        </label>
         ${
           canEdit
             ? `<button class="btn btn-danger btn-block" type="button" id="gs-disable-all-btn">Desactivar para todos</button>
@@ -3068,6 +3327,7 @@ function openGeneralAttendanceSettingsModal({
       const viajeCb = body.querySelector('#gs-show-viaje');
       const congresoCb = body.querySelector('#gs-show-congreso');
       const cursoCb = body.querySelector('#gs-show-curso');
+      const oficinaCb = body.querySelector('#gs-show-oficina');
       const disableAllBtn = body.querySelector('#gs-disable-all-btn');
 
       const syncMarkingUi = () => {
@@ -3110,6 +3370,10 @@ function openGeneralAttendanceSettingsModal({
           cursoCb.checked = !!vals.showCurso;
           cursoCb.closest('.gs-switch-row')?.classList.toggle('is-active', !!vals.showCurso);
         }
+        if (oficinaCb) {
+          oficinaCb.checked = vals.showOficina !== false;
+          oficinaCb.closest('.gs-switch-row')?.classList.toggle('is-active', vals.showOficina !== false);
+        }
         if (selectedLabelEl) {
           if (selectedProfileEmail === '__ALL__') {
             selectedLabelEl.textContent = 'Editando: Configuración general (Todos)';
@@ -3143,6 +3407,7 @@ function openGeneralAttendanceSettingsModal({
       viajeCb?.addEventListener('change', () => applyToggleChange('showViaje', !!viajeCb.checked));
       congresoCb?.addEventListener('change', () => applyToggleChange('showCongreso', !!congresoCb.checked));
       cursoCb?.addEventListener('change', () => applyToggleChange('showCurso', !!cursoCb.checked));
+      oficinaCb?.addEventListener('change', () => applyToggleChange('showOficina', !!oficinaCb.checked));
       disableAllBtn?.addEventListener('click', () => {
         if (!canEdit) return;
         workingSettings = disableMarkingSettingsForAll(
@@ -3150,7 +3415,7 @@ function openGeneralAttendanceSettingsModal({
           eligibleProfiles.map((p) => p.email)
         );
         syncMarkingUi();
-        showToast('Viaje, Congreso y Curso desactivados para todos. Pulsa Guardar.');
+        showToast('Viaje, Congreso, Curso y Oficina desactivados para todos. Pulsa Guardar.');
       });
 
       syncMarkingUi();

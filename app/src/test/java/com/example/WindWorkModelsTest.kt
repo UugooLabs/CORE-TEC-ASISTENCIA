@@ -4595,4 +4595,351 @@ Lote</t></si>
     assertEquals(true, allSheetsXml.contains("GUIA-77"))
     assertEquals(true, allSheetsXml.contains("Peel ply 450mm"))
   }
+
+  @Test
+  fun attendanceApproverDisplay_andExcelExporter_rendersApprovedByColumn() {
+    val goldProfile = com.example.model.WorkerProfile(
+      id = "wp_gold",
+      email = "gold@acme.com",
+      displayName = "Andrés Gold",
+      role = com.example.model.CollaboratorRole.ADMIN.name,
+      adminTier = com.example.model.AdminTier.NORMAL.name,
+    )
+    val platinumProfile = com.example.model.WorkerProfile(
+      id = "wp_plat",
+      email = "plat@acme.com",
+      displayName = "Sofia Platinum",
+      role = com.example.model.CollaboratorRole.ADMIN.name,
+      adminTier = com.example.model.AdminTier.PLATINUM.name,
+    )
+    val directRecord = com.example.model.AttendanceRecord(
+      id = "rec_direct",
+      userId = "u_corp",
+      userEmail = "eyubith@acme.com",
+      userName = "Eyubith Solano",
+      markedByEmail = "eyubith@acme.com",
+      markedByName = "Eyubith Solano",
+      approvedByEmail = "plat@acme.com",
+      approvedByName = "",
+      projectId = com.example.model.STANDALONE_OFICINA_PROJECT_ID,
+      projectName = "Oficina",
+      workType = com.example.model.AttendanceWorkType.OFICINA.name,
+      dateKey = "2026-12-16",
+      displayDate = "16/12/2026",
+      monthKey = "2026-12",
+      entryTime = "09:09",
+      exitTime = "18:00",
+    )
+    val legacyRecord = com.example.model.AttendanceRecord(
+      id = "rec_legacy",
+      userId = "u_bod",
+      userEmail = "bodega@acme.com",
+      userName = "Luis Bodega",
+      markedByEmail = "bodega@acme.com",
+      markedByName = "Luis Bodega",
+      projectId = com.example.model.STANDALONE_BODEGA_PROJECT_ID,
+      projectName = "Bodega",
+      workType = com.example.model.AttendanceWorkType.BODEGA.name,
+      dateKey = "2026-12-15",
+      displayDate = "15/12/2026",
+      monthKey = "2026-12",
+      entryTime = "08:00",
+      exitTime = "17:30",
+    )
+    val legacyApproval = com.example.model.AttendanceApprovalRequest(
+      id = "req_legacy",
+      projectId = com.example.model.STANDALONE_BODEGA_PROJECT_ID,
+      status = com.example.model.ApprovalStatus.APPROVED.name,
+      targetRecordId = "rec_legacy",
+      targetUserEmail = "bodega@acme.com",
+      dateKey = "2026-12-15",
+      resolvedByEmail = "gold@acme.com",
+      resolvedByName = "Gold",
+      resolvedAtMillis = 1797300000000L,
+    )
+
+    assertEquals(
+      "Sofia Platinum",
+      com.example.model.resolveAttendanceApproverDisplay(
+        record = directRecord,
+        workerProfiles = listOf(goldProfile, platinumProfile),
+      ),
+    )
+    assertEquals(
+      "Andrés Gold",
+      com.example.model.resolveAttendanceApproverDisplay(
+        record = legacyRecord,
+        approvalRequests = listOf(legacyApproval),
+        workerProfiles = listOf(goldProfile, platinumProfile),
+      ),
+    )
+    assertEquals(
+      "—",
+      com.example.model.resolveAttendanceApproverDisplay(
+        record = legacyRecord,
+        approvalRequests = emptyList(),
+        workerProfiles = listOf(goldProfile, platinumProfile),
+      ),
+    )
+
+    val bytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = listOf(directRecord, legacyRecord),
+      workerProfiles = listOf(goldProfile, platinumProfile),
+      approvalRequests = listOf(legacyApproval),
+      asOfDateKey = "2026-12-16",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val sheet1 = entries["xl/worksheets/sheet1.xml"] ?: ""
+    assertEquals(true, sheet1.contains("Aprobado por"))
+    assertEquals(true, sheet1.contains("Sofia Platinum"))
+    assertEquals(true, sheet1.contains("Andrés Gold"))
+  }
+
+  @Test
+  fun attendanceMarkingSettings_showOficina_and_adminWorkTypeSelection() {
+    val defaults = com.example.model.AttendanceMarkingSettings()
+    assertEquals(true, defaults.showOficina)
+    assertEquals(true, defaults.isWorkTypeEnabled(com.example.model.AttendanceWorkType.OFICINA, "gold@acme.com"))
+
+    // Non-corporate admin (Gold/Platinum) sees OFICINA when includeOficina = true; Técnico/Supervisor do not
+    val adminSelectable = com.example.model.AttendanceWorkType.selectableTypesFor(
+      isCorporateSolo = false,
+      isBodegueroSolo = false,
+      includeProyecto = true,
+      markingSettings = defaults,
+      userEmail = "gold@acme.com",
+      includeOficina = true,
+    )
+    assertEquals(true, adminSelectable.contains(com.example.model.AttendanceWorkType.OFICINA))
+    assertEquals(
+      listOf(
+        com.example.model.AttendanceWorkType.PROYECTO,
+        com.example.model.AttendanceWorkType.OFICINA,
+        com.example.model.AttendanceWorkType.BODEGA,
+        com.example.model.AttendanceWorkType.VIAJE,
+        com.example.model.AttendanceWorkType.CURSO,
+        com.example.model.AttendanceWorkType.CONGRESO,
+      ),
+      adminSelectable,
+    )
+
+    val techSelectable = com.example.model.AttendanceWorkType.selectableTypesFor(
+      isCorporateSolo = false,
+      isBodegueroSolo = false,
+      includeProyecto = true,
+      markingSettings = defaults,
+      userEmail = "tec@acme.com",
+      includeOficina = false,
+    )
+    assertEquals(false, techSelectable.contains(com.example.model.AttendanceWorkType.OFICINA))
+
+    // Per-user toggle disables OFICINA for a specific Gold user without affecting others
+    val perUser = defaults.withUserSetting(
+      "gold@acme.com",
+      com.example.model.UserAttendanceMarkingSetting(
+        showViaje = true,
+        showCongreso = true,
+        showCurso = true,
+        showOficina = false,
+      ),
+    )
+    assertEquals(false, perUser.isWorkTypeEnabled(com.example.model.AttendanceWorkType.OFICINA, "gold@acme.com"))
+    assertEquals(true, perUser.isWorkTypeEnabled(com.example.model.AttendanceWorkType.OFICINA, "plat@acme.com"))
+    assertEquals(
+      false,
+      com.example.model.AttendanceWorkType.pastSelectableTypesFor(
+        markingSettings = perUser,
+        userEmail = "gold@acme.com",
+        isCorporateSolo = false,
+        isBodegueroSolo = false,
+        includeOficina = true,
+      ).contains(com.example.model.AttendanceWorkType.OFICINA),
+    )
+
+    // disabledForAll turns off showOficina globally and for known emails
+    val allDisabled = defaults.disabledForAll(listOf("gold@acme.com", "corp@acme.com"))
+    assertEquals(false, allDisabled.showOficina)
+    assertEquals(false, allDisabled.isWorkTypeEnabled(com.example.model.AttendanceWorkType.OFICINA, "corp@acme.com"))
+  }
+
+  @Test
+  fun consumables_assignableScope_and_totalConsumed_withAssignedStages() {
+    val cleanProject = com.example.model.Project(
+      id = "p_clean",
+      name = "Limpieza Norte",
+      projectType = ProjectType.LIMPIEZA.name,
+    )
+    val cleanTasks = listOf(
+      ProjectTask(
+        id = "t1",
+        title = "WTG-01",
+        stages = listOf(TaskStage(stageId = "s1", name = "Hub Exterior")),
+      ),
+    )
+    val cleanScope = com.example.model.resolveConsumableAssignableScope(cleanProject, cleanTasks)
+    assertEquals("Partes de la turbina", cleanScope.categoryTitle)
+    assertEquals("Parte", cleanScope.itemSingular)
+    assertEquals(true, cleanScope.options.contains("Hub Exterior"))
+    assertEquals(true, cleanScope.options.any { it.contains("Pala") || it.contains("Nacelle") })
+
+    val repairProject = com.example.model.Project(
+      id = "p_rep",
+      name = "Reparación Sur",
+      projectType = ProjectType.REPARACION.name,
+    )
+    val repairTasks = listOf(
+      ProjectTask(
+        id = "t2",
+        title = "WTG-02 · Pala A",
+        stages = listOf(TaskStage(stageId = "r1", name = "Inspección Láser")),
+      ),
+    )
+    val repairScope = com.example.model.resolveConsumableAssignableScope(repairProject, repairTasks)
+    assertEquals("Etapas de reparación", repairScope.categoryTitle)
+    assertEquals("Etapa", repairScope.itemSingular)
+    assertEquals(true, repairScope.options.contains("Inspección Láser"))
+
+    val fallbackScope = com.example.model.resolveConsumableAssignableScope(null, emptyList())
+    assertEquals("Etapas / Procesos", fallbackScope.categoryTitle)
+
+    val entryWithStages = com.example.model.ConsumableUsageEntry(
+      id = "u1",
+      dateKey = "2026-12-17",
+      quantity = 4.5,
+      unit = "m",
+      assignedStages = listOf("Laminado", " Laminado ", "Infusión"),
+    )
+    assertEquals(listOf("Laminado", "Infusión"), entryWithStages.resolvedAssignedLabels)
+    val entryMap = entryWithStages.toMap()
+    assertEquals("Laminado · Infusión", entryMap["processName"])
+
+    val lineItem = com.example.model.ConsumableListLineItem(
+      id = "li1",
+      name = "Peel ply",
+      unit = "m",
+      assignedStages = listOf("Laminado", "Acabado"),
+      logs = listOf(
+        entryWithStages,
+        com.example.model.ConsumableUsageEntry(id = "u2", dateKey = "2026-12-18", quantity = 3.0, unit = "m"),
+      ),
+    )
+    assertEquals(7.5, lineItem.totalConsumed, 0.001)
+    assertEquals(listOf("Laminado", "Acabado"), lineItem.resolvedAssignedStages)
+    assertEquals(listOf("Laminado", "Acabado"), lineItem.toMap()["assignedStages"])
+  }
+
+  @Test
+  fun expenseReport_modelsAndExactExcelExporterWithHiddenColDAndSignature() {
+    assertEquals(
+      listOf(
+        "Alimentación",
+        "Alojamiento",
+        "Combustible",
+        "Peajes y estacionamiento",
+        "Transporte / pasajes",
+        "Materiales y herramientas",
+        "Insumos de oficina",
+        "Otros",
+      ),
+      com.example.model.ExpenseCategory.entries.map { it.label },
+    )
+    assertEquals(
+      com.example.model.ExpenseCategory.INSUMOS_OFICINA,
+      com.example.model.ExpenseCategory.fromRaw("indumos de oficina"),
+    )
+
+    val report = com.example.model.ExpenseReport(
+      id = "exp_1",
+      userId = "u1",
+      userEmail = "juan@acme.cl",
+      workerName = "Juan Pérez",
+      workerRut = "12.345.678-9",
+      workerRole = "Técnico",
+      projectName = "Parque Chiloé",
+      periodFrom = "2026-12-01",
+      periodTo = "2026-12-15",
+      submissionDate = "2026-12-16",
+      advanceAmount = 50000.0,
+      includeSignature = true,
+      items = listOf(
+        com.example.model.ExpenseReportItem(
+          id = "i1",
+          date = "2026-12-05",
+          docType = "Boleta",
+          docNumber = "987654",
+          vendor = "Copec Ruta 5",
+          category = "Combustible",
+          description = "Carga diésel camioneta",
+          amount = 45000.0,
+          hasReceipt = true,
+        ),
+        com.example.model.ExpenseReportItem(
+          id = "i2",
+          date = "2026-12-06",
+          docType = "Factura",
+          docNumber = "F-2026",
+          vendor = "Ferretería Sur",
+          category = "Materiales y herramientas",
+          description = "Guantes y pernos",
+          amount = 20000.0,
+          hasReceipt = true,
+        ),
+      ),
+    )
+
+    assertEquals(65000.0, report.computedTotal, 0.001)
+    assertEquals(15000.0, report.differenceAmount, 0.001)
+    assertEquals("Saldo a reembolsar al trabajador", report.differenceLabel)
+    assertEquals(45000.0, report.categoryTotals()[com.example.model.ExpenseCategory.COMBUSTIBLE] ?: 0.0, 0.001)
+    assertEquals(20000.0, report.categoryTotals()[com.example.model.ExpenseCategory.MATERIALES_HERRAMIENTAS] ?: 0.0, 0.001)
+
+    val subject = com.example.model.buildExpenseReportEmailSubject(report, "Rendición de Gastos")
+    assertEquals(true, subject.contains("Juan Pérez") && subject.contains("Parque Chiloé") && subject.contains("16-12-2026"))
+    val body = com.example.model.buildExpenseReportEmailBody(report)
+    assertEquals(true, body.contains("$65,000") && body.contains("$50,000") && body.contains("Combustible"))
+
+    // 1x1 valid PNG data URL for signature embedding verification
+    val samplePngDataUrl =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    val pngBytes = com.example.export.ExpenseReportExcelExporter.decodePngDataUrl(samplePngDataUrl)
+    assertEquals(true, pngBytes != null && pngBytes.size > 8)
+
+    val xlsxBytes = com.example.export.ExpenseReportExcelExporter.buildWorkbookBytes(
+      report = report,
+      signaturePngBytes = pngBytes,
+    )
+    val entries = linkedMapOf<String, ByteArray>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+      var e = zis.nextEntry
+      while (e != null) {
+        entries[e.name] = zis.readBytes()
+        e = zis.nextEntry
+      }
+    }
+    val sheetXml = entries["xl/worksheets/sheet1.xml"]?.toString(Charsets.UTF_8).orEmpty()
+    val workbookXml = entries["xl/workbook.xml"]?.toString(Charsets.UTF_8).orEmpty()
+    assertEquals(true, workbookXml.contains("Rendición de Gastos"))
+    // Column D (min="4" max="4") MUST be hidden while still storing docNumber
+    assertEquals(true, sheetXml.contains("min=\"4\" max=\"4\"") && sheetXml.contains("hidden=\"1\""))
+    assertEquals(true, sheetXml.contains("987654"))
+    assertEquals(true, sheetXml.contains("F-2026"))
+    assertEquals(true, sheetXml.contains("RENDICIÓN DE GASTOS – BOLETAS Y DOCUMENTOS"))
+    assertEquals(true, sheetXml.contains("SUM(H12:H36)"))
+    assertEquals(true, sheetXml.contains("SUMIF(\$F\$12:\$F\$36"))
+    assertEquals(true, sheetXml.contains("Insumos de oficina"))
+    assertEquals(true, sheetXml.contains("Peajes y estacionamiento"))
+    assertEquals(true, sheetXml.contains("Firma del trabajador"))
+    assertEquals(true, entries.containsKey("xl/media/image1.png"))
+    assertEquals(true, entries.containsKey("xl/drawings/drawing1.xml"))
+    assertEquals(true, entries.containsKey("xl/drawings/_rels/drawing1.xml.rels"))
+    assertEquals(true, entries.containsKey("xl/worksheets/_rels/sheet1.xml.rels"))
+  }
 }
+

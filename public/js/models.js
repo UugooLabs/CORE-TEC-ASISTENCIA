@@ -188,6 +188,7 @@ export function defaultAttendanceMarkingSettings() {
     showViaje: true,
     showCongreso: true,
     showCurso: true,
+    showOficina: true,
     userSettings: {},
   };
 }
@@ -202,6 +203,7 @@ export function normalizeAttendanceMarkingSettings(raw) {
         showViaje: v.showViaje !== false,
         showCongreso: v.showCongreso !== false,
         showCurso: v.showCurso !== false,
+        showOficina: v.showOficina !== false,
       };
     }
   }
@@ -209,6 +211,7 @@ export function normalizeAttendanceMarkingSettings(raw) {
     showViaje: raw?.showViaje !== false,
     showCongreso: raw?.showCongreso !== false,
     showCurso: raw?.showCurso !== false,
+    showOficina: raw?.showOficina !== false,
     userSettings,
   };
 }
@@ -223,13 +226,14 @@ export function resolveMarkingSettingsForUser(markingSettings = defaultAttendanc
     showViaje: s.showViaje,
     showCongreso: s.showCongreso,
     showCurso: s.showCurso,
+    showOficina: s.showOficina,
   };
 }
 
 export function disableMarkingSettingsForAll(markingSettings = defaultAttendanceMarkingSettings(), emails = []) {
   const s = normalizeAttendanceMarkingSettings(markingSettings);
   const nextUsers = {};
-  const allOff = { showViaje: false, showCongreso: false, showCurso: false };
+  const allOff = { showViaje: false, showCongreso: false, showCurso: false, showOficina: false };
   for (const k of Object.keys(s.userSettings || {})) {
     const clean = normalizeEmail(k);
     if (clean) nextUsers[clean] = { ...allOff };
@@ -242,6 +246,7 @@ export function disableMarkingSettingsForAll(markingSettings = defaultAttendance
     showViaje: false,
     showCongreso: false,
     showCurso: false,
+    showOficina: false,
     userSettings: nextUsers,
   };
 }
@@ -269,6 +274,7 @@ export function isWorkTypeEnabledBySettings(workType, markingSettings = defaultA
   if (wt === 'VIAJE') return s.showViaje;
   if (wt === 'CONGRESO') return s.showCongreso;
   if (wt === 'CURSO') return s.showCurso;
+  if (wt === 'OFICINA') return s.showOficina;
   return true;
 }
 
@@ -277,12 +283,21 @@ export function selectableWorkTypesFor(
   isBodegueroSolo = false,
   includeProyecto = true,
   markingSettings = defaultAttendanceMarkingSettings(),
-  userEmail = ''
+  userEmail = '',
+  includeOficina = false
 ) {
   let list;
   if (isCorporateSolo) list = [...CORPORATE_SOLO_WORK_TYPES];
   else if (isBodegueroSolo) list = [...BODEGUERO_SOLO_WORK_TYPES];
-  else list = includeProyecto ? [...PAST_WORK_TYPES] : [...TODAY_FIXED_WORK_TYPES];
+  else if (includeProyecto) {
+    list = includeOficina
+      ? ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO']
+      : [...PAST_WORK_TYPES];
+  } else {
+    list = includeOficina
+      ? ['OFICINA', ...TODAY_FIXED_WORK_TYPES]
+      : [...TODAY_FIXED_WORK_TYPES];
+  }
   return list.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings, userEmail));
 }
 
@@ -290,12 +305,15 @@ export function pastSelectableTypesFor(
   markingSettings = defaultAttendanceMarkingSettings(),
   userEmail = '',
   isCorporateSolo = false,
-  isBodegueroSolo = false
+  isBodegueroSolo = false,
+  includeOficina = false
 ) {
   const base = isCorporateSolo
     ? CORPORATE_SOLO_WORK_TYPES
     : isBodegueroSolo
     ? BODEGUERO_SOLO_WORK_TYPES
+    : includeOficina
+    ? ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO']
     : PAST_WORK_TYPES;
   return base.filter((wt) => isWorkTypeEnabledBySettings(wt, markingSettings, userEmail));
 }
@@ -373,6 +391,92 @@ export const APPROVAL_STATUS = {
   APPROVED: { id: 'APPROVED', label: 'Aprobada' },
   REJECTED: { id: 'REJECTED', label: 'Rechazada' },
 };
+
+export const APPROVAL_RESOLUTION_STATUS = {
+  RESOLVED: 'RESOLVED',
+  ALREADY_RESOLVED: 'ALREADY_RESOLVED',
+};
+
+export const PENDING_APPROVAL_QUEUE_KEY = 'avance_wtg_pending_approval_queue_v1';
+
+export function getPendingApprovalQueue() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const parsed = JSON.parse(localStorage.getItem(PENDING_APPROVAL_QUEUE_KEY) || '[]');
+    return Array.isArray(parsed)
+      ? parsed.filter((item) => item && typeof item.requestId === 'string' && typeof item.projectId === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writePendingApprovalQueue(queue) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const clean = (Array.isArray(queue) ? queue : []).slice(-100);
+    localStorage.setItem(PENDING_APPROVAL_QUEUE_KEY, JSON.stringify(clean));
+  } catch {}
+}
+
+export function enqueuePendingApprovalAction(item) {
+  if (!item?.requestId || !item?.projectId) return getPendingApprovalQueue();
+  const cur = getPendingApprovalQueue().filter(
+    (x) => !(x.requestId === item.requestId && x.projectId === item.projectId)
+  );
+  cur.push({
+    requestId: String(item.requestId),
+    projectId: String(item.projectId),
+    projectName: String(item.projectName || ''),
+    action: String(item.action || 'APPROVE').toUpperCase() === 'REJECT' ? 'REJECT' : 'APPROVE',
+    reason: String(item.reason || '').slice(0, 150),
+    queuedAtMillis: Number(item.queuedAtMillis || Date.now()),
+    actorEmail: normalizeEmail(item.actorEmail || ''),
+    actorName: String(item.actorName || ''),
+  });
+  writePendingApprovalQueue(cur);
+  return cur;
+}
+
+export function removePendingApprovalAction(requestId, projectId) {
+  const cur = getPendingApprovalQueue().filter(
+    (x) => !(x.requestId === requestId && x.projectId === projectId)
+  );
+  writePendingApprovalQueue(cur);
+  return cur;
+}
+
+export function pendingApprovalQueueKeySet(queue = getPendingApprovalQueue()) {
+  return new Set((queue || []).map((q) => `${q.projectId}_${q.requestId}`));
+}
+
+export function resolveQueuedApprovalCollision(queueItem, liveReq) {
+  if (!liveReq) {
+    return {
+      status: APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED,
+      shouldWrite: false,
+      existingStatus: 'MISSING',
+      resolvedByEmail: '',
+      resolvedByName: '',
+    };
+  }
+  const status = String(liveReq.status || 'PENDING').trim().toUpperCase();
+  if (status !== 'PENDING') {
+    return {
+      status: APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED,
+      shouldWrite: false,
+      existingStatus: status,
+      resolvedByEmail: normalizeEmail(liveReq.resolvedByEmail || ''),
+      resolvedByName: String(liveReq.resolvedByName || liveReq.resolvedByEmail || '').trim(),
+    };
+  }
+  return {
+    status: APPROVAL_RESOLUTION_STATUS.RESOLVED,
+    shouldWrite: true,
+    existingStatus: 'PENDING',
+    action: String(queueItem?.action || 'APPROVE').toUpperCase() === 'REJECT' ? 'REJECT' : 'APPROVE',
+  };
+}
 
 export const DEFAULT_CLEANING_PARTS = [
   'Pala A', 'Pala B', 'Pala C',
@@ -1316,6 +1420,40 @@ export function resolveProfileDisplayName(
   if (fb && !fb.includes('@')) return fb;
   if (clean.includes('@')) return clean.split('@')[0] || 'Usuario';
   return clean || 'Usuario';
+}
+
+export function resolveAttendanceApproverDisplay(
+  record,
+  approvalRequests = [],
+  workerProfiles = [],
+  projects = [],
+) {
+  const directEmail = normalizeEmail(record?.approvedByEmail || '');
+  const directName = String(record?.approvedByName || '').trim();
+  if (directEmail || directName) {
+    return resolveProfileDisplayName(directEmail, directName, workerProfiles, projects);
+  }
+  const recTargetEmail = normalizeEmail(record?.userEmail || '');
+  const matchingReq = (approvalRequests || [])
+    .filter(
+      (req) =>
+        String(req?.status || '').trim().toUpperCase() === 'APPROVED' &&
+        req?.projectId === record?.projectId &&
+        ((req?.targetRecordId && String(req.targetRecordId).trim() === record?.id) ||
+          (recTargetEmail &&
+            normalizeEmail(req?.targetUserEmail || '') === recTargetEmail &&
+            req?.dateKey === record?.dateKey))
+    )
+    .sort((a, b) => Number(b?.resolvedAtMillis || 0) - Number(a?.resolvedAtMillis || 0))[0];
+  if (matchingReq && (matchingReq.resolvedByEmail || matchingReq.resolvedByName)) {
+    return resolveProfileDisplayName(
+      matchingReq.resolvedByEmail || '',
+      matchingReq.resolvedByName || '',
+      workerProfiles,
+      projects,
+    );
+  }
+  return '—';
 }
 
 export function recordBelongsToUser(
@@ -2916,6 +3054,63 @@ export function normalizeConsumableLineSequence(items) {
   }));
 }
 
+export function normalizeConsumableAssignedStages(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const clean = String(item || '').trim().slice(0, 80);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export function resolvedConsumableLineAssignedStages(line) {
+  return normalizeConsumableAssignedStages(line?.assignedStages);
+}
+
+export function resolvedConsumableEntryAssignedLabels(entry) {
+  const clean = normalizeConsumableAssignedStages(entry?.assignedStages);
+  if (clean.length > 0) return clean;
+  const proc = String(entry?.processName || '').trim();
+  return proc ? [proc] : [];
+}
+
+export function resolveConsumableAssignableScope(project = null, projectTasks = []) {
+  const taskStageNames = [];
+  for (const t of projectTasks || []) {
+    if (!t || t.deleted) continue;
+    for (const st of t.stages || []) {
+      const name = String(st?.name || '').trim().slice(0, 80);
+      if (name) taskStageNames.push(name);
+    }
+  }
+  const pType = String(project?.projectType || '').trim().toUpperCase();
+  let categoryTitle = 'Etapas / Procesos';
+  let itemSingular = 'Etapa';
+  let defaults = DEFAULT_REPAIR_STAGES;
+  if (pType === 'LIMPIEZA') {
+    categoryTitle = 'Partes de la turbina';
+    itemSingular = 'Parte';
+    defaults = DEFAULT_CLEANING_PARTS;
+  } else if (pType === 'REPARACION') {
+    categoryTitle = 'Etapas de reparación';
+    itemSingular = 'Etapa';
+    defaults = DEFAULT_REPAIR_STAGES;
+  }
+  const merged = normalizeConsumableAssignedStages([...taskStageNames, ...defaults]);
+  return {
+    categoryTitle,
+    itemSingular,
+    options: merged,
+  };
+}
+
 function normalizeConsumableMatchKey(raw) {
   return String(raw || '')
     .trim()
@@ -3831,5 +4026,212 @@ export function buildGeneralCalendarMonthMap({
   }
   return map;
 }
+
+export const EXPENSE_CATEGORIES = [
+  'Alimentación',
+  'Alojamiento',
+  'Combustible',
+  'Peajes y estacionamiento',
+  'Transporte / pasajes',
+  'Materiales y herramientas',
+  'Insumos de oficina',
+  'Otros',
+];
+
+export const EXPENSE_DOCUMENT_TYPES = [
+  'Boleta',
+  'Factura',
+  'Comprobante',
+  'Recibo',
+  'Otro',
+];
+
+export const EXPENSE_REPORT_STATUSES = {
+  BORRADOR: 'BORRADOR',
+  ENVIADA: 'ENVIADA',
+};
+
+export function resolveExpenseCategory(raw) {
+  const clean = String(raw || '').trim();
+  const exact = EXPENSE_CATEGORIES.find((c) => c.toLowerCase() === clean.toLowerCase());
+  if (exact) return exact;
+  const low = clean.toLowerCase();
+  if (low.includes('aliment')) return 'Alimentación';
+  if (low.includes('aloj')) return 'Alojamiento';
+  if (low.includes('combust')) return 'Combustible';
+  if (low.includes('peaje') || low.includes('estacion')) return 'Peajes y estacionamiento';
+  if (low.includes('transporte') || low.includes('pasaje')) return 'Transporte / pasajes';
+  if (low.includes('material') || low.includes('herramient')) return 'Materiales y herramientas';
+  if (low.includes('oficina') || low.includes('insumo') || low.includes('indumo')) return 'Insumos de oficina';
+  return 'Otros';
+}
+
+export function resolveExpenseDocumentType(raw) {
+  const clean = String(raw || '').trim();
+  const exact = EXPENSE_DOCUMENT_TYPES.find((t) => t.toLowerCase() === clean.toLowerCase());
+  return exact || 'Boleta';
+}
+
+export function formatClpCurrency(amount) {
+  const n = Number(amount);
+  const rounded = Number.isFinite(n) ? Math.round(n) : 0;
+  const formatted = Math.abs(rounded).toLocaleString('en-US');
+  return rounded < 0 ? `-$${formatted}` : `$${formatted}`;
+}
+
+export function formatIsoDateToDashDdMmYyyy(isoDate) {
+  const clean = sanitizeIsoDateKey(isoDate);
+  if (!clean) return String(isoDate || '').trim();
+  const [y, m, d] = clean.split('-');
+  return `${d}-${m}-${y}`;
+}
+
+export function normalizeWorkspaceExpenseSettings(raw = null) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    defaultRecipientEmail: String(src.defaultRecipientEmail || '').trim().slice(0, 160),
+    defaultCcEmails: String(src.defaultCcEmails || '').trim().slice(0, 240),
+    defaultSubjectPrefix: String(src.defaultSubjectPrefix || 'Rendición de Gastos').trim().slice(0, 100) || 'Rendición de Gastos',
+    updatedByEmail: String(src.updatedByEmail || '').trim(),
+  };
+}
+
+export function normalizeUserExpenseProfile(raw = null) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const sig = String(src.signatureDataUrl || '').trim();
+  return {
+    userId: String(src.userId || '').trim(),
+    workerName: String(src.workerName || '').trim().slice(0, 100),
+    workerRut: String(src.workerRut || '').trim().slice(0, 24),
+    workerRole: String(src.workerRole || '').trim().slice(0, 80),
+    signatureDataUrl: sig.startsWith('data:image/png;base64,') ? sig : '',
+    updatedAtMillis: Number(src.updatedAtMillis) || 0,
+  };
+}
+
+export function normalizeExpenseReportItem(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const amt = Number(src.amount);
+  return {
+    id: String(src.id || '').trim().slice(0, 64) || `it_${Math.random().toString(36).slice(2, 10)}`,
+    date: sanitizeIsoDateKey(src.date),
+    docType: resolveExpenseDocumentType(src.docType),
+    docNumber: String(src.docNumber || '').trim().slice(0, 40),
+    vendor: String(src.vendor || '').trim().slice(0, 100),
+    category: resolveExpenseCategory(src.category),
+    description: String(src.description || '').trim().slice(0, 200),
+    amount: Number.isFinite(amt) ? Math.max(0, Math.min(1_000_000_000, amt)) : 0,
+    hasReceipt: src.hasReceipt !== false,
+  };
+}
+
+export function normalizeExpenseReport(raw = {}, docId = '') {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const items = Array.isArray(src.items)
+    ? src.items.slice(0, 200).map(normalizeExpenseReportItem)
+    : [];
+  const advance = Number(src.advanceAmount);
+  const safeAdvance = Number.isFinite(advance) ? Math.max(0, Math.min(1_000_000_000, advance)) : 0;
+  const total = items.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+  const statusRaw = String(src.status || 'BORRADOR').trim().toUpperCase();
+  const status = statusRaw === 'ENVIADA' ? 'ENVIADA' : 'BORRADOR';
+  return {
+    id: String(docId || src.id || '').trim(),
+    userId: String(src.userId || '').trim(),
+    userEmail: String(src.userEmail || '').trim(),
+    workerName: String(src.workerName || '').trim().slice(0, 100),
+    workerRut: String(src.workerRut || '').trim().slice(0, 24),
+    workerRole: String(src.workerRole || '').trim().slice(0, 80),
+    projectId: String(src.projectId || '').trim().slice(0, 80),
+    projectName: String(src.projectName || '').trim().slice(0, 120),
+    periodFrom: sanitizeIsoDateKey(src.periodFrom),
+    periodTo: sanitizeIsoDateKey(src.periodTo),
+    submissionDate: sanitizeIsoDateKey(src.submissionDate),
+    advanceAmount: safeAdvance,
+    items,
+    includeSignature: src.includeSignature !== false,
+    totalAmount: total,
+    itemCount: items.length,
+    status,
+    sentToEmail: String(src.sentToEmail || '').trim().slice(0, 160),
+    sentAtMillis: Number(src.sentAtMillis) || 0,
+    updatedAtMillis: Number(src.updatedAtMillis) || (src.updatedAt?.toMillis?.() ?? 0),
+  };
+}
+
+export function computeExpenseReportTotals(report = {}) {
+  const items = Array.isArray(report.items) ? report.items : [];
+  const categoryTotals = {};
+  for (const cat of EXPENSE_CATEGORIES) categoryTotals[cat] = 0;
+  let totalAmount = 0;
+  for (const rawItem of items) {
+    const amt = Math.max(0, Number(rawItem?.amount) || 0);
+    const cat = resolveExpenseCategory(rawItem?.category);
+    totalAmount += amt;
+    categoryTotals[cat] = (categoryTotals[cat] || 0) + amt;
+  }
+  const advanceAmount = Math.max(0, Number(report.advanceAmount) || 0);
+  const differenceAmount = totalAmount - advanceAmount;
+  const diffRounded = Math.round(differenceAmount);
+  const differenceLabel =
+    diffRounded === 0
+      ? 'Sin diferencia'
+      : diffRounded > 0
+        ? 'Saldo a reembolsar al trabajador'
+        : 'Saldo a devolver por el trabajador';
+  return {
+    totalAmount,
+    advanceAmount,
+    differenceAmount,
+    differenceLabel,
+    itemCount: items.length,
+    categoryTotals,
+  };
+}
+
+export function buildExpenseReportEmailSubject(report = {}, subjectPrefix = 'Rendición de Gastos') {
+  const prefix = String(subjectPrefix || '').trim() || 'Rendición de Gastos';
+  const worker = String(report.workerName || '').trim() || String(report.userEmail || '').split('@')[0];
+  const proj = String(report.projectName || '').trim();
+  const date =
+    formatIsoDateToDashDdMmYyyy(report.submissionDate) ||
+    formatIsoDateToDashDdMmYyyy(report.periodTo);
+  return [prefix, worker, proj, date].filter(Boolean).join(' · ');
+}
+
+export function buildExpenseReportEmailBody(report = {}) {
+  const totals = computeExpenseReportTotals(report);
+  const lines = [
+    'Estimados,',
+    '',
+    'Adjunto la planilla Excel de Rendición de Gastos correspondiente al siguiente detalle:',
+    '',
+    `• Trabajador: ${report.workerName || '—'}${report.workerRut ? ` (RUT ${report.workerRut})` : ''}`,
+  ];
+  if (report.workerRole) lines.push(`• Cargo: ${report.workerRole}`);
+  if (report.projectName) lines.push(`• Proyecto / Centro de costo: ${report.projectName}`);
+  const pFrom = formatIsoDateToDashDdMmYyyy(report.periodFrom);
+  const pTo = formatIsoDateToDashDdMmYyyy(report.periodTo);
+  if (pFrom || pTo) lines.push(`• Período: ${pFrom || '—'} al ${pTo || '—'}`);
+  const sub = formatIsoDateToDashDdMmYyyy(report.submissionDate);
+  if (sub) lines.push(`• Fecha de rendición: ${sub}`);
+  lines.push(`• Documentos rendidos: ${totals.itemCount}`);
+  lines.push(`• Total rendido: ${formatClpCurrency(totals.totalAmount)}`);
+  lines.push(`• Anticipo / fondo recibido: ${formatClpCurrency(totals.advanceAmount)}`);
+  lines.push(`• ${totals.differenceLabel}: ${formatClpCurrency(Math.abs(totals.differenceAmount))}`);
+  const nonZeroCats = EXPENSE_CATEGORIES.filter((c) => (totals.categoryTotals[c] || 0) > 0);
+  if (nonZeroCats.length > 0) {
+    lines.push('');
+    lines.push('Resumen por categoría:');
+    for (const cat of nonZeroCats) {
+      lines.push(`  - ${cat}: ${formatClpCurrency(totals.categoryTotals[cat])}`);
+    }
+  }
+  lines.push('');
+  lines.push('Saludos cordiales,');
+  if (report.workerName) lines.push(report.workerName);
+  return lines.join('\n');
+}
+
 
 

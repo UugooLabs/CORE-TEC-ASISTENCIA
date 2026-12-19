@@ -9,10 +9,12 @@ import com.example.data.BackupBundle
 import com.example.data.BackupCodec
 import com.example.data.BackupRestoreMode
 import com.example.data.BackupRestoreSummary
+import com.example.data.PendingApprovalAction
 import com.example.data.TurbineWorkRepository
 import com.example.model.AdminTier
 import com.example.model.AppReleaseInfo
 import com.example.model.ApprovalRequestType
+import com.example.model.ApprovalResolutionStatus
 import com.example.model.ApprovalStatus
 import com.example.model.AttendanceApprovalRequest
 import com.example.model.AttendanceCrew
@@ -51,13 +53,17 @@ import com.example.model.OvertimePolicy
 import com.example.model.Project
 import com.example.model.ProjectInventoryItem
 import com.example.model.ProjectInventoryOrigin
+import com.example.model.ProjectTask
 import com.example.model.ProjectType
 import com.example.model.RolePreviewOption
 import com.example.model.STANDALONE_BODEGA_PROJECT_ID
 import com.example.model.STANDALONE_OFICINA_PROJECT_ID
+import com.example.model.ExpenseReport
+import com.example.model.UserExpenseProfile
 import com.example.model.WorkerProfile
 import com.example.model.WorkspaceAdminsConfig
 import com.example.model.WorkspaceCodeCatalog
+import com.example.model.WorkspaceExpenseSettings
 import com.example.model.allowsCrewSelection
 import com.example.model.buildAppReleaseTelegramHtmlMessage
 import com.example.model.buildAttendanceTelegramHtmlMessage
@@ -286,56 +292,105 @@ class ProjectsViewModel(
   private val _inventoryCartLines = MutableStateFlow<List<InventoryRequestLine>>(emptyList())
   val inventoryCartLines: StateFlow<List<InventoryRequestLine>> = _inventoryCartLines.asStateFlow()
 
-  private val isAdminForStandaloneFlows: StateFlow<Boolean> =
-    combine(projectsState, workerProfilesState, workspaceAdminsConfig) { state, fichas, adminsCfg ->
-      val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
-      if (activeProjects.any {
-          it.isAdmin(currentUserEmail, currentUserId) &&
-            it.adminTierForEmail(currentUserEmail) != AdminTier.CORPORATE
-        }
-      ) {
-        return@combine true
+  private val _consumableProjectTasksId = MutableStateFlow("")
+
+  fun setConsumableProjectTasksProjectId(projectId: String) {
+    val clean = projectId.trim()
+    if (_consumableProjectTasksId.value != clean) {
+      _consumableProjectTasksId.value = clean
+    }
+  }
+
+  val consumableProjectTasksState: StateFlow<List<ProjectTask>> =
+    _consumableProjectTasksId
+      .flatMapLatest { pid ->
+        if (pid.isBlank()) flowOf(emptyList())
+        else repository.observeTasks(currentUserId, currentUserEmail, pid)
       }
+      .catch { error ->
+        Log.w(TAG, "Error observing consumable project tasks", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  private val approvalInboxRefreshTrigger = MutableStateFlow(0)
+
+  fun refreshApprovalInboxListeners() {
+    approvalInboxRefreshTrigger.value += 1
+  }
+
+  private data class ApprovalSubscriptionKey(
+    val isAdminManaged: Boolean,
+    val isWorkspaceUnfiltered: Boolean,
+    val canApprove: Boolean,
+    val isDisabledInWorkspace: Boolean,
+    val refreshSeq: Int,
+  )
+
+  private val approvalSubscriptionKey: StateFlow<ApprovalSubscriptionKey> =
+    combine(
+      projectsState,
+      workerProfilesState,
+      workspaceAdminsConfig,
+      approvalInboxRefreshTrigger,
+    ) { state, fichas, adminsCfg, refreshSeq ->
+      val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
       val cleanSelf = currentUserEmail.trim().lowercase(Locale.ROOT)
       val selfFicha = fichas.firstOrNull { it.normalizedEmail == cleanSelf }
+      val isProjNonCorpAdmin = activeProjects.any {
+        it.isAdmin(currentUserEmail, currentUserId) &&
+          it.adminTierForEmail(currentUserEmail) != AdminTier.CORPORATE
+      }
       val isFichaApprover = selfFicha != null &&
         selfFicha.resolvedRole.isAdminRole &&
         selfFicha.resolvedAdminTier != AdminTier.CORPORATE
-      val isListedInWorkspace = cleanSelf.isNotBlank() && cleanSelf in adminsCfg.approverEmails
-      isFichaApprover || isListedInWorkspace
-    }
-      .stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-        initialValue = false,
+      val isListedInWorkspace = cleanSelf.isNotBlank() &&
+        (cleanSelf in adminsCfg.approverEmails || cleanSelf in adminsCfg.platinumEmails)
+      val isDisabledInWorkspace = cleanSelf.isNotBlank() &&
+        cleanSelf in adminsCfg.disabledAttendanceApproverEmails
+      val canApproveSelf = (selfFicha?.canApproveAttendance != false) && !isDisabledInWorkspace
+      ApprovalSubscriptionKey(
+        isAdminManaged = isProjNonCorpAdmin || isFichaApprover || isListedInWorkspace,
+        isWorkspaceUnfiltered = isListedInWorkspace && canApproveSelf,
+        canApprove = canApproveSelf,
+        isDisabledInWorkspace = isDisabledInWorkspace,
+        refreshSeq = refreshSeq,
       )
-
-  private val isListedWorkspaceApprover: StateFlow<Boolean> =
-    workspaceAdminsConfig
-      .map { cfg ->
-        val cleanSelf = currentUserEmail.trim().lowercase(Locale.ROOT)
-        cleanSelf.isNotBlank() && cleanSelf in cfg.approverEmails
-      }
+    }
+      .distinctUntilChanged()
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-        initialValue = false,
+        initialValue = ApprovalSubscriptionKey(
+          isAdminManaged = false,
+          isWorkspaceUnfiltered = false,
+          canApprove = true,
+          isDisabledInWorkspace = false,
+          refreshSeq = 0,
+        ),
       )
 
   val allAttendanceState: StateFlow<List<AttendanceRecord>> =
     combine(
-      projectsState.flatMapLatest { state ->
+      combine(
+        projectsState,
+        approvalSubscriptionKey.map { it.canApprove to it.refreshSeq }.distinctUntilChanged(),
+      ) { state, refreshTuple ->
         val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+        activeProjects to refreshTuple
+      }.flatMapLatest { (activeProjects, _) ->
         if (activeProjects.isEmpty()) flowOf(emptyList())
         else repository.observeAllProjectsAttendance(activeProjects, currentUserEmail)
       },
-      combine(isAdminForStandaloneFlows, isListedWorkspaceApprover) { isAdmin, isListed ->
-        isAdmin to isListed
-      }.flatMapLatest { (isAdmin, isListed) ->
+      approvalSubscriptionKey.flatMapLatest { key ->
         repository.observeStandaloneAttendance(
           userEmail = currentUserEmail,
-          includeAdminManaged = isAdmin || isListed,
-          includeWorkspaceUnfiltered = isListed,
+          includeAdminManaged = key.isAdminManaged || key.isWorkspaceUnfiltered,
+          includeWorkspaceUnfiltered = key.isWorkspaceUnfiltered,
         )
       },
     ) { projectRecords, standaloneRecords ->
@@ -364,18 +419,21 @@ class ProjectsViewModel(
 
   val allApprovalRequestsState: StateFlow<List<AttendanceApprovalRequest>> =
     combine(
-      projectsState.flatMapLatest { state ->
+      combine(
+        projectsState,
+        approvalSubscriptionKey.map { it.canApprove to it.refreshSeq }.distinctUntilChanged(),
+      ) { state, refreshTuple ->
         val activeProjects = (state as? UiState.Success)?.data ?: emptyList()
+        activeProjects to refreshTuple
+      }.flatMapLatest { (activeProjects, _) ->
         if (activeProjects.isEmpty()) flowOf(emptyList())
         else repository.observeAllProjectsApprovalRequests(activeProjects, currentUserEmail)
       },
-      combine(isAdminForStandaloneFlows, isListedWorkspaceApprover) { isAdmin, isListed ->
-        isAdmin to isListed
-      }.flatMapLatest { (isAdmin, isListed) ->
+      approvalSubscriptionKey.flatMapLatest { key ->
         repository.observeStandaloneApprovalRequests(
           userEmail = currentUserEmail,
-          includeAdminManaged = isAdmin || isListed,
-          includeWorkspaceUnfiltered = isListed,
+          includeAdminManaged = key.isAdminManaged || key.isWorkspaceUnfiltered,
+          includeWorkspaceUnfiltered = key.isWorkspaceUnfiltered,
         )
       },
     ) { projectReqs, standaloneReqs ->
@@ -411,6 +469,42 @@ class ProjectsViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = null,
+      )
+
+  val workspaceExpenseSettings: StateFlow<WorkspaceExpenseSettings> =
+    repository.observeWorkspaceExpenseSettings()
+      .catch { error ->
+        Log.w(TAG, "Error observing expense settings", error)
+        emit(WorkspaceExpenseSettings())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = WorkspaceExpenseSettings(),
+      )
+
+  val userExpenseProfileState: StateFlow<UserExpenseProfile> =
+    repository.observeUserExpenseProfile(currentUserId)
+      .catch { error ->
+        Log.w(TAG, "Error observing user expense profile", error)
+        emit(UserExpenseProfile(userId = currentUserId))
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UserExpenseProfile(userId = currentUserId),
+      )
+
+  val expenseReportsState: StateFlow<List<ExpenseReport>> =
+    repository.observeUserExpenseReports(currentUserId)
+      .catch { error ->
+        Log.w(TAG, "Error observing expense reports", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
       )
 
   private val _rolePreviewOption = MutableStateFlow<RolePreviewOption?>(null)
@@ -658,6 +752,14 @@ class ProjectsViewModel(
         initialValue = emptySet(),
       )
 
+  val pendingApprovalQueue: StateFlow<List<PendingApprovalAction>> =
+    preferencesStore.pendingApprovalQueue
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
   val overtimePolicyByProject: StateFlow<Map<String, OvertimePolicy>> =
     combine(
       projectsState,
@@ -848,7 +950,17 @@ class ProjectsViewModel(
           repository.syncCurrentUserProfileInProjects(activeProjects)
           maybeRunDailyAutoBackup(activeProjects)
           flushPendingTelegramQueue()
+          flushPendingApprovalQueue()
           maybeRunDailyTelegramDispatch(activeProjects)
+        }
+      }
+    }
+    viewModelScope.launch {
+      combine(allApprovalRequestsState, pendingApprovalQueue) { reqs, queue ->
+        reqs.isNotEmpty() && queue.isNotEmpty()
+      }.distinctUntilChanged().collect { readyToFlush ->
+        if (readyToFlush && repository.isDeviceOnlineNow()) {
+          flushPendingApprovalQueue()
         }
       }
     }
@@ -860,6 +972,7 @@ class ProjectsViewModel(
         }
         if (repository.isDeviceOnlineNow()) {
           flushPendingTelegramQueue()
+          flushPendingApprovalQueue()
           val activeProjects = (projectsState.value as? UiState.Success)?.data
           if (!activeProjects.isNullOrEmpty()) {
             maybeRunDailyTelegramDispatch(activeProjects)
@@ -1244,6 +1357,7 @@ class ProjectsViewModel(
           } else {
             "Ficha de ${profile.bestDisplayName()} guardada"
           }
+          refreshApprovalInboxListeners()
           onSaved()
         }
         .onFailure { error ->
@@ -2684,6 +2798,155 @@ class ProjectsViewModel(
   ): AttendanceModality =
     if (workType == AttendanceWorkType.PROYECTO) modality else AttendanceModality.NORMAL
 
+  private var isFlushingApprovalQueue = false
+
+  private fun currentApproverDisplayName(): String =
+    workerProfilesState.value
+      .firstOrNull { it.normalizedEmail == currentUserEmail.trim().lowercase(Locale.ROOT) }
+      ?.bestDisplayName()
+      ?.takeIf { it.isNotBlank() }
+      ?: currentUserDisplayName.ifBlank { currentUserEmail.substringBefore("@") }
+
+  private fun dispatchTelegramForApprovedAttendance(
+    project: Project,
+    request: AttendanceApprovalRequest,
+    outcome: com.example.data.ApprovedAttendanceOutcome,
+  ) {
+    val approverName = currentApproverDisplayName()
+    if (request.resolvedType == ApprovalRequestType.DELETE_ATTENDANCE) {
+      outcome.deletedRecord?.let { deleted ->
+        syncTelegramOnAttendanceDeleted(project, deleted)
+      }
+      return
+    }
+    val upsertedRec = outcome.upsertedRecords.firstOrNull()
+    val hasStoredTelegramId = upsertedRec != null &&
+      (upsertedRec.telegramEntryMessageId > 0L || upsertedRec.telegramExitMessageId > 0L)
+    if (request.resolvedType == ApprovalRequestType.EDIT_ATTENDANCE && hasStoredTelegramId) {
+      syncTelegramMessagesForUpdatedRecords(
+        project = project,
+        updatedRecords = outcome.upsertedRecords,
+        approvedByName = approverName,
+      )
+      return
+    }
+    val targetEmail = request.targetUserEmail.trim().lowercase(Locale.ROOT)
+      .ifBlank { request.requesterEmail.trim().lowercase(Locale.ROOT) }
+    val resolvedName = request.targetUserName.trim().ifBlank { targetEmail.substringBefore("@") }
+    val wt = request.resolvedWorkType
+    val isManualExitApproval = request.resolvedType == ApprovalRequestType.MANUAL_ENTRY &&
+      request.exitTime.isNotBlank() &&
+      request.targetRecordId.isNotBlank()
+    val hasEntryAndExit = !isManualExitApproval &&
+      request.entryTime.isNotBlank() &&
+      request.exitTime.isNotBlank()
+    val isEntryMsg = !isManualExitApproval && request.exitTime.isBlank()
+    val primaryTime = when {
+      wt == AttendanceWorkType.CASA -> ""
+      isManualExitApproval -> request.exitTime
+      hasEntryAndExit -> request.entryTime
+      request.exitTime.isNotBlank() -> request.exitTime
+      else -> request.entryTime
+    }
+    val effectiveManualFlag = upsertedRec?.manualTime == true ||
+      request.manualTime ||
+      request.resolvedType == ApprovalRequestType.MANUAL_ENTRY
+    launchAttendanceTelegramDispatch(
+      isEntry = if (hasEntryAndExit) true else isEntryMsg,
+      project = project,
+      displayDate = request.displayDate,
+      timeHhMm = primaryTime,
+      members = listOf(CrewMember(email = targetEmail, displayName = resolvedName)),
+      isHoliday = false,
+      exitTimeHhMm = if (hasEntryAndExit) request.exitTime else null,
+      workType = wt,
+      latitude = request.latitude,
+      longitude = request.longitude,
+      lunchTimeHhMm = if (isManualExitApproval || hasEntryAndExit) request.lunchTime else "",
+      modality = request.resolvedModality,
+      customActivityId = request.customActivityId,
+      note = request.note,
+      approvedByName = approverName,
+      isManualTime = effectiveManualFlag,
+      projectIdForMessageId = project.id,
+      recordIdsForMessageId = outcome.upsertedRecords.map { it.id },
+    )
+  }
+
+  private suspend fun flushPendingApprovalQueue() {
+    if (isFlushingApprovalQueue || !repository.isDeviceOnlineNow()) return
+    isFlushingApprovalQueue = true
+    try {
+      val queue = preferencesStore.pendingApprovalQueue.first()
+      if (queue.isEmpty()) return
+      val allReqs = allApprovalRequestsState.value
+      for (item in queue) {
+        if (!repository.isDeviceOnlineNow()) break
+        val req = allReqs.firstOrNull { it.id == item.requestId && it.projectId == item.projectId } ?: continue
+        if (!req.isPending) {
+          preferencesStore.removePendingApprovalAction(item.requestId, item.projectId)
+          val resolver = req.resolvedByName.ifBlank { req.resolvedByEmail }.ifBlank { "otro administrador" }
+          _feedbackMessage.value = "Solicitud (${req.displayDate}) ya fue ${req.resolvedStatus.label.lowercase(Locale.ROOT)} por $resolver"
+          continue
+        }
+        val project = resolveProjectForRecordOrRequest(req.projectId, req.adminEmails)
+        if (project == null) {
+          preferencesStore.removePendingApprovalAction(item.requestId, item.projectId)
+          continue
+        }
+        if (!effectiveIsApproverAdmin(project)) {
+          preferencesStore.removePendingApprovalAction(item.requestId, item.projectId)
+          continue
+        }
+        if (item.action == PendingApprovalAction.ACTION_REJECT) {
+          val res = repository.rejectAttendanceRequest(
+            project = project,
+            request = req,
+            reason = item.reason,
+            knownWorkerProfiles = workerProfilesState.value,
+          )
+          res.onSuccess { outcome ->
+            preferencesStore.removePendingApprovalAction(item.requestId, item.projectId)
+            if (outcome.status == ApprovalResolutionStatus.ALREADY_RESOLVED) {
+              val resolver = outcome.resolvedByName.ifBlank { outcome.resolvedByEmail }.ifBlank { "otro administrador" }
+              _feedbackMessage.value = "Solicitud (${req.displayDate}) ya fue ${outcome.existingStatusLabel.lowercase(Locale.ROOT)} por $resolver"
+            } else {
+              _feedbackMessage.value = "Rechazo offline sincronizado: ${req.targetUserName} (${req.displayDate})"
+            }
+          }.onFailure { err ->
+            if (repository.isTransientOfflineException(err) || !repository.isDeviceOnlineNow()) {
+              return
+            }
+            preferencesStore.removePendingApprovalAction(item.requestId, item.projectId)
+          }
+        } else {
+          val res = repository.approveAttendanceRequest(
+            project = project,
+            request = req,
+            knownWorkerProfiles = workerProfilesState.value,
+          )
+          res.onSuccess { outcome ->
+            preferencesStore.removePendingApprovalAction(item.requestId, item.projectId)
+            if (outcome.status == ApprovalResolutionStatus.ALREADY_RESOLVED) {
+              val resolver = outcome.resolvedByName.ifBlank { outcome.resolvedByEmail }.ifBlank { "otro administrador" }
+              _feedbackMessage.value = "Solicitud (${req.displayDate}) ya fue ${outcome.existingStatusLabel.lowercase(Locale.ROOT)} por $resolver"
+            } else {
+              dispatchTelegramForApprovedAttendance(project, req, outcome)
+              _feedbackMessage.value = "Aprobación offline sincronizada: ${req.targetUserName} (${req.displayDate})"
+            }
+          }.onFailure { err ->
+            if (repository.isTransientOfflineException(err) || !repository.isDeviceOnlineNow()) {
+              return
+            }
+            preferencesStore.removePendingApprovalAction(item.requestId, item.projectId)
+          }
+        }
+      }
+    } finally {
+      isFlushingApprovalQueue = false
+    }
+  }
+
   fun approveAttendanceRequest(request: AttendanceApprovalRequest) {
     val project = resolveProjectForRecordOrRequest(request.projectId, request.adminEmails)
     if (project == null) {
@@ -2700,6 +2963,21 @@ class ProjectsViewModel(
       return
     }
     viewModelScope.launch {
+      if (!repository.isDeviceOnlineNow()) {
+        preferencesStore.enqueuePendingApprovalAction(
+          PendingApprovalAction(
+            requestId = request.id,
+            projectId = request.projectId,
+            projectName = project.name.ifBlank { request.projectName },
+            action = PendingApprovalAction.ACTION_APPROVE,
+            queuedAtMillis = System.currentTimeMillis(),
+            actorEmail = currentUserEmail.trim().lowercase(Locale.ROOT),
+            actorName = currentApproverDisplayName(),
+          )
+        )
+        _feedbackMessage.value = "Sin conexión · Aprobación guardada en cola offline (prevalecerá quien resuelva primero con red)"
+        return@launch
+      }
       _isMutating.value = true
       val result = repository.approveAttendanceRequest(
         project = project,
@@ -2709,74 +2987,31 @@ class ProjectsViewModel(
       _isMutating.value = false
       result
         .onSuccess { outcome ->
-          _feedbackMessage.value = "Solicitud aprobada: ${request.targetUserName} (${request.displayDate})"
-          val approverName = workerProfilesState.value
-            .firstOrNull { it.normalizedEmail == currentUserEmail.trim().lowercase(Locale.ROOT) }
-            ?.bestDisplayName()
-            ?.takeIf { it.isNotBlank() }
-            ?: currentUserDisplayName.ifBlank { currentUserEmail.substringBefore("@") }
-
-          if (request.resolvedType == ApprovalRequestType.DELETE_ATTENDANCE) {
-            outcome.deletedRecord?.let { deleted ->
-              syncTelegramOnAttendanceDeleted(project, deleted)
-            }
+          if (outcome.status == ApprovalResolutionStatus.ALREADY_RESOLVED) {
+            val resolver = outcome.resolvedByName.ifBlank { outcome.resolvedByEmail }.ifBlank { "otro administrador" }
+            _feedbackMessage.value = "Ya fue ${outcome.existingStatusLabel.lowercase(Locale.ROOT)} por $resolver"
           } else {
-            val upsertedRec = outcome.upsertedRecords.firstOrNull()
-            val hasStoredTelegramId = upsertedRec != null &&
-              (upsertedRec.telegramEntryMessageId > 0L || upsertedRec.telegramExitMessageId > 0L)
-            if (request.resolvedType == ApprovalRequestType.EDIT_ATTENDANCE && hasStoredTelegramId) {
-              syncTelegramMessagesForUpdatedRecords(
-                project = project,
-                updatedRecords = outcome.upsertedRecords,
-                approvedByName = approverName,
-              )
-            } else {
-              val targetEmail = request.targetUserEmail.trim().lowercase(Locale.ROOT)
-                .ifBlank { request.requesterEmail.trim().lowercase(Locale.ROOT) }
-              val resolvedName = request.targetUserName.trim().ifBlank { targetEmail.substringBefore("@") }
-              val wt = request.resolvedWorkType
-              val isManualExitApproval = request.resolvedType == ApprovalRequestType.MANUAL_ENTRY &&
-                request.exitTime.isNotBlank() &&
-                request.targetRecordId.isNotBlank()
-              val hasEntryAndExit = !isManualExitApproval &&
-                request.entryTime.isNotBlank() &&
-                request.exitTime.isNotBlank()
-              val isEntryMsg = !isManualExitApproval && request.exitTime.isBlank()
-              val primaryTime = when {
-                wt == AttendanceWorkType.CASA -> ""
-                isManualExitApproval -> request.exitTime
-                hasEntryAndExit -> request.entryTime
-                request.exitTime.isNotBlank() -> request.exitTime
-                else -> request.entryTime
-              }
-              val effectiveManualFlag = upsertedRec?.manualTime == true ||
-                request.manualTime ||
-                request.resolvedType == ApprovalRequestType.MANUAL_ENTRY
-              launchAttendanceTelegramDispatch(
-                isEntry = if (hasEntryAndExit) true else isEntryMsg,
-                project = project,
-                displayDate = request.displayDate,
-                timeHhMm = primaryTime,
-                members = listOf(CrewMember(email = targetEmail, displayName = resolvedName)),
-                isHoliday = false,
-                exitTimeHhMm = if (hasEntryAndExit) request.exitTime else null,
-                workType = wt,
-                latitude = request.latitude,
-                longitude = request.longitude,
-                lunchTimeHhMm = if (isManualExitApproval || hasEntryAndExit) request.lunchTime else "",
-                modality = request.resolvedModality,
-                customActivityId = request.customActivityId,
-                note = request.note,
-                approvedByName = approverName,
-                isManualTime = effectiveManualFlag,
-                projectIdForMessageId = project.id,
-                recordIdsForMessageId = outcome.upsertedRecords.map { it.id },
-              )
-            }
+            _feedbackMessage.value = "Solicitud aprobada: ${request.targetUserName} (${request.displayDate})"
+            dispatchTelegramForApprovedAttendance(project, request, outcome)
           }
         }
         .onFailure { error ->
-          _feedbackMessage.value = error.localizedMessage ?: "No se pudo aprobar la solicitud"
+          if (repository.isTransientOfflineException(error) || !repository.isDeviceOnlineNow()) {
+            preferencesStore.enqueuePendingApprovalAction(
+              PendingApprovalAction(
+                requestId = request.id,
+                projectId = request.projectId,
+                projectName = project.name.ifBlank { request.projectName },
+                action = PendingApprovalAction.ACTION_APPROVE,
+                queuedAtMillis = System.currentTimeMillis(),
+                actorEmail = currentUserEmail.trim().lowercase(Locale.ROOT),
+                actorName = currentApproverDisplayName(),
+              )
+            )
+            _feedbackMessage.value = "Sin conexión · Aprobación guardada en cola offline (prevalecerá quien resuelva primero con red)"
+          } else {
+            _feedbackMessage.value = error.localizedMessage ?: "No se pudo aprobar la solicitud"
+          }
         }
     }
   }
@@ -2797,6 +3032,22 @@ class ProjectsViewModel(
       return
     }
     viewModelScope.launch {
+      if (!repository.isDeviceOnlineNow()) {
+        preferencesStore.enqueuePendingApprovalAction(
+          PendingApprovalAction(
+            requestId = request.id,
+            projectId = request.projectId,
+            projectName = project.name.ifBlank { request.projectName },
+            action = PendingApprovalAction.ACTION_REJECT,
+            reason = reason.trim().take(150),
+            queuedAtMillis = System.currentTimeMillis(),
+            actorEmail = currentUserEmail.trim().lowercase(Locale.ROOT),
+            actorName = currentApproverDisplayName(),
+          )
+        )
+        _feedbackMessage.value = "Sin conexión · Rechazo guardado en cola offline (prevalecerá quien resuelva primero con red)"
+        return@launch
+      }
       _isMutating.value = true
       val result = repository.rejectAttendanceRequest(
         project = project,
@@ -2806,11 +3057,32 @@ class ProjectsViewModel(
       )
       _isMutating.value = false
       result
-        .onSuccess {
-          _feedbackMessage.value = "Solicitud rechazada"
+        .onSuccess { outcome ->
+          if (outcome.status == ApprovalResolutionStatus.ALREADY_RESOLVED) {
+            val resolver = outcome.resolvedByName.ifBlank { outcome.resolvedByEmail }.ifBlank { "otro administrador" }
+            _feedbackMessage.value = "Ya fue ${outcome.existingStatusLabel.lowercase(Locale.ROOT)} por $resolver"
+          } else {
+            _feedbackMessage.value = "Solicitud rechazada"
+          }
         }
         .onFailure { error ->
-          _feedbackMessage.value = error.localizedMessage ?: "No se pudo rechazar la solicitud"
+          if (repository.isTransientOfflineException(error) || !repository.isDeviceOnlineNow()) {
+            preferencesStore.enqueuePendingApprovalAction(
+              PendingApprovalAction(
+                requestId = request.id,
+                projectId = request.projectId,
+                projectName = project.name.ifBlank { request.projectName },
+                action = PendingApprovalAction.ACTION_REJECT,
+                reason = reason.trim().take(150),
+                queuedAtMillis = System.currentTimeMillis(),
+                actorEmail = currentUserEmail.trim().lowercase(Locale.ROOT),
+                actorName = currentApproverDisplayName(),
+              )
+            )
+            _feedbackMessage.value = "Sin conexión · Rechazo guardado en cola offline (prevalecerá quien resuelva primero con red)"
+          } else {
+            _feedbackMessage.value = error.localizedMessage ?: "No se pudo rechazar la solicitud"
+          }
         }
     }
   }
@@ -4988,13 +5260,14 @@ class ProjectsViewModel(
   fun addItemsToConsumableList(
     list: ConsumableList,
     selectedItems: List<InventoryItem>,
+    assignedStages: List<String> = emptyList(),
     onSuccess: () -> Unit = {},
   ) {
     if (!ensureCanEditConsumableList(list.projectId)) return
     if (selectedItems.isEmpty()) return
     viewModelScope.launch {
       _isMutating.value = true
-      val result = repository.addItemsToConsumableList(list, selectedItems)
+      val result = repository.addItemsToConsumableList(list, selectedItems, assignedStages)
       _isMutating.value = false
       result
         .onSuccess {
@@ -5013,12 +5286,13 @@ class ProjectsViewModel(
     code: String,
     brand: String,
     unit: InventoryUnit,
+    assignedStages: List<String> = emptyList(),
     onSuccess: () -> Unit = {},
   ) {
     if (!ensureCanEditConsumableList(list.projectId)) return
     viewModelScope.launch {
       _isMutating.value = true
-      val result = repository.addManualItemToConsumableList(list, name, code, brand, unit)
+      val result = repository.addManualItemToConsumableList(list, name, code, brand, unit, assignedStages)
       _isMutating.value = false
       result
         .onSuccess {
@@ -5027,6 +5301,28 @@ class ProjectsViewModel(
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo agregar el material"
+        }
+    }
+  }
+
+  fun updateConsumableLineAssignedStages(
+    list: ConsumableList,
+    lineItemId: String,
+    assignedStages: List<String>,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (!ensureCanEditConsumableList(list.projectId)) return
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.updateConsumableLineAssignedStages(list, lineItemId, assignedStages)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Asignación actualizada"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo actualizar la asignación"
         }
     }
   }
@@ -5066,6 +5362,7 @@ class ProjectsViewModel(
     unit: InventoryUnit,
     processName: String,
     currentInventoryQtyHint: Double?,
+    assignedStages: List<String> = emptyList(),
     onSuccess: () -> Unit = {},
   ) {
     if (!ensureCanEditConsumableList(list.projectId)) return
@@ -5086,6 +5383,7 @@ class ProjectsViewModel(
         processName = processName,
         actorName = actorName,
         currentInventoryQtyHint = currentInventoryQtyHint,
+        assignedStages = assignedStages,
       )
       _isMutating.value = false
       result
@@ -5144,13 +5442,14 @@ class ProjectsViewModel(
   fun bulkAddConsumableLines(
     list: ConsumableList,
     templateItems: List<ConsumableTemplateItem>,
+    assignedStages: List<String> = emptyList(),
     onSuccess: (Int) -> Unit = {},
   ) {
     if (!ensureCanEditConsumableList(list.projectId)) return
     val catalog = inventoryItemsState.value
     viewModelScope.launch {
       _isMutating.value = true
-      val result = repository.bulkAddConsumableLines(list, templateItems, catalog)
+      val result = repository.bulkAddConsumableLines(list, templateItems, catalog, assignedStages)
       _isMutating.value = false
       result
         .onSuccess { added ->
@@ -5176,6 +5475,7 @@ class ProjectsViewModel(
     displayDate: String = "",
     processName: String = "",
     note: String = "",
+    assignedStages: List<String> = emptyList(),
     onSuccess: () -> Unit = {},
   ) {
     if (!ensureCanEditConsumableList(list.projectId)) return
@@ -5192,6 +5492,7 @@ class ProjectsViewModel(
         processName = processName,
         note = note,
         actorName = actorName,
+        assignedStages = assignedStages,
       )
       _isMutating.value = false
       result
@@ -5294,6 +5595,100 @@ class ProjectsViewModel(
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo vincular la planilla al stock"
+        }
+    }
+  }
+
+  fun saveWorkspaceExpenseSettings(
+    defaultRecipientEmail: String,
+    defaultCcEmails: String,
+    defaultSubjectPrefix: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) {
+      _feedbackMessage.value = "Solo Administrativo Platinum puede configurar el correo por defecto."
+      return
+    }
+    val allProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.updateWorkspaceExpenseSettings(
+        settings = WorkspaceExpenseSettings(
+          defaultRecipientEmail = defaultRecipientEmail,
+          defaultCcEmails = defaultCcEmails,
+          defaultSubjectPrefix = defaultSubjectPrefix,
+        ),
+        adminProjects = allProjects,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Correo destino de rendiciones guardado"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la configuración"
+        }
+    }
+  }
+
+  fun saveUserExpenseProfile(
+    workerName: String,
+    workerRut: String,
+    workerRole: String,
+    signatureDataUrl: String,
+    feedbackLabel: String = "Firma y datos guardados",
+    onSuccess: () -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.saveUserExpenseProfile(
+        workerName = workerName,
+        workerRut = workerRut,
+        workerRole = workerRole,
+        signatureDataUrl = signatureDataUrl,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          if (feedbackLabel.isNotBlank()) _feedbackMessage.value = feedbackLabel
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la firma"
+        }
+    }
+  }
+
+  fun saveExpenseReport(
+    report: ExpenseReport,
+    showFeedback: Boolean = true,
+    onSuccess: (String) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.saveExpenseReport(report)
+      _isMutating.value = false
+      result
+        .onSuccess { id ->
+          if (showFeedback) _feedbackMessage.value = "Rendición guardada"
+          onSuccess(id)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la rendición"
+        }
+    }
+  }
+
+  fun deleteExpenseReport(reportId: String) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.deleteExpenseReport(reportId)
+      _isMutating.value = false
+      result
+        .onSuccess { _feedbackMessage.value = "Rendición eliminada" }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo eliminar la rendición"
         }
     }
   }

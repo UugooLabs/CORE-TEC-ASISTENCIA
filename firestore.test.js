@@ -4317,8 +4317,9 @@ test("workspaceConfig/attendanceSettings supports per-user userSettings map rest
     showViaje: false,
     showCongreso: true,
     showCurso: false,
+    showOficina: true,
     userSettings: {
-      [CAROL_EMAIL]: { showViaje: false, showCongreso: false, showCurso: true },
+      [CAROL_EMAIL]: { showViaje: false, showCongreso: false, showCurso: true, showOficina: false },
     },
     updatedByEmail: ALICE_EMAIL,
     createdAt: ts,
@@ -4330,10 +4331,18 @@ test("workspaceConfig/attendanceSettings supports per-user userSettings map rest
   await assertFails(techDb.collection("workspaceConfig").doc("attendanceSettings").set(payload));
 
   await assertSucceeds(aliceDb.collection("workspaceConfig").doc("attendanceSettings").set(payload));
+  await assertFails(
+    aliceDb.collection("workspaceConfig").doc("attendanceSettings").update({
+      showOficina: "invalid",
+      updatedByEmail: ALICE_EMAIL,
+      updatedAt: new Date(Date.now() - 1200),
+    })
+  );
   await assertSucceeds(
     goldDb.collection("workspaceConfig").doc("attendanceSettings").update({
+      showOficina: false,
       userSettings: {
-        [CAROL_EMAIL]: { showViaje: false, showCongreso: false, showCurso: false },
+        [CAROL_EMAIL]: { showViaje: false, showCongreso: false, showCurso: false, showOficina: false },
       },
       updatedByEmail: BOB_EMAIL,
       updatedAt: new Date(Date.now() - 1000),
@@ -4767,4 +4776,433 @@ test("Direct project inventory entry, expanded movement variables, and consumabl
   );
   await assertSucceeds(daveDb.collection("consumableTemplates").doc("tpl_blade_std").delete());
 });
+
+test("Attendance approval hardening: 005 Oficina approval with approvedBy fields, empty adminEmails, parent project admin fallback, disabled->enabled approver toggle, and double-resolution block", async () => {
+  const ts = new Date(Date.now() - 2000);
+  const CORP_UID = "corp_eyubith_111";
+  const CORP_EMAIL = "eyubith@example.com";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const corpDb = testEnv.authenticatedContext(CORP_UID, { email: CORP_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("projects").doc("proj_att_parent_fb").set({
+      ownerId: ALICE_UID,
+      ownerEmail: ALICE_EMAIL,
+      name: "Parque Eólico Sur",
+      code: "PRJ-777",
+      projectType: "REPARACION",
+      memberEmails: [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+      editorEmails: [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+      adminEmails: [ALICE_EMAIL, BOB_EMAIL],
+      adminTiers: { [ALICE_EMAIL]: "PLATINUM", [BOB_EMAIL]: "NORMAL" },
+      deleted: false,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    // Child approval request created BEFORE Bob was added to adminEmails on the child doc
+    await db.collection("projects").doc("proj_att_parent_fb").collection("approvalRequests").doc("req_parent_fb").set({
+      ownerId: ALICE_UID,
+      projectId: "proj_att_parent_fb",
+      projectName: "Parque Eólico Sur",
+      projectCode: "PRJ-777",
+      memberEmails: [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+      editorEmails: [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+      adminEmails: [],
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: DAVE_EMAIL,
+      requesterName: "Dave Técnico",
+      requesterRole: "EDITOR",
+      targetUserEmail: DAVE_EMAIL,
+      targetUserName: "Dave Técnico",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      dateKey: "2026-12-16",
+      displayDate: "16/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:15",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      manualTime: false,
+      note: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    // Workspace config initially lists Alice in platinumEmails and Bob as disabled attendance approver
+    await db.collection("workspaceConfig").doc("admins").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_att_parent_fb",
+      approverEmails: [BOB_EMAIL],
+      platinumEmails: [ALICE_EMAIL],
+      bodegueroEmails: [],
+      disabledAttendanceApproverEmails: [BOB_EMAIL],
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  });
+
+  // 1. Corporate user sends standalone 005 Oficina request with empty adminEmails (stale local context)
+  await assertSucceeds(
+    corpDb.collection("standaloneApprovals").doc("sreq_oficina_005").set({
+      ownerId: CORP_UID,
+      projectId: "standalone_oficina",
+      projectName: "Oficina",
+      projectCode: "005",
+      memberEmails: [CORP_EMAIL],
+      editorEmails: [CORP_EMAIL],
+      adminEmails: [],
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: CORP_EMAIL,
+      requesterName: "Eyubith Cristina Solano",
+      requesterRole: "ADMIN",
+      targetUserEmail: CORP_EMAIL,
+      targetUserName: "Eyubith Cristina Solano",
+      userCode: "ADM-01",
+      targetUserCode: "ADM-01",
+      workType: "OFICINA",
+      modality: "NORMAL",
+      dateKey: "2026-12-16",
+      displayDate: "16/12/2026",
+      monthKey: "2026-12",
+      entryTime: "09:09",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      manualTime: false,
+      latitude: -42.379061,
+      longitude: -73.661123,
+      note: "",
+      resolvedByEmail: "",
+      resolvedByName: "",
+      resolvedByRole: "",
+      resolutionNote: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 2. Disabled Gold approver (Bob) CANNOT approve standalone or project requests while in disabledAttendanceApproverEmails
+  await assertFails(
+    bobDb.collection("standaloneApprovals").doc("sreq_oficina_005").update({
+      status: "APPROVED",
+      resolvedByEmail: BOB_EMAIL,
+      resolvedByName: "Bob Gold",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    bobDb.collection("projects").doc("proj_att_parent_fb").collection("approvalRequests").doc("req_parent_fb").update({
+      status: "APPROVED",
+      resolvedByEmail: BOB_EMAIL,
+      resolvedByName: "Bob Gold",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: ts,
+    })
+  );
+
+  // 3. Alice (listed only in platinumEmails) CAN approve standalone 005 Oficina request AND create standaloneAttendance with approvedByEmail/Name
+  await assertSucceeds(
+    aliceDb.collection("standaloneAttendance").doc("sa_eyubith_2026-12-16").set({
+      ownerId: CORP_UID,
+      userId: "member_corp_at_example_com",
+      userEmail: CORP_EMAIL,
+      userCode: "ADM-01",
+      userName: "Eyubith Cristina Solano",
+      markedByEmail: CORP_EMAIL,
+      markedByName: "Eyubith Cristina Solano",
+      markedAtMillis: Date.now(),
+      approvedByEmail: ALICE_EMAIL,
+      approvedByName: "Alice Platinum",
+      projectId: "standalone_oficina",
+      projectCode: "005",
+      projectName: "Oficina",
+      workType: "OFICINA",
+      modality: "NORMAL",
+      memberEmails: [CORP_EMAIL, ALICE_EMAIL],
+      editorEmails: [CORP_EMAIL, ALICE_EMAIL],
+      adminEmails: [],
+      dateKey: "2026-12-16",
+      displayDate: "16/12/2026",
+      monthKey: "2026-12",
+      entryTime: "09:09",
+      lunchTime: "",
+      exitTime: "",
+      entryLat: -42.379061,
+      entryLon: -73.661123,
+      holiday: false,
+      manualTime: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("standaloneApprovals").doc("sreq_oficina_005").update({
+      status: "APPROVED",
+      resolvedByEmail: ALICE_EMAIL,
+      resolvedByName: "Alice Platinum",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: ts,
+    })
+  );
+
+  // 4. Re-enable Bob in workspaceConfig/admins -> Bob CAN now approve parent project fallback request AND double-resolution on already APPROVED standalone is blocked
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("admins").update({
+      disabledAttendanceApproverEmails: [],
+      updatedByEmail: ALICE_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Collision guard: Bob CANNOT re-approve or reject an already APPROVED standalone request
+  await assertFails(
+    bobDb.collection("standaloneApprovals").doc("sreq_oficina_005").update({
+      status: "REJECTED",
+      resolvedByEmail: BOB_EMAIL,
+      resolvedByName: "Bob Gold",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "Offline stale reject",
+      resolvedAtMillis: Date.now(),
+      updatedAt: ts,
+    })
+  );
+
+  // Bob CAN now read & approve req_parent_fb via parent project admin fallback & create attendance with approvedByEmail/Name
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_att_parent_fb").collection("approvalRequests").doc("req_parent_fb").get()
+  );
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_att_parent_fb").collection("attendance").doc("att_dave_2026-12-16").set({
+      ownerId: ALICE_UID,
+      userId: DAVE_UID,
+      userEmail: DAVE_EMAIL,
+      userName: "Dave Técnico",
+      markedByEmail: DAVE_EMAIL,
+      markedByName: "Dave Técnico",
+      markedAtMillis: Date.now(),
+      approvedByEmail: BOB_EMAIL,
+      approvedByName: "Bob Gold",
+      projectId: "proj_att_parent_fb",
+      projectCode: "PRJ-777",
+      projectName: "Parque Eólico Sur",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      memberEmails: [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+      editorEmails: [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+      adminEmails: [],
+      dateKey: "2026-12-16",
+      displayDate: "16/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:15",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      manualTime: false,
+      note: "",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("projects").doc("proj_att_parent_fb").collection("approvalRequests").doc("req_parent_fb").update({
+      status: "APPROVED",
+      resolvedByEmail: BOB_EMAIL,
+      resolvedByName: "Bob Gold",
+      resolvedByRole: "ADMIN",
+      resolutionNote: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: ts,
+    })
+  );
+
+  // Dave (Technician) CANNOT overwrite another user's approvedBy fields
+  await assertFails(
+    daveDb.collection("projects").doc("proj_att_parent_fb").collection("attendance").doc("att_dave_2026-12-16").update({
+      approvedByEmail: DAVE_EMAIL,
+      approvedByName: "Dave",
+      exitTime: "18:00",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
+test("Rendición de Gastos: Platinum-only workspaceConfig/expenseSettings and per-user expenseProfile & expenseReports", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  // Alice = Platinum, Bob = Gold, Dave = Technician
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_exp_ref").set(
+      validSharedProjectPayload(
+        ALICE_UID,
+        ALICE_EMAIL,
+        [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL],
+        [ALICE_EMAIL, BOB_EMAIL],
+        ts,
+        [],
+        { [ALICE_EMAIL]: "PLATINUM", [BOB_EMAIL]: "GOLD" }
+      )
+    )
+  );
+
+  // 1. workspaceConfig/expenseSettings: Gold (Bob) and Technician (Dave) CANNOT write
+  const validExpenseCfg = (uid, email) => ({
+    ownerId: uid,
+    sourceProjectId: "proj_exp_ref",
+    defaultRecipientEmail: "contabilidad@empresa.cl",
+    defaultCcEmails: "finanzas@empresa.cl",
+    defaultSubjectPrefix: "Rendición de Gastos",
+    updatedByEmail: email,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  await assertFails(bobDb.collection("workspaceConfig").doc("expenseSettings").set(validExpenseCfg(BOB_UID, BOB_EMAIL)));
+  await assertFails(daveDb.collection("workspaceConfig").doc("expenseSettings").set(validExpenseCfg(DAVE_UID, DAVE_EMAIL)));
+  await assertFails(unauthDb.collection("workspaceConfig").doc("expenseSettings").get());
+
+  // Platinum (Alice) CAN create & update default recipient email, and all verified users can read it
+  await assertSucceeds(aliceDb.collection("workspaceConfig").doc("expenseSettings").set(validExpenseCfg(ALICE_UID, ALICE_EMAIL)));
+  await assertSucceeds(daveDb.collection("workspaceConfig").doc("expenseSettings").get());
+  await assertSucceeds(bobDb.collection("workspaceConfig").doc("expenseSettings").get());
+  await assertFails(
+    bobDb.collection("workspaceConfig").doc("expenseSettings").update({
+      defaultRecipientEmail: "fake@empresa.cl",
+      updatedByEmail: BOB_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("expenseSettings").update({
+      defaultRecipientEmail: "rendiciones@empresa.cl",
+      updatedByEmail: ALICE_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // 2. users/{uid}/expenseProfile/default (signature & worker defaults)
+  const samplePng =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const daveProfilePayload = {
+    userId: DAVE_UID,
+    workerName: "Dave Técnico",
+    workerRut: "12.345.678-9",
+    workerRole: "Técnico",
+    signatureDataUrl: samplePng,
+    updatedAtMillis: Date.now(),
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  await assertSucceeds(
+    daveDb.collection("users").doc(DAVE_UID).collection("expenseProfile").doc("default").set(daveProfilePayload)
+  );
+  await assertSucceeds(
+    daveDb.collection("users").doc(DAVE_UID).collection("expenseProfile").doc("default").get()
+  );
+  // Cross-user read/write denied even for Platinum
+  await assertFails(
+    aliceDb.collection("users").doc(DAVE_UID).collection("expenseProfile").doc("default").get()
+  );
+  await assertFails(
+    bobDb.collection("users").doc(DAVE_UID).collection("expenseProfile").doc("default").update({ workerName: "Hacked" })
+  );
+  // Invalid signature URL rejected
+  await assertFails(
+    daveDb.collection("users").doc(DAVE_UID).collection("expenseProfile").doc("default").update({
+      signatureDataUrl: "javascript:alert(1)",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // 3. users/{uid}/expenseReports/{reportId}
+  const validReport = {
+    userId: DAVE_UID,
+    userEmail: DAVE_EMAIL,
+    workerName: "Dave Técnico",
+    workerRut: "12.345.678-9",
+    workerRole: "Técnico",
+    projectId: "proj_exp_ref",
+    projectName: "Parque Norte",
+    periodFrom: "2026-12-01",
+    periodTo: "2026-12-19",
+    submissionDate: "2026-12-19",
+    advanceAmount: 30000,
+    items: [
+      {
+        id: "it1",
+        date: "2026-12-10",
+        docType: "Boleta",
+        docNumber: "10023",
+        vendor: "Copec",
+        category: "Combustible",
+        description: "Combustible terreno",
+        amount: 45000,
+        hasReceipt: true,
+      },
+    ],
+    includeSignature: true,
+    totalAmount: 45000,
+    itemCount: 1,
+    status: "BORRADOR",
+    sentToEmail: "",
+    sentAtMillis: 0,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  await assertSucceeds(
+    daveDb.collection("users").doc(DAVE_UID).collection("expenseReports").doc("rep_1").set(validReport)
+  );
+  await assertSucceeds(
+    daveDb.collection("users").doc(DAVE_UID).collection("expenseReports").doc("rep_1").update({
+      status: "ENVIADA",
+      sentToEmail: "rendiciones@empresa.cl",
+      sentAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  // Invalid status rejected
+  await assertFails(
+    daveDb.collection("users").doc(DAVE_UID).collection("expenseReports").doc("rep_bad").set({
+      ...validReport,
+      status: "APROBADA_INVALIDA",
+    })
+  );
+  // Cross-user access denied
+  await assertFails(
+    bobDb.collection("users").doc(DAVE_UID).collection("expenseReports").doc("rep_1").get()
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(DAVE_UID).collection("expenseReports").doc("rep_1").delete()
+  );
+  // Owner can delete own report
+  await assertSucceeds(
+    daveDb.collection("users").doc(DAVE_UID).collection("expenseReports").doc("rep_1").delete()
+  );
+});
+
+
 

@@ -784,6 +784,12 @@
     "/users/{userId}/backups/{backupId}/snapshots/{snapshotId}": {
       "schema": { "$ref": "#/entities/BackupProjectSnapshot" },
       "description": "Instantáneas por proyecto pertenecientes a un respaldo."
+    },
+    "/users/{userId}/expenseProfile/default": {
+      "description": "Perfil personal de rendición de gastos del trabajador (RUT, cargo y firma manuscrita PNG guardada)."
+    },
+    "/users/{userId}/expenseReports/{reportId}": {
+      "description": "Rendiciones de gastos por usuario con boletas/facturas, totales y estado de envío."
     }
   }
 }

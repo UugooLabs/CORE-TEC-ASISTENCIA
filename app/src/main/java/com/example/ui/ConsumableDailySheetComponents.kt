@@ -24,12 +24,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Label
 import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.Notes
 import androidx.compose.material.icons.rounded.Remove
@@ -76,6 +80,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE
+import com.example.model.ConsumableAssignableScope
 import com.example.model.ConsumableDailyDraftInput
 import com.example.model.ConsumableList
 import com.example.model.ConsumableListLineItem
@@ -95,15 +100,6 @@ import java.util.TimeZone
 import kotlin.math.max
 import kotlin.math.round
 
-private val DAILY_PROCESS_PRESETS = listOf(
-  "Laminación",
-  "Lijado",
-  "Masillado",
-  "Pintura / Top Coat",
-  "Limpieza",
-  "Inspección",
-)
-
 private fun todayIsoAndDisp(): Pair<String, String> {
   val cal = Calendar.getInstance()
   val isoFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
@@ -111,11 +107,12 @@ private fun todayIsoAndDisp(): Pair<String, String> {
   return isoFmt.format(cal.time) to dispFmt.format(cal.time)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConsumableDailySheetView(
   list: ConsumableList,
   orderedLines: List<ConsumableListLineItem>,
+  assignableScope: ConsumableAssignableScope,
   inventoryById: Map<String, InventoryItem>,
   projectStockByInvId: Map<String, ProjectInventoryItem>,
   canEdit: Boolean,
@@ -135,8 +132,10 @@ fun ConsumableDailySheetView(
     displayDate: String,
     processName: String,
     note: String,
+    assignedStages: List<String>,
     onDone: () -> Unit,
   ) -> Unit,
+  onAssignLineStages: (ConsumableListLineItem) -> Unit,
   onOpenTemplatesDialog: () -> Unit,
   onOpenPickFromWarehouse: () -> Unit,
   onChangeUnit: (ConsumableListLineItem) -> Unit,
@@ -148,9 +147,17 @@ fun ConsumableDailySheetView(
   var selectedDisplayDate by remember(list.id) { mutableStateOf(todayDisp) }
   var showDatePicker by remember { mutableStateOf(false) }
 
+  var selectedBatchStages by remember(list.id) { mutableStateOf<List<String>>(emptyList()) }
   var defaultProcess by remember(list.id) { mutableStateOf("") }
   var searchQuery by remember(list.id) { mutableStateOf("") }
   var onlyWithQty by remember(list.id) { mutableStateOf(false) }
+
+  val stageOptions = remember(assignableScope, orderedLines) {
+    (assignableScope.options + orderedLines.flatMap { it.resolvedAssignedStages })
+      .map { it.trim() }
+      .filter { it.isNotBlank() }
+      .distinctBy { it.lowercase(Locale.ROOT) }
+  }
 
   val qtyDraftByLineId = remember(list.id) { mutableStateMapOf<String, String>() }
   val noteDraftByLineId = remember(list.id) { mutableStateMapOf<String, String>() }
@@ -162,14 +169,31 @@ fun ConsumableDailySheetView(
   var quickQtyText by remember(list.id) { mutableStateOf("") }
   var showQuickUnitMenu by remember { mutableStateOf(false) }
 
-  val draftInputs = remember(qtyDraftByLineId.toMap(), noteDraftByLineId.toMap(), defaultProcess, orderedLines) {
+  val effectiveBatchProcess = remember(defaultProcess, selectedBatchStages) {
+    defaultProcess.trim().ifBlank { selectedBatchStages.joinToString(" · ") }.take(80)
+  }
+
+  val draftInputs = remember(
+    qtyDraftByLineId.toMap(),
+    noteDraftByLineId.toMap(),
+    selectedBatchStages,
+    effectiveBatchProcess,
+    orderedLines,
+  ) {
     orderedLines.mapNotNull { line ->
       val q = qtyDraftByLineId[line.id]?.replace(',', '.')?.toDoubleOrNull() ?: 0.0
       if (q > 0.0) {
+        val stagesForEntry = if (selectedBatchStages.isNotEmpty()) {
+          selectedBatchStages
+        } else {
+          line.resolvedAssignedStages
+        }
+        val procForEntry = defaultProcess.trim().ifBlank { stagesForEntry.joinToString(" · ") }.take(80)
         ConsumableDailyDraftInput(
           lineItemId = line.id,
           quantity = round(q * 100.0) / 100.0,
-          processName = defaultProcess.trim(),
+          processName = procForEntry,
+          assignedStages = stagesForEntry,
           note = noteDraftByLineId[line.id]?.trim().orEmpty(),
         )
       } else {
@@ -184,7 +208,8 @@ fun ConsumableDailySheetView(
       val qMatch = q.isBlank() ||
         line.name.lowercase(Locale.ROOT).contains(q) ||
         line.code.lowercase(Locale.ROOT).contains(q) ||
-        line.brand.lowercase(Locale.ROOT).contains(q)
+        line.brand.lowercase(Locale.ROOT).contains(q) ||
+        line.resolvedAssignedStages.any { it.lowercase(Locale.ROOT).contains(q) }
       val qtyVal = qtyDraftByLineId[line.id]?.replace(',', '.')?.toDoubleOrNull() ?: 0.0
       val qtyMatch = !onlyWithQty || qtyVal > 0.0
       qMatch && qtyMatch
@@ -225,7 +250,7 @@ fun ConsumableDailySheetView(
                 modifier = Modifier.testTag("daily_sheet_date_btn"),
               ) {
                 Row(
-                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                   verticalAlignment = Alignment.CenterVertically,
                   horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -246,7 +271,7 @@ fun ConsumableDailySheetView(
                 Text(
                   text = if (list.turbineNumber.isNotBlank()) "WTG ${list.turbineNumber}" else "+ Turbina",
                   style = MonoMetricStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
-                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                 )
               }
 
@@ -262,34 +287,56 @@ fun ConsumableDailySheetView(
                   style = MaterialTheme.typography.labelSmall,
                   fontWeight = FontWeight.Bold,
                   color = if (list.draft) Color(0xFF0284C7) else Color(0xFF059669),
-                  modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                  modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                 )
               }
             }
 
             if (canEdit) {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                DAILY_PROCESS_PRESETS.forEach { preset ->
-                  FilterChip(
-                    selected = defaultProcess.equals(preset, ignoreCase = true),
-                    onClick = {
-                      defaultProcess = if (defaultProcess.equals(preset, ignoreCase = true)) "" else preset
-                    },
-                    label = { Text(preset, maxLines = 1) },
-                  )
+              Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                  text = "${assignableScope.categoryTitle} (selección múltiple opcional)",
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.SemiBold,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  stageOptions.forEach { preset ->
+                    val isSelected = selectedBatchStages.any { it.equals(preset, ignoreCase = true) }
+                    FilterChip(
+                      selected = isSelected,
+                      onClick = {
+                        selectedBatchStages = if (isSelected) {
+                          selectedBatchStages.filterNot { it.equals(preset, ignoreCase = true) }
+                        } else {
+                          selectedBatchStages + preset
+                        }
+                      },
+                      label = { Text(preset, maxLines = 1) },
+                      modifier = Modifier.testTag("daily_stage_chip_$preset"),
+                    )
+                  }
                 }
               }
               OutlinedTextField(
                 value = defaultProcess,
                 onValueChange = { defaultProcess = it.take(80) },
-                label = { Text("Proceso del día (opc.)") },
-                placeholder = { Text("Ej. Laminación Pala A") },
+                label = { Text("Nota / detalle de etapa o parte (opc.)") },
+                placeholder = {
+                  Text(
+                    if (assignableScope.categoryTitle.contains("Partes", ignoreCase = true)) {
+                      "Ej. Lavado Pala A y Hub"
+                    } else {
+                      "Ej. Laminación Pala A"
+                    }
+                  )
+                },
                 singleLine = true,
                 modifier = Modifier
                   .fillMaxWidth()
@@ -305,7 +352,7 @@ fun ConsumableDailySheetView(
               OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it.take(50) },
-                placeholder = { Text("Buscar material...") },
+                placeholder = { Text("Buscar material o etapa...") },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 trailingIcon = {
                   if (searchQuery.isNotEmpty()) {
@@ -333,7 +380,7 @@ fun ConsumableDailySheetView(
                   onClick = onOpenTemplatesDialog,
                   modifier = Modifier
                     .weight(1f)
-                    .height(42.dp)
+                    .height(48.dp)
                     .testTag("daily_sheet_templates_button"),
                   shape = RoundedCornerShape(10.dp),
                   contentPadding = PaddingValues(horizontal = 10.dp),
@@ -346,7 +393,7 @@ fun ConsumableDailySheetView(
                   onClick = onOpenPickFromWarehouse,
                   modifier = Modifier
                     .weight(1f)
-                    .height(42.dp)
+                    .height(48.dp)
                     .testTag("daily_sheet_pick_warehouse_button"),
                   shape = RoundedCornerShape(10.dp),
                   contentPadding = PaddingValues(horizontal = 10.dp),
@@ -384,7 +431,7 @@ fun ConsumableDailySheetView(
               )
               if (orderedLines.isEmpty() && canEdit) {
                 Text(
-                  text = "Carga la plantilla estándar de 37 ítems o agrega materiales abajo.",
+                  text = "Carga una plantilla, agrega desde Bodega o escribe materiales abajo.",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   textAlign = TextAlign.Center,
@@ -412,6 +459,7 @@ fun ConsumableDailySheetView(
           val qtyText = qtyDraftByLineId[line.id].orEmpty()
           val parsedQty = qtyText.replace(',', '.').toDoubleOrNull() ?: 0.0
           val showNote = line.id in expandedNoteLineIds
+          val lineStages = line.resolvedAssignedStages
 
           Surface(
             color = if (parsedQty > 0.0) {
@@ -453,7 +501,7 @@ fun ConsumableDailySheetView(
                   }
                 }
 
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                   Text(
                     text = line.name,
                     style = MaterialTheme.typography.bodyMedium,
@@ -461,20 +509,21 @@ fun ConsumableDailySheetView(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                   )
-                  Row(
+                  FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                   ) {
                     Surface(
                       onClick = { if (canEdit) onChangeUnit(line) },
                       color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.8f),
                       shape = RoundedCornerShape(6.dp),
+                      modifier = if (canEdit) Modifier.minimumInteractiveComponentSize() else Modifier,
                     ) {
                       Text(
                         text = line.resolvedUnit.shortLabel,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                       )
                     }
                     if (currentStock != null) {
@@ -482,6 +531,14 @@ fun ConsumableDailySheetView(
                         text = "Disp: ${formatInventoryQuantity(currentStock)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = if (currentStock <= 0.0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
+                    if (line.totalConsumed > 0.0) {
+                      Text(
+                        text = "Acum: ${formatInventoryQuantity(line.totalConsumed)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF059669),
                       )
                     }
                     if (todayTotal > 0.0) {
@@ -494,7 +551,7 @@ fun ConsumableDailySheetView(
                           style = MaterialTheme.typography.labelSmall,
                           fontWeight = FontWeight.Bold,
                           color = MaterialTheme.colorScheme.onPrimaryContainer,
-                          modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                          modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                       }
                     }
@@ -504,7 +561,7 @@ fun ConsumableDailySheetView(
                 if (canEdit) {
                   Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                   ) {
                     IconButton(
                       onClick = {
@@ -512,9 +569,8 @@ fun ConsumableDailySheetView(
                         if (next <= 0.0) qtyDraftByLineId.remove(line.id)
                         else qtyDraftByLineId[line.id] = formatInventoryQuantity(next)
                       },
-                      modifier = Modifier.size(34.dp),
                     ) {
-                      Icon(Icons.Rounded.Remove, contentDescription = "Restar", modifier = Modifier.size(16.dp))
+                      Icon(Icons.Rounded.Remove, contentDescription = "Restar", modifier = Modifier.size(18.dp))
                     }
 
                     OutlinedTextField(
@@ -530,7 +586,7 @@ fun ConsumableDailySheetView(
                       singleLine = true,
                       keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                       modifier = Modifier
-                        .width(68.dp)
+                        .width(64.dp)
                         .testTag("daily_qty_${line.id}"),
                     )
 
@@ -539,9 +595,8 @@ fun ConsumableDailySheetView(
                         val next = parsedQty + 1.0
                         qtyDraftByLineId[line.id] = formatInventoryQuantity(next)
                       },
-                      modifier = Modifier.size(34.dp),
                     ) {
-                      Icon(Icons.Rounded.Add, contentDescription = "Sumar", modifier = Modifier.size(16.dp))
+                      Icon(Icons.Rounded.Add, contentDescription = "Sumar", modifier = Modifier.size(18.dp))
                     }
 
                     IconButton(
@@ -552,7 +607,6 @@ fun ConsumableDailySheetView(
                           expandedNoteLineIds + line.id
                         }
                       },
-                      modifier = Modifier.size(32.dp),
                     ) {
                       Icon(
                         imageVector = Icons.Rounded.Notes,
@@ -562,8 +616,60 @@ fun ConsumableDailySheetView(
                         } else {
                           MaterialTheme.colorScheme.primary
                         },
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(18.dp),
                       )
+                    }
+                  }
+                }
+              }
+
+              // Assigned repair stages / turbine cleaning parts row
+              if (lineStages.isNotEmpty() || canEdit) {
+                FlowRow(
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalArrangement = Arrangement.spacedBy(4.dp),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  lineStages.forEach { st ->
+                    Surface(
+                      color = Color(0xFF0D9488).copy(alpha = 0.14f),
+                      shape = RoundedCornerShape(999.dp),
+                      border = BorderStroke(1.dp, Color(0xFF0D9488).copy(alpha = 0.35f)),
+                    ) {
+                      Text(
+                        text = st,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color(0xFF0F766E),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                      )
+                    }
+                  }
+                  if (canEdit) {
+                    Surface(
+                      onClick = { onAssignLineStages(line) },
+                      color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                      shape = RoundedCornerShape(999.dp),
+                      modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("daily_assign_stages_${line.id}"),
+                    ) {
+                      Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                      ) {
+                        Icon(Icons.Rounded.Label, contentDescription = null, modifier = Modifier.size(13.dp))
+                        Text(
+                          text = if (lineStages.isEmpty()) {
+                            "Asignar ${assignableScope.itemSingular.lowercase()}"
+                          } else {
+                            "Editar ${assignableScope.categoryTitle.lowercase()}"
+                          },
+                          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        )
+                      }
                     }
                   }
                 }
@@ -661,8 +767,9 @@ fun ConsumableDailySheetView(
                     qtyVal,
                     selectedDateKey,
                     selectedDisplayDate,
-                    defaultProcess.trim(),
+                    effectiveBatchProcess,
                     "",
+                    selectedBatchStages,
                   ) {
                     quickName = ""
                     quickQtyText = ""
@@ -686,7 +793,7 @@ fun ConsumableDailySheetView(
                 onSaveBatch(
                   selectedDateKey,
                   selectedDisplayDate,
-                  defaultProcess.trim(),
+                  effectiveBatchProcess,
                   draftInputs,
                 ) {
                   qtyDraftByLineId.clear()
@@ -704,7 +811,7 @@ fun ConsumableDailySheetView(
             ) {
               Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(8.dp))
-              Text("Guardar consumos del día (${draftInputs.size})")
+              Text("Guardar consumos (${draftInputs.size})")
             }
           }
         }

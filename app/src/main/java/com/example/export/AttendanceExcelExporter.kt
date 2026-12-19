@@ -23,6 +23,7 @@ import com.example.model.formatLunchWindow
 import com.example.model.formatRecordLocationSummary
 import com.example.model.normalizePersonNameForDedup
 import com.example.model.normalizeUserCode
+import com.example.model.resolveAttendanceApproverDisplay
 import com.example.model.resolveCanonicalPersonKey
 import com.example.model.resolveDominantDisplacedProject
 import com.example.model.resolveProfileDisplayName
@@ -303,6 +304,7 @@ object AttendanceExcelExporter {
               records = ordered,
               workerProfiles = workerProfiles,
               projects = projects,
+              approvalRequests = approvalRequests,
               codeCatalog = codeCatalog,
               seededMembers = seededRoleMembers,
             ),
@@ -400,6 +402,7 @@ object AttendanceExcelExporter {
     records: List<AttendanceRecord>,
     workerProfiles: List<WorkerProfile> = emptyList(),
     projects: List<Project> = emptyList(),
+    approvalRequests: List<AttendanceApprovalRequest> = emptyList(),
     codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
     seededMembers: List<KnownMember> = emptyList(),
   ): String {
@@ -419,7 +422,8 @@ object AttendanceExcelExporter {
     sb.append("""<col min="9" max="9" width="14" customWidth="1"/>""") // Modalidad
     sb.append("""<col min="10" max="10" width="24" customWidth="1"/>""") // Registrado por
     sb.append("""<col min="11" max="11" width="20" customWidth="1"/>""") // Fecha y hora de registro
-    sb.append("""<col min="12" max="12" width="40" customWidth="1"/>""") // Ubicación GPS (Lat, Lon)
+    sb.append("""<col min="12" max="12" width="24" customWidth="1"/>""") // Aprobado por
+    sb.append("""<col min="13" max="13" width="40" customWidth="1"/>""") // Ubicación GPS (Lat, Lon)
     sb.append("</cols>")
     sb.append("<sheetData>")
 
@@ -447,6 +451,7 @@ object AttendanceExcelExporter {
       "Modalidad",
       "Registrado por",
       "Fecha y hora de registro",
+      "Aprobado por",
       "Ubicación GPS (Lat, Lon)",
     )
     sb.append(rowXml(detailHeaderRow) {
@@ -521,6 +526,15 @@ object AttendanceExcelExporter {
           .takeIf { it > 0L }
           ?.let { auditFmt.format(Date(it)) }
           ?: "—"
+        val approvedByLabel = when {
+          (isCasa || isAutoDisplaced) && rec.markedByEmail == "sistema" -> "—"
+          else -> resolveAttendanceApproverDisplay(
+            record = rec,
+            approvalRequests = approvalRequests,
+            workerProfiles = workerProfiles,
+            projects = projects,
+          )
+        }
         val locationLabel = formatRecordLocationSummary(rec).ifBlank { "—" }
 
         val memberUserCode = bestMemberCode(rec, workerProfiles, projects).ifBlank { "—" }
@@ -550,7 +564,8 @@ object AttendanceExcelExporter {
             append(inlineStrCell(col = 9, row = r, value = modalityLabel, style = rowTextStyle))
             append(inlineStrCell(col = 10, row = r, value = registeredByLabel, style = rowTextStyle))
             append(inlineStrCell(col = 11, row = r, value = registeredAtLabel, style = rowTextStyle))
-            append(inlineStrCell(col = 12, row = r, value = locationLabel, style = rowTextStyle))
+            append(inlineStrCell(col = 12, row = r, value = approvedByLabel, style = rowTextStyle))
+            append(inlineStrCell(col = 13, row = r, value = locationLabel, style = rowTextStyle))
           }
         })
       }

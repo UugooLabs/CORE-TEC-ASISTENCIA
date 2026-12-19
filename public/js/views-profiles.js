@@ -1,5 +1,6 @@
 import {
   ADMIN_TIERS,
+  APPROVAL_RESOLUTION_STATUS,
   APPROVAL_STATUS,
   APPROVAL_TYPES,
   ASSIGNABLE_ROLES,
@@ -31,6 +32,7 @@ import {
   normalizeEmail,
   normalizePolicy,
   normalizeReminderConfig,
+  pendingApprovalQueueKeySet,
   predefinedProjectCrewMembers,
   recordBelongsToUser,
   resolveAssignedProjectForAttendanceMember,
@@ -49,6 +51,8 @@ import {
   createProject,
   deleteCloudBackup,
   deleteWorkerProfile,
+  enqueuePendingApprovalAction,
+  isTransientOfflineError,
   loadCloudBackupBundle,
   migrateOwnAccountEmail,
   publishWorkspaceAppRelease,
@@ -125,12 +129,24 @@ export function renderProfilesTab(state) {
     isCorporateOnly ||
     inboxRequests.length > 0;
 
+  const queuedApprovalKeys = pendingApprovalQueueKeySet();
+  const offlineQueuedCount = queuedApprovalKeys.size;
+  const todayKey = currentTodayDateKey();
+
   const hasPendingActionable =
     !isCorporateOnly &&
     caps.canApproveSupervisorInbox &&
-    inboxRequests.some((r) => canResolveApprovalRequest(r, activeProjects, caps, state));
+    inboxRequests.some(
+      (r) =>
+        !queuedApprovalKeys.has(`${r.projectId}_${r.id}`) &&
+        canResolveApprovalRequest(r, activeProjects, caps, state)
+    );
 
-  const pendingCount = inboxRequests.filter((r) => canResolveApprovalRequest(r, activeProjects, caps, state)).length;
+  const pendingCount = inboxRequests.filter(
+    (r) =>
+      !queuedApprovalKeys.has(`${r.projectId}_${r.id}`) &&
+      canResolveApprovalRequest(r, activeProjects, caps, state)
+  ).length;
 
   const activeInboxFilter = state.inboxHistoryFilter || 'ALL';
   const matchesInboxFilter = (req) => {
@@ -143,7 +159,9 @@ export function renderProfilesTab(state) {
     }
     return true;
   };
-  const pendingInbox = inboxRequests.filter((r) => r.status === 'PENDING');
+  const pendingInbox = inboxRequests.filter(
+    (r) => r.status === 'PENDING' && !queuedApprovalKeys.has(`${r.projectId}_${r.id}`)
+  );
   const resolvedInboxAll = inboxRequests.filter((r) => r.status !== 'PENDING');
   const filteredResolvedInbox = resolvedInboxAll.filter(matchesInboxFilter);
   const inboxFilterTabs = [
@@ -166,10 +184,17 @@ export function renderProfilesTab(state) {
         state.inboxExpanded
           ? `<div style="margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;" class="list-stack">
               ${
+                offlineQueuedCount > 0
+                  ? `<div class="card-subtle" style="border-color:#d97706;background:rgba(217,119,6,0.1);font-size:12px;font-weight:600;color:#b45309;">
+                      ${offlineQueuedCount} resolución(es) en cola offline · prevalecerá quien apruebe primero con red
+                    </div>`
+                  : ''
+              }
+              ${
                 pendingInbox.length > 0
                   ? `<div class="list-stack">
                       ${pendingInbox
-                        .map((r) => renderApprovalCard(r, activeProjects, caps, state))
+                        .map((r) => renderApprovalCard(r, activeProjects, caps, state, todayKey))
                         .join('')}
                     </div>`
                   : ''
@@ -361,6 +386,29 @@ export function renderProfilesTab(state) {
                 </div>`
               : ''
           }
+        </div>
+      </div>
+
+      <div class="card" style="padding:14px;">
+        <div class="row-between" style="gap:10px;align-items:center;">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+            <span style="font-size:24px;">🧾</span>
+            <div style="min-width:0;flex:1;">
+              <div style="font-weight:800;font-size:15px;">Rendición de Gastos</div>
+              <div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(
+                [
+                  `${(state.expenseReports || []).length} guardada(s)`,
+                  state.userExpenseProfile?.signatureDataUrl ? 'Firma guardada' : 'Sin firma',
+                  state.workspaceExpenseSettings?.defaultRecipientEmail
+                    ? `Destino: ${state.workspaceExpenseSettings.defaultRecipientEmail}`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              )}</div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-expense-reports">Abrir</button>
         </div>
       </div>
 
@@ -974,12 +1022,13 @@ export function renderTimePillsHtml({ entryTime = '', exitTime = '', lunchTime =
   </div>`;
 }
 
-function renderApprovalCard(req, activeProjects, caps, state) {
+function renderApprovalCard(req, activeProjects, caps, state, todayKey = currentTodayDateKey()) {
   const proj = resolveApprovalProject(req, activeProjects, state);
   const typeMeta = APPROVAL_TYPES[req.requestType] || APPROVAL_TYPES.ENTRY;
   const statusMeta = APPROVAL_STATUS[req.status] || APPROVAL_STATUS.PENDING;
   const badgeCls =
     req.status === 'APPROVED' ? 'badge-green' : req.status === 'REJECTED' ? 'badge-red' : 'badge-amber';
+  const isPastDate = req.status === 'PENDING' && !!(req.dateKey && req.dateKey < todayKey);
 
   const isStandalone = isStandaloneAttendanceProjectId(req.projectId);
   const canResolve =
@@ -995,8 +1044,11 @@ function renderApprovalCard(req, activeProjects, caps, state) {
 
   return `
     <div class="card-subtle" style="${req.status === 'REJECTED' ? 'border-color:var(--error);background:var(--error-bg);' : ''}">
-      <div class="row-between" style="margin-bottom:4px;">
-        <strong>${esc(typeMeta.label)}</strong>
+      <div class="row-between" style="margin-bottom:4px;gap:6px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong>${esc(typeMeta.label)}</strong>
+          ${isPastDate ? `<span class="badge badge-amber">Fecha anterior</span>` : ''}
+        </div>
         <span class="badge ${badgeCls}">${esc(statusMeta.label)}</span>
       </div>
       <div style="font-size:13px;font-weight:700;">${esc(req.projectName)} · ${esc(req.displayDate || req.dateKey)}</div>
@@ -1164,10 +1216,40 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
       const proj = req ? resolveApprovalProject(req, activeProjects, state) : null;
       if (proj && req) {
         try {
-          await approveAttendanceRequest(proj, req, state.workerProfiles);
-          showToast('Solicitud aprobada');
+          if (!state.isOnline) {
+            enqueuePendingApprovalAction({
+              requestId: req.id,
+              projectId: req.projectId,
+              projectName: req.projectName,
+              action: 'APPROVE',
+              actorEmail: state.userEmail,
+              actorName: state.userDisplayName,
+            });
+            setState({});
+            showToast('Sin conexión · aprobación en cola offline (prevalece quien apruebe primero con red)');
+            return;
+          }
+          const res = await approveAttendanceRequest(proj, req, state.workerProfiles, state.workspaceCodeCatalog);
+          if (res?.status === APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED) {
+            showToast(`Ya fue resuelta online por ${res.resolvedByName || res.resolvedByEmail || 'otro administrador'}`);
+          } else {
+            showToast('Solicitud aprobada');
+          }
         } catch (err) {
-          showToast(err.message);
+          if (isTransientOfflineError(err)) {
+            enqueuePendingApprovalAction({
+              requestId: req.id,
+              projectId: req.projectId,
+              projectName: req.projectName,
+              action: 'APPROVE',
+              actorEmail: state.userEmail,
+              actorName: state.userDisplayName,
+            });
+            setState({});
+            showToast('Sin conexión · aprobación en cola offline (prevalece quien apruebe primero con red)');
+          } else {
+            showToast(err.message);
+          }
         }
       }
     } else if (action === 'reject-req') {
@@ -1183,12 +1265,47 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
           (body, close) => {
             body.querySelector('#reject-form').onsubmit = async (ev) => {
               ev.preventDefault();
+              const reason = body.querySelector('#rj-reason').value;
               try {
-                await rejectAttendanceRequest(proj, req, body.querySelector('#rj-reason').value, state.workerProfiles);
+                if (!state.isOnline) {
+                  enqueuePendingApprovalAction({
+                    requestId: req.id,
+                    projectId: req.projectId,
+                    projectName: req.projectName,
+                    action: 'REJECT',
+                    reason,
+                    actorEmail: state.userEmail,
+                    actorName: state.userDisplayName,
+                  });
+                  close();
+                  setState({});
+                  showToast('Sin conexión · rechazo en cola offline (prevalece quien resuelva primero con red)');
+                  return;
+                }
+                const res = await rejectAttendanceRequest(proj, req, reason, state.workerProfiles);
                 close();
-                showToast('Solicitud rechazada');
+                if (res?.status === APPROVAL_RESOLUTION_STATUS.ALREADY_RESOLVED) {
+                  showToast(`Ya fue resuelta online por ${res.resolvedByName || res.resolvedByEmail || 'otro administrador'}`);
+                } else {
+                  showToast('Solicitud rechazada');
+                }
               } catch (err) {
-                showToast(err.message);
+                if (isTransientOfflineError(err)) {
+                  enqueuePendingApprovalAction({
+                    requestId: req.id,
+                    projectId: req.projectId,
+                    projectName: req.projectName,
+                    action: 'REJECT',
+                    reason,
+                    actorEmail: state.userEmail,
+                    actorName: state.userDisplayName,
+                  });
+                  close();
+                  setState({});
+                  showToast('Sin conexión · rechazo en cola offline (prevalece quien resuelva primero con red)');
+                } else {
+                  showToast(err.message);
+                }
               }
             };
           }
@@ -1289,6 +1406,8 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
       setState?.({ activePreviewId: pid === 'ADMIN_PLATINUM' || !pid ? null : pid });
     } else if (action === 'toggle-inbox') {
       setState?.({ inboxExpanded: !state.inboxExpanded });
+    } else if (action === 'open-expense-reports') {
+      setState?.({ showExpenseReportsView: true, editingExpenseReport: null });
     } else if (action === 'set-inbox-filter') {
       const nextFilter = btn.dataset.filter || 'ALL';
       setState?.({ inboxHistoryFilter: nextFilter });
@@ -2391,6 +2510,9 @@ function openEditFichaModal(ficha, state, activeProjects) {
             cleanEmailLower,
             state.workerProfiles
           );
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('avance:ficha-saved'));
+          }
           close();
           showToast(
             cleanEmailLower && cleanTypedEmail && cleanEmailLower !== cleanTypedEmail

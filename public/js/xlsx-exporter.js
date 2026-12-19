@@ -14,6 +14,7 @@ import {
   normalizeEmail,
   normalizeUserCode,
   recordBelongsToUser,
+  resolveAttendanceApproverDisplay,
   resolveCanonicalPersonKey,
   resolveDominantDisplacedProject,
   resolveProfileDisplayName,
@@ -147,13 +148,21 @@ function bestMemberCode(recOrKey, workerProfiles) {
   return normalizeUserCode(w?.userCode || '');
 }
 
-function buildMonthlyWorksheetXml(title, records, workerProfiles, projects, codeCatalog = null, seededMembers = []) {
+function buildMonthlyWorksheetXml(
+  title,
+  records,
+  workerProfiles,
+  projects,
+  codeCatalog = null,
+  seededMembers = [],
+  approvalRequests = []
+) {
   const projectsById = new Map((projects || []).map((p) => [p.id, p]));
   const parts = [];
   parts.push('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>');
   parts.push('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">');
   parts.push('<cols>');
-  [12, 26, 14, 16, 24, 13, 18, 13, 14, 24, 20, 40].forEach((w, idx) => {
+  [12, 26, 14, 16, 24, 13, 18, 13, 14, 24, 20, 24, 40].forEach((w, idx) => {
     parts.push(`<col min="${idx + 1}" max="${idx + 1}" width="${w}" customWidth="1"/>`);
   });
   parts.push('</cols><sheetData>');
@@ -164,7 +173,7 @@ function buildMonthlyWorksheetXml(title, records, workerProfiles, projects, code
 
   const headers = [
     'Código', 'Proyecto', 'Fecha', 'Código Usuario', 'Técnico', 'Entrada', 'Hora de almuerzo',
-    'Salida', 'Modalidad', 'Registrado por', 'Fecha y hora de registro', 'Ubicación GPS (Lat, Lon)',
+    'Salida', 'Modalidad', 'Registrado por', 'Fecha y hora de registro', 'Aprobado por', 'Ubicación GPS (Lat, Lon)',
   ];
   parts.push(`<row r="${rowIndex}">${headers.map((h, i) => inlineStrCell(i + 1, rowIndex, h, 2)).join('')}</row>`);
   rowIndex++;
@@ -230,6 +239,10 @@ function buildMonthlyWorksheetXml(title, records, workerProfiles, projects, code
           ? resolveProfileDisplayName(rec.markedByEmail, rec.markedByName, workerProfiles, projects)
           : '—';
       const regAt = formatAuditTimestamp(resolvedMillisOf(rec));
+      const approvedByLabel =
+        isCasa || isAutoDisplaced
+          ? '—'
+          : resolveAttendanceApproverDisplay(rec, approvalRequests, workerProfiles, projects);
       const locLabel = formatRecordLocationSummary(rec) || '—';
 
       let ts = 0;
@@ -255,7 +268,8 @@ function buildMonthlyWorksheetXml(title, records, workerProfiles, projects, code
           inlineStrCell(9, r, modalityLabel, ts) +
           inlineStrCell(10, r, regBy, ts) +
           inlineStrCell(11, r, regAt, ts) +
-          inlineStrCell(12, r, locLabel, ts) +
+          inlineStrCell(12, r, approvedByLabel, ts) +
+          inlineStrCell(13, r, locLabel, ts) +
           '</row>'
       );
     }
@@ -826,7 +840,7 @@ export function buildWorkbookUint8Array({
   if (monthKeysDesc.length === 0 || activeMembersWithMarks.size === 0) {
     sheets.push({
       sheetName: uniqueSheetName('Sin registros', usedNames),
-      xml: buildMonthlyWorksheetXml('Reporte de Asistencia · Sin registros', [], workerProfiles, projects, codeCatalog),
+      xml: buildMonthlyWorksheetXml('Reporte de Asistencia · Sin registros', [], workerProfiles, projects, codeCatalog, [], approvalRequests),
     });
   } else {
     for (const mKey of monthKeysDesc) {
@@ -867,7 +881,7 @@ export function buildWorkbookUint8Array({
       );
       sheets.push({
         sheetName: uniqueSheetName(titleMonth, usedNames),
-        xml: buildMonthlyWorksheetXml(`Reporte de Asistencia · ${titleMonth}`, filled, workerProfiles, projects, codeCatalog, seededRoleMembers),
+        xml: buildMonthlyWorksheetXml(`Reporte de Asistencia · ${titleMonth}`, filled, workerProfiles, projects, codeCatalog, seededRoleMembers, approvalRequests),
       });
     }
 

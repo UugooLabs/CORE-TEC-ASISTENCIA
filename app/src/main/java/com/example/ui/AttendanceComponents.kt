@@ -426,6 +426,7 @@ fun TodayClockCard(
   pendingUploadCountToday: Int = 0,
   isCorporateSolo: Boolean = false,
   isBodegueroSolo: Boolean = false,
+  includeOficina: Boolean = false,
   isAttendanceExempt: Boolean = false,
   isApproverForSelected: Boolean = true,
   currentUserEmail: String = "",
@@ -444,13 +445,14 @@ fun TodayClockCard(
 ) {
   val isDark = LocalIsDarkTheme.current
   val isSoloRestricted = isCorporateSolo || isBodegueroSolo
-  val selectableTypes = remember(isCorporateSolo, isBodegueroSolo, markingSettings, currentUserEmail) {
+  val selectableTypes = remember(isCorporateSolo, isBodegueroSolo, includeOficina, markingSettings, currentUserEmail) {
     AttendanceWorkType.selectableTypesFor(
       isCorporateSolo = isCorporateSolo,
       isBodegueroSolo = isBodegueroSolo,
       includeProyecto = false,
       markingSettings = markingSettings,
       userEmail = currentUserEmail,
+      includeOficina = includeOficina,
     )
   }
   val completeColor = if (isDark) CompleteGreenDark else CompleteGreenLight
@@ -2771,6 +2773,7 @@ fun GeneralAttendanceSettingsDialog(
         showViaje = draftSettings.showViaje,
         showCongreso = draftSettings.showCongreso,
         showCurso = draftSettings.showCurso,
+        showOficina = draftSettings.showOficina,
       )
     } else {
       draftSettings.forUser(em)
@@ -2784,6 +2787,7 @@ fun GeneralAttendanceSettingsDialog(
           showViaje = draftSettings.showViaje,
           showCongreso = draftSettings.showCongreso,
           showCurso = draftSettings.showCurso,
+          showOficina = draftSettings.showOficina,
         )
       )
       draftSettings = draftSettings.withUserSetting("", updated)
@@ -2884,8 +2888,8 @@ fun GeneralAttendanceSettingsDialog(
               val em = wp.normalizedEmail
               val isSel = selectedMarkingTargetEmail == em
               val eff = draftSettings.forUser(em)
-              val hasAnyDisabled = !eff.showViaje || !eff.showCongreso || !eff.showCurso
-              val isAllOff = !eff.showViaje && !eff.showCongreso && !eff.showCurso
+              val hasAnyDisabled = !eff.showViaje || !eff.showCongreso || !eff.showCurso || !eff.showOficina
+              val isAllOff = !eff.showViaje && !eff.showCongreso && !eff.showCurso && !eff.showOficina
               val dotColor = when {
                 isAllOff -> MaterialTheme.colorScheme.error
                 hasAnyDisabled -> MaterialTheme.colorScheme.tertiary
@@ -2967,6 +2971,15 @@ fun GeneralAttendanceSettingsDialog(
             checked = activeSettingForTarget.showCurso,
             onCheckedChange = { checked -> updateActiveTargetSetting { it.copy(showCurso = checked) } },
             testTag = "toggle_marking_curso",
+          )
+          MarkingSettingSwitchRow(
+            code = "005",
+            title = "Oficina (Admin · Gold · Platinum)",
+            workType = AttendanceWorkType.OFICINA,
+            isDark = isDark,
+            checked = activeSettingForTarget.showOficina,
+            onCheckedChange = { checked -> updateActiveTargetSetting { it.copy(showOficina = checked) } },
+            testTag = "toggle_marking_oficina",
           )
 
           OutlinedButton(

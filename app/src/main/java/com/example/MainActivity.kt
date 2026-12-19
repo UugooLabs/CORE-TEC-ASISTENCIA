@@ -83,6 +83,7 @@ import com.example.model.approvalNotificationKey
 import com.example.notifications.AttendanceNotificationHelper
 import com.example.telegram.TelegramDailyDispatcher
 import com.example.ui.AttendanceScreen
+import com.example.ui.ExpenseReportsScreen
 import com.example.ui.InventoryScreen
 import com.example.ui.OverviewScreen
 import com.example.ui.PendingAssignmentScreen
@@ -108,6 +109,7 @@ const val ROUTE_ATTENDANCE = "attendance"
 const val ROUTE_PROFILE = "profile"
 const val ROUTE_TRASH = "trash"
 const val ROUTE_INVENTORY = "inventory"
+const val ROUTE_EXPENSE_REPORTS = "expense_reports"
 const val ROUTE_PROJECT_DETAIL = "project/{projectId}"
 
 class MainActivity : ComponentActivity() {
@@ -675,6 +677,16 @@ private fun AuthenticatedAppNav(
           userPhotoUrl = userPhotoUrl,
           userId = currentUserId,
           onOpenTrash = { navController.navigate(ROUTE_TRASH) },
+          onOpenExpenseReports = { navController.navigate(ROUTE_EXPENSE_REPORTS) },
+        )
+      }
+      composable(ROUTE_EXPENSE_REPORTS) {
+        ExpenseReportsScreen(
+          viewModel = projectsViewModel,
+          userDisplayName = userDisplayName,
+          userEmail = currentUserEmail,
+          userId = currentUserId,
+          onNavigateBack = { navController.popBackStack() },
         )
       }
       composable(ROUTE_INVENTORY) {

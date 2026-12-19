@@ -9,9 +9,13 @@ import {
   groupConsumableLogsByDate,
   inventoryCategoryMeta,
   inventoryUnitMeta,
+  normalizeConsumableAssignedStages,
   normalizeConsumableLineSequence,
   parseQuickConsumableTextLines,
+  resolveConsumableAssignableScope,
   resolveInventoryAccessProfile,
+  resolvedConsumableEntryAssignedLabels,
+  resolvedConsumableLineAssignedStages,
   viewableConsumableProjectsForUser,
 } from './models.js';
 import {
@@ -29,23 +33,20 @@ import {
   recordConsumableUsageBatch,
   removeItemFromConsumableList,
   saveConsumableTemplate,
+  updateConsumableLineAssignedStages,
   updateConsumableListMeta,
 } from './repository.js';
 import { esc, openModal, showToast } from './ui-helpers.js';
 import { openInventoryExcelExportModal } from './views-inventory-modals.js';
 
-const PROCESS_SUGGESTIONS = [
-  'Laminación de Pala',
-  'Inspección y lijado',
-  'Masilla y perfilado',
-  'Pintura / Gelcoat',
-  'Limpieza',
-];
-
 let selectedConsumableProjectFilter = '';
-let activeDetailTab = 'daily'; // 'daily' | 'history'
+let activeDetailTab = 'list'; // 'list' | 'add'
+let listStageFilter = ''; // '' = Todos, '__NONE__' = Sin asignar, or stage/part name
+const expandedLogLineIds = new Set();
+
 let dailyDateKey = currentTodayDateKey();
 let dailyProcessName = '';
+let selectedBatchStages = [];
 let dailySearch = '';
 let dailyOnlyWithQty = false;
 const dailyDraftsBySessionKey = new Map();
@@ -79,6 +80,61 @@ function isDarkThemeActive() {
   return typeof document !== 'undefined' && document.documentElement?.getAttribute('data-theme') === 'dark';
 }
 
+function toggleLabelInList(list, label) {
+  const clean = String(label || '').trim();
+  if (!clean) return normalizeConsumableAssignedStages(list);
+  const exists = (list || []).some((x) => String(x || '').trim().toLowerCase() === clean.toLowerCase());
+  if (exists) {
+    return (list || []).filter((x) => String(x || '').trim().toLowerCase() !== clean.toLowerCase());
+  }
+  return normalizeConsumableAssignedStages([...(list || []), clean]);
+}
+
+function buildScopeOptionsForList(assignableScope, lines = []) {
+  const fromLines = (lines || []).flatMap((ln) => resolvedConsumableLineAssignedStages(ln));
+  return normalizeConsumableAssignedStages([...(assignableScope?.options || []), ...fromLines]);
+}
+
+function renderStageMultiSelectBlock(idPrefix, scopeTitle, options, selectedList) {
+  const selectedLower = new Set((selectedList || []).map((s) => String(s || '').trim().toLowerCase()));
+  const allOptions = normalizeConsumableAssignedStages([...(options || []), ...(selectedList || [])]);
+  return `
+    <div class="field" style="margin:0;">
+      <label style="font-size:12px;">${esc(scopeTitle)} (selección múltiple opcional)</label>
+      <div class="chips-row" data-stage-picker="${esc(idPrefix)}">
+        ${allOptions
+          .map((opt) => {
+            const active = selectedLower.has(opt.toLowerCase());
+            return `<button type="button" class="chip ${active ? 'selected' : ''}" data-stage-opt="${esc(opt)}">${active ? '✓ ' : ''}${esc(opt)}</button>`;
+          })
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
+function wireStageMultiSelectBlock(container, idPrefix, initialSelected, onChange) {
+  const picker = container.querySelector(`[data-stage-picker="${idPrefix}"]`);
+  if (!picker) return;
+  let selected = normalizeConsumableAssignedStages(initialSelected);
+  const syncVisuals = () => {
+    const selectedLower = new Set(selected.map((s) => s.toLowerCase()));
+    picker.querySelectorAll('[data-stage-opt]').forEach((btn) => {
+      const opt = btn.dataset.stageOpt || '';
+      const active = selectedLower.has(opt.toLowerCase());
+      btn.classList.toggle('selected', active);
+      btn.textContent = `${active ? '✓ ' : ''}${opt}`;
+    });
+  };
+  picker.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-stage-opt]');
+    if (!btn) return;
+    selected = toggleLabelInList(selected, btn.dataset.stageOpt || '');
+    syncVisuals();
+    onChange(selected);
+  });
+}
+
 export function collectAllConsumableLists(state) {
   return Object.values(state.consumableListsByProject || {})
     .flat()
@@ -89,11 +145,6 @@ export function collectAllConsumableLists(state) {
       if (ta !== tb) return ta - tb;
       return String(a.name || '').localeCompare(String(b.name || ''));
     });
-}
-
-function resolveLineThumb(line, inventoryById) {
-  const live = inventoryById.get(line?.inventoryItemId);
-  return String(live?.photoUrl || line?.photoUrl || '').trim();
 }
 
 function renderThumbBox(photoUrl, name, fallbackIcon = '🧴', accent = '#0D9488', bg = '#CCFBF1') {
@@ -167,7 +218,7 @@ function renderConsumablesOverviewHtml(state, viewableProjects, editableProjects
           ? `<div class="card" style="text-align:center;padding:28px 16px;">
               <div style="font-size:34px;margin-bottom:6px;">📋</div>
               <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Sin listas de consumibles</div>
-              <div class="muted" style="margin-bottom:14px;">${canCreate ? 'Crea listas o usa la Planilla del Día con plantillas rápidas para anotar consumos sin fricción.' : 'Todavía no hay listas registradas en los proyectos visibles.'}</div>
+              <div class="muted" style="margin-bottom:14px;">${canCreate ? 'Crea listas para revisar totales consumidos en Modo Lista o anotar consumos rápidos en Modo Agregar.' : 'Todavía no hay listas registradas en los proyectos visibles.'}</div>
               ${canCreate ? `<button type="button" class="btn btn-primary" data-cl-action="new-list">+ Crear primera lista</button>` : ''}
             </div>`
           : filteredLists
@@ -229,7 +280,10 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
   const invById = new Map(invItems.map((it) => [it.id, it]));
   const projInvItems = state.projectInventoryByProject?.[list.projectId] || [];
   const projInvById = new Map(projInvItems.map((it) => [it.inventoryItemId || it.id, it]));
-  const proj = viewableProjects.find((p) => p.id === list.projectId);
+  const proj = viewableProjects.find((p) => p.id === list.projectId) || null;
+  const projectTasks = state.tasksByProject?.[list.projectId] || [];
+  const assignableScope = resolveConsumableAssignableScope(proj, projectTasks);
+
   const projTitle = proj
     ? proj.code
       ? `${proj.code} · ${proj.name}`
@@ -239,7 +293,24 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
     : list.projectName || 'Proyecto';
 
   const lines = normalizeConsumableLineSequence(Array.isArray(list.items) ? list.items : []);
+  const allScopeOptions = buildScopeOptionsForList(assignableScope, lines);
   const totalLogsCount = lines.reduce((acc, ln) => acc + (Array.isArray(ln.logs) ? ln.logs.length : 0), 0);
+
+  // Totals consumed by unit across all lines so far
+  const totalsByUnitMap = new Map();
+  let linesWithUsageCount = 0;
+  for (const ln of lines) {
+    const lnTotal = Math.round(
+      (ln.logs || []).reduce((s, l) => s + Math.max(0, Number(l?.quantity) || 0), 0) * 100
+    ) / 100;
+    if (lnTotal > 0) {
+      linesWithUsageCount += 1;
+      const uShort = inventoryUnitMeta(ln.unit).shortLabel;
+      totalsByUnitMap.set(uShort, Math.round(((totalsByUnitMap.get(uShort) || 0) + lnTotal) * 100) / 100);
+    }
+  }
+  const totalsEntries = Array.from(totalsByUnitMap.entries());
+
   const sessionMap = getSessionDraftMap(list.id, dailyDateKey);
   const quickDraft = getQuickAddDraft(list.id);
   const positiveDraftCount = lines.reduce((cnt, ln) => {
@@ -247,42 +318,305 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
     return cnt + (q > 0 ? 1 : 0);
   }, 0);
 
-  const renderDailySheetBody = () => {
+  const renderListModeBody = () => {
+    const unassignedCount = lines.filter((ln) => resolvedConsumableLineAssignedStages(ln).length === 0).length;
+    if (
+      listStageFilter &&
+      listStageFilter !== '__NONE__' &&
+      !allScopeOptions.some((o) => o.toLowerCase() === listStageFilter.toLowerCase())
+    ) {
+      listStageFilter = '';
+    }
+
+    const filteredLines = lines.filter((ln) => {
+      const stages = resolvedConsumableLineAssignedStages(ln);
+      if (listStageFilter === '__NONE__') return stages.length === 0;
+      if (listStageFilter) {
+        return stages.some((s) => s.toLowerCase() === listStageFilter.toLowerCase());
+      }
+      return true;
+    });
+
+    const summaryCardHtml = `
+      <div class="card cl-totals-card list-stack" style="gap:8px;padding:12px;">
+        <div class="row-between" style="gap:8px;flex-wrap:wrap;">
+          <div style="font-size:13.5px;font-weight:800;">📊 Totales consumidos hasta el momento</div>
+          <span class="badge">${linesWithUsageCount} de ${lines.length} con consumo</span>
+        </div>
+        ${
+          totalsEntries.length === 0
+            ? `<div class="muted" style="font-size:12px;">Sin consumo registrado todavía. Cambia a <strong>Modo Agregar</strong> para anotar consumos.</div>`
+            : `<div class="chips-row">
+                ${totalsEntries
+                  .map(([uLabel, qty]) => `<span class="cl-total-metric">${formatInventoryQty(qty)} ${esc(uLabel)}</span>`)
+                  .join('')}
+              </div>`
+        }
+      </div>
+    `;
+
+    const filterChipsHtml = `
+      <div class="list-stack" style="gap:4px;">
+        <div class="muted" style="font-size:11px;font-weight:700;">Filtrar por ${esc(assignableScope.categoryTitle)}:</div>
+        <div class="chips-scroll">
+          <button type="button" class="chip ${!listStageFilter ? 'selected' : ''}" data-cl-action="filter-list-stage" data-stage="">Todos (${lines.length})</button>
+          ${allScopeOptions
+            .map((opt) => {
+              const cnt = lines.filter((ln) =>
+                resolvedConsumableLineAssignedStages(ln).some((s) => s.toLowerCase() === opt.toLowerCase())
+              ).length;
+              const isSel = listStageFilter && listStageFilter.toLowerCase() === opt.toLowerCase();
+              return `<button type="button" class="chip ${isSel ? 'selected' : ''}" data-cl-action="filter-list-stage" data-stage="${esc(opt)}">${esc(opt)}${cnt > 0 ? ` (${cnt})` : ''}</button>`;
+            })
+            .join('')}
+          ${
+            unassignedCount > 0
+              ? `<button type="button" class="chip ${listStageFilter === '__NONE__' ? 'selected' : ''}" data-cl-action="filter-list-stage" data-stage="__NONE__">Sin asignar (${unassignedCount})</button>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+
+    if (lines.length === 0) {
+      return `
+        ${summaryCardHtml}
+        ${
+          !canEditList
+            ? `<div class="notice-box notice-box-warn">🔒 ${isReadOnlyRole ? 'Vista solo lectura (Bodeguero oficial).' : 'Solo lectura para esta lista.'}</div>`
+            : ''
+        }
+        <div class="card" style="text-align:center;padding:28px 16px;">
+          <div style="font-size:32px;margin-bottom:6px;">🧴</div>
+          <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Lista sin consumibles todavía</div>
+          <div class="muted" style="margin-bottom:14px;">${canEditList ? 'Cambia a Modo Agregar para añadir materiales, cargar plantillas o anotar consumos.' : 'El equipo aún no ha agregado consumibles a esta lista.'}</div>
+          ${canEditList ? `<button type="button" class="btn btn-primary btn-sm" data-cl-action="set-detail-tab" data-tab="add">➕ Ir a Modo Agregar</button>` : ''}
+        </div>
+      `;
+    }
+
+    return `
+      ${summaryCardHtml}
+      ${filterChipsHtml}
+      ${
+        !canEditList
+          ? `<div class="notice-box notice-box-warn">🔒 ${isReadOnlyRole ? 'Vista solo lectura (Bodeguero oficial): solo el personal asignado al proyecto puede registrar consumos o editar esta lista.' : 'Solo los miembros editores asignados a este proyecto pueden modificar esta lista.'}</div>`
+          : ''
+      }
+      ${
+        filteredLines.length === 0
+          ? `<div class="card" style="text-align:center;padding:24px 16px;">
+              <div style="font-weight:800;font-size:14.5px;margin-bottom:4px;">Sin consumibles en este filtro</div>
+              <div class="muted">Asigna esta ${esc(assignableScope.itemSingular.toLowerCase())} a un material o selecciona "Todos".</div>
+            </div>`
+          : filteredLines
+              .map((line, idx) => {
+                const projInv = projInvById.get(line.inventoryItemId) || null;
+                const liveInv = invById.get(line.inventoryItemId) || null;
+                const effectiveInv = projInv || liveInv;
+                const catMeta = inventoryCategoryMeta(effectiveInv?.category || 'CONSUMIBLES');
+                const unitMeta = inventoryUnitMeta(line.unit || effectiveInv?.unit);
+                const bg = dark ? catMeta.bgDark : catMeta.bgLight;
+                const thumbUrl = String(effectiveInv?.photoUrl || liveInv?.photoUrl || line?.photoUrl || '').trim();
+                const stockQty = projInv
+                  ? Math.max(0, Number(projInv.quantity) || 0)
+                  : liveInv
+                  ? Math.max(0, Number(liveInv.quantity) || 0)
+                  : null;
+                const stockOrigin = projInv ? 'Proyecto' : 'Bodega';
+                const groupedDays = groupConsumableLogsByDate(line.logs || []);
+                const totalConsumed = Math.round(
+                  (line.logs || []).reduce((s, l) => s + (Number(l.quantity) || 0), 0) * 100
+                ) / 100;
+                const assignedStages = resolvedConsumableLineAssignedStages(line);
+                const logsExpanded = expandedLogLineIds.has(line.id);
+
+                return `
+                  <article class="card cl-line-card" data-line-id="${esc(line.id)}">
+                    <div class="cl-line-head">
+                      <span class="cl-seq-badge">#${line.seqOrder || idx + 1}</span>
+                      ${renderThumbBox(thumbUrl, line.name, catMeta.icon, catMeta.color, bg)}
+                      <div style="min-width:0;flex:1;">
+                        <div style="font-size:14.5px;font-weight:800;line-height:1.22;">${esc(line.name)}</div>
+                        <div class="muted" style="font-size:11.5px;margin-top:2px;">
+                          ${[
+                            line.brand || effectiveInv?.brand || '',
+                            line.code || effectiveInv?.code ? `Cód. ${line.code || effectiveInv?.code}` : '',
+                          ]
+                            .filter(Boolean)
+                            .map((x) => esc(x))
+                            .join(' · ') || esc(catMeta.shortLabel)}
+                        </div>
+                      </div>
+                      <div style="text-align:right;flex-shrink:0;">
+                        <div class="badge ${totalConsumed > 0 ? 'badge-approved' : ''}" style="font-size:12.5px;font-weight:800;">
+                          ${formatInventoryQty(totalConsumed)} ${esc(unitMeta.shortLabel)}
+                        </div>
+                        <div class="muted" style="font-size:10px;margin-top:2px;">Total consumido</div>
+                      </div>
+                    </div>
+
+                    <div class="cl-meta-row">
+                      ${
+                        canEditList
+                          ? `<button type="button" class="chip is-unit-chip" data-cl-action="change-unit" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">
+                              📏 ${esc(unitMeta.label)} ▾
+                            </button>`
+                          : `<span class="badge">📏 ${esc(unitMeta.label)}</span>`
+                      }
+                      ${
+                        stockQty !== null
+                          ? `<span class="badge ${stockQty <= 0 ? 'badge-rejected' : 'badge-approved'}">
+                              ${stockOrigin}: ${formatInventoryQty(stockQty)} ${esc(unitMeta.shortLabel)}
+                            </span>`
+                          : `<span class="badge ${list.draft ? 'badge-standby' : ''}">${list.draft ? 'Terreno (sin vínculo)' : 'Sin vínculo Bodega'}</span>`
+                      }
+                    </div>
+
+                    <div class="cl-meta-row" style="margin-top:6px;">
+                      <span class="muted" style="font-size:11px;font-weight:700;">${esc(assignableScope.categoryTitle)}:</span>
+                      ${
+                        assignedStages.length === 0
+                          ? `<span class="muted" style="font-size:11px;">Sin asignar</span>`
+                          : assignedStages.map((st) => `<span class="cl-stage-pill">${esc(st)}</span>`).join('')
+                      }
+                      ${
+                        canEditList
+                          ? `<button type="button" class="chip" style="padding:2px 8px;font-size:11px;min-height:28px;" data-cl-action="assign-stages" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">
+                              ${assignedStages.length === 0 ? `+ Asignar ${esc(assignableScope.itemSingular.toLowerCase())}` : '✏️ Editar'}
+                            </button>`
+                          : ''
+                      }
+                    </div>
+
+                    ${
+                      groupedDays.length > 0
+                        ? `<div style="margin-top:8px;">
+                            <button type="button" class="chip" style="width:100%;justify-content:space-between;padding:6px 10px;font-size:12px;" data-cl-action="toggle-line-logs" data-line-id="${esc(line.id)}">
+                              <span>📅 Detalle por fecha (${groupedDays.length} día${groupedDays.length === 1 ? '' : 's'} · ${(line.logs || []).length} reg.)</span>
+                              <span>${logsExpanded ? '▲' : '▼'}</span>
+                            </button>
+                            ${
+                              logsExpanded
+                                ? `<div class="cl-days-wrap">
+                                    ${groupedDays
+                                      .map(
+                                        (day) => `
+                                        <div class="cl-day-box">
+                                          <div class="row-between" style="margin-bottom:4px;">
+                                            <span style="font-size:12px;font-weight:800;">📅 ${esc(formatDisplayDate(day.dateKey) || day.displayDate)}</span>
+                                            <span class="badge badge-approved">${formatInventoryQty(day.totalQuantity)} ${esc(unitMeta.shortLabel)}</span>
+                                          </div>
+                                          <div class="cl-log-list">
+                                            ${day.entries
+                                              .map((entry) => {
+                                                const entryUnit = inventoryUnitMeta(entry.unit || unitMeta.id);
+                                                const labels = resolvedConsumableEntryAssignedLabels(entry);
+                                                return `
+                                                  <div class="cl-log-row">
+                                                    <div style="min-width:0;flex:1;">
+                                                      <span style="font-weight:700;font-size:12.5px;">${formatInventoryQty(entry.quantity)} ${esc(entryUnit.shortLabel)}</span>
+                                                      ${labels
+                                                        .map((lbl) => `<span class="cl-proc-pill">${esc(lbl)}</span>`)
+                                                        .join('')}
+                                                      ${
+                                                        entry.note
+                                                          ? `<div class="muted" style="font-size:11px;">${esc(entry.note)}</div>`
+                                                          : ''
+                                                      }
+                                                      ${
+                                                        entry.recordedByName
+                                                          ? `<div class="muted" style="font-size:10.5px;">Por ${esc(entry.recordedByName)}</div>`
+                                                          : ''
+                                                      }
+                                                    </div>
+                                                    ${
+                                                      canEditList
+                                                        ? `<button type="button" class="cl-log-del-btn" data-cl-action="delete-log" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" data-log-id="${esc(entry.id)}" aria-label="Eliminar registro y devolver stock">✕</button>`
+                                                        : ''
+                                                    }
+                                                  </div>
+                                                `;
+                                              })
+                                              .join('')}
+                                          </div>
+                                        </div>
+                                      `
+                                      )
+                                      .join('')}
+                                  </div>`
+                                : ''
+                            }
+                          </div>`
+                        : `<div class="muted" style="font-size:11.5px;margin-top:8px;">Sin consumos anotados aún.</div>`
+                    }
+
+                    ${
+                      canEditList
+                        ? `<div class="row-between" style="gap:8px;margin-top:8px;">
+                            <button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-cl-action="record-usage" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">
+                              + Registrar consumo${list.draft ? ' (Borrador)' : ''}
+                            </button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-cl-action="remove-line" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" aria-label="Quitar ítem de lista">
+                              Quitar
+                            </button>
+                          </div>`
+                        : ''
+                    }
+                  </article>
+                `;
+              })
+              .join('')
+      }
+    `;
+  };
+
+  const renderAddModeBody = () => {
     const qLower = dailySearch.trim().toLowerCase();
     const filteredDailyLines = lines.filter((ln) => {
       if (dailyOnlyWithQty && parsePositiveDraftQty(getLineDraft(sessionMap, ln.id).quantity) <= 0) {
         return false;
       }
       if (!qLower) return true;
+      const stagesText = resolvedConsumableLineAssignedStages(ln).join(' ').toLowerCase();
       return (
         String(ln.name || '').toLowerCase().includes(qLower) ||
         String(ln.code || '').toLowerCase().includes(qLower) ||
-        String(ln.brand || '').toLowerCase().includes(qLower)
+        String(ln.brand || '').toLowerCase().includes(qLower) ||
+        stagesText.includes(qLower)
       );
     });
+    const selectedBatchSet = new Set(selectedBatchStages.map((s) => s.toLowerCase()));
 
     return `
       <div class="card-subtle list-stack" style="gap:8px;padding:10px 12px;">
         <div class="grid-2" style="gap:8px;">
           <div class="field" style="margin:0;">
-            <label style="font-size:11px;">Fecha de hoja</label>
+            <label style="font-size:11px;">Fecha de registro</label>
             <input class="input" id="cl-daily-date" type="date" value="${esc(dailyDateKey)}" />
           </div>
           <div class="field" style="margin:0;">
-            <label style="font-size:11px;">Proceso / Etapa</label>
-            <input class="input" id="cl-daily-process" maxlength="80" value="${esc(dailyProcessName)}" placeholder="Ej. Laminación" />
+            <label style="font-size:11px;">Detalle adicional (opcional)</label>
+            <input class="input" id="cl-daily-process" maxlength="80" value="${esc(dailyProcessName)}" placeholder="Ej. Refuerzo raíz" />
           </div>
         </div>
+        <div style="font-size:11.5px;font-weight:700;color:var(--primary);">
+          ${esc(assignableScope.categoryTitle)} para nuevos consumos (puedes marcar varias):
+        </div>
         <div class="chips-scroll">
-          ${PROCESS_SUGGESTIONS.map(
-            (proc) => `<button type="button" class="chip ${dailyProcessName === proc ? 'selected' : ''}" data-cl-action="pick-daily-proc" data-proc="${esc(proc)}">${esc(proc)}</button>`
-          ).join('')}
+          ${assignableScope.options
+            .map((opt) => {
+              const active = selectedBatchSet.has(opt.toLowerCase());
+              return `<button type="button" class="chip ${active ? 'selected' : ''}" data-cl-action="toggle-batch-stage" data-stage="${esc(opt)}">${active ? '✓ ' : ''}${esc(opt)}</button>`;
+            })
+            .join('')}
         </div>
         <div class="cl-daily-toolbar">
           ${
             canEditList
-              ? `<button type="button" class="btn btn-tonal btn-sm" data-cl-action="open-templates" data-lid="${esc(list.id)}">📋 Plantilla / Pegar</button>
-                 <button type="button" class="btn btn-tonal btn-sm" data-cl-action="add-consumables" data-lid="${esc(list.id)}">+ De Bodega</button>`
+              ? `<button type="button" class="btn btn-tonal btn-sm" data-cl-action="add-consumables" data-lid="${esc(list.id)}">+ De Bodega</button>
+                 <button type="button" class="btn btn-tonal btn-sm" data-cl-action="add-manual-line" data-lid="${esc(list.id)}">+ Manual</button>
+                 <button type="button" class="btn btn-tonal btn-sm" data-cl-action="open-templates" data-lid="${esc(list.id)}">📋 Plantilla / Pegar</button>`
               : ''
           }
           <input class="input" id="cl-daily-search" type="search" style="flex:1;min-width:120px;padding:6px 10px;font-size:12.5px;" value="${esc(dailySearch)}" placeholder="Filtrar material..." />
@@ -295,7 +629,7 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
           ? `<div class="card" style="text-align:center;padding:24px 14px;">
               <div style="font-size:30px;margin-bottom:6px;">📝</div>
               <div style="font-weight:800;font-size:14.5px;margin-bottom:4px;">${lines.length === 0 ? 'Planilla vacía' : 'Sin materiales que coincidan'}</div>
-              <div class="muted" style="margin-bottom:12px;">${lines.length === 0 ? 'Carga la plantilla estándar Core-Tec (37 ítems), pega tu lista o agrega material rápido abajo.' : 'Ajusta la búsqueda o desactiva el filtro "Con cant.".'}</div>
+              <div class="muted" style="margin-bottom:12px;">${lines.length === 0 ? 'Carga la plantilla estándar Core-Tec (37 ítems), pega tu lista, agrega de Bodega o usa la barra rápida abajo.' : 'Ajusta la búsqueda o desactiva el filtro "Con cant.".'}</div>
               ${
                 lines.length === 0 && canEditList
                   ? `<button type="button" class="btn btn-primary btn-sm" data-cl-action="open-templates" data-lid="${esc(list.id)}">📋 Cargar plantilla / Pegar lista</button>`
@@ -317,6 +651,10 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
                       .filter((l) => l.dateKey === dailyDateKey)
                       .reduce((s, l) => s + (Number(l.quantity) || 0), 0) * 100
                   ) / 100;
+                  const totalLogged = Math.round(
+                    (line.logs || []).reduce((s, l) => s + (Number(l.quantity) || 0), 0) * 100
+                  ) / 100;
+                  const lineStages = resolvedConsumableLineAssignedStages(line);
                   return `
                     <div class="cl-daily-row ${draftQtyNum > 0 ? 'has-qty' : ''}" data-daily-line-id="${esc(line.id)}">
                       <div class="row-between" style="gap:8px;align-items:center;">
@@ -336,16 +674,29 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
                                 : `<span class="muted" style="font-size:11px;">Terreno</span>`
                             }
                             ${
+                              totalLogged > 0
+                                ? `<span class="badge" style="font-size:10.5px;">Acum: ${formatInventoryQty(totalLogged)} ${esc(unitMeta.shortLabel)}</span>`
+                                : ''
+                            }
+                            ${
                               todayLogged > 0
-                                ? `<span class="badge badge-approved" style="font-size:10.5px;">Hoy: ${formatInventoryQty(todayLogged)} ${esc(unitMeta.shortLabel)}</span>`
+                                ? `<span class="badge badge-approved" style="font-size:10.5px;">Hoy: ${formatInventoryQty(todayLogged)}</span>`
                                 : ''
                             }
                             ${
                               canEditList
-                                ? `<button type="button" class="chip ${draft.noteExpanded || draft.note ? 'selected' : ''}" style="padding:2px 7px;font-size:11px;" data-cl-action="toggle-daily-note" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" title="Comentario">📝</button>`
+                                ? `<button type="button" class="chip ${draft.noteExpanded || draft.note ? 'selected' : ''}" style="padding:2px 7px;font-size:11px;" data-cl-action="toggle-daily-note" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" title="Comentario">📝</button>
+                                   <button type="button" class="chip ${lineStages.length > 0 ? 'selected' : ''}" style="padding:2px 7px;font-size:11px;" data-cl-action="assign-stages" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">🏷️ ${lineStages.length > 0 ? `${lineStages.length} ${esc(assignableScope.itemSingular.toLowerCase())}` : esc(assignableScope.itemSingular)}</button>`
                                 : ''
                             }
                           </div>
+                          ${
+                            lineStages.length > 0
+                              ? `<div class="chips-row" style="margin-top:4px;gap:4px;">
+                                  ${lineStages.map((st) => `<span class="cl-stage-pill">${esc(st)}</span>`).join('')}
+                                </div>`
+                              : ''
+                          }
                         </div>
                         ${
                           canEditList
@@ -431,161 +782,11 @@ function renderConsumablesDetailHtml(state, list, viewableProjects, editableProj
       }
 
       <div class="inv-mode-toggle" role="tablist">
-        <button type="button" class="inv-tab-btn ${activeDetailTab === 'daily' ? 'active' : ''}" data-cl-action="set-detail-tab" data-tab="daily">📝 Planilla del Día</button>
-        <button type="button" class="inv-tab-btn ${activeDetailTab === 'history' ? 'active' : ''}" data-cl-action="set-detail-tab" data-tab="history">📅 Historial (${totalLogsCount})</button>
+        <button type="button" class="inv-tab-btn ${activeDetailTab === 'list' ? 'active' : ''}" data-cl-action="set-detail-tab" data-tab="list">📋 Modo Lista (${lines.length})</button>
+        <button type="button" class="inv-tab-btn ${activeDetailTab === 'add' ? 'active' : ''}" data-cl-action="set-detail-tab" data-tab="add">➕ Modo Agregar (${totalLogsCount})</button>
       </div>
 
-      ${
-        activeDetailTab === 'daily'
-          ? renderDailySheetBody()
-          : `${
-              !canEditList
-                ? `<div class="notice-box notice-box-warn">🔒 ${isReadOnlyRole ? 'Vista solo lectura (Bodeguero oficial): solo el personal asignado al proyecto puede registrar consumos o editar esta lista.' : 'Solo los miembros editores asignados a este proyecto pueden modificar esta lista.'}</div>`
-                : `<div class="modal-actions-2">
-                    <button type="button" class="btn btn-primary btn-sm" data-cl-action="add-consumables" data-lid="${esc(list.id)}">+ De Bodega</button>
-                    <button type="button" class="btn btn-tonal btn-sm" data-cl-action="open-templates" data-lid="${esc(list.id)}">📋 Plantilla / Pegar</button>
-                  </div>`
-            }
-            ${
-              lines.length === 0
-                ? `<div class="card" style="text-align:center;padding:28px 16px;">
-                    <div style="font-size:32px;margin-bottom:6px;">🧴</div>
-                    <div style="font-weight:800;font-size:15.5px;margin-bottom:4px;">Lista sin consumibles todavía</div>
-                    <div class="muted">${canEditList ? 'Usa "Plantilla / Pegar" o agrega materiales de Bodega para empezar.' : 'El equipo del proyecto aún no ha agregado consumibles a esta lista.'}</div>
-                  </div>`
-                : ''
-            }`
-      }
-
-      ${
-        activeDetailTab === 'history' && lines.length > 0
-          ? lines
-              .map((line, idx) => {
-                const projInv = projInvById.get(line.inventoryItemId) || null;
-                const liveInv = invById.get(line.inventoryItemId) || null;
-                const effectiveInv = projInv || liveInv;
-                const catMeta = inventoryCategoryMeta(effectiveInv?.category || 'CONSUMIBLES');
-                const unitMeta = inventoryUnitMeta(line.unit || effectiveInv?.unit);
-                const bg = dark ? catMeta.bgDark : catMeta.bgLight;
-                const thumbUrl = String(effectiveInv?.photoUrl || liveInv?.photoUrl || line?.photoUrl || '').trim();
-                const stockQty = projInv
-                  ? Math.max(0, Number(projInv.quantity) || 0)
-                  : liveInv
-                  ? Math.max(0, Number(liveInv.quantity) || 0)
-                  : null;
-                const stockOrigin = projInv ? 'Proyecto' : 'Bodega';
-                const groupedDays = groupConsumableLogsByDate(line.logs || []);
-                const totalConsumed = Math.round(
-                  (line.logs || []).reduce((s, l) => s + (Number(l.quantity) || 0), 0) * 100
-                ) / 100;
-
-                return `
-                  <article class="card cl-line-card" data-line-id="${esc(line.id)}">
-                    <div class="cl-line-head">
-                      <span class="cl-seq-badge">#${line.seqOrder || idx + 1}</span>
-                      ${renderThumbBox(thumbUrl, line.name, catMeta.icon, catMeta.color, bg)}
-                      <div style="min-width:0;flex:1;">
-                        <div style="font-size:14.5px;font-weight:800;line-height:1.22;">${esc(line.name)}</div>
-                        <div class="muted" style="font-size:11.5px;margin-top:2px;">
-                          ${[
-                            line.brand || effectiveInv?.brand || '',
-                            line.code || effectiveInv?.code ? `Cód. ${line.code || effectiveInv?.code}` : '',
-                          ]
-                            .filter(Boolean)
-                            .map((x) => esc(x))
-                            .join(' · ') || esc(catMeta.shortLabel)}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div class="cl-meta-row">
-                      ${
-                        canEditList
-                          ? `<button type="button" class="chip is-unit-chip" data-cl-action="change-unit" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">
-                              📏 Unidad: <strong>${esc(unitMeta.label)}</strong> ▾
-                            </button>`
-                          : `<span class="badge">📏 Unidad: <strong>${esc(unitMeta.label)}</strong></span>`
-                      }
-                      ${
-                        stockQty !== null
-                          ? `<span class="badge ${stockQty <= 0 ? 'badge-rejected' : 'badge-approved'}">
-                              ${stockOrigin}: ${formatInventoryQty(stockQty)} ${esc(unitMeta.shortLabel)}
-                            </span>`
-                          : `<span class="badge ${list.draft ? 'badge-standby' : ''}">${list.draft ? 'Provisional (sin vínculo)' : 'Sin vínculo en Bodega'}</span>`
-                      }
-                      ${
-                        totalConsumed > 0
-                          ? `<span class="badge badge-standby">Total: ${formatInventoryQty(totalConsumed)} ${esc(unitMeta.shortLabel)}</span>`
-                          : ''
-                      }
-                    </div>
-
-                    <div class="cl-days-wrap">
-                      ${
-                        groupedDays.length === 0
-                          ? `<div class="muted" style="font-size:12px;">Sin consumo registrado todavía.</div>`
-                          : groupedDays
-                              .map(
-                                (day) => `
-                                <div class="cl-day-box">
-                                  <div class="row-between" style="margin-bottom:4px;">
-                                    <span style="font-size:12px;font-weight:800;">📅 ${esc(formatDisplayDate(day.dateKey) || day.displayDate)}</span>
-                                    <span class="badge badge-approved">${formatInventoryQty(day.totalQuantity)} ${esc(unitMeta.shortLabel)}</span>
-                                  </div>
-                                  <div class="cl-log-list">
-                                    ${day.entries
-                                      .map((entry) => {
-                                        const entryUnit = inventoryUnitMeta(entry.unit || unitMeta.id);
-                                        return `
-                                          <div class="cl-log-row">
-                                            <div style="min-width:0;flex:1;">
-                                              <span style="font-weight:700;font-size:12.5px;">${formatInventoryQty(entry.quantity)} ${esc(entryUnit.shortLabel)}</span>
-                                              ${
-                                                entry.processName
-                                                  ? `<span class="cl-proc-pill">${esc(entry.processName)}</span>`
-                                                  : ''
-                                              }
-                                              ${
-                                                entry.recordedByName
-                                                  ? `<div class="muted" style="font-size:10.5px;">Por ${esc(entry.recordedByName)}</div>`
-                                                  : ''
-                                              }
-                                            </div>
-                                            ${
-                                              canEditList
-                                                ? `<button type="button" class="cl-log-del-btn" data-cl-action="delete-log" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" data-log-id="${esc(entry.id)}" aria-label="Eliminar registro y devolver stock">✕</button>`
-                                                : ''
-                                            }
-                                          </div>
-                                        `;
-                                      })
-                                      .join('')}
-                                  </div>
-                                </div>
-                              `
-                              )
-                              .join('')
-                      }
-                    </div>
-
-                    ${
-                      canEditList
-                        ? `<div class="row-between" style="gap:8px;margin-top:8px;">
-                            <button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-cl-action="record-usage" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}">
-                              + Registrar consumo${list.draft ? ' (Borrador)' : ''}
-                            </button>
-                            <button type="button" class="btn btn-secondary btn-sm" data-cl-action="remove-line" data-lid="${esc(list.id)}" data-line-id="${esc(line.id)}" aria-label="Quitar ítem de lista">
-                              Quitar
-                            </button>
-                          </div>`
-                        : ''
-                    }
-                  </article>
-                `;
-              })
-              .join('')
-          : ''
-      }
+      ${activeDetailTab === 'list' ? renderListModeBody() : renderAddModeBody()}
     </div>
   `;
 }
@@ -637,6 +838,84 @@ export function renderConsumableListsView(state) {
     return renderConsumablesDetailHtml(state, selectedList, viewableProjects, editableProjects, isReadOnlyRole);
   }
   return renderConsumablesOverviewHtml(state, viewableProjects, editableProjects, allLists, isReadOnlyRole);
+}
+
+function openAssignStagesModal(list, line, assignableScope) {
+  let selected = resolvedConsumableLineAssignedStages(line);
+  let allOptions = normalizeConsumableAssignedStages([...(assignableScope?.options || []), ...selected]);
+
+  openModal(
+    `Asignar ${assignableScope.categoryTitle}`,
+    `<div class="list-stack">
+      <div style="font-weight:800;font-size:14px;">${esc(line.name)}</div>
+      <div class="muted" style="font-size:12px;">Selecciona una o varias opciones de <strong>${esc(assignableScope.categoryTitle)}</strong>.</div>
+      <div class="chips-row" id="cl-assign-chips"></div>
+      <div class="row-between" style="gap:6px;">
+        <input class="input" id="cl-assign-custom" maxlength="80" style="flex:1;" placeholder="Agregar otra ${esc(assignableScope.itemSingular.toLowerCase())}..." />
+        <button type="button" class="btn btn-tonal btn-sm" id="cl-assign-add-btn">+ Añadir</button>
+      </div>
+      <div class="row-between" style="gap:8px;margin-top:4px;">
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="cl-assign-clear">Limpiar</button>
+        <button type="button" class="btn btn-primary" style="flex:1;" id="cl-assign-save">Guardar</button>
+      </div>
+    </div>`,
+    (body, close) => {
+      const chipsEl = body.querySelector('#cl-assign-chips');
+      const customIn = body.querySelector('#cl-assign-custom');
+      const addBtn = body.querySelector('#cl-assign-add-btn');
+      const clearBtn = body.querySelector('#cl-assign-clear');
+      const saveBtn = body.querySelector('#cl-assign-save');
+
+      const renderChips = () => {
+        const selectedLower = new Set(selected.map((s) => s.toLowerCase()));
+        chipsEl.innerHTML = allOptions
+          .map((opt) => {
+            const active = selectedLower.has(opt.toLowerCase());
+            return `<button type="button" class="chip ${active ? 'selected' : ''}" data-assign-opt="${esc(opt)}">${active ? '✓ ' : ''}${esc(opt)}</button>`;
+          })
+          .join('');
+      };
+
+      chipsEl.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-assign-opt]');
+        if (!btn) return;
+        selected = toggleLabelInList(selected, btn.dataset.assignOpt || '');
+        renderChips();
+      });
+
+      addBtn.onclick = () => {
+        const val = String(customIn.value || '').trim().slice(0, 80);
+        if (!val) return;
+        allOptions = normalizeConsumableAssignedStages([...allOptions, val]);
+        if (!selected.some((s) => s.toLowerCase() === val.toLowerCase())) {
+          selected = normalizeConsumableAssignedStages([...selected, val]);
+        }
+        customIn.value = '';
+        renderChips();
+      };
+
+      clearBtn.onclick = () => {
+        selected = [];
+        renderChips();
+      };
+
+      saveBtn.onclick = async () => {
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Guardando...';
+        try {
+          await updateConsumableLineAssignedStages(list, line.id, selected);
+          close();
+          showToast(`${assignableScope.categoryTitle} actualizadas`);
+        } catch (err) {
+          showToast(err.message || 'No se pudo guardar');
+          saveBtn.disabled = false;
+          saveBtn.textContent = 'Guardar';
+        }
+      };
+
+      renderChips();
+    }
+  );
 }
 
 function openConsumableListModal(eligibleProjects, existingList = null, { setState } = {}) {
@@ -707,6 +986,8 @@ function openConsumableListModal(eligibleProjects, existingList = null, { setSta
             const newId = await createConsumableList({ project: proj, name, turbineNumber, draft });
             close();
             if (setState && newId) {
+              activeDetailTab = 'list';
+              listStageFilter = '';
               setState({ selectedConsumableListId: newId });
             }
             showToast(draft ? 'Planilla en terreno creada' : 'Lista creada');
@@ -721,11 +1002,12 @@ function openConsumableListModal(eligibleProjects, existingList = null, { setSta
   );
 }
 
-function openPickConsumablesModal(list, inventoryItems, projectInventoryItems = []) {
+function openPickConsumablesModal(list, inventoryItems, projectInventoryItems = [], assignableScope = null) {
   const existingInvIds = new Set((list?.items || []).map((i) => i.inventoryItemId));
   const projInvById = new Map((projectInventoryItems || []).map((it) => [it.inventoryItemId || it.id, it]));
   let search = '';
   let onlyConsumables = true;
+  let pickedStages = [];
   const selectedIds = new Set();
 
   openModal(
@@ -738,7 +1020,12 @@ function openPickConsumablesModal(list, inventoryItems, projectInventoryItems = 
         <button type="button" class="chip selected" id="cl-pick-only-cons">🧴 Solo Consumibles</button>
         <button type="button" class="chip" id="cl-pick-all-inv">📦 Todo el inventario</button>
       </div>
-      <div id="cl-pick-list" class="list-stack" style="max-height:320px;overflow-y:auto;"></div>
+      ${
+        assignableScope
+          ? renderStageMultiSelectBlock('pick-stages', assignableScope.categoryTitle, assignableScope.options, pickedStages)
+          : ''
+      }
+      <div id="cl-pick-list" class="list-stack" style="max-height:280px;overflow-y:auto;"></div>
       <button type="button" class="btn btn-primary btn-block" id="cl-pick-confirm" disabled>Agregar seleccionados (0)</button>
     </div>`,
     (body, close) => {
@@ -748,6 +1035,12 @@ function openPickConsumablesModal(list, inventoryItems, projectInventoryItems = 
       const btnAll = body.querySelector('#cl-pick-all-inv');
       const confirmBtn = body.querySelector('#cl-pick-confirm');
       const dark = isDarkThemeActive();
+
+      if (assignableScope) {
+        wireStageMultiSelectBlock(body, 'pick-stages', pickedStages, (next) => {
+          pickedStages = next;
+        });
+      }
 
       const updateConfirmLabel = () => {
         confirmBtn.disabled = selectedIds.size === 0;
@@ -828,7 +1121,7 @@ function openPickConsumablesModal(list, inventoryItems, projectInventoryItems = 
         confirmBtn.textContent = 'Agregando...';
         try {
           const picked = (inventoryItems || []).filter((it) => selectedIds.has(it.id));
-          await addItemsToConsumableList(list, picked);
+          await addItemsToConsumableList(list, picked, pickedStages);
           close();
           showToast(`Se agregaron ${picked.length} consumible(s)`);
         } catch (err) {
@@ -871,7 +1164,7 @@ function openChangeUnitModal(list, line) {
   );
 }
 
-function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
+function openRecordUsageModal(list, line, liveInv, actorName, projInv = null, assignableScope = null) {
   const todayKey = currentTodayDateKey();
   const effectiveInv = projInv || liveInv;
   const stockOrigin = projInv ? 'Proyecto' : 'Bodega';
@@ -881,6 +1174,7 @@ function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
   const cat = inventoryCategoryMeta(effectiveInv?.category || 'CONSUMIBLES');
   const bg = dark ? cat.bgDark : cat.bgLight;
   const thumbUrl = String(effectiveInv?.photoUrl || liveInv?.photoUrl || line.photoUrl || '').trim();
+  let chosenStages = resolvedConsumableLineAssignedStages(line);
 
   openModal(
     'Registrar consumo',
@@ -915,14 +1209,15 @@ function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
         </select>
       </div>
 
+      ${
+        assignableScope
+          ? renderStageMultiSelectBlock('use-stages', assignableScope.categoryTitle, assignableScope.options, chosenStages)
+          : ''
+      }
+
       <div class="field">
-        <label>Proceso / Etapa (opcional)</label>
-        <input class="input" id="cl-use-process" maxlength="80" placeholder="Ej. Laminación de Pala" />
-        <div class="chips-scroll" style="margin-top:6px;">
-          ${PROCESS_SUGGESTIONS.map(
-            (proc) => `<button type="button" class="chip" data-proc-pick="${esc(proc)}">${esc(proc)}</button>`
-          ).join('')}
-        </div>
+        <label>Detalle / Proceso adicional (opcional)</label>
+        <input class="input" id="cl-use-process" maxlength="80" placeholder="Ej. Aplicación capa final" />
       </div>
 
       <div id="cl-stock-preview" class="notice-box notice-box-warn" style="${list.draft ? 'display:block;' : 'display:none;'}">
@@ -938,6 +1233,12 @@ function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
       const unitSelect = body.querySelector('#cl-use-unit');
       const procInput = body.querySelector('#cl-use-process');
       const previewEl = body.querySelector('#cl-stock-preview');
+
+      if (assignableScope) {
+        wireStageMultiSelectBlock(body, 'use-stages', chosenStages, (next) => {
+          chosenStages = next;
+        });
+      }
 
       const updatePreview = () => {
         if (list.draft) {
@@ -968,12 +1269,6 @@ function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
       qtyInput.addEventListener('input', updatePreview);
       unitSelect.addEventListener('change', updatePreview);
 
-      body.querySelectorAll('[data-proc-pick]').forEach((chip) => {
-        chip.addEventListener('click', () => {
-          procInput.value = chip.dataset.procPick || '';
-        });
-      });
-
       body.querySelector('#cl-usage-form').onsubmit = async (ev) => {
         ev.preventDefault();
         const btn = body.querySelector('#cl-use-submit');
@@ -989,6 +1284,7 @@ function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
             quantity: Number(qtyInput.value),
             unitId: unitSelect.value,
             processName: procInput.value,
+            assignedStages: chosenStages,
             actorName,
             currentInventoryQtyHint: currentStock,
           });
@@ -1004,11 +1300,12 @@ function openRecordUsageModal(list, line, liveInv, actorName, projInv = null) {
   );
 }
 
-function openManualConsumableModal(list) {
+function openManualConsumableModal(list, assignableScope = null) {
+  let manualStages = [];
   openModal(
-    'Agregar ítem provisional (Borrador)',
+    'Agregar ítem manual a la lista',
     `<form id="cl-manual-form" class="list-stack">
-      <div class="muted" style="font-size:12.5px;">Úsalo mientras cargas este material en Bodega. Luego podrás vincularlo automáticamente al pasar a Original.</div>
+      <div class="muted" style="font-size:12.5px;">Úsalo para registrar materiales de terreno. Si la lista pasa a Original, podrás vincularlos con Bodega.</div>
       <div class="field">
         <label>Nombre del material *</label>
         <input class="input" id="cl-man-name" required maxlength="80" placeholder="Ej. SikaForce 800 Red" />
@@ -1029,9 +1326,19 @@ function openManualConsumableModal(list) {
           ${INVENTORY_UNITS.map((u) => `<option value="${esc(u.id)}">${esc(u.label)}</option>`).join('')}
         </select>
       </div>
-      <button type="submit" class="btn btn-primary btn-block" id="cl-man-submit">Agregar al Borrador</button>
+      ${
+        assignableScope
+          ? renderStageMultiSelectBlock('manual-stages', assignableScope.categoryTitle, assignableScope.options, manualStages)
+          : ''
+      }
+      <button type="submit" class="btn btn-primary btn-block" id="cl-man-submit">Agregar material</button>
     </form>`,
     (body, close) => {
+      if (assignableScope) {
+        wireStageMultiSelectBlock(body, 'manual-stages', manualStages, (next) => {
+          manualStages = next;
+        });
+      }
       body.querySelector('#cl-manual-form').onsubmit = async (ev) => {
         ev.preventDefault();
         const btn = body.querySelector('#cl-man-submit');
@@ -1043,13 +1350,14 @@ function openManualConsumableModal(list) {
             brand: body.querySelector('#cl-man-brand').value,
             code: body.querySelector('#cl-man-code').value,
             unitId: body.querySelector('#cl-man-unit').value,
+            assignedStages: manualStages,
           });
           close();
-          showToast('Ítem provisional agregado al Borrador');
+          showToast('Material agregado a la lista');
         } catch (err) {
           showToast(err.message || 'No se pudo agregar');
           btn.disabled = false;
-          btn.textContent = 'Agregar al Borrador';
+          btn.textContent = 'Agregar material';
         }
       };
     }
@@ -1136,13 +1444,19 @@ function openPromoteDraftModal(list, inventoryItems = [], projectInventoryItems 
   );
 }
 
-function openTemplatesAndPasteModal(list, cloudTemplates = [], inventoryItems = []) {
+function openTemplatesAndPasteModal(list, cloudTemplates = [], inventoryItems = [], assignableScope = null) {
   const builtin = BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE;
   const userTemplates = Array.isArray(cloudTemplates) ? cloudTemplates : [];
+  let tplStages = [];
 
   openModal(
     'Plantillas y carga rápida',
     `<div class="list-stack">
+      ${
+        assignableScope
+          ? renderStageMultiSelectBlock('tpl-stages', `Pre-asignar ${assignableScope.categoryTitle}`, assignableScope.options, tplStages)
+          : ''
+      }
       <div class="card-subtle" style="padding:10px 12px;">
         <div class="row-between" style="gap:8px;">
           <div style="min-width:0;flex:1;">
@@ -1209,12 +1523,18 @@ function openTemplatesAndPasteModal(list, cloudTemplates = [], inventoryItems = 
       const saveNameIn = body.querySelector('#tpl-save-name');
       const pasteSubmitBtn = body.querySelector('#tpl-paste-submit');
 
+      if (assignableScope) {
+        wireStageMultiSelectBlock(body, 'tpl-stages', tplStages, (next) => {
+          tplStages = next;
+        });
+      }
+
       body.querySelector('#tpl-load-builtin')?.addEventListener('click', async (ev) => {
         const b = ev.currentTarget;
         b.disabled = true;
         b.textContent = 'Cargando...';
         try {
-          const added = await bulkAddConsumableLines(list, builtin.items, inventoryItems);
+          const added = await bulkAddConsumableLines(list, builtin.items, inventoryItems, tplStages);
           close();
           showToast(added > 0 ? `Se agregaron ${added} material(es) de la plantilla` : 'Todos los materiales ya estaban en la planilla');
         } catch (err) {
@@ -1230,7 +1550,7 @@ function openTemplatesAndPasteModal(list, cloudTemplates = [], inventoryItems = 
           if (!tpl) return;
           btn.disabled = true;
           try {
-            const added = await bulkAddConsumableLines(list, tpl.items || [], inventoryItems);
+            const added = await bulkAddConsumableLines(list, tpl.items || [], inventoryItems, tplStages);
             close();
             showToast(added > 0 ? `Se agregaron ${added} material(es)` : 'Todos los materiales ya estaban cargados');
           } catch (err) {
@@ -1269,7 +1589,7 @@ function openTemplatesAndPasteModal(list, cloudTemplates = [], inventoryItems = 
         pasteSubmitBtn.disabled = true;
         pasteSubmitBtn.textContent = 'Agregando...';
         try {
-          const added = await bulkAddConsumableLines(list, parsed, inventoryItems);
+          const added = await bulkAddConsumableLines(list, parsed, inventoryItems, tplStages);
           if (saveChk?.checked) {
             const tName = String(saveNameIn?.value || '').trim() || `Plantilla ${list.name || 'terreno'}`;
             await saveConsumableTemplate({ name: tName, items: parsed });
@@ -1379,6 +1699,12 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
       state.userEmail,
       state.userUid
     );
+    const viewableProjects = viewableConsumableProjectsForUser(
+      state.projects,
+      state.capabilities,
+      state.userEmail,
+      state.userUid
+    );
     const editableIds = new Set(eligibleProjects.map((p) => p.id));
     const requireCanEditList = (list) => {
       if (isReadOnlyRole || !list?.projectId || !editableIds.has(list.projectId)) {
@@ -1390,6 +1716,11 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
         return false;
       }
       return true;
+    };
+    const scopeForList = (list) => {
+      const p = viewableProjects.find((pr) => pr.id === list?.projectId) || null;
+      const tasks = state.tasksByProject?.[list?.projectId] || [];
+      return resolveConsumableAssignableScope(p, tasks);
     };
     const allLists = collectAllConsumableLists(state);
     const invById = new Map((state.inventoryItems || []).map((it) => [it.id, it]));
@@ -1404,11 +1735,20 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
     } else if (act === 'open-excel-export') {
       openInventoryExcelExportModal(state, btn.dataset.pid || selectedConsumableProjectFilter || '');
     } else if (act === 'set-detail-tab') {
-      activeDetailTab = btn.dataset.tab === 'history' ? 'history' : 'daily';
+      activeDetailTab = btn.dataset.tab === 'add' ? 'add' : 'list';
       setState({});
-    } else if (act === 'pick-daily-proc') {
-      const p = btn.dataset.proc || '';
-      dailyProcessName = dailyProcessName === p ? '' : p;
+    } else if (act === 'filter-list-stage') {
+      listStageFilter = btn.dataset.stage ?? '';
+      setState({});
+    } else if (act === 'toggle-line-logs') {
+      const lineId = btn.dataset.lineId;
+      if (!lineId) return;
+      if (expandedLogLineIds.has(lineId)) expandedLogLineIds.delete(lineId);
+      else expandedLogLineIds.add(lineId);
+      setState({});
+    } else if (act === 'toggle-batch-stage') {
+      const st = btn.dataset.stage || '';
+      selectedBatchStages = toggleLabelInList(selectedBatchStages, st);
       setState({});
     } else if (act === 'toggle-daily-only-qty') {
       dailyOnlyWithQty = !dailyOnlyWithQty;
@@ -1432,6 +1772,12 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
       const next = Math.max(0, Math.round((cur + delta) * 100) / 100);
       sessionMap.set(lineId, { ...prev, quantity: next > 0 ? String(next) : '' });
       setState({});
+    } else if (act === 'assign-stages') {
+      const target = allLists.find((l) => l.id === btn.dataset.lid);
+      const line = target?.items?.find((i) => i.id === btn.dataset.lineId);
+      if (target && line && requireCanEditList(target)) {
+        openAssignStagesModal(target, line, scopeForList(target));
+      }
     } else if (act === 'quick-add-line') {
       const target = allLists.find((l) => l.id === btn.dataset.lid);
       if (!target || !requireCanEditList(target)) return;
@@ -1451,6 +1797,7 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
           dateKey: dailyDateKey,
           displayDate: formatDisplayDate(dailyDateKey),
           processName: dailyProcessName,
+          assignedStages: selectedBatchStages,
           actorName: state.userDisplayName || state.userEmail,
         });
         quickAddByListId.set(target.id, { name: '', unit: qDraft.unit || 'Unid', qty: '' });
@@ -1473,6 +1820,7 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
             lineItemId: line.id,
             quantity: q,
             processName: dailyProcessName,
+            assignedStages: selectedBatchStages,
             note: d.note || '',
           });
         }
@@ -1489,6 +1837,7 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
           dateKey: dailyDateKey,
           displayDate: formatDisplayDate(dailyDateKey),
           defaultProcessName: dailyProcessName,
+          defaultAssignedStages: selectedBatchStages,
           draftInputs,
           actorName: state.userDisplayName || state.userEmail,
         });
@@ -1505,7 +1854,8 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
         openTemplatesAndPasteModal(
           target,
           state.consumableTemplates || [],
-          state.inventoryItems || []
+          state.inventoryItems || [],
+          scopeForList(target)
         );
       }
     } else if (act === 'new-list') {
@@ -1526,7 +1876,9 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
       }
     } else if (act === 'open-list') {
       if (e.target.closest('button')) return;
-      activeDetailTab = 'daily';
+      activeDetailTab = 'list';
+      listStageFilter = '';
+      selectedBatchStages = [];
       setState({ selectedConsumableListId: btn.dataset.lid || '' });
     } else if (act === 'delete-list') {
       e.stopPropagation();
@@ -1563,13 +1915,14 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
         openPickConsumablesModal(
           target,
           state.inventoryItems || [],
-          state.projectInventoryByProject?.[target.projectId] || []
+          state.projectInventoryByProject?.[target.projectId] || [],
+          scopeForList(target)
         );
       }
     } else if (act === 'add-manual-line') {
       const target = allLists.find((l) => l.id === btn.dataset.lid);
       if (target && requireCanEditList(target)) {
-        openManualConsumableModal(target);
+        openManualConsumableModal(target, scopeForList(target));
       }
     } else if (act === 'promote-draft') {
       const target = allLists.find((l) => l.id === btn.dataset.lid);
@@ -1593,7 +1946,7 @@ export function bindConsumableListsEvents(root, getState, { setState }) {
           (state.projectInventoryByProject?.[target.projectId] || []).find(
             (p) => (p.inventoryItemId || p.id) === line.inventoryItemId
           ) || null;
-        openRecordUsageModal(target, line, liveInv, state.userDisplayName || state.userEmail, projInv);
+        openRecordUsageModal(target, line, liveInv, state.userDisplayName || state.userEmail, projInv, scopeForList(target));
       }
     } else if (act === 'remove-line') {
       const target = allLists.find((l) => l.id === btn.dataset.lid);

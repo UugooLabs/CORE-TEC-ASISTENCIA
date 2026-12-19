@@ -38,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Badge
@@ -172,6 +173,8 @@ import com.example.ui.components.formatUtcMillisToIsoDateKey
 import com.example.ui.components.isoDateKeyToUtcMillis
 import com.example.ui.components.roleVisualColors
 import com.example.ui.theme.LocalIsDarkTheme
+import com.example.ui.theme.SafetyAmber
+import com.example.ui.theme.SafetyAmberDark
 import com.example.ui.theme.ThemeMode
 import com.example.update.ApkDownloadState
 import com.example.update.ApkUpdateDownloader
@@ -207,6 +210,7 @@ fun ProfileScreen(
   modifier: Modifier = Modifier,
   userId: String = "",
   onOpenTrash: () -> Unit = {},
+  onOpenExpenseReports: () -> Unit = {},
 ) {
   val projectsState by viewModel.projectsState.collectAsStateWithLifecycle()
   val allProjects = (projectsState as? UiState.Success)?.data ?: emptyList()
@@ -233,6 +237,9 @@ fun ProfileScreen(
   val apkDownloadState by ApkUpdateDownloader.state.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
+  val savedExpenseReports by viewModel.expenseReportsState.collectAsStateWithLifecycle()
+  val userExpenseProfile by viewModel.userExpenseProfileState.collectAsStateWithLifecycle()
+  val workspaceExpenseSettings by viewModel.workspaceExpenseSettings.collectAsStateWithLifecycle()
 
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -523,6 +530,11 @@ fun ProfileScreen(
     visibleFichas.filterNot { it.normalizedEmail == cleanUserEmail }
   }
 
+  val pendingApprovalQueue by viewModel.pendingApprovalQueue.collectAsStateWithLifecycle()
+  val queuedApprovalKeys = remember(pendingApprovalQueue) {
+    pendingApprovalQueue.map { "${it.projectId}_${it.requestId}" }.toSet()
+  }
+
   val inboxPendingRequests = remember(
     allApprovalRequests,
     projectsById,
@@ -530,13 +542,17 @@ fun ProfileScreen(
     capabilities.canApproveSupervisorInbox,
     cleanUserEmail,
     userId,
+    queuedApprovalKeys,
   ) {
     if (!capabilities.canApproveSupervisorInbox) emptyList()
     else allApprovalRequests.filter { req ->
-      val proj = viewModel.resolveProjectForRecordOrRequest(req.projectId, req.adminEmails)
-        ?: return@filter false
-      val managesInbox = viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
-      managesInbox && req.isPending
+      "${req.projectId}_${req.id}" !in queuedApprovalKeys &&
+        run {
+          val proj = viewModel.resolveProjectForRecordOrRequest(req.projectId, req.adminEmails)
+            ?: return@run false
+          val managesInbox = viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
+          managesInbox && req.isPending
+        }
     }.sortedByDescending { it.requestedAtMillis }
   }
 
@@ -748,7 +764,7 @@ fun ProfileScreen(
         val hasInboxContent = capabilities.canApproveSupervisorInbox ||
           capabilities.effectiveAdminTier == AdminTier.CORPORATE ||
           mySubmittedRequests.isNotEmpty()
-        val hasPendingApprovals = inboxPendingRequests.isNotEmpty()
+        val hasPendingApprovals = inboxPendingRequests.isNotEmpty() || pendingApprovalQueue.isNotEmpty()
 
         if (hasInboxContent && hasPendingApprovals) {
           item {
@@ -762,6 +778,8 @@ fun ProfileScreen(
                 val proj = viewModel.resolveProjectForRecordOrRequest(projId)
                 proj != null && viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
               },
+              todayDateKey = todayKey,
+              offlineQueuedCount = pendingApprovalQueue.size,
               expanded = inboxExpanded,
               onToggleExpanded = { inboxExpanded = !inboxExpanded },
               historyExpanded = inboxHistoryExpanded,
@@ -822,6 +840,80 @@ fun ProfileScreen(
           )
         }
 
+        // 1b. Rendición de Gastos – Boletas y Documentos (disponible para todos los roles)
+        item {
+          Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable(onClick = onOpenExpenseReports)
+              .testTag("profile_expense_reports_card"),
+          ) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Surface(
+                  shape = RoundedCornerShape(12.dp),
+                  color = MaterialTheme.colorScheme.primaryContainer,
+                  modifier = Modifier.size(42.dp),
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = Icons.AutoMirrored.Rounded.ReceiptLong,
+                      contentDescription = null,
+                      tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                  }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Rendición de Gastos",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                  )
+                  val summaryParts = listOfNotNull(
+                    "${savedExpenseReports.size} guardada(s)",
+                    if (userExpenseProfile.hasSignature) "Firma guardada" else "Sin firma",
+                    workspaceExpenseSettings.defaultRecipientEmail.takeIf { it.isNotBlank() }?.let { "Destino: $it" },
+                  )
+                  Text(
+                    text = summaryParts.joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+                Icon(
+                  imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              FilledTonalButton(
+                onClick = onOpenExpenseReports,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(48.dp)
+                  .testTag("profile_open_expense_reports_button"),
+              ) {
+                Icon(Icons.AutoMirrored.Rounded.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Abrir Rendición de Gastos")
+              }
+            }
+          }
+        }
+
         // 2. Bandeja de Solicitudes en posición normal (cuando no hay pendientes)
         if (hasInboxContent && !hasPendingApprovals) {
           item {
@@ -835,6 +927,8 @@ fun ProfileScreen(
                 val proj = viewModel.resolveProjectForRecordOrRequest(projId)
                 proj != null && viewModel.effectiveIsApproverAdmin(proj, capabilities.activePreview)
               },
+              todayDateKey = todayKey,
+              offlineQueuedCount = pendingApprovalQueue.size,
               expanded = inboxExpanded,
               onToggleExpanded = { inboxExpanded = !inboxExpanded },
               historyExpanded = inboxHistoryExpanded,
@@ -2761,6 +2855,8 @@ private fun ApprovalInboxCard(
   canManageInbox: Boolean,
   isCorporateAdminOnly: Boolean,
   isAdminForProject: (String) -> Boolean,
+  todayDateKey: String = "",
+  offlineQueuedCount: Int = 0,
   expanded: Boolean,
   onToggleExpanded: () -> Unit,
   historyExpanded: Boolean,
@@ -2864,6 +2960,23 @@ private fun ApprovalInboxCard(
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
       if (canManageInbox) {
+        if (offlineQueuedCount > 0) {
+          val isDark = LocalIsDarkTheme.current
+          val amberColor = if (isDark) SafetyAmberDark else SafetyAmber
+          Surface(
+            color = amberColor.copy(alpha = 0.14f),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, amberColor.copy(alpha = 0.35f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(
+              text = "$offlineQueuedCount resolución(es) en cola offline · prevalecerá quien apruebe primero con red",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+              color = amberColor,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            )
+          }
+        }
         if (pendingRequests.isEmpty()) {
           Surface(
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -2880,9 +2993,11 @@ private fun ApprovalInboxCard(
         } else {
           pendingRequests.forEach { req ->
             val canResolve = isAdminForProject(req.projectId)
+            val isPastDate = todayDateKey.isNotBlank() && req.dateKey.isNotBlank() && req.dateKey < todayDateKey
             ApprovalRequestRow(
               request = req,
               canResolve = canResolve,
+              isPastDate = isPastDate,
               showLocationSummary = showLocationSummary,
               isMutating = isMutating,
               onApprove = { onApprove(req) },
@@ -2991,6 +3106,7 @@ private fun ApprovalInboxCard(
 private fun ApprovalRequestRow(
   request: AttendanceApprovalRequest,
   canResolve: Boolean,
+  isPastDate: Boolean = false,
   showLocationSummary: Boolean = false,
   isMutating: Boolean,
   onApprove: () -> Unit,
@@ -2998,6 +3114,8 @@ private fun ApprovalRequestRow(
 ) {
   val isEditOrDelete = request.resolvedType.requiresAdminOnly
   val gpsLabel = if (showLocationSummary) formatCoordinatesLabel(request.latitude, request.longitude) else null
+  val isDark = LocalIsDarkTheme.current
+  val amberColor = if (isDark) SafetyAmberDark else SafetyAmber
 
   Surface(
     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -3018,16 +3136,34 @@ private fun ApprovalRequestRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
-        Surface(
-          color = if (isEditOrDelete) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
-          shape = RoundedCornerShape(6.dp),
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          Text(
-            text = request.resolvedType.label,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-            color = if (isEditOrDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-          )
+          Surface(
+            color = if (isEditOrDelete) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+            shape = RoundedCornerShape(6.dp),
+          ) {
+            Text(
+              text = request.resolvedType.label,
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+              color = if (isEditOrDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+          }
+          if (isPastDate) {
+            Surface(
+              color = amberColor.copy(alpha = 0.16f),
+              shape = RoundedCornerShape(6.dp),
+            ) {
+              Text(
+                text = "Fecha anterior",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = amberColor,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+              )
+            }
+          }
         }
         Text(
           text = request.displayDate,

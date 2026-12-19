@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avance-wtg-pwa-v50';
+const CACHE_NAME = 'avance-wtg-pwa-v53';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -17,9 +17,11 @@ const APP_SHELL = [
   '/js/repair-excel.js',
   '/js/inventory-excel.js',
   '/js/inventory-excel-export.js',
+  '/js/expense-report-excel.js',
   '/js/repository.js',
   '/js/ui-helpers.js',
   '/js/views-consumables.js',
+  '/js/views-expenses.js',
   '/js/views-inventory-modals.js',
   '/js/views-inventory.js',
   '/js/views-projects.js',

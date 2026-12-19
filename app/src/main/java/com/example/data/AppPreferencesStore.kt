@@ -46,6 +46,22 @@ data class PendingTelegramMessage(
   }
 }
 
+data class PendingApprovalAction(
+  val requestId: String,
+  val projectId: String,
+  val projectName: String = "",
+  val action: String, // "APPROVED" | "REJECTED"
+  val reason: String = "",
+  val queuedAtMillis: Long,
+  val actorEmail: String = "",
+  val actorName: String = "",
+) {
+  companion object {
+    const val ACTION_APPROVE = "APPROVED"
+    const val ACTION_REJECT = "REJECTED"
+  }
+}
+
 class AppPreferencesStore(context: Context) {
   private val dataStore = context.applicationContext.appPreferencesDataStore
 
@@ -145,6 +161,7 @@ class AppPreferencesStore(context: Context) {
       showViaje = prefs[KEY_ATT_SHOW_VIAJE] ?: true,
       showCongreso = prefs[KEY_ATT_SHOW_CONGRESO] ?: true,
       showCurso = prefs[KEY_ATT_SHOW_CURSO] ?: true,
+      showOficina = prefs[KEY_ATT_SHOW_OFICINA] ?: true,
       userSettings = parseAttendanceUserSettingsJson(prefs[KEY_ATT_USER_SETTINGS_JSON]),
     )
   }
@@ -155,6 +172,10 @@ class AppPreferencesStore(context: Context) {
 
   val pendingTelegramQueue: Flow<List<PendingTelegramMessage>> = dataStore.data.map { prefs ->
     parsePendingTelegramQueueJson(prefs[KEY_PENDING_TELEGRAM_QUEUE_JSON])
+  }
+
+  val pendingApprovalQueue: Flow<List<PendingApprovalAction>> = dataStore.data.map { prefs ->
+    parsePendingApprovalQueueJson(prefs[KEY_PENDING_APPROVAL_QUEUE_JSON])
   }
 
   val attendanceReminderConfig: Flow<AttendanceReminderConfig> = dataStore.data.map { prefs ->
@@ -400,6 +421,7 @@ class AppPreferencesStore(context: Context) {
       prefs[KEY_ATT_SHOW_VIAJE] = settings.showViaje
       prefs[KEY_ATT_SHOW_CONGRESO] = settings.showCongreso
       prefs[KEY_ATT_SHOW_CURSO] = settings.showCurso
+      prefs[KEY_ATT_SHOW_OFICINA] = settings.showOficina
       prefs[KEY_ATT_USER_SETTINGS_JSON] = encodeAttendanceUserSettingsJson(settings.userSettings)
     }
   }
@@ -490,6 +512,87 @@ class AppPreferencesStore(context: Context) {
         .filterNot { it.id == id }
       prefs[KEY_PENDING_TELEGRAM_QUEUE_JSON] = encodePendingTelegramQueueJson(current)
     }
+  }
+
+  suspend fun enqueuePendingApprovalAction(item: PendingApprovalAction) {
+    val cleanReqId = item.requestId.trim()
+    val cleanProjId = item.projectId.trim()
+    if (cleanReqId.isBlank() || cleanProjId.isBlank()) return
+    dataStore.edit { prefs ->
+      val current = parsePendingApprovalQueueJson(prefs[KEY_PENDING_APPROVAL_QUEUE_JSON])
+        .filterNot { it.requestId == cleanReqId && it.projectId == cleanProjId }
+        .toMutableList()
+      current.add(
+        item.copy(
+          requestId = cleanReqId,
+          projectId = cleanProjId,
+          projectName = item.projectName.trim().take(80),
+          reason = item.reason.trim().take(150),
+          actorEmail = item.actorEmail.trim().lowercase(Locale.ROOT).take(120),
+          actorName = item.actorName.trim().take(100),
+        )
+      )
+      prefs[KEY_PENDING_APPROVAL_QUEUE_JSON] = encodePendingApprovalQueueJson(current.takeLast(80))
+    }
+  }
+
+  suspend fun removePendingApprovalAction(projectId: String, requestId: String) {
+    val cleanReqId = requestId.trim()
+    val cleanProjId = projectId.trim()
+    dataStore.edit { prefs ->
+      val current = parsePendingApprovalQueueJson(prefs[KEY_PENDING_APPROVAL_QUEUE_JSON])
+        .filterNot { it.requestId == cleanReqId && it.projectId == cleanProjId }
+      prefs[KEY_PENDING_APPROVAL_QUEUE_JSON] = encodePendingApprovalQueueJson(current)
+    }
+  }
+
+  private fun parsePendingApprovalQueueJson(raw: String?): List<PendingApprovalAction> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return try {
+      val arr = JSONArray(raw)
+      val out = mutableListOf<PendingApprovalAction>()
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val reqId = obj.optString("requestId", "").trim()
+        val projId = obj.optString("projectId", "").trim()
+        val action = obj.optString("action", "").trim().uppercase(Locale.ROOT)
+        if (reqId.isBlank() || projId.isBlank() || action !in setOf("APPROVED", "REJECTED")) continue
+        out.add(
+          PendingApprovalAction(
+            requestId = reqId,
+            projectId = projId,
+            projectName = obj.optString("projectName", "").trim(),
+            action = action,
+            reason = obj.optString("reason", "").trim(),
+            queuedAtMillis = obj.optLong("queuedAtMillis", 0L),
+            actorEmail = obj.optString("actorEmail", "").trim(),
+            actorName = obj.optString("actorName", "").trim(),
+          )
+        )
+      }
+      out
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  private fun encodePendingApprovalQueueJson(items: List<PendingApprovalAction>): String {
+    val arr = JSONArray()
+    items.forEach { item ->
+      arr.put(
+        JSONObject().apply {
+          put("requestId", item.requestId)
+          put("projectId", item.projectId)
+          if (item.projectName.isNotBlank()) put("projectName", item.projectName)
+          put("action", item.action)
+          if (item.reason.isNotBlank()) put("reason", item.reason)
+          put("queuedAtMillis", item.queuedAtMillis)
+          if (item.actorEmail.isNotBlank()) put("actorEmail", item.actorEmail)
+          if (item.actorName.isNotBlank()) put("actorName", item.actorName)
+        }
+      )
+    }
+    return arr.toString()
   }
 
   private fun parsePendingTelegramQueueJson(raw: String?): List<PendingTelegramMessage> {
@@ -641,6 +744,7 @@ class AppPreferencesStore(context: Context) {
           showViaje = entry.optBoolean("showViaje", true),
           showCongreso = entry.optBoolean("showCongreso", true),
           showCurso = entry.optBoolean("showCurso", true),
+          showOficina = entry.optBoolean("showOficina", true),
         )
       }
       out
@@ -660,6 +764,7 @@ class AppPreferencesStore(context: Context) {
             put("showViaje", s.showViaje)
             put("showCongreso", s.showCongreso)
             put("showCurso", s.showCurso)
+            put("showOficina", s.showOficina)
           }
         )
       }
@@ -835,9 +940,11 @@ class AppPreferencesStore(context: Context) {
     val KEY_ATT_SHOW_VIAJE = booleanPreferencesKey("attendance_show_viaje")
     val KEY_ATT_SHOW_CONGRESO = booleanPreferencesKey("attendance_show_congreso")
     val KEY_ATT_SHOW_CURSO = booleanPreferencesKey("attendance_show_curso")
+    val KEY_ATT_SHOW_OFICINA = booleanPreferencesKey("attendance_show_oficina")
     val KEY_ATT_USER_SETTINGS_JSON = stringPreferencesKey("attendance_user_settings_json")
     val KEY_LAST_TELEGRAM_DAILY_DATE_KEY = stringPreferencesKey("last_telegram_daily_date_key")
     val KEY_PENDING_TELEGRAM_QUEUE_JSON = stringPreferencesKey("pending_telegram_queue_json")
+    val KEY_PENDING_APPROVAL_QUEUE_JSON = stringPreferencesKey("pending_approval_queue_json")
     val KEY_REMINDER_ENABLED = booleanPreferencesKey("attendance_reminder_enabled")
     val KEY_REMINDER_ENTRY_BEFORE_MIN = intPreferencesKey("attendance_reminder_entry_before_min")
     val KEY_REMINDER_ENTRY_AFTER_MIN = intPreferencesKey("attendance_reminder_entry_after_min")

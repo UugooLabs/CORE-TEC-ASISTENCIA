@@ -563,7 +563,7 @@ function buildConsumablesSheet(lists, projectsById, scopeLabel, generatedLabel) 
   const headers = [
     'Parque / Proyecto', 'N° Turbina', 'Planilla', 'Modalidad',
     'Ítem #', 'Descripción Material', 'Unidad', 'Fecha', 'Cantidad',
-    'Proceso', 'Comentario', 'Registrado por',
+    'Etapa / Parte (Proceso)', 'Comentario', 'Registrado por',
   ];
   const colCount = headers.length;
   let rows = '';
@@ -598,6 +598,9 @@ function buildConsumablesSheet(lists, projectsById, scopeLabel, generatedLabel) 
 
     for (const line of sortedLines) {
       const unitLabel = inventoryUnitMeta(line.unit).shortLabel;
+      const lineStageLabel = Array.isArray(line.assignedStages) && line.assignedStages.length > 0
+        ? line.assignedStages.join(' · ')
+        : '';
       const logs = Array.isArray(line.logs) ? line.logs : [];
       if (logs.length === 0) {
         rows += `<row r="${r}" ht="20" customHeight="1">`;
@@ -610,7 +613,7 @@ function buildConsumablesSheet(lists, projectsById, scopeLabel, generatedLabel) 
         rows += inlineStrCell(7, r, unitLabel, STYLE_BODY_CENTER);
         rows += inlineStrCell(8, r, 'Sin registros', STYLE_BODY_CENTER);
         rows += cleanNumCell(9, r, 0, STYLE_BODY_NUM);
-        rows += inlineStrCell(10, r, '—', STYLE_BODY_CENTER);
+        rows += inlineStrCell(10, r, lineStageLabel || '—', STYLE_BODY_CENTER);
         rows += inlineStrCell(11, r, '', STYLE_BODY_WRAP);
         rows += inlineStrCell(12, r, '—', STYLE_BODY_CENTER);
         rows += '</row>';
@@ -621,6 +624,12 @@ function buildConsumablesSheet(lists, projectsById, scopeLabel, generatedLabel) 
         for (const entry of sortedLogs) {
           const q = Math.max(0, Number(entry.quantity) || 0);
           totalQty += q;
+          const entryStageLabel = (
+            (Array.isArray(entry.assignedStages) && entry.assignedStages.length > 0 ? entry.assignedStages.join(' · ') : '') ||
+            String(entry.processName || '').trim() ||
+            lineStageLabel ||
+            'General'
+          );
           rows += `<row r="${r}" ht="21" customHeight="1">`;
           rows += inlineStrCell(1, r, pName, STYLE_BODY_WRAP);
           rows += inlineStrCell(2, r, list.turbineNumber || '—', STYLE_BODY_CENTER);
@@ -631,7 +640,7 @@ function buildConsumablesSheet(lists, projectsById, scopeLabel, generatedLabel) 
           rows += inlineStrCell(7, r, inventoryUnitMeta(entry.unit || line.unit).shortLabel, STYLE_BODY_CENTER);
           rows += inlineStrCell(8, r, entry.displayDate || entry.dateKey || '—', STYLE_BODY_CENTER);
           rows += cleanNumCell(9, r, q, STYLE_GOOD_NUM);
-          rows += inlineStrCell(10, r, entry.processName || 'General', STYLE_BODY_CENTER);
+          rows += inlineStrCell(10, r, entryStageLabel, STYLE_BODY_CENTER);
           rows += inlineStrCell(11, r, entry.note || '', STYLE_BODY_WRAP);
           rows += inlineStrCell(12, r, entry.recordedByName || entry.recordedByEmail || '—', STYLE_BODY_WRAP);
           rows += '</row>';

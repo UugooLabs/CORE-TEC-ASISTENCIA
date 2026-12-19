@@ -739,11 +739,13 @@ data class UserAttendanceMarkingSetting(
   val showViaje: Boolean = true,
   val showCongreso: Boolean = true,
   val showCurso: Boolean = true,
+  val showOficina: Boolean = true,
 ) {
   fun toFirestoreMap(): Map<String, Any> = mapOf(
     "showViaje" to showViaje,
     "showCongreso" to showCongreso,
     "showCurso" to showCurso,
+    "showOficina" to showOficina,
   )
 }
 
@@ -751,6 +753,7 @@ data class AttendanceMarkingSettings(
   val showViaje: Boolean = true,
   val showCongreso: Boolean = true,
   val showCurso: Boolean = true,
+  val showOficina: Boolean = true,
   val userSettings: Map<String, UserAttendanceMarkingSetting> = emptyMap(),
 ) {
   fun forUser(email: String): UserAttendanceMarkingSetting {
@@ -762,6 +765,7 @@ data class AttendanceMarkingSettings(
       showViaje = showViaje,
       showCongreso = showCongreso,
       showCurso = showCurso,
+      showOficina = showOficina,
     )
   }
 
@@ -773,12 +777,14 @@ data class AttendanceMarkingSettings(
           showViaje = if (setting.showViaje != showViaje) setting.showViaje else prev.showViaje,
           showCongreso = if (setting.showCongreso != showCongreso) setting.showCongreso else prev.showCongreso,
           showCurso = if (setting.showCurso != showCurso) setting.showCurso else prev.showCurso,
+          showOficina = if (setting.showOficina != showOficina) setting.showOficina else prev.showOficina,
         )
       }
       return copy(
         showViaje = setting.showViaje,
         showCongreso = setting.showCongreso,
         showCurso = setting.showCurso,
+        showOficina = setting.showOficina,
         userSettings = next,
       )
     }
@@ -788,7 +794,12 @@ data class AttendanceMarkingSettings(
   }
 
   fun disabledForAll(emails: Collection<String>): AttendanceMarkingSettings {
-    val allOff = UserAttendanceMarkingSetting(showViaje = false, showCongreso = false, showCurso = false)
+    val allOff = UserAttendanceMarkingSetting(
+      showViaje = false,
+      showCongreso = false,
+      showCurso = false,
+      showOficina = false,
+    )
     val next = userSettings.toMutableMap()
     next.keys.forEach { k -> next[k] = allOff }
     emails.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.forEach { em ->
@@ -798,6 +809,7 @@ data class AttendanceMarkingSettings(
       showViaje = false,
       showCongreso = false,
       showCurso = false,
+      showOficina = false,
       userSettings = next,
     )
   }
@@ -808,6 +820,7 @@ data class AttendanceMarkingSettings(
       AttendanceWorkType.VIAJE -> resolved.showViaje
       AttendanceWorkType.CONGRESO -> resolved.showCongreso
       AttendanceWorkType.CURSO -> resolved.showCurso
+      AttendanceWorkType.OFICINA -> resolved.showOficina
       else -> true
     }
   }
@@ -816,6 +829,7 @@ data class AttendanceMarkingSettings(
     put("showViaje", showViaje)
     put("showCongreso", showCongreso)
     put("showCurso", showCurso)
+    put("showOficina", showOficina)
     if (userSettings.isNotEmpty()) {
       put("userSettings", userSettings.mapValues { (_, v) -> v.toFirestoreMap() })
     }
@@ -863,12 +877,21 @@ enum class AttendanceWorkType(
       includeProyecto: Boolean = true,
       markingSettings: AttendanceMarkingSettings = AttendanceMarkingSettings(),
       userEmail: String = "",
+      includeOficina: Boolean = false,
     ): List<AttendanceWorkType> =
       when {
         isCorporateSolo -> corporateSoloTypes
         isBodegueroSolo -> bodegueroSoloTypes
-        includeProyecto -> listOf(PROYECTO, BODEGA, VIAJE, CURSO, CONGRESO)
-        else -> todaySelectableFixedTypes
+        includeProyecto -> if (includeOficina) {
+          listOf(PROYECTO, OFICINA, BODEGA, VIAJE, CURSO, CONGRESO)
+        } else {
+          listOf(PROYECTO, BODEGA, VIAJE, CURSO, CONGRESO)
+        }
+        else -> if (includeOficina) {
+          listOf(OFICINA, BODEGA, VIAJE, CURSO, CONGRESO)
+        } else {
+          todaySelectableFixedTypes
+        }
       }.filter { markingSettings.isWorkTypeEnabled(it, userEmail) }
 
     fun pastSelectableTypesFor(
@@ -876,10 +899,12 @@ enum class AttendanceWorkType(
       userEmail: String = "",
       isCorporateSolo: Boolean = false,
       isBodegueroSolo: Boolean = false,
+      includeOficina: Boolean = false,
     ): List<AttendanceWorkType> =
       when {
         isCorporateSolo -> corporateSoloTypes
         isBodegueroSolo -> bodegueroSoloTypes
+        includeOficina -> listOf(PROYECTO, OFICINA, BODEGA, VIAJE, CURSO, CONGRESO)
         else -> pastSelectableTypes
       }.filter { markingSettings.isWorkTypeEnabled(it, userEmail) }
 
@@ -912,6 +937,8 @@ data class AttendanceRecord(
   val markedByEmail: String = "",
   val markedByName: String = "",
   val markedAtMillis: Long = 0L,
+  val approvedByEmail: String = "",
+  val approvedByName: String = "",
   val projectId: String = "",
   val projectName: String = "",
   val projectCode: String = "",
@@ -1114,6 +1141,11 @@ enum class ApprovalStatus(val label: String) {
     fun fromRaw(raw: String): ApprovalStatus =
       entries.firstOrNull { it.name == raw.trim().uppercase(Locale.ROOT) } ?: PENDING
   }
+}
+
+enum class ApprovalResolutionStatus {
+  RESOLVED,
+  ALREADY_RESOLVED,
 }
 
 @Keep
@@ -1466,6 +1498,50 @@ fun resolveProfileDisplayName(
     return cleanEmail.substringBefore("@").ifBlank { "Usuario" }
   }
   return cleanEmail.ifBlank { "Usuario" }
+}
+
+fun resolveAttendanceApproverDisplay(
+  record: AttendanceRecord,
+  approvalRequests: List<AttendanceApprovalRequest> = emptyList(),
+  workerProfiles: List<WorkerProfile> = emptyList(),
+  projects: List<Project> = emptyList(),
+): String {
+  val directEmail = record.approvedByEmail.trim().lowercase(Locale.ROOT)
+  val directName = record.approvedByName.trim()
+  if (directEmail.isNotBlank() || directName.isNotBlank()) {
+    return resolveProfileDisplayName(
+      email = directEmail,
+      fallbackName = directName,
+      workerProfiles = workerProfiles,
+      projects = projects,
+    )
+  }
+  val recTargetEmail = record.normalizedEmail
+  val matchedApproval = approvalRequests
+    .asSequence()
+    .filter { req ->
+      req.resolvedStatus == ApprovalStatus.APPROVED &&
+        req.projectId == record.projectId &&
+        (
+          (req.targetRecordId.isNotBlank() && req.targetRecordId.trim() == record.id) ||
+            (recTargetEmail.isNotBlank() &&
+              req.targetUserEmail.trim().lowercase(Locale.ROOT) == recTargetEmail &&
+              req.dateKey == record.dateKey)
+          )
+    }
+    .sortedByDescending { it.resolvedAtMillis }
+    .firstOrNull()
+  if (matchedApproval != null &&
+    (matchedApproval.resolvedByEmail.isNotBlank() || matchedApproval.resolvedByName.isNotBlank())
+  ) {
+    return resolveProfileDisplayName(
+      email = matchedApproval.resolvedByEmail,
+      fallbackName = matchedApproval.resolvedByName,
+      workerProfiles = workerProfiles,
+      projects = projects,
+    )
+  }
+  return "—"
 }
 
 data class AttendanceOvertimeBreakdown(
@@ -4657,6 +4733,53 @@ data class InventoryBrand(
   @ServerTimestamp val updatedAt: Timestamp? = null,
 )
 
+fun normalizeConsumableAssignedStages(raw: List<String>): List<String> =
+  raw.map { it.trim().take(80) }
+    .filter { it.isNotBlank() }
+    .distinctBy { it.lowercase(Locale.ROOT) }
+    .take(20)
+
+data class ConsumableAssignableScope(
+  val categoryTitle: String,
+  val itemSingular: String,
+  val options: List<String>,
+)
+
+fun resolveConsumableAssignableScope(
+  project: Project?,
+  projectTasks: List<ProjectTask> = emptyList(),
+): ConsumableAssignableScope {
+  val taskStageNames = projectTasks
+    .flatMap { it.stages }
+    .mapNotNull { st -> st.name.trim().take(80).takeIf { it.isNotBlank() } }
+  val (title, singular, defaults) = when (project?.resolvedType) {
+    ProjectType.LIMPIEZA -> Triple(
+      "Partes de la turbina",
+      "Parte",
+      DefaultFieldPresets.cleaningParts,
+    )
+    ProjectType.REPARACION -> Triple(
+      "Etapas de reparación",
+      "Etapa",
+      DefaultFieldPresets.repairStages,
+    )
+    else -> Triple(
+      "Etapas / Procesos",
+      "Etapa",
+      DefaultFieldPresets.repairStages,
+    )
+  }
+  val merged = (taskStageNames + defaults)
+    .map { it.trim().take(80) }
+    .filter { it.isNotBlank() }
+    .distinctBy { it.lowercase(Locale.ROOT) }
+  return ConsumableAssignableScope(
+    categoryTitle = title,
+    itemSingular = singular,
+    options = merged,
+  )
+}
+
 @Keep
 @IgnoreExtraProperties
 data class ConsumableUsageEntry(
@@ -4666,6 +4789,7 @@ data class ConsumableUsageEntry(
   val quantity: Double = 0.0,
   val unit: String = InventoryUnit.UNID.code,
   val processName: String = "",
+  val assignedStages: List<String> = emptyList(),
   val note: String = "",
   val recordedByEmail: String = "",
   val recordedByName: String = "",
@@ -4675,13 +4799,25 @@ data class ConsumableUsageEntry(
   val resolvedUnit: InventoryUnit
     get() = InventoryUnit.fromRaw(unit)
 
+  @get:Exclude
+  val resolvedAssignedLabels: List<String>
+    get() {
+      val clean = normalizeConsumableAssignedStages(assignedStages)
+      if (clean.isNotEmpty()) return clean
+      val raw = processName.trim()
+      return if (raw.isBlank()) emptyList() else listOf(raw)
+    }
+
   fun toMap(): Map<String, Any> = buildMap {
+    val cleanStages = normalizeConsumableAssignedStages(assignedStages)
+    val cleanProcess = processName.trim().ifBlank { cleanStages.joinToString(" · ") }.take(80)
     put("id", id.trim().take(64))
     put("dateKey", dateKey.trim().take(16))
     put("displayDate", displayDate.trim().take(24))
     put("quantity", quantity.coerceAtLeast(0.0))
     put("unit", InventoryUnit.fromRaw(unit).code)
-    put("processName", processName.trim().take(80))
+    put("processName", cleanProcess)
+    if (cleanStages.isNotEmpty()) put("assignedStages", cleanStages)
     val cleanNote = note.trim().take(160)
     if (cleanNote.isNotEmpty()) put("note", cleanNote)
     put("recordedByEmail", recordedByEmail.trim().lowercase(Locale.ROOT).take(120))
@@ -4701,6 +4837,7 @@ data class ConsumableListLineItem(
   val brand: String = "",
   val photoUrl: String = "",
   val unit: String = InventoryUnit.UNID.code,
+  val assignedStages: List<String> = emptyList(),
   val logs: List<ConsumableUsageEntry> = emptyList(),
 ) {
   @get:Exclude
@@ -4708,20 +4845,26 @@ data class ConsumableListLineItem(
     get() = InventoryUnit.fromRaw(unit)
 
   @get:Exclude
+  val resolvedAssignedStages: List<String>
+    get() = normalizeConsumableAssignedStages(assignedStages)
+
+  @get:Exclude
   val totalConsumed: Double
     get() = logs.sumOf { it.quantity.coerceAtLeast(0.0) }
 
-  fun toMap(): Map<String, Any> = mapOf(
-    "id" to id.trim().take(64),
-    "seqOrder" to seqOrder.coerceAtLeast(1),
-    "inventoryItemId" to inventoryItemId.trim().take(128),
-    "name" to name.trim().take(80),
-    "code" to code.trim().take(40),
-    "brand" to brand.trim().take(60),
-    "photoUrl" to photoUrl.trim().take(25_000),
-    "unit" to InventoryUnit.fromRaw(unit).code,
-    "logs" to logs.take(250).map { it.toMap() },
-  )
+  fun toMap(): Map<String, Any> = buildMap {
+    put("id", id.trim().take(64))
+    put("seqOrder", seqOrder.coerceAtLeast(1))
+    put("inventoryItemId", inventoryItemId.trim().take(128))
+    put("name", name.trim().take(80))
+    put("code", code.trim().take(40))
+    put("brand", brand.trim().take(60))
+    put("photoUrl", photoUrl.trim().take(25_000))
+    put("unit", InventoryUnit.fromRaw(unit).code)
+    val cleanStages = normalizeConsumableAssignedStages(assignedStages)
+    if (cleanStages.isNotEmpty()) put("assignedStages", cleanStages)
+    put("logs", logs.take(250).map { it.toMap() })
+  }
 }
 
 @Keep
@@ -4793,6 +4936,7 @@ data class ConsumableDailyDraftInput(
   val lineItemId: String,
   val quantity: Double,
   val processName: String = "",
+  val assignedStages: List<String> = emptyList(),
   val note: String = "",
 )
 

@@ -343,15 +343,17 @@ service cloud.firestore {
       return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
              data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.userEmail is string && data.userEmail.size() >= 1 && data.userEmail.size() <= 120 &&
-             (!('userCode' in data) || (data.userCode is string && data.userCode.size() <= 30)) &&
              data.userName is string && data.userName.size() <= 100 &&
-             (!('markedByEmail' in data) || (data.markedByEmail is string && data.markedByEmail.size() <= 120)) &&
-             (!('markedByName' in data) || (data.markedByName is string && data.markedByName.size() <= 100)) &&
+             data.get('userCode', '') is string && data.get('userCode', '').size() <= 30 &&
+             data.get('markedByEmail', '') is string && data.get('markedByEmail', '').size() <= 120 &&
+             data.get('markedByName', '') is string && data.get('markedByName', '').size() <= 100 &&
              (!('markedAtMillis' in data) || (data.markedAtMillis is int && data.markedAtMillis >= 0)) &&
+             data.get('approvedByEmail', '') is string && data.get('approvedByEmail', '').size() <= 120 &&
+             data.get('approvedByName', '') is string && data.get('approvedByName', '').size() <= 100 &&
              data.projectId is string && data.projectId == projectId &&
              data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 80 &&
-             (!('projectCode' in data) || (data.projectCode is string && data.projectCode.size() <= 30)) &&
-             (!('customActivityId' in data) || (data.customActivityId is string && data.customActivityId.size() <= 64)) &&
+             data.get('projectCode', '') is string && data.get('projectCode', '').size() <= 30 &&
+             data.get('customActivityId', '') is string && data.get('customActivityId', '').size() <= 64 &&
              (!('workType' in data) || (data.workType in ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'])) &&
              (!('modality' in data) || (
                data.modality in ['NORMAL', 'STANDBY'] &&
@@ -361,7 +363,7 @@ service cloud.firestore {
              data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
-             isValidOptionalEmailList(data, 'adminEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'adminEmails') &&
              data.dateKey is string && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
              data.displayDate is string && data.displayDate.size() >= 8 && data.displayDate.size() <= 20 &&
              data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
@@ -380,8 +382,10 @@ service cloud.firestore {
     }
 
     function isValidAttendanceUpdate(data) {
-      return (!('userCode' in data) || (data.userCode is string && data.userCode.size() <= 30)) &&
-             (!('customActivityId' in data) || (data.customActivityId is string && data.customActivityId.size() <= 64)) &&
+      return data.get('userCode', '') is string && data.get('userCode', '').size() <= 30 &&
+             data.get('approvedByEmail', '') is string && data.get('approvedByEmail', '').size() <= 120 &&
+             data.get('approvedByName', '') is string && data.get('approvedByName', '').size() <= 100 &&
+             data.get('customActivityId', '') is string && data.get('customActivityId', '').size() <= 64 &&
              (!('workType' in data) || (data.workType in ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'])) &&
              (!('modality' in data) || (
                data.modality in ['NORMAL', 'STANDBY'] &&
@@ -391,7 +395,7 @@ service cloud.firestore {
              data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
-             isValidOptionalEmailList(data, 'adminEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'adminEmails') &&
              data.dateKey is string && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
              data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
              isValidTimeOrEmpty(data.entryTime) &&
@@ -464,7 +468,7 @@ service cloud.firestore {
              data.editorEmails is list && data.editorEmails.size() >= 1 && data.editorEmails.size() <= 100 &&
              isValidOptionalEmailListAllowEmpty(data, 'bodegueroEmails') &&
              isValidOptionalEmailListAllowEmpty(data, 'supervisorEmails') &&
-             isValidOptionalEmailList(data, 'adminEmails') &&
+             isValidOptionalEmailListAllowEmpty(data, 'adminEmails') &&
              data.requestType in ['ENTRY', 'MANUAL_ENTRY', 'PAST_DATE', 'EDIT_ATTENDANCE', 'DELETE_ATTENDANCE'] &&
              data.status in ['PENDING', 'APPROVED', 'REJECTED'] &&
              data.requesterEmail is string && data.requesterEmail.size() >= 3 && data.requesterEmail.size() <= 120 &&
@@ -545,26 +549,58 @@ service cloud.firestore {
              d.adminTiers.get(em, 'NORMAL') == 'CORPORATE';
     }
 
-    function isProjectApproverAdmin(projId, childData) {
-      return isProjectAdmin(childData) &&
-             (
-               childData.ownerId == request.auth.uid ||
-               (
-                 exists(/databases/$(database)/documents/projects/$(projId)) &&
-                 !isProjectCorporateAdmin(get(/databases/$(database)/documents/projects/$(projId)).data)
-               )
-             );
+    function isProjectCorporateAdminByData(pData, em) {
+      return pData.ownerId != request.auth.uid &&
+             ('adminTiers' in pData) &&
+             pData.adminTiers is map &&
+             pData.adminTiers.get(em, 'NORMAL') == 'CORPORATE';
+    }
+
+    function isAttendanceApproverDisabledForEmail(em) {
+      return exists(/databases/$(database)/documents/workspaceConfig/admins) &&
+             hasEmailInAdminList(get(/databases/$(database)/documents/workspaceConfig/admins).data, 'disabledAttendanceApproverEmails', em);
     }
 
     function isAttendanceApproverDisabled() {
-      let path = /databases/$(database)/documents/workspaceConfig/admins;
-      return hasVerifiedEmail() &&
-             exists(path) &&
-             hasEmailInAdminList(get(path).data, 'disabledAttendanceApproverEmails', userEmail());
+      return hasVerifiedEmail() && isAttendanceApproverDisabledForEmail(userEmail());
+    }
+
+    function isProjectApproverWithParentData(pData, childData, em) {
+      return !isProjectCorporateAdminByData(pData, em) &&
+             (
+               childData.ownerId == request.auth.uid ||
+               pData.ownerId == request.auth.uid ||
+               isVerifiedProjectAdmin(childData, em) ||
+               isVerifiedProjectAdmin(pData, em)
+             );
+    }
+
+    function isProjectApproverAdmin(projId, childData) {
+      return isSignedIn() && (
+        childData.ownerId == request.auth.uid ||
+        (
+          hasVerifiedEmail() &&
+          exists(/databases/$(database)/documents/projects/$(projId)) &&
+          isProjectApproverWithParentData(get(/databases/$(database)/documents/projects/$(projId)).data, childData, userEmail())
+        )
+      );
+    }
+
+    function isProjectAttendanceApproverWithParent(pData, childData, em) {
+      return !isAttendanceApproverDisabledForEmail(em) &&
+             isProjectApproverWithParentData(pData, childData, em);
     }
 
     function isProjectAttendanceApprover(projId, childData) {
-      return isProjectApproverAdmin(projId, childData) && !isAttendanceApproverDisabled();
+      return hasVerifiedEmail() &&
+             !isAttendanceApproverDisabledForEmail(userEmail()) &&
+             isProjectApproverAdmin(projId, childData);
+    }
+
+    function isAttendanceActorOrMember(res) {
+      return (request.auth != null && res.userId == request.auth.uid) ||
+             isProjectMember(res) ||
+             (hasVerifiedEmail() && res.userEmail == userEmail());
     }
 
     function isProjectSupervisor(data) {
@@ -771,26 +807,66 @@ service cloud.firestore {
 
       match /attendance/{attendanceId} {
         allow get: if isValidId(projectId) && isValidId(attendanceId) && (
-          (resource != null && (isProjectMember(existing()) || existing().userId == request.auth.uid || (hasVerifiedEmail() && existing().userEmail == userEmail()))) ||
+          (resource != null && (isProjectMember(existing()) || isVerifiedProjectAdmin(existing(), userEmail()) || existing().userId == request.auth.uid || (hasVerifiedEmail() && existing().userEmail == userEmail()))) ||
           (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
         );
-        allow list: if isValidId(projectId) && hasVerifiedEmail() && (userEmail() in existing().memberEmails || existing().userEmail == userEmail());
+        allow list: if isValidId(projectId) && hasVerifiedEmail() && (
+          userEmail() in existing().memberEmails ||
+          isVerifiedProjectAdmin(existing(), userEmail()) ||
+          existing().userEmail == userEmail()
+        );
+
+        function canCreateProjectAttendanceWithParent(projectId, req, proj, em) {
+          return req.keys().hasAll(['ownerId', 'userId', 'userEmail', 'userName', 'projectId', 'projectName', 'memberEmails', 'editorEmails', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'exitTime', 'note', 'createdAt', 'updatedAt']) &&
+                 req.keys().hasOnly(['ownerId', 'userId', 'userEmail', 'userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'approvedByEmail', 'approvedByName', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'createdAt', 'updatedAt']) &&
+                 isValidTimestamp(req.createdAt) &&
+                 isValidTimestamp(req.updatedAt) &&
+                 (proj.ownerId == request.auth.uid || em in proj.memberEmails) &&
+                 req.ownerId == proj.ownerId &&
+                 req.memberEmails == proj.memberEmails &&
+                 req.editorEmails == proj.editorEmails &&
+                 (
+                   !('markedByEmail' in req) ||
+                   req.markedByEmail == em ||
+                   isProjectAttendanceApproverWithParent(proj, req, em)
+                 ) &&
+                 isValidAttendanceRecord(req, projectId);
+        }
 
         allow create: if isValidId(projectId) &&
                          isValidId(attendanceId) &&
                          hasVerifiedEmail() &&
-                         incoming().keys().hasAll(['ownerId', 'userId', 'userEmail', 'userName', 'projectId', 'projectName', 'memberEmails', 'editorEmails', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'exitTime', 'note', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['ownerId', 'userId', 'userEmail', 'userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'createdAt', 'updatedAt']) &&
-                         isValidAttendanceRecord(incoming(), projectId) &&
-                         isValidTimestamp(incoming().createdAt) &&
-                         isValidTimestamp(incoming().updatedAt) &&
                          existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
-                         matchesParentMember(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
-                         (
-                           !('markedByEmail' in incoming()) ||
-                           incoming().markedByEmail == userEmail() ||
-                           isProjectAttendanceApprover(projectId, incoming())
+                         canCreateProjectAttendanceWithParent(
+                           projectId,
+                           request.resource.data,
+                           getAfter(/databases/$(database)/documents/projects/$(projectId)).data,
+                           userEmail()
                          );
+
+        function canUpdateProjectAttendanceWithDiff(res, req, diffKeys) {
+          return (
+                   diffKeys.hasOnly(['userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'approvedByEmail', 'approvedByName', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'updatedAt']) &&
+                   isProjectAttendanceApprover(projectId, res)
+                 ) ||
+                 (
+                   diffKeys.hasOnly(['userName', 'userCode', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'markedByEmail', 'markedByName', 'approvedByEmail', 'approvedByName', 'updatedAt']) &&
+                   isProjectAdmin(res)
+                 ) ||
+                 (
+                   (
+                     (
+                       diffKeys.hasOnly(['userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectName', 'projectCode', 'modality', 'displayDate', 'monthKey', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramExitMessageId', 'note', 'updatedAt']) &&
+                       res.exitTime == '' &&
+                       req.entryTime == res.entryTime &&
+                       req.dateKey == res.dateKey &&
+                       (!('workType' in res) || req.workType == res.workType)
+                     ) ||
+                     diffKeys.hasOnly(['telegramEntryMessageId', 'telegramExitMessageId', 'updatedAt'])
+                   ) &&
+                   isAttendanceActorOrMember(res)
+                 );
+        }
 
         allow update: if isValidId(projectId) &&
                          isValidId(attendanceId) &&
@@ -800,31 +876,10 @@ service cloud.firestore {
                          request.resource.data.projectId == resource.data.projectId &&
                          request.resource.data.createdAt == resource.data.createdAt &&
                          isValidTimestamp(request.resource.data.updatedAt) &&
-                         (
-                           // Action 1: Administrativo habilitado (no Corporativo y con aprobación activa) can edit any attendance record field (team fields excluded by hasOnly)
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'updatedAt']) &&
-                             isProjectAttendanceApprover(projectId, resource.data)
-                           ) ||
-                           // Action 2: Non-approver (Corporate Admin, Supervisor, Técnico, Bodeguero, Invitado, o Platinum/Gold sin permiso de aprobar) can ONLY close/add lunch/exit on an open shift (exitTime == ''), NEVER edit already-closed records or mutate entryTime/dateKey/workType
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectName', 'projectCode', 'modality', 'displayDate', 'monthKey', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramExitMessageId', 'note', 'updatedAt']) &&
-                             resource.data.exitTime == '' &&
-                             request.resource.data.entryTime == resource.data.entryTime &&
-                             request.resource.data.dateKey == resource.data.dateKey &&
-                             (!('workType' in resource.data) || request.resource.data.workType == resource.data.workType) &&
-                             (isProjectMember(resource.data) || resource.data.userId == request.auth.uid || (hasVerifiedEmail() && resource.data.userEmail == userEmail()))
-                           ) ||
-                           // Action 3: Admin team, profile name/code sync & email migration sync
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'userCode', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'markedByEmail', 'markedByName', 'updatedAt']) &&
-                             isProjectAdmin(resource.data)
-                           ) ||
-                           // Action 4: Persist Telegram message IDs after sending/updating notification
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['telegramEntryMessageId', 'telegramExitMessageId', 'updatedAt']) &&
-                             (isProjectMember(resource.data) || resource.data.userId == request.auth.uid || (hasVerifiedEmail() && resource.data.userEmail == userEmail()))
-                           )
+                         canUpdateProjectAttendanceWithDiff(
+                           resource.data,
+                           request.resource.data,
+                           request.resource.data.diff(resource.data).affectedKeys()
                          ) &&
                          isValidAttendanceUpdate(request.resource.data);
 
@@ -906,10 +961,15 @@ service cloud.firestore {
 
       match /approvalRequests/{requestId} {
         allow get: if isValidId(projectId) && isValidId(requestId) && (
-          (resource != null && (isProjectMember(existing()) || (hasVerifiedEmail() && (existing().targetUserEmail == userEmail() || existing().requesterEmail == userEmail())))) ||
+          (resource != null && (isProjectMember(existing()) || isVerifiedProjectAdmin(existing(), userEmail()) || (hasVerifiedEmail() && (existing().targetUserEmail == userEmail() || existing().requesterEmail == userEmail())))) ||
           (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
         );
-        allow list: if isValidId(projectId) && hasVerifiedEmail() && (userEmail() in existing().memberEmails || existing().targetUserEmail == userEmail() || existing().requesterEmail == userEmail());
+        allow list: if isValidId(projectId) && hasVerifiedEmail() && (
+          userEmail() in existing().memberEmails ||
+          isVerifiedProjectAdmin(existing(), userEmail()) ||
+          existing().targetUserEmail == userEmail() ||
+          existing().requesterEmail == userEmail()
+        );
 
         allow create: if isValidId(projectId) &&
                          isValidId(requestId) &&
@@ -924,43 +984,49 @@ service cloud.firestore {
                          existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
                          matchesParentMember(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data);
 
+        function canUpdateProjectApprovalRequestWithDiff(res, req, diffKeys, em) {
+          return (
+                   diffKeys.hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
+                   isProjectAdmin(res)
+                 ) ||
+                 (
+                   diffKeys.hasOnly(['exitTime', 'lunchTime', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'updatedAt']) &&
+                   res.status == 'PENDING' &&
+                   req.status == 'PENDING' &&
+                   res.requestType in ['ENTRY', 'MANUAL_ENTRY'] &&
+                   (
+                     res.requesterEmail == em ||
+                     res.targetUserEmail == em ||
+                     (isProjectMember(res) && res.exitTime == '' && req.exitTime != '')
+                   )
+                 ) ||
+                 (
+                   diffKeys.hasOnly(['status', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'resolvedAtMillis', 'updatedAt']) &&
+                   res.status == 'PENDING' &&
+                   req.status in ['APPROVED', 'REJECTED'] &&
+                   req.resolvedByEmail == em &&
+                   isProjectAttendanceApprover(projectId, res)
+                 ) ||
+                 (
+                   diffKeys.hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'userCode', 'targetUserCode', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
+                   req.status == res.status &&
+                   isProjectAttendanceApprover(projectId, res)
+                 );
+        }
+
         allow update: if isValidId(projectId) &&
                          isValidId(requestId) &&
+                         hasVerifiedEmail() &&
                          request.resource.data.ownerId == resource.data.ownerId &&
                          request.resource.data.projectId == resource.data.projectId &&
                          request.resource.data.requestType == resource.data.requestType &&
                          request.resource.data.createdAt == resource.data.createdAt &&
                          isValidTimestamp(request.resource.data.updatedAt) &&
-                         (
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'resolvedAtMillis', 'updatedAt']) &&
-                             resource.data.status == 'PENDING' &&
-                             request.resource.data.status in ['APPROVED', 'REJECTED'] &&
-                             hasVerifiedEmail() &&
-                             request.resource.data.resolvedByEmail == userEmail() &&
-                             isProjectAttendanceApprover(projectId, resource.data)
-                           ) ||
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
-                             isProjectAdmin(resource.data)
-                           ) ||
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'userCode', 'targetUserCode', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'updatedAt']) &&
-                             request.resource.data.status == resource.data.status &&
-                             isProjectAttendanceApprover(projectId, resource.data)
-                           ) ||
-                           (
-                             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['exitTime', 'lunchTime', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'updatedAt']) &&
-                             resource.data.status == 'PENDING' &&
-                             request.resource.data.status == 'PENDING' &&
-                             resource.data.requestType in ['ENTRY', 'MANUAL_ENTRY'] &&
-                             hasVerifiedEmail() &&
-                             (
-                               resource.data.requesterEmail == userEmail() ||
-                               resource.data.targetUserEmail == userEmail() ||
-                               (isProjectMember(resource.data) && resource.data.exitTime == '' && request.resource.data.exitTime != '')
-                             )
-                           )
+                         canUpdateProjectApprovalRequestWithDiff(
+                           resource.data,
+                           request.resource.data,
+                           request.resource.data.diff(resource.data).affectedKeys(),
+                           userEmail()
                          ) &&
                          isValidApprovalRequest(request.resource.data, projectId);
 
@@ -1253,9 +1319,13 @@ service cloud.firestore {
 
     function isWorkspaceApproverAdmin() {
       let path = /databases/$(database)/documents/workspaceConfig/admins;
+      let em = userEmail();
       return hasVerifiedEmail() &&
              exists(path) &&
-             hasEmailInAdminList(get(path).data, 'approverEmails', userEmail());
+             (
+               hasEmailInAdminList(get(path).data, 'approverEmails', em) ||
+               hasEmailInAdminList(get(path).data, 'platinumEmails', em)
+             );
     }
 
     function isWorkspacePlatinumAdmin() {
@@ -1306,26 +1376,46 @@ service cloud.firestore {
              (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120));
     }
 
-    function isStandaloneAdmin(data) {
-      return (hasVerifiedEmail() &&
-             ('adminEmails' in data) &&
+    function isStandaloneDocApproverNotCorp(data, em) {
+      return ('adminEmails' in data) &&
              data.adminEmails is list &&
-             userEmail() in data.adminEmails) ||
-             isWorkspaceApproverAdmin();
+             em in data.adminEmails &&
+             (!('adminTiers' in data) || !(data.adminTiers is map) || data.adminTiers.get(em, 'NORMAL') != 'CORPORATE');
+    }
+
+    function isStandaloneApproverEnabledInDoc(d, data, em) {
+      return !hasEmailInAdminList(d, 'disabledAttendanceApproverEmails', em) &&
+             (
+               isStandaloneDocApproverNotCorp(data, em) ||
+               hasEmailInAdminList(d, 'approverEmails', em) ||
+               hasEmailInAdminList(d, 'platinumEmails', em)
+             );
+    }
+
+    function isStandaloneAdmin(data) {
+      let em = userEmail();
+      return hasVerifiedEmail() && (
+        (('adminEmails' in data) && data.adminEmails is list && em in data.adminEmails) ||
+        isWorkspaceApproverAdmin()
+      );
     }
 
     function isStandaloneApproverAdmin(data) {
-      return (isStandaloneAdmin(data) &&
-             (
-               !('adminTiers' in data) ||
-               !(data.adminTiers is map) ||
-               data.adminTiers.get(userEmail(), 'NORMAL') != 'CORPORATE'
-             )) ||
-             isWorkspaceApproverAdmin();
+      let em = userEmail();
+      return hasVerifiedEmail() && (
+        isStandaloneDocApproverNotCorp(data, em) ||
+        isWorkspaceApproverAdmin()
+      );
+    }
+
+    function isStandaloneAttendanceApproverForEmail(data, em) {
+      return !exists(/databases/$(database)/documents/workspaceConfig/admins) ?
+        isStandaloneDocApproverNotCorp(data, em) :
+        isStandaloneApproverEnabledInDoc(get(/databases/$(database)/documents/workspaceConfig/admins).data, data, em);
     }
 
     function isStandaloneAttendanceApprover(data) {
-      return isStandaloneApproverAdmin(data) && !isAttendanceApproverDisabled();
+      return hasVerifiedEmail() && isStandaloneAttendanceApproverForEmail(data, userEmail());
     }
 
     function isValidTelegramDaily(data) {
@@ -1355,11 +1445,21 @@ service cloud.firestore {
              (!('showViaje' in data) || data.showViaje is bool) &&
              (!('showCongreso' in data) || data.showCongreso is bool) &&
              (!('showCurso' in data) || data.showCurso is bool) &&
+             (!('showOficina' in data) || data.showOficina is bool) &&
              (!('userSettings' in data) || (data.userSettings is map && data.userSettings.size() <= 200)) &&
              (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120));
     }
 
-    // Shared Workspace Config (Schedules, Activity Codes, Daily Telegram Dispatch, App Release & Approver Admins)
+    function isValidWorkspaceExpenseSettings(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.sourceProjectId is string && isValidId(data.sourceProjectId) &&
+             (!('defaultRecipientEmail' in data) || (data.defaultRecipientEmail is string && data.defaultRecipientEmail.size() <= 120)) &&
+             (!('defaultCcEmails' in data) || (data.defaultCcEmails is string && data.defaultCcEmails.size() <= 300)) &&
+             (!('defaultSubjectPrefix' in data) || (data.defaultSubjectPrefix is string && data.defaultSubjectPrefix.size() <= 80)) &&
+             (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120));
+    }
+
+    // Shared Workspace Config (Schedules, Activity Codes, Daily Telegram Dispatch, App Release, Expense Settings & Approver Admins)
     match /workspaceConfig/{configId} {
       allow get: if hasVerifiedEmail() && isValidId(configId);
 
@@ -1376,6 +1476,10 @@ service cloud.firestore {
                          (
                            configId == 'attendanceSettings' &&
                            isWorkspaceApproverAdmin()
+                         ) ||
+                         (
+                           configId == 'expenseSettings' &&
+                           isWorkspacePlatinumAdmin()
                          )
                        ) &&
                        (
@@ -1413,8 +1517,18 @@ service cloud.firestore {
                          (
                            configId == 'attendanceSettings' &&
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'userSettings', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'showOficina', 'userSettings', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidWorkspaceAttendanceSettings(incoming())
+                         ) ||
+                         (
+                           configId == 'expenseSettings' &&
+                           (
+                             isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) ||
+                             isWorkspacePlatinumAdmin()
+                           ) &&
+                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'defaultRecipientEmail', 'defaultCcEmails', 'defaultSubjectPrefix', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceExpenseSettings(incoming())
                          )
                        );
 
@@ -1431,6 +1545,10 @@ service cloud.firestore {
                          (
                            configId == 'attendanceSettings' &&
                            isWorkspaceApproverAdmin()
+                         ) ||
+                         (
+                           configId == 'expenseSettings' &&
+                           isWorkspacePlatinumAdmin()
                          )
                        ) &&
                        (
@@ -1469,8 +1587,17 @@ service cloud.firestore {
                          ) ||
                          (
                            configId == 'attendanceSettings' &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'userSettings', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'showOficina', 'userSettings', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidWorkspaceAttendanceSettings(incoming())
+                         ) ||
+                         (
+                           configId == 'expenseSettings' &&
+                           (
+                             isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) ||
+                             isWorkspacePlatinumAdmin()
+                           ) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'defaultRecipientEmail', 'defaultCcEmails', 'defaultSubjectPrefix', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           isValidWorkspaceExpenseSettings(incoming())
                          )
                        );
     }
@@ -1970,7 +2097,7 @@ service cloud.firestore {
       allow create: if hasVerifiedEmail() &&
                        isValidId(attendanceId) &&
                        incoming().keys().hasAll(['ownerId', 'userId', 'userEmail', 'userName', 'projectId', 'projectName', 'memberEmails', 'editorEmails', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'exitTime', 'note', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['ownerId', 'userId', 'userEmail', 'userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'userId', 'userEmail', 'userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'approvedByEmail', 'approvedByName', 'projectId', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'createdAt', 'updatedAt']) &&
                        incoming().projectId in ['standalone_oficina', 'standalone_bodega'] &&
                        (!('modality' in incoming()) || incoming().modality == 'NORMAL') &&
                        (!('workType' in incoming()) || incoming().workType in ['OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM']) &&
@@ -1979,12 +2106,11 @@ service cloud.firestore {
                        isValidTimestamp(incoming().createdAt) &&
                        isValidTimestamp(incoming().updatedAt) &&
                        (
-                         (incoming().ownerId == request.auth.uid && incoming().userEmail == userEmail()) ||
-                         isStandaloneAttendanceApprover(incoming())
-                       ) &&
-                       (
-                         !('markedByEmail' in incoming()) ||
-                         incoming().markedByEmail == userEmail() ||
+                         (
+                           incoming().ownerId == request.auth.uid &&
+                           incoming().userEmail == userEmail() &&
+                           (!('markedByEmail' in incoming()) || incoming().markedByEmail == userEmail())
+                         ) ||
                          isStandaloneAttendanceApprover(incoming())
                        );
 
@@ -2000,7 +2126,7 @@ service cloud.firestore {
                        isValidAdminTiersMap(request.resource.data) &&
                        (
                          (
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'updatedAt']) &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'userCode', 'markedByEmail', 'markedByName', 'markedAtMillis', 'approvedByEmail', 'approvedByName', 'projectName', 'projectCode', 'customActivityId', 'workType', 'modality', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'entryLat', 'entryLon', 'exitLat', 'exitLon', 'holiday', 'manualTime', 'telegramEntryMessageId', 'telegramExitMessageId', 'note', 'updatedAt']) &&
                            isStandaloneAttendanceApprover(resource.data)
                          ) ||
                          (
@@ -2016,7 +2142,7 @@ service cloud.firestore {
                            (isStandaloneAdmin(resource.data) || resource.data.userEmail == userEmail() || resource.data.userId == request.auth.uid)
                          ) ||
                          (
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'userCode', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'markedByEmail', 'markedByName', 'updatedAt']) &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName', 'userCode', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'markedByEmail', 'markedByName', 'approvedByEmail', 'approvedByName', 'updatedAt']) &&
                            isStandaloneAttendanceApprover(resource.data)
                          ) ||
                          (
@@ -2065,6 +2191,32 @@ service cloud.firestore {
                        isValidTimestamp(incoming().createdAt) &&
                        isValidTimestamp(incoming().updatedAt);
 
+      function canUpdateStandaloneApprovalRequestWithDiff(res, req, diffKeys, em) {
+        return (
+                 diffKeys.hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
+                 (isStandaloneAdmin(res) || res.requesterEmail == em || res.ownerId == request.auth.uid)
+               ) ||
+               (
+                 diffKeys.hasOnly(['exitTime', 'lunchTime', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'updatedAt']) &&
+                 res.status == 'PENDING' &&
+                 req.status == 'PENDING' &&
+                 res.requestType in ['ENTRY', 'MANUAL_ENTRY'] &&
+                 (res.requesterEmail == em || res.targetUserEmail == em || isStandaloneAttendanceApproverForEmail(res, em))
+               ) ||
+               (
+                 diffKeys.hasOnly(['status', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'resolvedAtMillis', 'updatedAt']) &&
+                 res.status == 'PENDING' &&
+                 req.status in ['APPROVED', 'REJECTED'] &&
+                 req.resolvedByEmail == em &&
+                 isStandaloneAttendanceApproverForEmail(res, em)
+               ) ||
+               (
+                 diffKeys.hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'userCode', 'targetUserCode', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
+                 req.status == res.status &&
+                 isStandaloneAttendanceApproverForEmail(res, em)
+               );
+      }
+
       allow update: if hasVerifiedEmail() &&
                        isValidId(requestId) &&
                        request.resource.data.ownerId == resource.data.ownerId &&
@@ -2073,34 +2225,11 @@ service cloud.firestore {
                        request.resource.data.createdAt == resource.data.createdAt &&
                        isValidTimestamp(request.resource.data.updatedAt) &&
                        isValidAdminTiersMap(request.resource.data) &&
-                       (
-                         (
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedByEmail', 'resolvedByName', 'resolvedByRole', 'resolutionNote', 'resolvedAtMillis', 'updatedAt']) &&
-                           resource.data.status == 'PENDING' &&
-                           request.resource.data.status in ['APPROVED', 'REJECTED'] &&
-                           request.resource.data.resolvedByEmail == userEmail() &&
-                           isStandaloneAttendanceApprover(resource.data)
-                         ) ||
-                         (
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
-                           (isStandaloneAdmin(resource.data) || resource.data.requesterEmail == userEmail() || resource.data.ownerId == request.auth.uid)
-                         ) ||
-                         (
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requesterEmail', 'requesterName', 'targetUserEmail', 'targetUserName', 'userCode', 'targetUserCode', 'resolvedByEmail', 'resolvedByName', 'memberEmails', 'editorEmails', 'bodegueroEmails', 'supervisorEmails', 'adminEmails', 'adminTiers', 'updatedAt']) &&
-                           request.resource.data.status == resource.data.status &&
-                           isStandaloneAttendanceApprover(resource.data)
-                         ) ||
-                         (
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['exitTime', 'lunchTime', 'holiday', 'manualTime', 'latitude', 'longitude', 'note', 'updatedAt']) &&
-                           resource.data.status == 'PENDING' &&
-                           request.resource.data.status == 'PENDING' &&
-                           resource.data.requestType in ['ENTRY', 'MANUAL_ENTRY'] &&
-                           (
-                             resource.data.requesterEmail == userEmail() ||
-                             resource.data.targetUserEmail == userEmail() ||
-                             isStandaloneAttendanceApprover(resource.data)
-                           )
-                         )
+                       canUpdateStandaloneApprovalRequestWithDiff(
+                         resource.data,
+                         request.resource.data,
+                         request.resource.data.diff(resource.data).affectedKeys(),
+                         userEmail()
                        ) &&
                        isValidApprovalRequest(request.resource.data, request.resource.data.projectId);
 
@@ -2194,6 +2323,77 @@ service cloud.firestore {
                          existsAfter(/databases/$(database)/documents/users/$(userId)/backups/$(backupId));
         allow delete: if isOwner(userId) && isValidId(backupId) && isValidId(snapshotId);
       }
+    }
+
+    // Per-user Expense Profile (saved signature, RUT, Cargo) & Expense Reports (Rendiciones de Gastos)
+    function isValidUserExpenseProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             (!('workerName' in data) || (data.workerName is string && data.workerName.size() <= 100)) &&
+             (!('workerRut' in data) || (data.workerRut is string && data.workerRut.size() <= 30)) &&
+             (!('workerRole' in data) || (data.workerRole is string && data.workerRole.size() <= 80)) &&
+             (!('signatureDataUrl' in data) || (data.signatureDataUrl is string && data.signatureDataUrl.size() <= 450000 && (data.signatureDataUrl == '' || data.signatureDataUrl.matches('^data:image/png;base64,[A-Za-z0-9+/=]+$')))) &&
+             (!('updatedAtMillis' in data) || (data.updatedAtMillis is int && data.updatedAtMillis >= 0));
+    }
+
+    function isValidExpenseReport(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.userEmail is string && data.userEmail.size() >= 1 && data.userEmail.size() <= 120 &&
+             (!('workerName' in data) || (data.workerName is string && data.workerName.size() <= 100)) &&
+             (!('workerRut' in data) || (data.workerRut is string && data.workerRut.size() <= 30)) &&
+             (!('workerRole' in data) || (data.workerRole is string && data.workerRole.size() <= 80)) &&
+             (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128)) &&
+             (!('projectName' in data) || (data.projectName is string && data.projectName.size() <= 120)) &&
+             (!('periodFrom' in data) || isValidOptionalIsoDate(data.periodFrom)) &&
+             (!('periodTo' in data) || isValidOptionalIsoDate(data.periodTo)) &&
+             (!('submissionDate' in data) || isValidOptionalIsoDate(data.submissionDate)) &&
+             (data.advanceAmount is int || data.advanceAmount is float) && data.advanceAmount >= 0 && data.advanceAmount <= 1000000000 &&
+             data.items is list && data.items.size() <= 200 &&
+             (!('includeSignature' in data) || data.includeSignature is bool) &&
+             (data.totalAmount is int || data.totalAmount is float) && data.totalAmount >= 0 && data.totalAmount <= 1000000000 &&
+             data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 200 &&
+             data.status in ['BORRADOR', 'ENVIADA'] &&
+             (!('sentToEmail' in data) || (data.sentToEmail is string && data.sentToEmail.size() <= 160)) &&
+             (!('sentAtMillis' in data) || (data.sentAtMillis is int && data.sentAtMillis >= 0));
+    }
+
+    match /users/{userId}/expenseProfile/{profileDocId} {
+      allow get: if isOwner(userId) && profileDocId == 'default';
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       profileDocId == 'default' &&
+                       incoming().keys().hasAll(['userId', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'workerName', 'workerRut', 'workerRole', 'signatureDataUrl', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                       isValidUserExpenseProfile(incoming(), userId) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isOwner(userId) &&
+                       profileDocId == 'default' &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().keys().hasOnly(['userId', 'workerName', 'workerRut', 'workerRole', 'signatureDataUrl', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                       isValidUserExpenseProfile(incoming(), userId) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if isOwner(userId) && profileDocId == 'default';
+    }
+
+    match /users/{userId}/expenseReports/{reportId} {
+      allow get: if isOwner(userId) && isValidId(reportId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidId(reportId) &&
+                       incoming().keys().hasAll(['userId', 'userEmail', 'advanceAmount', 'items', 'totalAmount', 'itemCount', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'userEmail', 'workerName', 'workerRut', 'workerRole', 'projectId', 'projectName', 'periodFrom', 'periodTo', 'submissionDate', 'advanceAmount', 'items', 'includeSignature', 'totalAmount', 'itemCount', 'status', 'sentToEmail', 'sentAtMillis', 'createdAt', 'updatedAt']) &&
+                       isValidExpenseReport(incoming(), userId) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isOwner(userId) &&
+                       isValidId(reportId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().keys().hasOnly(['userId', 'userEmail', 'workerName', 'workerRut', 'workerRole', 'projectId', 'projectName', 'periodFrom', 'periodTo', 'submissionDate', 'advanceAmount', 'items', 'includeSignature', 'totalAmount', 'itemCount', 'status', 'sentToEmail', 'sentAtMillis', 'createdAt', 'updatedAt']) &&
+                       isValidExpenseReport(incoming(), userId) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if isOwner(userId) && isValidId(reportId);
     }
 
     // Legacy per-user projects path kept read/delete-safe for transparent migration
