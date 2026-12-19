@@ -243,7 +243,7 @@ fun ProfileScreen(
   val expenseAuthorizations by viewModel.expenseAuthorizationsState.collectAsStateWithLifecycle()
   val pendingExpenseAuthCount = remember(expenseAuthorizations, userEmail) {
     val cleanSelf = userEmail.trim().lowercase(Locale.ROOT)
-    expenseAuthorizations.count { auth ->
+    com.example.model.deduplicateExpenseAuthorizations(expenseAuthorizations).count { auth ->
       auth.approverEmail.equals(cleanSelf, ignoreCase = true) &&
         auth.resolvedStatus == com.example.model.ExpenseAuthorizationStatus.PENDIENTE
     }

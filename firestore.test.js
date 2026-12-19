@@ -5311,11 +5311,125 @@ test("Rendición de Gastos: Platinum-only workspaceConfig/expenseSettings and pe
       updatedAt: new Date(Date.now() - 100),
     })
   );
+  // Requester can resend (reset OBSERVADA -> PENDIENTE) on the same authorization document (no duplicates)
+  await assertSucceeds(
+    daveDb.collection("expenseAuthorizations").doc("auth_valid_1").update({
+      status: "PENDIENTE",
+      approverEmail: ALICE_EMAIL,
+      approverUid: "",
+      approverName: "Alice Platinum",
+      approverRole: "Administrativo Platinum",
+      approverSignatureDataUrl: "",
+      resolvedDateIso: "",
+      resolutionComment: "",
+      resolvedAtMillis: 0,
+      requestedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 50),
+    })
+  );
+  // Newly assigned approver (Alice) approves it -> APROBADA
+  await assertSucceeds(
+    aliceDb.collection("expenseAuthorizations").doc("auth_valid_1").update({
+      status: "APROBADA",
+      approverUid: ALICE_UID,
+      approverName: "Alice Platinum",
+      approverSignatureDataUrl: samplePng,
+      resolvedDateIso: "2026-12-19",
+      resolutionComment: "",
+      resolvedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 20),
+    })
+  );
+  // Once APROBADA, requester CANNOT reset back to PENDIENTE
+  await assertFails(
+    daveDb.collection("expenseAuthorizations").doc("auth_valid_1").update({
+      status: "PENDIENTE",
+      approverEmail: BOB_EMAIL,
+      approverSignatureDataUrl: "",
+      resolvedDateIso: "",
+      resolutionComment: "",
+      resolvedAtMillis: 0,
+      requestedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 10),
+    })
+  );
   await assertSucceeds(
     daveDb.collection("expenseAuthorizations").doc("auth_valid_1").get()
   );
   await assertSucceeds(
     daveDb.collection("expenseAuthorizations").doc("auth_valid_1").delete()
+  );
+
+  // 6. Permanent receipt photo subcollection under users/{uid}/expenseReports/{reportId}/photos/{photoId}
+  await assertSucceeds(
+    daveDb.collection("users").doc(DAVE_UID).collection("expenseReports").doc("rep_photos_1").set({
+      ...validReport,
+    })
+  );
+  const validPhotoPayload = {
+    id: "ph_1",
+    reportId: "rep_photos_1",
+    itemNumber: 1,
+    fileName: "Comprobante_N1_parque.jpg",
+    imageBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    capturedAtMillis: Date.now(),
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  await assertSucceeds(
+    daveDb
+      .collection("users")
+      .doc(DAVE_UID)
+      .collection("expenseReports")
+      .doc("rep_photos_1")
+      .collection("photos")
+      .doc("ph_1")
+      .set(validPhotoPayload)
+  );
+  await assertSucceeds(
+    daveDb
+      .collection("users")
+      .doc(DAVE_UID)
+      .collection("expenseReports")
+      .doc("rep_photos_1")
+      .collection("photos")
+      .doc("ph_1")
+      .get()
+  );
+  // Cross-user read/write on photos denied
+  await assertFails(
+    aliceDb
+      .collection("users")
+      .doc(DAVE_UID)
+      .collection("expenseReports")
+      .doc("rep_photos_1")
+      .collection("photos")
+      .doc("ph_1")
+      .get()
+  );
+  // ReportId mismatch denied
+  await assertFails(
+    daveDb
+      .collection("users")
+      .doc(DAVE_UID)
+      .collection("expenseReports")
+      .doc("rep_photos_1")
+      .collection("photos")
+      .doc("ph_bad")
+      .set({ ...validPhotoPayload, id: "ph_bad", reportId: "other_report" })
+  );
+  await assertSucceeds(
+    daveDb
+      .collection("users")
+      .doc(DAVE_UID)
+      .collection("expenseReports")
+      .doc("rep_photos_1")
+      .collection("photos")
+      .doc("ph_1")
+      .delete()
+  );
+  await assertSucceeds(
+    daveDb.collection("users").doc(DAVE_UID).collection("expenseReports").doc("rep_photos_1").delete()
   );
 });
 

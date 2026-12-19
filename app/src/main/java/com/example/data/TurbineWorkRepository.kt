@@ -61,10 +61,12 @@ import com.example.model.TaskVoiceNote
 import com.example.model.UserAttendanceMarkingSetting
 import com.example.model.WorkerProfile
 import com.example.model.WorkerProjectAssignment
+import com.example.model.CloudExpenseReceiptPhoto
 import com.example.model.ExpenseAuthorizationRequest
 import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseCategory
 import com.example.model.ExpenseDocumentType
+import com.example.model.ExpenseReceiptPhoto
 import com.example.model.ExpenseReport
 import com.example.model.ExpenseReportItem
 import com.example.model.ExpenseReportStatus
@@ -73,6 +75,7 @@ import com.example.model.WorkspaceAdminsConfig
 import com.example.model.WorkspaceCodeCatalog
 import com.example.model.WorkspaceExpenseSettings
 import com.example.model.currentTodayDateKey
+import com.example.model.deduplicateExpenseAuthorizations
 import com.example.model.attendanceDocId
 import com.example.model.attendanceMemberKeyId
 import com.example.model.calculateHoistPercent
@@ -10370,6 +10373,9 @@ class TurbineWorkRepository(
   private fun userExpenseReportsCollection(uid: String) =
     db.collection("users").document(uid).collection("expenseReports")
 
+  private fun userExpenseReportPhotosCollection(uid: String, reportId: String) =
+    userExpenseReportsCollection(uid).document(reportId).collection("photos")
+
   private fun expenseAuthorizationsCollection() =
     db.collection("expenseAuthorizations")
 
@@ -10688,12 +10694,121 @@ class TurbineWorkRepository(
     if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("ID de rendición inválido."))
     val path = "users/$uid/expenseReports/$cleanId"
     return try {
+      runCatching {
+        val photosSnap = userExpenseReportPhotosCollection(uid, cleanId).get().await()
+        photosSnap.documents.forEach { d -> d.reference.delete().awaitQueued() }
+      }
       userExpenseReportsCollection(uid).document(cleanId).delete().awaitQueued()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun saveExpenseReceiptPhotoToCloud(
+    reportId: String,
+    photo: ExpenseReceiptPhoto,
+    imageBase64: String,
+  ): Result<Unit> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val cleanReportId = reportId.trim().take(128)
+    val cleanPhotoId = photo.id.trim().take(128)
+    if (cleanReportId.isBlank() || cleanPhotoId.isBlank()) {
+      return Result.failure(IllegalArgumentException("Identificador de foto o rendición inválido."))
+    }
+    if (imageBase64.length !in 20..800_000) {
+      return Result.failure(IllegalArgumentException("La imagen comprimida excede el límite permitido."))
+    }
+    val path = "users/$uid/expenseReports/$cleanReportId/photos/$cleanPhotoId"
+    return try {
+      val docRef = userExpenseReportPhotosCollection(uid, cleanReportId).document(cleanPhotoId)
+      val existing = getDocumentCacheFirstOrNull(docRef)
+      if (existing?.exists() == true) {
+        docRef.update(
+          mapOf(
+            "id" to cleanPhotoId,
+            "reportId" to cleanReportId,
+            "itemNumber" to photo.itemNumber.coerceIn(1, 999),
+            "fileName" to photo.fileName.trim().ifBlank { "Comprobante_N${photo.itemNumber}.jpg" }.take(180),
+            "imageBase64" to imageBase64,
+            "capturedAtMillis" to photo.capturedAtMillis.coerceAtLeast(0L),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+      } else {
+        docRef.set(
+          mapOf(
+            "id" to cleanPhotoId,
+            "reportId" to cleanReportId,
+            "itemNumber" to photo.itemNumber.coerceIn(1, 999),
+            "fileName" to photo.fileName.trim().ifBlank { "Comprobante_N${photo.itemNumber}.jpg" }.take(180),
+            "imageBase64" to imageBase64,
+            "capturedAtMillis" to photo.capturedAtMillis.coerceAtLeast(0L),
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteExpenseReceiptPhotoFromCloud(
+    reportId: String,
+    photoId: String,
+  ): Result<Unit> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val cleanReportId = reportId.trim().take(128)
+    val cleanPhotoId = photoId.trim().take(128)
+    if (cleanReportId.isBlank() || cleanPhotoId.isBlank()) return Result.success(Unit)
+    val path = "users/$uid/expenseReports/$cleanReportId/photos/$cleanPhotoId"
+    return try {
+      userExpenseReportPhotosCollection(uid, cleanReportId).document(cleanPhotoId).delete().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun fetchExpenseReceiptPhotosFromCloud(
+    reportId: String,
+  ): Result<List<CloudExpenseReceiptPhoto>> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val cleanReportId = reportId.trim().take(128)
+    if (cleanReportId.isBlank()) return Result.success(emptyList())
+    val path = "users/$uid/expenseReports/$cleanReportId/photos"
+    return try {
+      val colRef = userExpenseReportPhotosCollection(uid, cleanReportId)
+      val snap = runCatching { colRef.get().await() }.getOrNull()
+        ?: runCatching { colRef.get(com.google.firebase.firestore.Source.CACHE).await() }.getOrNull()
+      val items = (snap?.documents ?: emptyList()).mapNotNull { doc ->
+        val b64 = doc.getString("imageBase64").orEmpty()
+        if (b64.length < 20) return@mapNotNull null
+        CloudExpenseReceiptPhoto(
+          id = doc.getString("id").orEmpty().ifBlank { doc.id },
+          reportId = doc.getString("reportId").orEmpty().ifBlank { cleanReportId },
+          itemNumber = (doc.get("itemNumber") as? Number)?.toInt()?.coerceIn(1, 999) ?: 1,
+          fileName = doc.getString("fileName").orEmpty().ifBlank { "Comprobante.jpg" },
+          imageBase64 = b64,
+          capturedAtMillis = (doc.get("capturedAtMillis") as? Number)?.toLong() ?: 0L,
+        )
+      }.sortedWith(compareBy<CloudExpenseReceiptPhoto> { it.itemNumber }.thenBy { it.capturedAtMillis })
+      Result.success(items)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.LIST, path)
       Result.failure(e)
     }
   }
@@ -10772,9 +10887,7 @@ class TurbineWorkRepository(
       }
 
     return combine(sentFlow, incomingFlow) { sent, incoming ->
-      (incoming + sent)
-        .distinctBy { it.id }
-        .sortedByDescending { maxOf(it.resolvedAtMillis, it.requestedAtMillis) }
+      deduplicateExpenseAuthorizations(incoming + sent)
     }
   }
 
@@ -10802,13 +10915,41 @@ class TurbineWorkRepository(
       saveRes.getOrElse { return Result.failure(it) }
     }
 
-    val authId = "expauth_${savedReportId.take(64)}_${System.currentTimeMillis().toString().takeLast(6)}"
+    val authId = "expauth_${savedReportId.take(80)}"
     val path = "expenseAuthorizations/$authId"
     return try {
+      val docRef = expenseAuthorizationsCollection().document(authId)
+      val existingMainSnap = runCatching { docRef.get().await() }.getOrNull()
+        ?: getDocumentCacheFirstOrNull(docRef)
+      if (existingMainSnap?.exists() == true &&
+        ExpenseAuthorizationStatus.fromRaw(existingMainSnap.getString("status").orEmpty()) == ExpenseAuthorizationStatus.APROBADA
+      ) {
+        return Result.failure(IllegalStateException("Esta rendición ya fue aprobada y no requiere reenvío."))
+      }
+
+      // Clean up any legacy timestamp-suffixed duplicates for this reportId so supervisor only sees latest
+      val legacyDocs = runCatching {
+        expenseAuthorizationsCollection()
+          .whereEqualTo("requesterUid", uid)
+          .whereEqualTo("reportId", savedReportId)
+          .get()
+          .await()
+          .documents
+      }.getOrDefault(emptyList())
+      if (legacyDocs.any {
+          ExpenseAuthorizationStatus.fromRaw(it.getString("status").orEmpty()) == ExpenseAuthorizationStatus.APROBADA
+        }
+      ) {
+        return Result.failure(IllegalStateException("Esta rendición ya fue aprobada y no requiere reenvío."))
+      }
+      legacyDocs.filter { it.id != authId }.forEach { legacyDoc ->
+        runCatching { legacyDoc.reference.delete().awaitQueued() }
+      }
+
       val cleanItems = report.items.take(100)
       val total = cleanItems.sumOf { it.amount.coerceIn(0.0, 1_000_000_000.0) }
       val nowMs = System.currentTimeMillis()
-      val payload = mapOf(
+      val baseFields = mapOf(
         "reportId" to savedReportId,
         "requesterUid" to uid,
         "requesterEmail" to actorEmail.take(120),
@@ -10832,10 +10973,13 @@ class TurbineWorkRepository(
         "resolutionComment" to "",
         "requestedAtMillis" to nowMs,
         "resolvedAtMillis" to 0L,
-        "createdAt" to FieldValue.serverTimestamp(),
         "updatedAt" to FieldValue.serverTimestamp(),
       )
-      expenseAuthorizationsCollection().document(authId).set(payload).awaitQueued()
+      if (existingMainSnap?.exists() == true) {
+        docRef.update(baseFields).awaitQueued()
+      } else {
+        docRef.set(baseFields + ("createdAt" to FieldValue.serverTimestamp())).awaitQueued()
+      }
       // Link authorizationId onto requester's own report
       val reportDocRef = userExpenseReportsCollection(uid).document(savedReportId)
       val repExisting = getDocumentCacheFirstOrNull(reportDocRef)

@@ -17,6 +17,7 @@ import {
   computeUserMonthlyProfileStats,
   createStandaloneAttendanceProject,
   currentTodayDateKey,
+  deduplicateExpenseAuthorizations,
   defaultOvertimePolicy,
   defaultReminderConfig,
   effectiveIsApproverAdmin,
@@ -399,11 +400,11 @@ export function renderProfilesTab(state) {
                 ${
                   (() => {
                     const selfEm = normalizeEmail(state.userEmail);
-                    const pendingAuths = (state.expenseAuthorizations || []).filter(
+                    const pendingAuths = deduplicateExpenseAuthorizations(state.expenseAuthorizations || []).filter(
                       (a) => normalizeEmail(a.approverEmail) === selfEm && a.status === 'PENDIENTE'
                     ).length;
                     return pendingAuths > 0
-                      ? `<span class="badge badge-warn">${pendingAuths} por firmar</span>`
+                      ? `<span class="badge badge-amber">${pendingAuths} por firmar</span>`
                       : '';
                   })()
                 }

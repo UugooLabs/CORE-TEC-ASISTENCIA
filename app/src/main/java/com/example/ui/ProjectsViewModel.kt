@@ -11,6 +11,7 @@ import com.example.data.BackupRestoreMode
 import com.example.data.BackupRestoreSummary
 import com.example.data.PendingApprovalAction
 import com.example.data.TurbineWorkRepository
+import com.example.export.ExpensePhotoHelper
 import com.example.model.AdminTier
 import com.example.model.AppReleaseInfo
 import com.example.model.ApprovalRequestType
@@ -5711,7 +5712,16 @@ class ProjectsViewModel(
       val result = repository.deleteExpenseReport(reportId)
       _isMutating.value = false
       result
-        .onSuccess { _feedbackMessage.value = "Rendición eliminada" }
+        .onSuccess {
+          val photosToRemove = expenseReceiptPhotosState.value[reportId].orEmpty()
+          preferencesStore.saveExpenseReceiptPhotosForReport(reportId, emptyList())
+          withContext(Dispatchers.IO) {
+            photosToRemove.forEach { ph ->
+              runCatching { java.io.File(ph.filePath).delete() }
+            }
+          }
+          _feedbackMessage.value = "Rendición eliminada"
+        }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo eliminar la rendición"
         }
@@ -5724,6 +5734,7 @@ class ProjectsViewModel(
     approverName: String,
     approverRole: String,
     localPhotoKey: String = "",
+    context: Context? = null,
     onSuccess: (ExpenseAuthorizationRequest) -> Unit = {},
   ) {
     viewModelScope.launch {
@@ -5738,7 +5749,7 @@ class ProjectsViewModel(
       result
         .onSuccess { created ->
           if (localPhotoKey.isNotBlank() && created.reportId.isNotBlank()) {
-            preferencesStore.migrateExpenseReceiptPhotos(localPhotoKey, created.reportId)
+            migrateAndSyncExpenseReceiptPhotos(context, localPhotoKey, created.reportId)
           }
           _feedbackMessage.value = "Solicitud de autorización enviada a ${created.approverName.ifBlank { created.approverEmail }}"
           onSuccess(created)
@@ -5787,15 +5798,117 @@ class ProjectsViewModel(
     }
   }
 
-  fun saveExpenseReceiptPhotos(reportKey: String, photos: List<ExpenseReceiptPhoto>) {
+  fun saveExpenseReceiptPhotos(
+    reportKey: String,
+    photos: List<ExpenseReceiptPhoto>,
+    reportIdForCloud: String = "",
+    newlyAddedPhoto: ExpenseReceiptPhoto? = null,
+  ) {
     viewModelScope.launch {
       preferencesStore.saveExpenseReceiptPhotosForReport(reportKey, photos)
+      val cloudId = reportIdForCloud.trim()
+      if (cloudId.isNotBlank() && newlyAddedPhoto != null) {
+        val b64 = withContext(Dispatchers.IO) {
+          ExpensePhotoHelper.encodePhotoFileToCloudBase64(java.io.File(newlyAddedPhoto.filePath))
+        }
+        if (!b64.isNullOrBlank()) {
+          repository.saveExpenseReceiptPhotoToCloud(cloudId, newlyAddedPhoto, b64)
+        }
+      }
     }
   }
 
-  fun migrateExpenseReceiptPhotos(fromKey: String, toKey: String) {
+  fun deleteExpenseReceiptPhoto(
+    reportKey: String,
+    reportIdForCloud: String,
+    photoToDelete: ExpenseReceiptPhoto,
+    remainingPhotos: List<ExpenseReceiptPhoto>,
+  ) {
     viewModelScope.launch {
-      preferencesStore.migrateExpenseReceiptPhotos(fromKey, toKey)
+      preferencesStore.saveExpenseReceiptPhotosForReport(reportKey, remainingPhotos)
+      withContext(Dispatchers.IO) {
+        runCatching { java.io.File(photoToDelete.filePath).delete() }
+      }
+      val cloudId = reportIdForCloud.trim()
+      if (cloudId.isNotBlank()) {
+        repository.deleteExpenseReceiptPhotoFromCloud(cloudId, photoToDelete.id)
+      }
+    }
+  }
+
+  fun migrateAndSyncExpenseReceiptPhotos(
+    context: Context?,
+    fromKey: String,
+    toReportId: String,
+  ) {
+    viewModelScope.launch {
+      val srcPhotos = expenseReceiptPhotosState.value[fromKey].orEmpty()
+      preferencesStore.migrateExpenseReceiptPhotos(fromKey, toReportId)
+      val cleanId = toReportId.trim()
+      if (cleanId.isNotBlank() && srcPhotos.isNotEmpty()) {
+        srcPhotos.forEach { ph ->
+          val b64 = withContext(Dispatchers.IO) {
+            ExpensePhotoHelper.encodePhotoFileToCloudBase64(java.io.File(ph.filePath))
+          }
+          if (!b64.isNullOrBlank()) {
+            repository.saveExpenseReceiptPhotoToCloud(cleanId, ph, b64)
+          }
+        }
+      }
+      if (context != null && cleanId.isNotBlank()) {
+        syncExpenseReceiptPhotosForReport(context, cleanId)
+      }
+    }
+  }
+
+  fun syncExpenseReceiptPhotosForReport(
+    context: Context,
+    reportId: String,
+  ) {
+    val cleanId = reportId.trim()
+    if (cleanId.isBlank()) return
+    viewModelScope.launch {
+      val localExisting = expenseReceiptPhotosState.value[cleanId].orEmpty()
+      val cloudList = repository.fetchExpenseReceiptPhotosFromCloud(cleanId).getOrNull() ?: emptyList()
+
+      val byId = linkedMapOf<String, ExpenseReceiptPhoto>()
+      localExisting.forEach { ph ->
+        val f = java.io.File(ph.filePath)
+        if (f.exists() && f.length() > 0L) {
+          byId[ph.id] = ph
+        }
+      }
+
+      var materializedAny = false
+      withContext(Dispatchers.IO) {
+        cloudList.forEach { cloudPh ->
+          val localMatch = byId[cloudPh.id]
+          if (localMatch == null || !java.io.File(localMatch.filePath).exists()) {
+            val mat = ExpensePhotoHelper.materializeCloudPhotoToFilesDir(context, cloudPh)
+            if (mat != null) {
+              byId[mat.id] = mat
+              materializedAny = true
+            }
+          }
+        }
+      }
+
+      val cloudIds = cloudList.map { it.id }.toSet()
+      // Backfill any local-only photos up to Firestore
+      byId.values.filter { it.id !in cloudIds }.forEach { localPh ->
+        val b64 = withContext(Dispatchers.IO) {
+          ExpensePhotoHelper.encodePhotoFileToCloudBase64(java.io.File(localPh.filePath))
+        }
+        if (!b64.isNullOrBlank()) {
+          repository.saveExpenseReceiptPhotoToCloud(cleanId, localPh, b64)
+        }
+      }
+
+      if (materializedAny || byId.size != localExisting.size) {
+        val merged = byId.values
+          .sortedWith(compareBy<ExpenseReceiptPhoto> { it.itemNumber }.thenBy { it.capturedAtMillis })
+        preferencesStore.saveExpenseReceiptPhotosForReport(cleanId, merged)
+      }
     }
   }
 

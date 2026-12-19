@@ -5,6 +5,7 @@ import {
   buildExpenseReportEmailSubject,
   computeExpenseReportTotals,
   currentTodayDateKey,
+  deduplicateExpenseAuthorizations,
   formatClpCurrency,
   formatIsoDateToDashDdMmYyyy,
   normalizeEmail,
@@ -15,8 +16,11 @@ import {
   resolveWorkerProfileForIdentity,
 } from './models.js';
 import {
+  deleteExpenseReceiptPhotoFromCloud,
   deleteExpenseReport,
+  loadExpenseReceiptPhotosForReport,
   resolveExpenseAuthorization,
+  saveExpenseReceiptPhotoToCloud,
   saveExpenseReport,
   saveUserExpenseProfile,
   sendExpenseAuthorizationRequest,
@@ -29,11 +33,22 @@ import {
 import { isIosSafari, isIosStandalone } from './firebase-config.js';
 import { esc, openModal, openOverlayAlert, showToast } from './ui-helpers.js';
 
+const EXPENSE_PHOTO_IDB_NAME = 'avance_wtg_expense_photos_v1';
+const EXPENSE_PHOTO_IDB_STORE = 'reportPhotos';
+const hydratingExpensePhotoReportIds = new Set();
+const hydratedExpensePhotoDoneKeys = new Set();
+let lastHydratedExpensePhotoUid = '';
+
 function isIosDevice() {
   if (isIosSafari() || isIosStandalone()) return true;
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
   return /iPad|iPhone|iPod/i.test(ua) || (ua.includes('Macintosh') && (navigator.maxTouchPoints || 0) > 1);
+}
+
+function isAndroidDevice() {
+  if (typeof navigator === 'undefined') return false;
+  return /Android/i.test(navigator.userAgent || '');
 }
 
 function canShareFilesWithNavigator(files) {
@@ -45,6 +60,205 @@ function canShareFilesWithNavigator(files) {
     return !!navigator.canShare({ files: valid });
   } catch {
     return false;
+  }
+}
+
+function prepareShareableExpenseFiles(prebuiltExcel, photoFiles) {
+  const validPhotos = (Array.isArray(photoFiles) ? photoFiles : []).filter(Boolean);
+  const primaryExcel = prebuiltExcel?.file || null;
+  const candidates = [];
+  if (primaryExcel) {
+    candidates.push([primaryExcel, ...validPhotos]);
+  }
+  if (prebuiltExcel?.blob && typeof File !== 'undefined') {
+    const octetExcel = new File([prebuiltExcel.blob], prebuiltExcel.fileName, {
+      type: 'application/octet-stream',
+    });
+    candidates.push([octetExcel, ...validPhotos]);
+    candidates.push([octetExcel]);
+  }
+  if (primaryExcel) {
+    candidates.push([primaryExcel]);
+  }
+  if (validPhotos.length > 0) {
+    candidates.push(validPhotos);
+  }
+
+  for (const list of candidates) {
+    if (canShareFilesWithNavigator(list)) {
+      return { files: list, canShare: true };
+    }
+  }
+  // Fallback check if browser implements navigator.share without canShare
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (primaryExcel || validPhotos.length > 0)) {
+    return { files: [primaryExcel, ...validPhotos].filter(Boolean), canShare: isIosDevice() || isAndroidDevice() };
+  }
+  return { files: [], canShare: false };
+}
+
+function openExpensePhotoDb() {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve(null);
+    try {
+      const req = indexedDB.open(EXPENSE_PHOTO_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(EXPENSE_PHOTO_IDB_STORE)) {
+          db.createObjectStore(EXPENSE_PHOTO_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbReadReportPhotos(reportKey) {
+  const cleanKey = String(reportKey || '').trim();
+  if (!cleanKey) return [];
+  const db = await openExpensePhotoDb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(EXPENSE_PHOTO_IDB_STORE, 'readonly');
+      const req = tx.objectStore(EXPENSE_PHOTO_IDB_STORE).get(cleanKey);
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+async function idbWriteReportPhotos(reportKey, photos = []) {
+  const cleanKey = String(reportKey || '').trim();
+  if (!cleanKey) return;
+  const db = await openExpensePhotoDb();
+  if (!db) return;
+  const serialized = (Array.isArray(photos) ? photos : [])
+    .filter((p) => p && (p.imageBase64 || p.previewUrl))
+    .map((p) => ({
+      id: p.id,
+      itemNumber: p.itemNumber,
+      fileName: p.fileName,
+      imageBase64: p.imageBase64 || '',
+      previewUrl: p.previewUrl || '',
+      capturedAtMillis: p.capturedAtMillis || 0,
+    }));
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(EXPENSE_PHOTO_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(EXPENSE_PHOTO_IDB_STORE);
+      if (serialized.length === 0) store.delete(cleanKey);
+      else store.put(serialized, cleanKey);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function base64ToJpegFile(base64, fileName) {
+  if (!base64 || typeof atob !== 'function') return null;
+  try {
+    const clean = base64.replace(/^data:image\/[a-zA-Z+]+;base64,/, '');
+    const bin = atob(clean);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: 'image/jpeg' });
+    return typeof File !== 'undefined'
+      ? new File([blob], fileName || 'Comprobante.jpg', { type: 'image/jpeg' })
+      : blob;
+  } catch {
+    return null;
+  }
+}
+
+function materializeStoredPhoto(raw) {
+  if (!raw) return null;
+  const imageBase64 = String(raw.imageBase64 || '').trim();
+  const previewUrl =
+    raw.previewUrl ||
+    (imageBase64 ? `data:image/jpeg;base64,${imageBase64}` : '');
+  const file =
+    raw.file ||
+    (imageBase64 ? base64ToJpegFile(imageBase64, raw.fileName) : null) ||
+    (previewUrl ? base64ToJpegFile(previewUrl, raw.fileName) : null);
+  return {
+    id: String(raw.id || `ph_${Date.now()}`),
+    itemNumber: Math.max(1, Math.min(999, Math.round(Number(raw.itemNumber) || 1))),
+    fileName: String(raw.fileName || `Comprobante_N${raw.itemNumber || 1}.jpg`),
+    imageBase64,
+    previewUrl,
+    file,
+    capturedAtMillis: Number(raw.capturedAtMillis) || 0,
+    downloadedToDevice: !!raw.downloadedToDevice,
+  };
+}
+
+async function syncReportPhotosFromStorageAndCloud(
+  state,
+  setState,
+  reportKey,
+  { isCloudReport = false, force = false } = {}
+) {
+  const cleanKey = String(reportKey || '').trim();
+  const uid = String(state?.userUid || '');
+  if (uid !== lastHydratedExpensePhotoUid) {
+    lastHydratedExpensePhotoUid = uid;
+    hydratedExpensePhotoDoneKeys.clear();
+  }
+  if (!cleanKey || hydratingExpensePhotoReportIds.has(cleanKey)) return;
+  if (!force && hydratedExpensePhotoDoneKeys.has(cleanKey)) return;
+  hydratingExpensePhotoReportIds.add(cleanKey);
+  try {
+    const [idbList, cloudList] = await Promise.all([
+      idbReadReportPhotos(cleanKey),
+      isCloudReport ? loadExpenseReceiptPhotosForReport(cleanKey).catch(() => []) : Promise.resolve([]),
+    ]);
+    const existingMem = state.expenseReceiptPhotosByReport?.[cleanKey] || [];
+    const mergedMap = new Map();
+    for (const item of [...existingMem, ...idbList, ...cloudList]) {
+      const mat = materializeStoredPhoto(item);
+      if (!mat) continue;
+      const prev = mergedMap.get(mat.id);
+      if (!prev || (!prev.imageBase64 && mat.imageBase64) || (!prev.file && mat.file)) {
+        mergedMap.set(mat.id, mat);
+      }
+    }
+    const merged = Array.from(mergedMap.values()).sort(
+      (a, b) => (a.itemNumber - b.itemNumber) || (a.capturedAtMillis - b.capturedAtMillis)
+    );
+    hydratedExpensePhotoDoneKeys.add(cleanKey);
+    if (merged.length > 0) {
+      await idbWriteReportPhotos(cleanKey, merged);
+      if (isCloudReport) {
+        const cloudIds = new Set(cloudList.map((c) => c.id));
+        for (const ph of merged) {
+          if (!cloudIds.has(ph.id) && ph.imageBase64) {
+            saveExpenseReceiptPhotoToCloud(cleanKey, ph, ph.imageBase64).catch(() => {});
+          }
+        }
+      }
+      const changed =
+        merged.length !== existingMem.length ||
+        merged.some((m, i) => existingMem[i]?.id !== m.id || (!existingMem[i]?.file && m.file));
+      if (changed) {
+        setState({
+          expenseReceiptPhotosByReport: {
+            ...(state.expenseReceiptPhotosByReport || {}),
+            [cleanKey]: merged,
+          },
+        });
+      }
+    }
+  } finally {
+    hydratingExpensePhotoReportIds.delete(cleanKey);
   }
 }
 
@@ -189,6 +403,7 @@ async function stampReceiptPhotoCornerBadge(file, itemNumber, reportSlug = '') {
 
   let blob = null;
   let previewUrl = '';
+  let imageBase64 = '';
   try {
     const maxDim = 1600;
     const scale = Math.min(1, maxDim / Math.max(1, decoded.width, decoded.height));
@@ -251,6 +466,24 @@ async function stampReceiptPhotoCornerBadge(file, itemNumber, reportSlug = '') {
     blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
     if (!blob) throw new Error('No se pudo generar el comprobante etiquetado.');
 
+    // Produce bounded base64 <= 650k chars so permanent Firestore backup + IndexedDB never fail
+    for (const q of [0.80, 0.66, 0.52]) {
+      const candidateDataUrl = canvas.toDataURL('image/jpeg', q);
+      const b64 = candidateDataUrl.replace(/^data:image\/jpeg;base64,/, '');
+      if (b64.length <= 650000) {
+        imageBase64 = b64;
+        break;
+      }
+    }
+    if (!imageBase64) {
+      const midCanvas = document.createElement('canvas');
+      const midScale = Math.min(1, 1080 / Math.max(w, h));
+      midCanvas.width = Math.max(200, Math.round(w * midScale));
+      midCanvas.height = Math.max(200, Math.round(h * midScale));
+      midCanvas.getContext('2d').drawImage(canvas, 0, 0, midCanvas.width, midCanvas.height);
+      imageBase64 = midCanvas.toDataURL('image/jpeg', 0.68).replace(/^data:image\/jpeg;base64,/, '');
+    }
+
     // Compact thumbnail preview for fast low-RAM rendering on iPhone
     const thumbMax = 480;
     const thumbScale = Math.min(1, thumbMax / Math.max(w, h));
@@ -273,20 +506,15 @@ async function stampReceiptPhotoCornerBadge(file, itemNumber, reportSlug = '') {
   const fileName = `Comprobante_N${safeNumber}${safeSlug ? `_${safeSlug}` : ''}_${String(ts).slice(-5)}.jpg`;
   const stampedFile = typeof File !== 'undefined' ? new File([blob], fileName, { type: 'image/jpeg' }) : blob;
 
-  // On desktop/Android trigger immediate download to gallery/Downloads; on iOS user uses "Guardar en Fotos" / Share Sheet cleanly
-  const ios = isIosDevice();
-  if (!ios) {
-    triggerFileDownload(stampedFile, fileName);
-  }
-
   return {
     id: `ph_${ts}_${Math.random().toString(36).slice(2, 7)}`,
     itemNumber: safeNumber,
     fileName,
     file: stampedFile,
     previewUrl,
+    imageBase64,
     capturedAtMillis: ts,
-    downloadedToDevice: !ios,
+    downloadedToDevice: false,
   };
 }
 
@@ -332,25 +560,49 @@ function makeFreshDraft(state) {
 }
 
 function buildMailComposerUrls({ to, cc, subject, body }) {
-  const enc = (v) => encodeURIComponent(String(v || ''));
-  const gmailUrl =
-    `https://mail.google.com/mail/?view=cm&fs=1` +
-    `&to=${enc(to)}` +
-    (cc ? `&cc=${enc(cc)}` : '') +
-    `&su=${enc(subject)}` +
-    `&body=${enc(body)}`;
-  const outlookUrl =
-    `https://outlook.live.com/mail/0/deeplink/compose` +
-    `?to=${enc(to)}` +
-    (cc ? `&cc=${enc(cc)}` : '') +
-    `&subject=${enc(subject)}` +
-    `&body=${enc(body)}`;
+  const cleanTo = String(to || '').trim();
+  const cleanCc = String(cc || '').trim();
+  const cleanSubj = String(subject || '').trim();
+  const cleanBody = String(body || '').trim().slice(0, 1500);
+  const enc = (v) => encodeURIComponent(v);
+
   const mailtoParams = [];
-  if (cc) mailtoParams.push(`cc=${enc(cc)}`);
-  if (subject) mailtoParams.push(`subject=${enc(subject)}`);
-  if (body) mailtoParams.push(`body=${enc(body)}`);
-  const mailtoUrl = `mailto:${enc(to)}${mailtoParams.length ? `?${mailtoParams.join('&')}` : ''}`;
-  return { gmailUrl, outlookUrl, mailtoUrl };
+  if (cleanCc) mailtoParams.push(`cc=${enc(cleanCc)}`);
+  if (cleanSubj) mailtoParams.push(`subject=${enc(cleanSubj)}`);
+  if (cleanBody) mailtoParams.push(`body=${enc(cleanBody.replace(/\r?\n/g, '\r\n'))}`);
+  const mailtoUrl = `mailto:${enc(cleanTo)}${mailtoParams.length ? `?${mailtoParams.join('&')}` : ''}`;
+
+  const gmailWebUrl =
+    `https://mail.google.com/mail/u/0/?fs=1&tf=cm&source=mailto` +
+    `&to=${enc(cleanTo)}` +
+    (cleanCc ? `&cc=${enc(cleanCc)}` : '') +
+    `&su=${enc(cleanSubj)}` +
+    `&body=${enc(cleanBody)}`;
+
+  const outlookWebUrl =
+    `https://outlook.office.com/mail/deeplink/compose` +
+    `?to=${enc(cleanTo)}` +
+    (cleanCc ? `&cc=${enc(cleanCc)}` : '') +
+    `&subject=${enc(cleanSubj)}` +
+    `&body=${enc(cleanBody)}`;
+
+  const ios = isIosDevice();
+  const mailtoSsp = `${enc(cleanTo)}${mailtoParams.length ? `?${mailtoParams.join('&')}` : ''}`;
+  const gmailAppUrl = ios
+    ? `googlegmail:///co?to=${enc(cleanTo)}${cleanCc ? `&cc=${enc(cleanCc)}` : ''}&subject=${enc(cleanSubj)}&body=${enc(cleanBody)}`
+    : `intent:${mailtoSsp}#Intent;scheme=mailto;action=android.intent.action.SENDTO;package=com.google.android.gm;S.browser_fallback_url=${encodeURIComponent(gmailWebUrl)};end`;
+
+  const outlookAppUrl = ios
+    ? `ms-outlook://compose?to=${enc(cleanTo)}${cleanCc ? `&cc=${enc(cleanCc)}` : ''}&subject=${enc(cleanSubj)}&body=${enc(cleanBody)}`
+    : `intent:${mailtoSsp}#Intent;scheme=mailto;action=android.intent.action.SENDTO;package=com.microsoft.office.outlook;S.browser_fallback_url=${encodeURIComponent(outlookWebUrl)};end`;
+
+  return {
+    gmailUrl: gmailWebUrl,
+    outlookUrl: outlookWebUrl,
+    gmailAppUrl,
+    outlookAppUrl,
+    mailtoUrl,
+  };
 }
 
 function attachSignatureCanvasHandlers(canvas, { onStrokeStart, onStrokesChange }) {
@@ -458,7 +710,7 @@ export function renderExpenseReportsView(state) {
   const hasSig = !!profile.signatureDataUrl;
   const editing = state.editingExpenseReport || null;
   const savedReports = state.expenseReports || [];
-  const authorizations = state.expenseAuthorizations || [];
+  const authorizations = deduplicateExpenseAuthorizations(state.expenseAuthorizations || []);
   const selfEmail = normalizeEmail(state.userEmail);
   const ios = isIosDevice();
   const incomingAuthorizations = authorizations
@@ -690,11 +942,11 @@ export function renderExpenseReportsView(state) {
         <div class="exp-hero-metrics">
           <div class="exp-hero-metric-box">
             <div class="exp-hero-metric-label">Anticipo entregado</div>
-            <div class="exp-hero-metric-val">${esc(formatClpCurrency(totals.advanceAmount))}</div>
+            <div class="exp-hero-metric-val" data-exp-hero-advance>${esc(formatClpCurrency(totals.advanceAmount))}</div>
           </div>
           <div class="exp-hero-metric-box">
-            <div class="exp-hero-metric-label">${esc(totals.differenceLabel)}</div>
-            <div class="exp-hero-metric-val">${esc(formatClpCurrency(Math.abs(totals.differenceAmount)))}</div>
+            <div class="exp-hero-metric-label" data-exp-hero-diff-label>${esc(totals.differenceLabel)}</div>
+            <div class="exp-hero-metric-val" data-exp-hero-diff-val>${esc(formatClpCurrency(Math.abs(totals.differenceAmount)))}</div>
           </div>
         </div>
       </div>
@@ -928,31 +1180,37 @@ export function renderExpenseReportsView(state) {
             : ''
         }
         ${
-          superiorResolution.usedAdminFallback && superiorResolution.candidates.length > 0
-            ? `<div class="muted" style="font-size:11.5px;margin-bottom:8px;">Este proyecto no tiene Supervisor asignado; se muestran Administrativos disponibles como respaldo.</div>`
-            : ''
-        }
-        ${
-          superiorResolution.candidates.length === 0
-            ? `<div class="muted" style="font-size:12.5px;">No hay otros superiores disponibles para seleccionar (no puedes seleccionarte a ti mismo).</div>`
-            : `<div class="muted" style="font-size:12px;margin-bottom:8px;">${
-                superiorResolution.isWorkerOrWarehouse
-                  ? 'Selecciona a tu supervisor o superior para solicitar firma y V°B°:'
-                  : 'Selecciona a otro administrativo o supervisor para autorización:'
-              }</div>
-               <div class="chips-row" style="margin-bottom:12px;">
-                 ${superiorResolution.candidates
-                   .map((cand) => {
-                     const sel = normalizeEmail(cand.email) === chosenSuperiorEmail;
-                     return `<button type="button" class="chip ${sel ? 'selected' : ''}" data-exp-action="select-superior" data-sup-email="${esc(
-                       cand.email
-                     )}">${esc(cand.displayName)} · ${esc(cand.roleLabel)}</button>`;
-                   })
-                   .join('')}
-               </div>
-               <button type="button" class="btn btn-tonal btn-block" data-exp-action="request-authorization" data-sup-email="${esc(
-                 chosenSuperiorEmail
-               )}">🛡️ ${effectiveAuth ? 'Reenviar solicitud de autorización' : 'Enviar solicitud de autorización'}</button>`
+          effectiveAuth?.status === 'APROBADA'
+            ? ''
+            : `
+                ${
+                  superiorResolution.usedAdminFallback && superiorResolution.candidates.length > 0
+                    ? `<div class="muted" style="font-size:11.5px;margin-bottom:8px;">Este proyecto no tiene Supervisor asignado; se muestran Administrativos disponibles como respaldo.</div>`
+                    : ''
+                }
+                ${
+                  superiorResolution.candidates.length === 0
+                    ? `<div class="muted" style="font-size:12.5px;">No hay otros superiores disponibles para seleccionar (no puedes seleccionarte a ti mismo).</div>`
+                    : `<div class="muted" style="font-size:12px;margin-bottom:8px;">${
+                        superiorResolution.isWorkerOrWarehouse
+                          ? 'Selecciona a tu supervisor o superior para solicitar firma y V°B°:'
+                          : 'Selecciona a otro administrativo o supervisor para autorización:'
+                      }</div>
+                       <div class="chips-row" style="margin-bottom:12px;">
+                         ${superiorResolution.candidates
+                           .map((cand) => {
+                             const sel = normalizeEmail(cand.email) === chosenSuperiorEmail;
+                             return `<button type="button" class="chip ${sel ? 'selected' : ''}" data-exp-action="select-superior" data-sup-email="${esc(
+                               cand.email
+                             )}">${esc(cand.displayName)} · ${esc(cand.roleLabel)}</button>`;
+                           })
+                           .join('')}
+                       </div>
+                       <button type="button" class="btn btn-tonal btn-block" data-exp-action="request-authorization" data-sup-email="${esc(
+                         chosenSuperiorEmail
+                       )}">🛡️ ${effectiveAuth ? 'Reenviar solicitud de autorización' : 'Enviar solicitud de autorización'}</button>`
+                }
+              `
         }
       </div>
 
@@ -1454,12 +1712,31 @@ async function persistDraftWithProfile(state, setState, report, { silent = false
   const updated = normalizeExpenseReport({ ...report, id: savedId }, savedId);
   const nextPatch = { editingExpenseReport: updated };
   if (wasNew && savedId && prevPhotoKey !== savedId) {
-    const existingPhotos = state.expenseReceiptPhotosByReport?.[prevPhotoKey];
-    if (Array.isArray(existingPhotos) && existingPhotos.length > 0) {
+    const existingMem = state.expenseReceiptPhotosByReport?.[prevPhotoKey];
+    const draftPhotos =
+      Array.isArray(existingMem) && existingMem.length > 0
+        ? existingMem
+        : await idbReadReportPhotos(prevPhotoKey);
+    if (Array.isArray(draftPhotos) && draftPhotos.length > 0) {
+      const materialized = draftPhotos.map(materializeStoredPhoto).filter(Boolean);
       const nextMap = { ...(state.expenseReceiptPhotosByReport || {}) };
-      nextMap[savedId] = [...(nextMap[savedId] || []), ...existingPhotos];
+      nextMap[savedId] = [...(nextMap[savedId] || []), ...materialized];
       delete nextMap[prevPhotoKey];
       nextPatch.expenseReceiptPhotosByReport = nextMap;
+      await idbWriteReportPhotos(prevPhotoKey, []);
+      await idbWriteReportPhotos(savedId, nextMap[savedId]);
+      for (const ph of materialized) {
+        if (ph.imageBase64) {
+          saveExpenseReceiptPhotoToCloud(savedId, ph, ph.imageBase64).catch(() => {});
+        }
+      }
+    }
+  } else if (savedId) {
+    const currentPhotos = state.expenseReceiptPhotosByReport?.[savedId] || [];
+    for (const ph of currentPhotos) {
+      if (ph.imageBase64) {
+        saveExpenseReceiptPhotoToCloud(savedId, ph, ph.imageBase64).catch(() => {});
+      }
     }
   }
   setState(nextPatch);
@@ -1471,7 +1748,7 @@ function openSendEmailModal(state, setState, report) {
   const settings = state.workspaceExpenseSettings || {};
   const sigUrl = report.includeSignature ? state.userExpenseProfile?.signatureDataUrl || '' : '';
   const effectiveAuth = resolveEffectiveAuthorizationForReport(report, state.expenseAuthorizations || []);
-  const photos = getReportPhotos(state, report);
+  const photos = getReportPhotos(state, report).map(materializeStoredPhoto).filter(Boolean);
   const photoFiles = photos.map((p) => p.file).filter(Boolean);
   const fileName = defaultExpenseReportFileName(report);
   const totals = computeExpenseReportTotals(report);
@@ -1483,8 +1760,8 @@ function openSendEmailModal(state, setState, report) {
 
   // Pre-build Excel File synchronously before user tap so iOS Safari transient activation is never consumed before navigator.share()
   const prebuiltExcel = buildExpenseReportExcelFile(report, sigUrl, effectiveAuth);
-  const prebuiltShareFiles = [prebuiltExcel.file, ...photoFiles].filter(Boolean);
-  const canWebShareFiles = canShareFilesWithNavigator(prebuiltShareFiles);
+  const sharePrep = prepareShareableExpenseFiles(prebuiltExcel, photoFiles);
+  const canWebShareFiles = sharePrep.canShare;
 
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
@@ -1496,11 +1773,13 @@ function openSendEmailModal(state, setState, report) {
           sigUrl ? 'Con firma' : 'Sin firma'
         }</div>
         <div style="font-size:11.5px;opacity:0.9;margin-top:4px;">${
-          ios && canWebShareFiles
-            ? 'En iPhone usa "Enviar con adjuntos": abre Mail, Gmail u Outlook con el Excel y tus fotos ya adjuntados.'
-            : 'Al elegir Gmail u Outlook web se descargará el Excel' +
+          canWebShareFiles
+            ? 'Usa "Enviar con App + adjuntos" para adjuntar el Excel' +
+              (photoFiles.length > 0 ? ' y tus fotos' : '') +
+              ' directo en Gmail, Outlook o Mail (el texto y destino se copian al portapapeles si hace falta).'
+            : 'Al abrir una App o versión Web se descargará el Excel' +
               (photoFiles.length > 0 ? ' y tus fotos numeradas' : '') +
-              ' para adjuntarlos, o usa "Enviar con adjuntos" para compartir directo.'
+              ' para adjuntarlos en el correo.'
         }</div>
       </div>
 
@@ -1535,14 +1814,20 @@ function openSendEmailModal(state, setState, report) {
 
       ${
         canWebShareFiles
-          ? `<button type="button" class="btn ${ios ? 'btn-primary' : 'btn-tonal'} btn-block" id="exp-mail-share">📤 Enviar con adjuntos (Mail / Gmail / Outlook)${
-              photoFiles.length > 0 ? ` · ${prebuiltShareFiles.length} archivos` : ''
+          ? `<button type="button" class="btn btn-primary btn-block" id="exp-mail-share">📤 Enviar con App + adjuntos${
+              photoFiles.length > 0 ? ` (${sharePrep.files.length} archivos)` : ' (Excel)'
             }</button>`
           : ''
       }
-      <button type="button" class="btn ${ios && canWebShareFiles ? 'btn-secondary' : 'btn-primary'} btn-block" id="exp-mail-gmail">📧 Abrir Gmail web</button>
-      <button type="button" class="btn btn-secondary btn-block" id="exp-mail-outlook">📨 Abrir Outlook web</button>
-      <button type="button" class="btn btn-secondary btn-block" id="exp-mail-default">✉️ App de correo del dispositivo</button>
+      <button type="button" class="btn ${canWebShareFiles ? 'btn-tonal' : 'btn-primary'} btn-block" id="exp-mail-gmail-app">📧 App Gmail (iPhone / Android)</button>
+      <button type="button" class="btn btn-tonal btn-block" id="exp-mail-outlook-app">📨 App Outlook (iPhone / Android)</button>
+      <button type="button" class="btn btn-secondary btn-block" id="exp-mail-default">✉️ App de correo predeterminada</button>
+
+      <div class="muted" style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;margin-top:4px;text-align:center;">Versiones Web (navegador)</div>
+      <div class="exp-grid-2">
+        <button type="button" class="btn btn-secondary btn-sm" id="exp-mail-gmail">🌐 Gmail Web</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="exp-mail-outlook">🌐 Outlook Web</button>
+      </div>
 
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary btn-block" id="exp-mail-close">Cerrar</button>
@@ -1578,43 +1863,57 @@ function openSendEmailModal(state, setState, report) {
           cc ? `CC: ${cc}` : '',
         ].filter(Boolean).join('\n');
         const fullText = shareHeader ? `${shareHeader}\n\n${msgBody}` : msgBody;
-        // Best-effort non-blocking clipboard copy of recipient for third-party iOS mail apps
-        if (to) {
-          try { navigator.clipboard?.writeText(to).catch(() => {}); } catch {}
-        }
-        // CRITICAL for iOS Safari: invoke navigator.share() synchronously as the FIRST awaited step before any Firestore calls!
+        // Best-effort clipboard copy so if Android strips text alongside files, user can paste Para/Mensaje immediately
+        try { navigator.clipboard?.writeText(fullText || to).catch(() => {}); } catch {}
+
+        // CRITICAL: On Android, omit `text` when sharing `files` so Gmail/Outlook App receives EXTRA_STREAM attachments instead of text-only!
         let shared = false;
         let cancelled = false;
-        try {
-          await navigator.share({
-            files: prebuiltShareFiles,
-            title: subject || prebuiltExcel.fileName,
-            text: fullText,
-          });
-          shared = true;
-        } catch (err) {
-          if (err?.name === 'AbortError') {
-            cancelled = true;
-          } else {
-            // Fallback download if browser rejected share payload
-            triggerFileDownload(prebuiltExcel.blob, prebuiltExcel.fileName);
-            for (const pf of photoFiles) triggerFileDownload(pf, pf.name);
+        const sharePayloads = ios
+          ? [
+              { files: sharePrep.files, title: subject || prebuiltExcel.fileName, text: fullText },
+              { files: sharePrep.files, title: subject || prebuiltExcel.fileName },
+              { files: sharePrep.files },
+            ]
+          : [
+              { files: sharePrep.files, title: subject || prebuiltExcel.fileName },
+              { files: sharePrep.files },
+            ];
+
+        for (const payload of sharePayloads) {
+          try {
+            await navigator.share(payload);
+            shared = true;
+            break;
+          } catch (err) {
+            if (err?.name === 'AbortError') {
+              cancelled = true;
+              break;
+            }
           }
         }
         if (cancelled) return;
         if (!shared) {
+          triggerFileDownload(prebuiltExcel.blob, prebuiltExcel.fileName);
+          for (const pf of photoFiles) triggerFileDownload(pf, pf.name);
           showToast('Archivos descargados para adjuntar en tu correo');
         }
       } else {
-        // CRITICAL for iOS Safari: download & open composer SYNCHRONOUSLY inside click gesture BEFORE awaiting Firestore!
-        triggerFileDownload(prebuiltExcel.blob, prebuiltExcel.fileName);
-        if (!ios) {
-          for (const pf of photoFiles) {
-            triggerFileDownload(pf, pf.name);
+        // Trigger file downloads on non-iOS (or web composers) before launching composer URL
+        if (!ios || targetMode === 'gmail' || targetMode === 'outlook') {
+          triggerFileDownload(prebuiltExcel.blob, prebuiltExcel.fileName);
+          if (!ios) {
+            for (const pf of photoFiles) {
+              triggerFileDownload(pf, pf.name);
+            }
           }
         }
         const urls = buildMailComposerUrls({ to, cc, subject, body: msgBody });
-        if (targetMode === 'gmail') {
+        if (targetMode === 'gmail-app') {
+          window.location.href = urls.gmailAppUrl;
+        } else if (targetMode === 'outlook-app') {
+          window.location.href = urls.outlookAppUrl;
+        } else if (targetMode === 'gmail') {
           window.open(urls.gmailUrl, '_blank', 'noopener');
         } else if (targetMode === 'outlook') {
           window.open(urls.outlookUrl, '_blank', 'noopener');
@@ -1637,8 +1936,8 @@ function openSendEmailModal(state, setState, report) {
         );
         showToast(
           targetMode === 'share'
-            ? 'Rendición lista con adjuntos'
-            : 'Excel descargado y correo abierto'
+            ? 'Rendición compartida (detalle copiado por si necesitas pegarlo)'
+            : 'Correo abierto y planilla descargada'
         );
         close();
       } catch {
@@ -1646,14 +1945,32 @@ function openSendEmailModal(state, setState, report) {
       }
     }
 
+    body.querySelector('#exp-mail-share')?.addEventListener('click', () => handleSend('share'));
+    body.querySelector('#exp-mail-gmail-app')?.addEventListener('click', () => handleSend('gmail-app'));
+    body.querySelector('#exp-mail-outlook-app')?.addEventListener('click', () => handleSend('outlook-app'));
+    body.querySelector('#exp-mail-default')?.addEventListener('click', () => handleSend('mailto'));
     body.querySelector('#exp-mail-gmail')?.addEventListener('click', () => handleSend('gmail'));
     body.querySelector('#exp-mail-outlook')?.addEventListener('click', () => handleSend('outlook'));
-    body.querySelector('#exp-mail-default')?.addEventListener('click', () => handleSend('mailto'));
-    body.querySelector('#exp-mail-share')?.addEventListener('click', () => handleSend('share'));
   });
 }
 
 export function bindExpenseReportsEvents(root, state, setState) {
+  // Hydrate persistent photos from IndexedDB + Firestore without blocking render or stealing focus
+  queueMicrotask(() => {
+    const activeRep = state.editingExpenseReport;
+    if (activeRep?.id) {
+      if (!(activeRep.id in (state.expenseReceiptPhotosByReport || {}))) {
+        syncReportPhotosFromStorageAndCloud(state, setState, activeRep.id, { isCloudReport: true });
+      }
+    } else if (!activeRep) {
+      for (const rep of (state.expenseReports || []).slice(0, 15)) {
+        if (rep?.id && !(rep.id in (state.expenseReceiptPhotosByReport || {}))) {
+          syncReportPhotosFromStorageAndCloud(state, setState, rep.id, { isCloudReport: true });
+        }
+      }
+    }
+  });
+
   root.querySelectorAll('[data-exp-field]').forEach((el) => {
     const field = el.dataset.expField;
     const eventName = el.type === 'checkbox' || el.type === 'date' ? 'change' : 'input';
@@ -1669,7 +1986,16 @@ export function bindExpenseReportsEvents(root, state, setState) {
         val = el.value;
       }
       cur[field] = val;
-      if (field === 'advanceAmount' || field === 'includeSignature') {
+      if (field === 'advanceAmount') {
+        // Update Hero KPI DOM in-place so typing never triggers re-render or dismisses mobile keyboard!
+        const totals = computeExpenseReportTotals(cur);
+        const advEl = root.querySelector('[data-exp-hero-advance]');
+        const diffLblEl = root.querySelector('[data-exp-hero-diff-label]');
+        const diffValEl = root.querySelector('[data-exp-hero-diff-val]');
+        if (advEl) advEl.textContent = formatClpCurrency(totals.advanceAmount);
+        if (diffLblEl) diffLblEl.textContent = totals.differenceLabel;
+        if (diffValEl) diffValEl.textContent = formatClpCurrency(Math.abs(totals.differenceAmount));
+      } else if (field === 'includeSignature') {
         setState({ editingExpenseReport: normalizeExpenseReport(cur, cur.id) });
       }
     });
@@ -1692,6 +2018,10 @@ export function bindExpenseReportsEvents(root, state, setState) {
         const existing = state.expenseReceiptPhotosByReport?.[key] || [];
         const updated = [...existing, stamped];
         const nextNum = Math.min(Math.max(cur.items.length + 1, itemNum + 1), itemNum + 1);
+        await idbWriteReportPhotos(key, updated);
+        if (cur.id && stamped.imageBase64) {
+          saveExpenseReceiptPhotoToCloud(cur.id, stamped, stamped.imageBase64).catch(() => {});
+        }
         setState({
           expenseReceiptPhotosByReport: {
             ...(state.expenseReceiptPhotosByReport || {}),
@@ -1700,9 +2030,7 @@ export function bindExpenseReportsEvents(root, state, setState) {
           expenseSelectedPhotoItemNumber: nextNum,
         });
         showToast(
-          stamped.downloadedToDevice
-            ? `Foto #${stamped.itemNumber} numerada y descargada`
-            : `Foto #${stamped.itemNumber} numerada · toca "📥 Fotos" para guardar en carrete`
+          `Foto #${stamped.itemNumber} numerada y guardada en la rendición`
         );
       } catch (err) {
         showToast(err?.message || 'No se pudo procesar la foto');
@@ -1734,6 +2062,7 @@ export function bindExpenseReportsEvents(root, state, setState) {
             expenseSelectedSuperiorEmail: found.approverEmail || '',
             expenseSelectedPhotoItemNumber: Math.max(1, photos.length + 1),
           });
+          syncReportPhotosFromStorageAndCloud(state, setState, found.id, { isCloudReport: true, force: true });
         }
       } else if (action === 'review-auth') {
         const authId = btn.dataset.authId;
@@ -1753,6 +2082,10 @@ export function bindExpenseReportsEvents(root, state, setState) {
             setBusy(true, 'Eliminando…');
             try {
               await deleteExpenseReport(id);
+              await idbWriteReportPhotos(id, []);
+              const nextMap = { ...(state.expenseReceiptPhotosByReport || {}) };
+              delete nextMap[id];
+              setState({ expenseReceiptPhotosByReport: nextMap });
               showToast('Rendición eliminada');
               closeAlert();
             } catch (err) {
@@ -1849,7 +2182,8 @@ export function bindExpenseReportsEvents(root, state, setState) {
         const photoId = btn.dataset.photoId;
         if (!cur || !photoId) return;
         const key = activePhotoKeyFor(state, cur);
-        const ph = (state.expenseReceiptPhotosByReport?.[key] || []).find((p) => p.id === photoId);
+        const rawPh = (state.expenseReceiptPhotosByReport?.[key] || []).find((p) => p.id === photoId);
+        const ph = materializeStoredPhoto(rawPh);
         if (!ph?.file) return;
         // Synchronous user-gesture call so iOS Share Sheet ("Guardar imagen" -> Apple Fotos) works cleanly
         if (isIosDevice() && canShareFilesWithNavigator([ph.file])) {
@@ -1871,10 +2205,15 @@ export function bindExpenseReportsEvents(root, state, setState) {
         if (!cur || !photoId) return;
         const key = activePhotoKeyFor(state, cur);
         const existing = state.expenseReceiptPhotosByReport?.[key] || [];
+        const remaining = existing.filter((p) => p.id !== photoId);
+        await idbWriteReportPhotos(key, remaining);
+        if (cur.id) {
+          deleteExpenseReceiptPhotoFromCloud(cur.id, photoId).catch(() => {});
+        }
         setState({
           expenseReceiptPhotosByReport: {
             ...(state.expenseReceiptPhotosByReport || {}),
-            [key]: existing.filter((p) => p.id !== photoId),
+            [key]: remaining,
           },
         });
       } else if (action === 'add-item') {

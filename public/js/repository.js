@@ -34,6 +34,7 @@ import {
   codeForWorkType,
   computeProjectSummary,
   currentTodayDateKey,
+  deduplicateExpenseAuthorizations,
   defaultAttendanceMarkingSettings,
   enqueuePendingApprovalAction,
   getPendingApprovalQueue,
@@ -7822,7 +7823,85 @@ export async function deleteExpenseReport(reportId) {
   const { uid } = requireUser();
   const cleanId = String(reportId || '').trim();
   if (!cleanId) return;
+  try {
+    const photosCol = collection(db, 'users', uid, 'expenseReports', cleanId, 'photos');
+    const photosSnap = await getDocs(photosCol);
+    for (const d of photosSnap.docs) {
+      await commitWriteQueued(deleteDoc(d.ref));
+    }
+  } catch {}
   await commitWriteQueued(deleteDoc(doc(db, 'users', uid, 'expenseReports', cleanId)));
+}
+
+export async function saveExpenseReceiptPhotoToCloud(reportId, photo = {}, imageBase64 = '') {
+  const { uid } = requireUser();
+  const cleanReportId = String(reportId || '').trim().slice(0, 128);
+  const cleanPhotoId = String(photo.id || '').trim().slice(0, 128);
+  const cleanBase64 = String(imageBase64 || '').trim();
+  if (!cleanReportId || !cleanPhotoId) {
+    throw new Error('Identificador de foto o rendición inválido.');
+  }
+  if (cleanBase64.length < 20 || cleanBase64.length > 790000) {
+    throw new Error('La imagen comprimida excede el tamaño permitido.');
+  }
+  const ref = doc(db, 'users', uid, 'expenseReports', cleanReportId, 'photos', cleanPhotoId);
+  const payload = {
+    id: cleanPhotoId,
+    reportId: cleanReportId,
+    itemNumber: Math.max(1, Math.min(999, Math.round(Number(photo.itemNumber) || 1))),
+    fileName: String(photo.fileName || `Comprobante_N${photo.itemNumber || 1}.jpg`).trim().slice(0, 180),
+    imageBase64: cleanBase64,
+    capturedAtMillis: Math.max(0, Math.round(Number(photo.capturedAtMillis) || Date.now())),
+    updatedAt: serverTimestamp(),
+  };
+  let exists = false;
+  try {
+    const snap = await getDocCacheFirst(ref);
+    exists = snap?.exists?.() === true;
+  } catch {}
+  if (exists) {
+    await commitWriteQueued(updateDoc(ref, payload));
+  } else {
+    await commitWriteQueued(setDoc(ref, { ...payload, createdAt: serverTimestamp() }));
+  }
+}
+
+export async function deleteExpenseReceiptPhotoFromCloud(reportId, photoId) {
+  const { uid } = requireUser();
+  const cleanReportId = String(reportId || '').trim().slice(0, 128);
+  const cleanPhotoId = String(photoId || '').trim().slice(0, 128);
+  if (!cleanReportId || !cleanPhotoId) return;
+  await commitWriteQueued(deleteDoc(doc(db, 'users', uid, 'expenseReports', cleanReportId, 'photos', cleanPhotoId)));
+}
+
+export async function loadExpenseReceiptPhotosForReport(reportId) {
+  const { uid } = requireUser();
+  const cleanReportId = String(reportId || '').trim().slice(0, 128);
+  if (!cleanReportId) return [];
+  const colRef = collection(db, 'users', uid, 'expenseReports', cleanReportId, 'photos');
+  let snap = null;
+  try {
+    snap = await getDocs(colRef);
+  } catch {
+    try {
+      snap = await getDocsFromCache(colRef);
+    } catch {}
+  }
+  const rows = [];
+  for (const d of snap?.docs || []) {
+    const data = d.data() || {};
+    const imageBase64 = String(data.imageBase64 || '').trim();
+    if (imageBase64.length < 20) continue;
+    rows.push({
+      id: String(data.id || d.id || '').trim(),
+      reportId: String(data.reportId || cleanReportId).trim(),
+      itemNumber: Math.max(1, Math.min(999, Math.round(Number(data.itemNumber) || 1))),
+      fileName: String(data.fileName || 'Comprobante.jpg').trim(),
+      imageBase64,
+      capturedAtMillis: Number(data.capturedAtMillis) || 0,
+    });
+  }
+  return rows.sort((a, b) => (a.itemNumber - b.itemNumber) || (a.capturedAtMillis - b.capturedAtMillis));
 }
 
 export function observeExpenseAuthorizations(uid, email, onData, onError) {
@@ -7841,12 +7920,7 @@ export function observeExpenseAuthorizations(uid, email, onData, onError) {
     for (const item of [...incomingDocs, ...sentDocs]) {
       if (item?.id) map.set(item.id, item);
     }
-    const sorted = Array.from(map.values()).sort(
-      (a, b) =>
-        Math.max(b.resolvedAtMillis || 0, b.requestedAtMillis || 0) -
-        Math.max(a.resolvedAtMillis || 0, a.requestedAtMillis || 0)
-    );
-    onData(sorted);
+    onData(deduplicateExpenseAuthorizations(Array.from(map.values())));
   };
 
   const sentQ = query(
@@ -7914,9 +7988,44 @@ export async function sendExpenseAuthorizationRequest(
     .map(normalizeExpenseReportItem);
   const totalAmount = safeItems.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
   const nowMs = Date.now();
-  const authId = `expauth_${savedReportId.slice(0, 64)}_${String(nowMs).slice(-6)}`;
+  const authId = `expauth_${savedReportId.slice(0, 80)}`;
+  const authRef = doc(db, 'expenseAuthorizations', authId);
 
-  const payload = {
+  let existingSnap = null;
+  try {
+    existingSnap = await getDoc(authRef);
+  } catch {
+    try {
+      existingSnap = await getDocCacheFirst(authRef);
+    } catch {}
+  }
+  if (existingSnap?.exists?.() === true && String(existingSnap.data()?.status || '').toUpperCase() === 'APROBADA') {
+    throw new Error('Esta rendición ya fue aprobada y no requiere reenvío.');
+  }
+
+  let legacyDocs = [];
+  try {
+    const legacySnap = await getDocs(
+      query(
+        collection(db, 'expenseAuthorizations'),
+        where('requesterUid', '==', uid),
+        where('reportId', '==', savedReportId)
+      )
+    );
+    legacyDocs = legacySnap?.docs || [];
+  } catch {}
+  if (legacyDocs.some((d) => String(d.data()?.status || '').toUpperCase() === 'APROBADA')) {
+    throw new Error('Esta rendición ya fue aprobada y no requiere reenvío.');
+  }
+  for (const legacyDoc of legacyDocs) {
+    if (legacyDoc.id !== authId) {
+      try {
+        await commitWriteQueued(deleteDoc(legacyDoc.ref));
+      } catch {}
+    }
+  }
+
+  const baseFields = {
     reportId: savedReportId,
     requesterUid: uid,
     requesterEmail: actorEmail.slice(0, 120),
@@ -7940,11 +8049,14 @@ export async function sendExpenseAuthorizationRequest(
     resolutionComment: '',
     requestedAtMillis: nowMs,
     resolvedAtMillis: 0,
-    createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 
-  await commitWriteQueued(setDoc(doc(db, 'expenseAuthorizations', authId), payload));
+  if (existingSnap?.exists?.() === true) {
+    await commitWriteQueued(updateDoc(authRef, baseFields));
+  } else {
+    await commitWriteQueued(setDoc(authRef, { ...baseFields, createdAt: serverTimestamp() }));
+  }
 
   try {
     const repRef = doc(db, 'users', uid, 'expenseReports', savedReportId);
@@ -7960,7 +8072,7 @@ export async function sendExpenseAuthorizationRequest(
     }
   } catch {}
 
-  return normalizeExpenseAuthorization({ ...payload, id: authId }, authId);
+  return normalizeExpenseAuthorization({ ...baseFields, id: authId }, authId);
 }
 
 export async function resolveExpenseAuthorization(

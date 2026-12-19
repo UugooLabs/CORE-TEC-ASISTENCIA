@@ -2406,6 +2406,15 @@ service cloud.firestore {
       allow delete: if isOwner(userId) && profileDocId == 'default';
     }
 
+    function isValidExpenseReceiptPhoto(data, reportId) {
+      return data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+             data.reportId is string && data.reportId == reportId &&
+             data.itemNumber is int && data.itemNumber >= 1 && data.itemNumber <= 999 &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 180 &&
+             data.imageBase64 is string && data.imageBase64.size() >= 20 && data.imageBase64.size() <= 800000 &&
+             data.capturedAtMillis is int && data.capturedAtMillis >= 0;
+    }
+
     match /users/{userId}/expenseReports/{reportId} {
       allow get: if isOwner(userId) && isValidId(reportId);
       allow list: if isOwner(userId);
@@ -2424,6 +2433,27 @@ service cloud.firestore {
                        isValidExpenseReport(incoming(), userId) &&
                        isValidTimestamp(incoming().updatedAt);
       allow delete: if isOwner(userId) && isValidId(reportId);
+
+      match /photos/{photoId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(reportId) &&
+                         isValidId(photoId) &&
+                         incoming().keys().hasAll(['id', 'reportId', 'itemNumber', 'fileName', 'imageBase64', 'capturedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['id', 'reportId', 'itemNumber', 'fileName', 'imageBase64', 'capturedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidExpenseReceiptPhoto(incoming(), reportId) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow update: if isOwner(userId) &&
+                         isValidId(reportId) &&
+                         isValidId(photoId) &&
+                         incoming().reportId == existing().reportId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().keys().hasOnly(['id', 'reportId', 'itemNumber', 'fileName', 'imageBase64', 'capturedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidExpenseReceiptPhoto(incoming(), reportId) &&
+                         isValidTimestamp(incoming().updatedAt);
+        allow delete: if isOwner(userId) && isValidId(reportId) && isValidId(photoId);
+      }
     }
 
     // Cross-user Superior Authorization Requests for Rendiciones de Gastos
@@ -2472,7 +2502,7 @@ service cloud.firestore {
                          ) ||
                          (
                            (existing().requesterUid == request.auth.uid || existing().requesterEmail == userEmail()) &&
-                           existing().status == 'PENDIENTE' &&
+                           existing().status in ['PENDIENTE', 'OBSERVADA', 'RECHAZADA'] &&
                            incoming().status == 'PENDIENTE' &&
                            incoming().approverEmail != userEmail() &&
                            incoming().get('approverSignatureDataUrl', '') == '' &&

@@ -6,4 +6,7 @@
     <cache-path
         name="updates"
         path="updates/" />
+    <files-path
+        name="expense_photos"
+        path="expense_photos/" />
 </paths>

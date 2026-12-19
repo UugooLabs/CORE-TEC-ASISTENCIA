@@ -267,6 +267,15 @@ data class ExpenseReceiptPhoto(
   val capturedAtMillis: Long = 0L,
 )
 
+data class CloudExpenseReceiptPhoto(
+  val id: String = "",
+  val reportId: String = "",
+  val itemNumber: Int = 1,
+  val fileName: String = "",
+  val imageBase64: String = "",
+  val capturedAtMillis: Long = 0L,
+)
+
 fun resolveExpenseSuperiorCandidates(
   currentUserEmail: String,
   currentUserUid: String,
@@ -404,19 +413,40 @@ fun resolveExpenseSuperiorCandidates(
   }
 }
 
+fun deduplicateExpenseAuthorizations(
+  authorizations: List<ExpenseAuthorizationRequest>,
+): List<ExpenseAuthorizationRequest> {
+  if (authorizations.isEmpty()) return emptyList()
+  return authorizations
+    .groupBy { it.reportId.trim().ifBlank { it.id.trim() } }
+    .values
+    .mapNotNull { group ->
+      group.maxWithOrNull(
+        compareBy<ExpenseAuthorizationRequest> {
+          if (it.resolvedStatus == ExpenseAuthorizationStatus.APROBADA) 1 else 0
+        }.thenBy { maxOf(it.resolvedAtMillis, it.requestedAtMillis) },
+      )
+    }
+    .sortedByDescending { maxOf(it.resolvedAtMillis, it.requestedAtMillis) }
+}
+
 fun resolveEffectiveAuthorizationForReport(
   report: ExpenseReport,
   authorizations: List<ExpenseAuthorizationRequest>,
 ): ExpenseAuthorizationRequest? {
-  val byId = report.authorizationId.trim().takeIf { it.isNotBlank() }?.let { authId ->
-    authorizations.firstOrNull { it.id == authId }
-  }
-  if (byId != null) return byId
+  val authId = report.authorizationId.trim()
   val repId = report.id.trim()
-  if (repId.isBlank()) return null
-  return authorizations
-    .filter { it.reportId == repId }
-    .maxByOrNull { maxOf(it.resolvedAtMillis, it.requestedAtMillis) }
+  if (authId.isBlank() && repId.isBlank()) return null
+  val matching = authorizations.filter {
+    (repId.isNotBlank() && it.reportId == repId) ||
+      (authId.isNotBlank() && it.id == authId)
+  }
+  if (matching.isEmpty()) return null
+  return matching.maxWithOrNull(
+    compareBy<ExpenseAuthorizationRequest> {
+      if (it.resolvedStatus == ExpenseAuthorizationStatus.APROBADA) 1 else 0
+    }.thenBy { maxOf(it.resolvedAtMillis, it.requestedAtMillis) },
+  )
 }
 
 fun formatClpCurrency(amount: Double): String {

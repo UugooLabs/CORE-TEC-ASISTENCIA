@@ -5167,6 +5167,70 @@ Lote</t></si>
     assertEquals(true, sheetXml.contains("min=\"4\" max=\"4\"") && sheetXml.contains("hidden=\"1\""))
     assertEquals(true, sheetXml.contains("HIDDEN-COL-D-888"))
   }
+
+  @Test
+  fun expenseReport_deduplicateAuthorizations_prefersApprovedAndLatestPerReport() {
+    val olderPending = com.example.model.ExpenseAuthorizationRequest(
+      id = "legacy_rand_1",
+      reportId = "rep_a",
+      requesterUid = "u1",
+      approverEmail = "sup1@acme.cl",
+      status = com.example.model.ExpenseAuthorizationStatus.PENDIENTE.name,
+      requestedAtMillis = 1000L,
+    )
+    val newerDeterministic = com.example.model.ExpenseAuthorizationRequest(
+      id = "expauth_rep_a",
+      reportId = "rep_a",
+      requesterUid = "u1",
+      approverEmail = "sup2@acme.cl",
+      status = com.example.model.ExpenseAuthorizationStatus.PENDIENTE.name,
+      requestedAtMillis = 5000L,
+    )
+    val approvedOld = com.example.model.ExpenseAuthorizationRequest(
+      id = "expauth_rep_b",
+      reportId = "rep_b",
+      requesterUid = "u1",
+      approverEmail = "sup1@acme.cl",
+      status = com.example.model.ExpenseAuthorizationStatus.APROBADA.name,
+      requestedAtMillis = 1500L,
+      resolvedAtMillis = 2500L,
+    )
+    val stalePendingOnApproved = com.example.model.ExpenseAuthorizationRequest(
+      id = "legacy_rand_b",
+      reportId = "rep_b",
+      requesterUid = "u1",
+      approverEmail = "sup2@acme.cl",
+      status = com.example.model.ExpenseAuthorizationStatus.PENDIENTE.name,
+      requestedAtMillis = 6000L,
+    )
+
+    val deduped = com.example.model.deduplicateExpenseAuthorizations(
+      listOf(olderPending, newerDeterministic, approvedOld, stalePendingOnApproved),
+    )
+    assertEquals(2, deduped.size)
+    assertEquals("expauth_rep_a", deduped.first { it.reportId == "rep_a" }.id)
+    assertEquals(
+      com.example.model.ExpenseAuthorizationStatus.APROBADA.name,
+      deduped.first { it.reportId == "rep_b" }.status,
+    )
+
+    val reportB = com.example.model.ExpenseReport(id = "rep_b", authorizationId = "")
+    val resolvedB = com.example.model.resolveEffectiveAuthorizationForReport(reportB, listOf(approvedOld, stalePendingOnApproved))
+    assertEquals(com.example.model.ExpenseAuthorizationStatus.APROBADA.name, resolvedB?.status)
+
+    val cloudPhoto = com.example.model.CloudExpenseReceiptPhoto(
+      id = "ph_1",
+      reportId = "rep_a",
+      itemNumber = 3,
+      fileName = "Comprobante_N3.jpg",
+      imageBase64 = "AAAA",
+      capturedAtMillis = 9000L,
+    )
+    assertEquals("ph_1", cloudPhoto.id)
+    assertEquals(3, cloudPhoto.itemNumber)
+    assertEquals("Comprobante_N3.jpg", cloudPhoto.fileName)
+    assertEquals("rep_a", cloudPhoto.reportId)
+  }
 }
 
 

@@ -4365,17 +4365,50 @@ export function resolveExpenseSuperiorCandidates({
   };
 }
 
+export function deduplicateExpenseAuthorizations(authorizations = []) {
+  const map = new Map();
+  for (const auth of authorizations || []) {
+    if (!auth) continue;
+    const key = String(auth.reportId || '').trim() || String(auth.id || '').trim();
+    if (!key) continue;
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, auth);
+      continue;
+    }
+    const prevApproved = prev.status === 'APROBADA' ? 1 : 0;
+    const curApproved = auth.status === 'APROBADA' ? 1 : 0;
+    const prevScore = Math.max(prev.resolvedAtMillis || 0, prev.requestedAtMillis || 0);
+    const curScore = Math.max(auth.resolvedAtMillis || 0, auth.requestedAtMillis || 0);
+    if (curApproved > prevApproved || (curApproved === prevApproved && curScore > prevScore)) {
+      map.set(key, auth);
+    }
+  }
+  return Array.from(map.values()).sort(
+    (a, b) =>
+      Math.max(b.resolvedAtMillis || 0, b.requestedAtMillis || 0) -
+      Math.max(a.resolvedAtMillis || 0, a.requestedAtMillis || 0)
+  );
+}
+
 export function resolveEffectiveAuthorizationForReport(report, authorizations = []) {
   if (!report) return null;
   const authId = String(report.authorizationId || '').trim();
-  if (authId) {
-    const found = (authorizations || []).find((a) => a.id === authId);
-    if (found) return found;
-  }
   const repId = String(report.id || '').trim();
-  if (!repId) return null;
-  const matching = (authorizations || []).filter((a) => a.reportId === repId);
-  matching.sort((a, b) => Math.max(b.resolvedAtMillis || 0, b.requestedAtMillis || 0) - Math.max(a.resolvedAtMillis || 0, a.requestedAtMillis || 0));
+  if (!authId && !repId) return null;
+  const matching = (authorizations || []).filter(
+    (a) => (repId && a.reportId === repId) || (authId && a.id === authId)
+  );
+  if (matching.length === 0) return null;
+  matching.sort((a, b) => {
+    const aApp = a.status === 'APROBADA' ? 1 : 0;
+    const bApp = b.status === 'APROBADA' ? 1 : 0;
+    if (bApp !== aApp) return bApp - aApp;
+    return (
+      Math.max(b.resolvedAtMillis || 0, b.requestedAtMillis || 0) -
+      Math.max(a.resolvedAtMillis || 0, a.requestedAtMillis || 0)
+    );
+  });
   return matching[0] || null;
 }
 

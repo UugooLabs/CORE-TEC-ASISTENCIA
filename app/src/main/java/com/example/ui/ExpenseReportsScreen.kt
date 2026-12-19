@@ -109,6 +109,7 @@ import com.example.model.Project
 import com.example.model.UserExpenseProfile
 import com.example.model.WorkspaceExpenseSettings
 import com.example.model.currentTodayDateKey
+import com.example.model.deduplicateExpenseAuthorizations
 import com.example.model.formatClpCurrency
 import com.example.model.formatIsoDateToDashDdMmYyyy
 import com.example.model.resolveEffectiveAuthorizationForReport
@@ -176,7 +177,7 @@ fun ExpenseReportsScreen(
     decodeSignatureDataUrlToImageBitmap(userExpenseProfile.signatureDataUrl)
   }
   val incomingAuthorizations = remember(authorizations, userEmail) {
-    authorizations
+    deduplicateExpenseAuthorizations(authorizations)
       .filter { it.approverEmail.equals(userEmail.trim(), ignoreCase = true) }
       .sortedWith(
         compareBy<ExpenseAuthorizationRequest> {
@@ -230,7 +231,12 @@ fun ExpenseReportsScreen(
       result.onSuccess { stamped ->
         val existingList = receiptPhotosMap[photoKey] ?: emptyList()
         val updatedList = existingList + stamped.photo
-        viewModel.saveExpenseReceiptPhotos(photoKey, updatedList)
+        viewModel.saveExpenseReceiptPhotos(
+          reportKey = photoKey,
+          photos = updatedList,
+          reportIdForCloud = active.id,
+          newlyAddedPhoto = stamped.photo,
+        )
         val nextNum = ((updatedList.maxOfOrNull { it.itemNumber } ?: itemNumber) + 1)
           .coerceAtMost(maxOf(active.items.size + 1, itemNumber + 1))
         selectedPhotoItemNumber = nextNum
@@ -322,6 +328,14 @@ fun ExpenseReportsScreen(
     }
   }
 
+  LaunchedEffect(savedReports.map { it.id }) {
+    savedReports.take(25).forEach { rep ->
+      if (rep.id.isNotBlank()) {
+        viewModel.syncExpenseReceiptPhotosForReport(context, rep.id)
+      }
+    }
+  }
+
   LaunchedEffect(feedback) {
     val msg = feedback
     if (!msg.isNullOrBlank()) {
@@ -378,6 +392,9 @@ fun ExpenseReportsScreen(
     selectedPhotoItemNumber = ((existingPhotos.maxOfOrNull { it.itemNumber } ?: 0) + 1)
       .coerceIn(1, maxOf(1, report.items.size + 1))
     editingReport = report
+    if (report.id.isNotBlank()) {
+      viewModel.syncExpenseReceiptPhotosForReport(context, report.id)
+    }
   }
 
   fun persistCurrentReport(
@@ -403,8 +420,12 @@ fun ExpenseReportsScreen(
       report = report,
       showFeedback = showFeedback,
       onSuccess = { savedId ->
-        if (wasBlankId && savedId.isNotBlank()) {
-          viewModel.migrateExpenseReceiptPhotos(localDraftPhotoKey, savedId)
+        if (savedId.isNotBlank()) {
+          if (wasBlankId) {
+            viewModel.migrateAndSyncExpenseReceiptPhotos(context, localDraftPhotoKey, savedId)
+          } else {
+            viewModel.syncExpenseReceiptPhotosForReport(context, savedId)
+          }
         }
         val updated = report.copy(id = savedId)
         editingReport = updated
@@ -596,6 +617,7 @@ fun ExpenseReportsScreen(
               approverName = candidate.displayName,
               approverRole = candidate.roleLabel,
               localPhotoKey = activePhotoKey,
+              context = context,
               onSuccess = { created ->
                 editingReport = saved.copy(
                   authorizationId = created.id,
@@ -624,7 +646,12 @@ fun ExpenseReportsScreen(
         },
         onDeletePhoto = { photo ->
           val updated = activeReportPhotos.filterNot { it.id == photo.id }
-          viewModel.saveExpenseReceiptPhotos(activePhotoKey, updated)
+          viewModel.deleteExpenseReceiptPhoto(
+            reportKey = activePhotoKey,
+            reportIdForCloud = currentReport.id,
+            photoToDelete = photo,
+            remainingPhotos = updated,
+          )
         },
         onOpenSignatureDialog = { showSignatureDialog = true },
         onClearSavedSignature = {
@@ -1332,7 +1359,7 @@ private fun ExpenseReportEditorContent(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     // Live KPI Summary Card
-    item {
+    item(key = "expense_editor_kpi") {
       Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
@@ -1392,7 +1419,7 @@ private fun ExpenseReportEditorContent(
     }
 
     // Header Data Card
-    item {
+    item(key = "expense_editor_header") {
       Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1529,9 +1556,13 @@ private fun ExpenseReportEditorContent(
             label = { Text("Anticipo / fondo recibido ($)") },
             placeholder = { Text("0") },
             supportingText = {
-              if (report.advanceAmount > 0.0) {
-                Text("Monto anticipo: ${formatClpCurrency(report.advanceAmount)}")
-              }
+              Text(
+                if (report.advanceAmount > 0.0) {
+                  "Monto anticipo: ${formatClpCurrency(report.advanceAmount)}"
+                } else {
+                  "Opcional · ingresa 0 si no recibiste anticipo"
+                },
+              )
             },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             singleLine = true,
@@ -1544,7 +1575,7 @@ private fun ExpenseReportEditorContent(
     }
 
     // Documents Detail Card
-    item {
+    item(key = "expense_editor_items") {
       Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1693,7 +1724,7 @@ private fun ExpenseReportEditorContent(
     }
 
     // Category Summary Card
-    item {
+    item(key = "expense_editor_categories") {
       Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1761,7 +1792,7 @@ private fun ExpenseReportEditorContent(
     }
 
     // Worker Signature Card
-    item {
+    item(key = "expense_editor_signature") {
       Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1874,7 +1905,7 @@ private fun ExpenseReportEditorContent(
     }
 
     // Superior Authorization Card
-    item {
+    item(key = "expense_editor_authorization") {
       val selectedCandidate = superiorResolution.candidates.firstOrNull {
         it.email.equals(selectedSuperiorEmail, ignoreCase = true)
       } ?: superiorResolution.candidates.firstOrNull()
@@ -1969,67 +2000,70 @@ private fun ExpenseReportEditorContent(
             }
           }
 
-          if (superiorResolution.usedAdminFallback && superiorResolution.candidates.isNotEmpty()) {
-            Text(
-              text = "Este proyecto no tiene Supervisor asignado; se habilitan Administrativos disponibles como respaldo.",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
+          val isAlreadyApproved = effectiveAuthorization?.resolvedStatus == ExpenseAuthorizationStatus.APROBADA
+          if (!isAlreadyApproved) {
+            if (superiorResolution.usedAdminFallback && superiorResolution.candidates.isNotEmpty()) {
+              Text(
+                text = "Este proyecto no tiene Supervisor asignado; se habilitan Administrativos disponibles como respaldo.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
 
-          if (superiorResolution.candidates.isEmpty()) {
-            Text(
-              text = "No hay otros superiores disponibles para seleccionar en este momento (no está permitido seleccionarse a sí mismo).",
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          } else {
-            Text(
-              text = if (superiorResolution.isWorkerOrWarehouse) {
-                "Selecciona a tu supervisor o superior para solicitar firma y V°B°:"
-              } else {
-                "Selecciona a otro administrativo o supervisor para autorización:"
-              },
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            FlowRow(
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-              verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              superiorResolution.candidates.forEach { cand ->
-                val isSelected = cand.email.equals(selectedCandidate?.email, ignoreCase = true)
-                FilterChip(
-                  selected = isSelected,
-                  onClick = { onSelectSuperior(cand) },
-                  label = {
-                    Text(
-                      text = "${cand.displayName} · ${cand.roleLabel}",
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
+            if (superiorResolution.candidates.isEmpty()) {
+              Text(
+                text = "No hay otros superiores disponibles para seleccionar en este momento (no está permitido seleccionarse a sí mismo).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            } else {
+              Text(
+                text = if (superiorResolution.isWorkerOrWarehouse) {
+                  "Selecciona a tu supervisor o superior para solicitar firma y V°B°:"
+                } else {
+                  "Selecciona a otro administrativo o supervisor para autorización:"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                superiorResolution.candidates.forEach { cand ->
+                  val isSelected = cand.email.equals(selectedCandidate?.email, ignoreCase = true)
+                  FilterChip(
+                    selected = isSelected,
+                    onClick = { onSelectSuperior(cand) },
+                    label = {
+                      Text(
+                        text = "${cand.displayName} · ${cand.roleLabel}",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    },
+                    modifier = Modifier.testTag("expense_superior_chip_${cand.email}"),
+                  )
+                }
+              }
+              FilledTonalButton(
+                onClick = { if (selectedCandidate != null) onRequestAuthorization(selectedCandidate) },
+                enabled = !isMutating && selectedCandidate != null,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(48.dp)
+                  .testTag("expense_request_authorization_button"),
+              ) {
+                Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  if (effectiveAuthorization == null) {
+                    "Enviar solicitud de autorización"
+                  } else {
+                    "Reenviar solicitud a ${selectedCandidate?.displayName ?: "superior"}"
                   },
-                  modifier = Modifier.testTag("expense_superior_chip_${cand.email}"),
                 )
               }
-            }
-            FilledTonalButton(
-              onClick = { if (selectedCandidate != null) onRequestAuthorization(selectedCandidate) },
-              enabled = !isMutating && selectedCandidate != null,
-              modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .testTag("expense_request_authorization_button"),
-            ) {
-              Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.width(8.dp))
-              Text(
-                if (effectiveAuthorization == null) {
-                  "Enviar solicitud de autorización"
-                } else {
-                  "Reenviar solicitud a ${selectedCandidate?.displayName ?: "superior"}"
-                },
-              )
             }
           }
         }
@@ -2037,7 +2071,7 @@ private fun ExpenseReportEditorContent(
     }
 
     // Bottom Correlative Receipt Photos Card (Camera & Gallery -> Saved in Gallery & Email, NOT in Excel)
-    item {
+    item(key = "expense_editor_photos") {
       val maxCorrelative = maxOf(report.items.size, 1) + 1
       Card(
         shape = RoundedCornerShape(16.dp),
@@ -2227,7 +2261,7 @@ private fun ExpenseReportEditorContent(
     }
 
     // Export & Send Actions Card
-    item {
+    item(key = "expense_editor_actions") {
       Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),

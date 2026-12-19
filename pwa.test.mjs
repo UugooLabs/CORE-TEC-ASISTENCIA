@@ -30,6 +30,7 @@ import {
   buildExpenseReportEmailBody,
   buildExpenseReportEmailSubject,
   computeExpenseReportTotals,
+  deduplicateExpenseAuthorizations,
   normalizeExpenseAuthorization,
   normalizeWorkspaceExpenseSettings,
   resolveConsumableAssignableScope,
@@ -4507,7 +4508,7 @@ test('Expense Report: exact 8 categories, totals, hidden col D, PNG signature em
   assert.ok(rawStr.includes('Firma del trabajador'));
 
   const swSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes('avance-wtg-pwa-v55'));
+  assert.ok(/avance-wtg-pwa-v\d+/.test(swSrc));
   assert.ok(swSrc.includes('/js/expense-report-excel.js'));
   assert.ok(swSrc.includes('/js/views-expenses.js'));
 });
@@ -4685,6 +4686,123 @@ test('Expense Report enhancements: Platinum docNumber toggle, superior resolutio
   assert.ok(cssSrc.includes('.exp-hero'));
   assert.ok(cssSrc.includes('.exp-photo-grid'));
   assert.ok(cssSrc.includes('.exp-item-card'));
+});
+
+test('Expense Report stability & fixes: resend deduplication, persistent photos, approved lock, advance input keyboard, App-first mail', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
+
+  // 1. Authorization deduplication keeps only the single latest/approved authorization per reportId
+  const dupOlderPending = normalizeExpenseAuthorization(
+    {
+      reportId: 'rep_dup',
+      requesterUid: 'u1',
+      requesterEmail: 'tec@acme.cl',
+      approverEmail: 'sup1@acme.cl',
+      status: 'PENDIENTE',
+      requestedAtMillis: 1000,
+    },
+    'auth_old_random'
+  );
+  const dupNewerPending = normalizeExpenseAuthorization(
+    {
+      reportId: 'rep_dup',
+      requesterUid: 'u1',
+      requesterEmail: 'tec@acme.cl',
+      approverEmail: 'sup2@acme.cl',
+      status: 'PENDIENTE',
+      requestedAtMillis: 3000,
+    },
+    'expauth_rep_dup'
+  );
+  const dupApprovedOlder = normalizeExpenseAuthorization(
+    {
+      reportId: 'rep_app',
+      requesterUid: 'u1',
+      requesterEmail: 'tec@acme.cl',
+      approverEmail: 'sup1@acme.cl',
+      status: 'APROBADA',
+      requestedAtMillis: 1000,
+      resolvedAtMillis: 2000,
+    },
+    'expauth_rep_app'
+  );
+  const dupPendingNewerOnApproved = normalizeExpenseAuthorization(
+    {
+      reportId: 'rep_app',
+      requesterUid: 'u1',
+      requesterEmail: 'tec@acme.cl',
+      approverEmail: 'sup2@acme.cl',
+      status: 'PENDIENTE',
+      requestedAtMillis: 4000,
+    },
+    'auth_legacy_extra'
+  );
+
+  const deduped = deduplicateExpenseAuthorizations([
+    dupOlderPending,
+    dupNewerPending,
+    dupApprovedOlder,
+    dupPendingNewerOnApproved,
+  ]);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped.find((a) => a.reportId === 'rep_dup')?.id, 'expauth_rep_dup');
+  assert.equal(deduped.find((a) => a.reportId === 'rep_app')?.status, 'APROBADA');
+  assert.equal(
+    resolveEffectiveAuthorizationForReport({ id: 'rep_app', authorizationId: '' }, deduped)?.status,
+    'APROBADA'
+  );
+
+  // 2. Web PWA & Android contracts for all 6 fixes
+  const webExpenses = read('public', 'js', 'views-expenses.js');
+  const webRepo = read('public', 'js', 'repository.js');
+  const webProfiles = read('public', 'js', 'views-profiles.js');
+  const swSrc = read('public', 'sw.js');
+  const rulesSrc = read('firestore.rules');
+  const androidScreen = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseReportsScreen.kt');
+  const androidRepo = read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'TurbineWorkRepository.kt');
+  const androidPhoto = read('app', 'src', 'main', 'java', 'com', 'example', 'export', 'ExpensePhotoHelper.kt');
+
+  // Resend updates deterministic expauth_${reportId} and deletes legacy duplicates
+  assert.ok(webRepo.includes('expauth_${savedReportId'));
+  assert.ok(webRepo.includes('updateDoc'));
+  assert.ok(androidRepo.includes('expauth_${savedReportId.take(80)}'));
+  assert.ok(webProfiles.includes('deduplicateExpenseAuthorizations'));
+
+  // Permanent photo storage (IndexedDB + Firestore subcollection on Web; filesDir + Firestore subcollection + ImageDecoder on Android)
+  assert.ok(webExpenses.includes('avance_wtg_expense_photos_v1'));
+  assert.ok(webExpenses.includes('syncReportPhotosFromStorageAndCloud'));
+  assert.ok(webRepo.includes('saveExpenseReceiptPhotoToCloud'));
+  assert.ok(androidPhoto.includes('expense_photos'));
+  assert.ok(androidPhoto.includes('ImageDecoder'));
+  assert.ok(rulesSrc.includes('match /photos/{photoId}'));
+
+  // Hide superior selector once APROBADA
+  assert.ok(webExpenses.includes("effectiveAuth?.status === 'APROBADA'"));
+  assert.ok(androidScreen.includes('val isAlreadyApproved = effectiveAuthorization?.resolvedStatus == ExpenseAuthorizationStatus.APROBADA'));
+
+  // Anticipo recibido updates Hero KPI DOM in-place without setState re-render
+  assert.ok(webExpenses.includes('data-exp-hero-advance'));
+  assert.ok(webExpenses.includes('data-exp-hero-diff-val'));
+  assert.ok(androidScreen.includes('expense_advance_input'));
+
+  // App-first email ordering, navigator.share file attachment safety (omit text on Android), valid Gmail/Outlook Web URLs
+  assert.ok(webExpenses.includes('prepareShareableExpenseFiles'));
+  assert.ok(webExpenses.includes('mail.google.com/mail/u/0/?fs=1&tf=cm&source=mailto'));
+  assert.ok(webExpenses.includes('outlook.office.com/mail/deeplink/compose'));
+  assert.ok(webExpenses.includes('intent:${mailtoSsp}#Intent;scheme=mailto'));
+  assert.ok(
+    webExpenses.indexOf('id="exp-mail-gmail-app"') < webExpenses.indexOf('id="exp-mail-gmail"'),
+    'Native Gmail App must appear before Gmail Web'
+  );
+  assert.ok(
+    webExpenses.indexOf('id="exp-mail-outlook-app"') < webExpenses.indexOf('id="exp-mail-outlook"'),
+    'Native Outlook App must appear before Outlook Web'
+  );
+
+  // SW v56 bumped & v55 assertion updated
+  assert.ok(swSrc.includes('avance-wtg-pwa-v56'));
 });
 
 
