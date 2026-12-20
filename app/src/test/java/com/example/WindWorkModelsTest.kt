@@ -5231,6 +5231,56 @@ Lote</t></si>
     assertEquals("Comprobante_N3.jpg", cloudPhoto.fileName)
     assertEquals("rep_a", cloudPhoto.reportId)
   }
+
+  @Test
+  fun workspaceExpenseVisibility_andAppReleaseNotificationToggle() {
+    val defaultSettings = com.example.model.WorkspaceExpenseSettings()
+    assertEquals(true, defaultSettings.expenseSectionEnabled)
+    assertEquals(true, defaultSettings.isExpenseSectionVisibleFor("tec@acme.cl"))
+
+    // Hide globally, keep one user enabled
+    var cfg = defaultSettings.withExpenseSectionVisibility(null, false)
+    cfg = cfg.withExpenseSectionVisibility("TEC@ACME.CL", true)
+    assertEquals(true, cfg.isExpenseSectionVisibleFor("tec@acme.cl"))
+    assertEquals(false, cfg.isExpenseSectionVisibleFor("otro@acme.cl"))
+
+    // Disable for all clears overrides
+    cfg = cfg.disabledExpenseSectionForAll()
+    assertEquals(false, cfg.expenseSectionEnabled)
+    assertEquals(true, cfg.expenseEnabledByUser.isEmpty())
+    assertEquals(false, cfg.isExpenseSectionVisibleFor("tec@acme.cl"))
+
+    // Enable globally, hide one user
+    cfg = cfg.withExpenseSectionVisibility("", true).withExpenseSectionVisibility("blocked@acme.cl", false)
+    assertEquals(false, cfg.isExpenseSectionVisibleFor("blocked@acme.cl"))
+    assertEquals(true, cfg.isExpenseSectionVisibleFor("other@acme.cl"))
+
+    // AppReleaseInfo.shouldShowPrompt returns false when notificationsEnabled == false
+    val releaseMuted = com.example.model.AppReleaseInfo(
+      latestVersionCode = 9,
+      latestVersionName = "2.0",
+      apkDownloadUrl = "https://github.com/org/repo/releases/download/v2.0/app.apk",
+      mandatory = true,
+      notificationsEnabled = false,
+      publishedAtMillis = 1765900000000L,
+    )
+    assertEquals(
+      false,
+      releaseMuted.shouldShowPrompt(
+        installedVersionCode = 5,
+        installedVersionName = "1.4",
+        ignoreDismissed = true,
+      ),
+    )
+    assertEquals(
+      true,
+      releaseMuted.copy(notificationsEnabled = true).shouldShowPrompt(
+        installedVersionCode = 5,
+        installedVersionName = "1.4",
+        ignoreDismissed = true,
+      ),
+    )
+  }
 }
 
 

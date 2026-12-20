@@ -89,8 +89,35 @@ data class WorkspaceExpenseSettings(
   val defaultCcEmails: String = "",
   val defaultSubjectPrefix: String = "Rendición de Gastos",
   val showDocNumberInForm: Boolean = true,
+  val expenseSectionEnabled: Boolean = true,
+  val expenseEnabledByUser: Map<String, Boolean> = emptyMap(),
   val updatedByEmail: String = "",
-)
+) {
+  fun isExpenseSectionVisibleFor(email: String): Boolean {
+    val clean = email.trim().lowercase(Locale.ROOT)
+    if (clean.isNotBlank()) {
+      expenseEnabledByUser[clean]?.let { return it }
+    }
+    return expenseSectionEnabled
+  }
+
+  fun withExpenseSectionVisibility(email: String?, enabled: Boolean): WorkspaceExpenseSettings {
+    val clean = email?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    return if (clean.isBlank()) {
+      copy(expenseSectionEnabled = enabled)
+    } else {
+      val next = expenseEnabledByUser.toMutableMap()
+      next[clean] = enabled
+      copy(expenseEnabledByUser = next)
+    }
+  }
+
+  fun disabledExpenseSectionForAll(): WorkspaceExpenseSettings =
+    copy(
+      expenseSectionEnabled = false,
+      expenseEnabledByUser = emptyMap(),
+    )
+}
 
 @Keep
 @IgnoreExtraProperties

@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
@@ -296,6 +297,7 @@ fun ProfileScreen(
   var backupsExpanded by remember { mutableStateOf(false) }
   var releasePublisherExpanded by remember { mutableStateOf(false) }
   var showPublishReleaseDialog by remember { mutableStateOf(false) }
+  var showExpenseVisibilityDialog by remember { mutableStateOf(false) }
   var inboxExpanded by remember { mutableStateOf(false) }
   var inboxHistoryExpanded by remember { mutableStateOf(false) }
   var selectedFichaEmail by remember { mutableStateOf<String?>(null) }
@@ -848,93 +850,95 @@ fun ProfileScreen(
           )
         }
 
-        // 1b. Rendición de Gastos – Boletas y Documentos (disponible para todos los roles)
-        item {
-          Card(
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-            modifier = Modifier
-              .fillMaxWidth()
-              .clickable(onClick = onOpenExpenseReports)
-              .testTag("profile_expense_reports_card"),
-          ) {
-            Column(
+        // 1b. Rendición de Gastos – Boletas y Documentos (controlado por Platinum globalmente y por usuario)
+        if (workspaceExpenseSettings.isExpenseSectionVisibleFor(cleanUserEmail)) {
+          item {
+            Card(
+              shape = RoundedCornerShape(18.dp),
+              colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
               modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-              verticalArrangement = Arrangement.spacedBy(10.dp),
+                .clickable(onClick = onOpenExpenseReports)
+                .testTag("profile_expense_reports_card"),
             ) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-              ) {
-                Surface(
-                  shape = RoundedCornerShape(12.dp),
-                  color = MaterialTheme.colorScheme.primaryContainer,
-                  modifier = Modifier.size(42.dp),
-                ) {
-                  Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                      imageVector = Icons.AutoMirrored.Rounded.ReceiptLong,
-                      contentDescription = null,
-                      tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
-                  }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                  ) {
-                    Text(
-                      text = "Rendición de Gastos",
-                      style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    )
-                    if (pendingExpenseAuthCount > 0) {
-                      Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                      ) {
-                        Text(
-                          text = "$pendingExpenseAuthCount por firmar",
-                          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                          color = MaterialTheme.colorScheme.onSecondaryContainer,
-                          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                      }
-                    }
-                  }
-                  val summaryParts = listOfNotNull(
-                    "${savedExpenseReports.size} guardada(s)",
-                    if (userExpenseProfile.hasSignature) "Firma guardada" else "Sin firma",
-                    workspaceExpenseSettings.defaultRecipientEmail.takeIf { it.isNotBlank() }?.let { "Destino: $it" },
-                  )
-                  Text(
-                    text = summaryParts.joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                }
-                Icon(
-                  imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                  contentDescription = null,
-                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-              }
-              FilledTonalButton(
-                onClick = onOpenExpenseReports,
+              Column(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .height(48.dp)
-                  .testTag("profile_open_expense_reports_button"),
+                  .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
               ) {
-                Icon(Icons.AutoMirrored.Rounded.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Abrir Rendición de Gastos")
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(42.dp),
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ReceiptLong,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                      )
+                    }
+                  }
+                  Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      Text(
+                        text = "Rendición de Gastos",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                      )
+                      if (pendingExpenseAuthCount > 0) {
+                        Surface(
+                          shape = RoundedCornerShape(999.dp),
+                          color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                          Text(
+                            text = "$pendingExpenseAuthCount por firmar",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                          )
+                        }
+                      }
+                    }
+                    val summaryParts = listOfNotNull(
+                      "${savedExpenseReports.size} guardada(s)",
+                      if (userExpenseProfile.hasSignature) "Firma guardada" else "Sin firma",
+                      workspaceExpenseSettings.defaultRecipientEmail.takeIf { it.isNotBlank() }?.let { "Destino: $it" },
+                    )
+                    Text(
+                      text = summaryParts.joinToString(" · "),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 2,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                FilledTonalButton(
+                  onClick = onOpenExpenseReports,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("profile_open_expense_reports_button"),
+                ) {
+                  Icon(Icons.AutoMirrored.Rounded.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text("Abrir Rendición de Gastos")
+                }
               }
             }
           }
@@ -1232,8 +1236,12 @@ fun ProfileScreen(
               installedVersionName = installedAppInfo.versionName,
               expanded = releasePublisherExpanded,
               telegramConfigured = TelegramBotClient.isConfigured(),
+              isMutating = isMutating,
               onToggle = { releasePublisherExpanded = !releasePublisherExpanded },
               onOpenPublishDialog = { showPublishReleaseDialog = true },
+              onToggleNotificationsEnabled = { enabled ->
+                viewModel.setAppReleaseNotificationsEnabled(enabled)
+              },
               onTestDownload = { url ->
                 runCatching {
                   val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())).apply {
@@ -1244,6 +1252,15 @@ fun ProfileScreen(
                   Toast.makeText(context, "No se pudo abrir el enlace de descarga", Toast.LENGTH_SHORT).show()
                 }
               },
+            )
+          }
+
+          // 6C. Visibilidad de Rendición de Gastos (exclusivo Administrativo Platinum)
+          item {
+            ExpenseVisibilitySettingsCard(
+              settings = workspaceExpenseSettings,
+              isMutating = isMutating,
+              onOpenConfigure = { showExpenseVisibilityDialog = true },
             )
           }
         }
@@ -1339,6 +1356,22 @@ fun ProfileScreen(
           notifyTelegram = notifyTelegram,
           markSelfInstalled = markSelfInstalled,
           onSuccess = { showPublishReleaseDialog = false },
+        )
+      },
+    )
+  }
+
+  if (showExpenseVisibilityDialog && capabilities.isPlatinumEffective) {
+    ExpenseVisibilitySettingsDialog(
+      initialSettings = workspaceExpenseSettings,
+      workerProfiles = workerProfiles,
+      collaborators = collaborators,
+      isMutating = isMutating,
+      onDismiss = { showExpenseVisibilityDialog = false },
+      onSave = { nextSettings ->
+        viewModel.saveWorkspaceExpenseVisibilitySettings(
+          visibilitySettings = nextSettings,
+          onSuccess = { showExpenseVisibilityDialog = false },
         )
       },
     )
@@ -4295,8 +4328,10 @@ private fun AppReleasePublisherCard(
   installedVersionName: String,
   expanded: Boolean,
   telegramConfigured: Boolean,
+  isMutating: Boolean,
   onToggle: () -> Unit,
   onOpenPublishDialog: () -> Unit,
+  onToggleNotificationsEnabled: (Boolean) -> Unit,
   onTestDownload: (String) -> Unit,
 ) {
   Card(
@@ -4337,12 +4372,17 @@ private fun AppReleasePublisherCard(
             )
             Text(
               text = if (currentRelease != null) {
-                "Publicada: v${currentRelease.latestVersionName} (cód. ${currentRelease.latestVersionCode}) · App: v$installedVersionName"
+                val notifSuffix = if (!currentRelease.notificationsEnabled) " · Notif. desactivada" else ""
+                "Publicada: v${currentRelease.latestVersionName} (cód. ${currentRelease.latestVersionCode}) · App: v$installedVersionName$notifSuffix"
               } else {
                 "Sin versión publicada · App instalada: v$installedVersionName ($installedVersionCode)"
               },
               style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              color = if (currentRelease != null && !currentRelease.notificationsEnabled) {
+                MaterialTheme.colorScheme.error
+              } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+              },
             )
           }
         }
@@ -4356,6 +4396,20 @@ private fun AppReleasePublisherCard(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           HorizontalDivider()
           if (currentRelease != null) {
+            if (!currentRelease.notificationsEnabled) {
+              Surface(
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Text(
+                  text = "Notificación desactivada: los usuarios ya no verán el aviso para actualizar a esta versión.",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                )
+              }
+            }
             Surface(
               color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
               shape = RoundedCornerShape(12.dp),
@@ -4398,9 +4452,52 @@ private fun AppReleasePublisherCard(
                 }
               }
             }
+            OutlinedButton(
+              onClick = { onToggleNotificationsEnabled(!currentRelease.notificationsEnabled) },
+              enabled = !isMutating,
+              colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = if (currentRelease.notificationsEnabled) {
+                  MaterialTheme.colorScheme.error
+                } else {
+                  MaterialTheme.colorScheme.primary
+                },
+              ),
+              border = BorderStroke(
+                width = 1.dp,
+                color = if (currentRelease.notificationsEnabled) {
+                  MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                } else {
+                  MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                },
+              ),
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("toggle_app_release_notifications_button"),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Icon(
+                imageVector = if (currentRelease.notificationsEnabled) {
+                  Icons.Rounded.NotificationsOff
+                } else {
+                  Icons.Rounded.NotificationsActive
+                },
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                if (currentRelease.notificationsEnabled) {
+                  "Desactivar notificación de actualización"
+                } else {
+                  "Reactivar notificación de actualización"
+                }
+              )
+            }
           }
           Button(
             onClick = onOpenPublishDialog,
+            enabled = !isMutating,
             modifier = Modifier
               .fillMaxWidth()
               .height(48.dp)

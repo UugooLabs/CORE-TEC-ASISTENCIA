@@ -209,6 +209,7 @@ private fun AuthenticatedAppNav(
   val appReleaseInfo by projectsViewModel.appReleaseInfo.collectAsStateWithLifecycle()
   val dismissedReleaseKey by projectsViewModel.dismissedAppReleaseKey.collectAsStateWithLifecycle()
   val completedReleaseKey by projectsViewModel.completedAppReleaseKey.collectAsStateWithLifecycle()
+  val workspaceExpenseSettings by projectsViewModel.workspaceExpenseSettings.collectAsStateWithLifecycle()
   var installedAppInfo by remember { mutableStateOf(readInstalledAppPackageInfo(context)) }
   val apkDownloadState by ApkUpdateDownloader.state.collectAsStateWithLifecycle()
   val inventoryItems by projectsViewModel.inventoryItemsState.collectAsStateWithLifecycle()
@@ -310,6 +311,16 @@ private fun AuthenticatedAppNav(
     ) {
       navController.navigate(ROUTE_ATTENDANCE) {
         popUpTo(ROUTE_ATTENDANCE) { inclusive = true }
+        launchSingleTop = true
+      }
+    }
+  }
+
+  val isExpenseSectionVisible = workspaceExpenseSettings.isExpenseSectionVisibleFor(currentUserEmail)
+  LaunchedEffect(isExpenseSectionVisible, currentRoute) {
+    if (!isExpenseSectionVisible && currentRoute == ROUTE_EXPENSE_REPORTS) {
+      navController.navigate(ROUTE_PROFILE) {
+        popUpTo(ROUTE_PROFILE) { inclusive = true }
         launchSingleTop = true
       }
     }

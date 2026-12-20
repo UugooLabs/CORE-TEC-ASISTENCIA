@@ -1673,6 +1673,7 @@ function openPlatinumSettingsModal(state) {
       try {
         await updateWorkspaceExpenseSettings(
           {
+            ...cur,
             defaultRecipientEmail: body.querySelector('#exp-cfg-to').value.trim(),
             defaultCcEmails: body.querySelector('#exp-cfg-cc').value.trim(),
             defaultSubjectPrefix: body.querySelector('#exp-cfg-prefix').value.trim(),

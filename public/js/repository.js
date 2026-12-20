@@ -891,6 +891,7 @@ export async function publishWorkspaceAppRelease(
         apkDownloadUrl: cleanUrl,
         releaseNotes: cleanNotes,
         mandatory: !!mandatory,
+        notificationsEnabled: true,
         publishedAtMillis: nowMillis,
         publishedByEmail: email.slice(0, 120),
         createdAt: serverTimestamp(),
@@ -906,12 +907,39 @@ export async function publishWorkspaceAppRelease(
         apkDownloadUrl: cleanUrl,
         releaseNotes: cleanNotes,
         mandatory: !!mandatory,
+        notificationsEnabled: true,
         publishedAtMillis: nowMillis,
         publishedByEmail: email.slice(0, 120),
         updatedAt: serverTimestamp(),
       })
     );
   }
+}
+
+export async function setWorkspaceAppReleaseNotificationsEnabled(enabled, adminProjects) {
+  const { uid, email } = requireUser();
+  const sourceProj = (adminProjects || []).find(
+    (p) =>
+      !p.deleted &&
+      (p.ownerId === uid ||
+        normalizeEmail(p.ownerEmail) === email ||
+        adminTierForEmail(p, email) === ADMIN_TIERS.PLATINUM)
+  );
+  if (!sourceProj) {
+    throw new Error('Solo un Administrativo Platinum con proyecto activo puede gestionar notificaciones de actualización.');
+  }
+  const ref = doc(db, 'workspaceConfig', 'appRelease');
+  const snap = await getDocCacheFirst(ref);
+  if (snap?.exists?.() !== true) {
+    throw new Error('Aún no hay ninguna actualización APK publicada.');
+  }
+  await commitWriteQueued(
+    updateDoc(ref, {
+      sourceProjectId: sourceProj.id,
+      notificationsEnabled: !!enabled,
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export function observeWorkspaceAdmins(onData, onError) {
@@ -7669,12 +7697,30 @@ export async function updateWorkspaceExpenseSettings(settings = {}, adminProject
 
   const ref = doc(db, 'workspaceConfig', 'expenseSettings');
   const snap = await getDocCacheFirst(ref);
+  const existingNorm = normalizeWorkspaceExpenseSettings(snap?.exists?.() ? snap.data() || {} : null);
+  const cleanEnabled =
+    typeof settings.expenseSectionEnabled === 'boolean'
+      ? settings.expenseSectionEnabled
+      : existingNorm.expenseSectionEnabled;
+  const rawByUser =
+    settings.expenseEnabledByUser && typeof settings.expenseEnabledByUser === 'object'
+      ? settings.expenseEnabledByUser
+      : existingNorm.expenseEnabledByUser;
+  const cleanByUser = {};
+  for (const [k, v] of Object.entries(rawByUser || {})) {
+    const em = normalizeEmail(k);
+    if (em && typeof v === 'boolean') {
+      cleanByUser[em] = v;
+    }
+  }
   const baseFields = {
     sourceProjectId: sourceProj?.id || '',
     defaultRecipientEmail: cleanRecipient,
     defaultCcEmails: cleanCc,
     defaultSubjectPrefix: cleanPrefix,
     showDocNumberInForm: settings.showDocNumberInForm !== false,
+    expenseSectionEnabled: cleanEnabled,
+    expenseEnabledByUser: cleanByUser,
     updatedByEmail: email.slice(0, 120),
     updatedAt: serverTimestamp(),
   };

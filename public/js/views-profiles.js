@@ -20,11 +20,13 @@ import {
   deduplicateExpenseAuthorizations,
   defaultOvertimePolicy,
   defaultReminderConfig,
+  disableExpenseSectionForAll,
   effectiveIsApproverAdmin,
   formatIsoDateShortDisplay,
   formatLunchWindow,
   formatMonthTitleEs,
   formatRecordLocationSummary,
+  isExpenseSectionVisibleForUser,
   isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
   labelForWorkType,
@@ -33,6 +35,7 @@ import {
   normalizeEmail,
   normalizePolicy,
   normalizeReminderConfig,
+  normalizeWorkspaceExpenseSettings,
   pendingApprovalQueueKeySet,
   predefinedProjectCrewMembers,
   recordBelongsToUser,
@@ -60,10 +63,12 @@ import {
   rejectAttendanceRequest,
   restoreBackupBundle,
   restoreCloudBackup,
+  setWorkspaceAppReleaseNotificationsEnabled,
   updateOwnWorkerCertificationsAndLicense,
   updateOwnWorkerProfilePhoto,
   updateProjectDetails,
   updateWorkspaceCodeCatalog,
+  updateWorkspaceExpenseSettings,
   upsertWorkerProfile,
 } from './repository.js';
 import {
@@ -390,41 +395,45 @@ export function renderProfilesTab(state) {
         </div>
       </div>
 
-      <div class="card" style="padding:14px;">
-        <div class="row-between" style="gap:10px;align-items:center;">
-          <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-            <span style="font-size:24px;">🧾</span>
-            <div style="min-width:0;flex:1;">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span style="font-weight:800;font-size:15px;">Rendición de Gastos</span>
-                ${
-                  (() => {
-                    const selfEm = normalizeEmail(state.userEmail);
-                    const pendingAuths = deduplicateExpenseAuthorizations(state.expenseAuthorizations || []).filter(
-                      (a) => normalizeEmail(a.approverEmail) === selfEm && a.status === 'PENDIENTE'
-                    ).length;
-                    return pendingAuths > 0
-                      ? `<span class="badge badge-amber">${pendingAuths} por firmar</span>`
-                      : '';
-                  })()
-                }
+      ${
+        isExpenseSectionVisibleForUser(state.workspaceExpenseSettings, state.userEmail)
+          ? `<div class="card" style="padding:14px;">
+              <div class="row-between" style="gap:10px;align-items:center;">
+                <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+                  <span style="font-size:24px;">🧾</span>
+                  <div style="min-width:0;flex:1;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <span style="font-weight:800;font-size:15px;">Rendición de Gastos</span>
+                      ${
+                        (() => {
+                          const selfEm = normalizeEmail(state.userEmail);
+                          const pendingAuths = deduplicateExpenseAuthorizations(state.expenseAuthorizations || []).filter(
+                            (a) => normalizeEmail(a.approverEmail) === selfEm && a.status === 'PENDIENTE'
+                          ).length;
+                          return pendingAuths > 0
+                            ? `<span class="badge badge-amber">${pendingAuths} por firmar</span>`
+                            : '';
+                        })()
+                      }
+                    </div>
+                    <div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(
+                      [
+                        `${(state.expenseReports || []).length} guardada(s)`,
+                        state.userExpenseProfile?.signatureDataUrl ? 'Firma guardada' : 'Sin firma',
+                        state.workspaceExpenseSettings?.defaultRecipientEmail
+                          ? `Destino: ${state.workspaceExpenseSettings.defaultRecipientEmail}`
+                          : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    )}</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" data-action="open-expense-reports">Abrir</button>
               </div>
-              <div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(
-                [
-                  `${(state.expenseReports || []).length} guardada(s)`,
-                  state.userExpenseProfile?.signatureDataUrl ? 'Firma guardada' : 'Sin firma',
-                  state.workspaceExpenseSettings?.defaultRecipientEmail
-                    ? `Destino: ${state.workspaceExpenseSettings.defaultRecipientEmail}`
-                    : '',
-                ]
-                  .filter(Boolean)
-                  .join(' · ')
-              )}</div>
-            </div>
-          </div>
-          <button type="button" class="btn btn-primary btn-sm" data-action="open-expense-reports">Abrir</button>
-        </div>
-      </div>
+            </div>`
+          : ''
+      }
 
       ${hasInboxContent && !hasPendingActionable ? renderInboxSection() : ''}
 
@@ -488,6 +497,8 @@ export function renderProfilesTab(state) {
       ${caps.isPlatinumEffective ? renderBackupRecoveryCard(state) : ''}
 
       ${caps.isPlatinumEffective ? renderAppReleasePublisherCard(state) : ''}
+
+      ${caps.isPlatinumEffective ? renderExpenseVisibilitySettingsCard(state) : ''}
 
       <div class="card">
         <div class="section-header" style="margin-bottom:8px;">
@@ -891,14 +902,15 @@ function renderAppReleasePublisherCard(state) {
       return '';
     }
   };
+  const notifActive = rel ? rel.notificationsEnabled !== false : true;
   return `
     <div class="card">
       <button type="button" class="row-between" style="width:100%;background:none;border:none;padding:2px 0;text-align:left;cursor:pointer;color:inherit;" data-action="toggle-app-release">
         <div>
           <div class="section-title">Actualización APK Android (Platinum)</div>
-          <div class="section-subtitle">${
+          <div class="section-subtitle" style="${rel && !notifActive ? 'color:var(--error);font-weight:700;' : ''}">${
             rel
-              ? `Publicada: v${esc(rel.latestVersionName)} (cód. ${rel.latestVersionCode})${rel.mandatory ? ' · Obligatoria' : ''}`
+              ? `Publicada: v${esc(rel.latestVersionName)} (cód. ${rel.latestVersionCode})${rel.mandatory ? ' · Obligatoria' : ''}${!notifActive ? ' · Notif. desactivada' : ''}`
               : 'Publicar versión nueva del APK para el equipo'
           }</div>
         </div>
@@ -908,6 +920,11 @@ function renderAppReleasePublisherCard(state) {
         expanded
           ? `<div style="margin-top:12px;border-top:1px solid var(--outline-variant);padding-top:12px;" class="list-stack">
               ${
+                rel && !notifActive
+                  ? `<div class="att-modal-notice is-warn">🔕 Notificación desactivada: los usuarios ya no verán el aviso de actualización para esta versión.</div>`
+                  : ''
+              }
+              ${
                 rel
                   ? `<div class="card-subtle list-stack" style="gap:6px;">
                       <div style="font-weight:700;font-size:13px;">v${esc(rel.latestVersionName)} (código ${rel.latestVersionCode})${rel.mandatory ? ' · Obligatoria' : ''}</div>
@@ -915,6 +932,13 @@ function renderAppReleasePublisherCard(state) {
                       ${rel.releaseNotes ? `<div style="font-size:12.5px;">${esc(rel.releaseNotes)}</div>` : ''}
                       ${rel.publishedAtMillis ? `<div class="muted" style="font-size:11.5px;">${esc(formatDate(rel.publishedAtMillis))} · ${esc(rel.publishedByEmail)}</div>` : ''}
                     </div>`
+                  : ''
+              }
+              ${
+                rel
+                  ? `<button type="button" class="btn ${notifActive ? 'btn-danger' : 'btn-tonal'} btn-block" data-action="toggle-app-release-notifications" data-next-enabled="${notifActive ? 'false' : 'true'}">
+                      ${notifActive ? '🔕 Desactivar notificación de actualización' : '🔔 Reactivar notificación de actualización'}
+                    </button>`
                   : ''
               }
               <button type="button" class="btn btn-primary btn-block" data-action="open-publish-app-release">
@@ -930,6 +954,214 @@ function renderAppReleasePublisherCard(state) {
       }
     </div>
   `;
+}
+
+function renderExpenseVisibilitySettingsCard(state) {
+  const cfg = normalizeWorkspaceExpenseSettings(state.workspaceExpenseSettings);
+  const byUserValues = Object.values(cfg.expenseEnabledByUser || {});
+  const enabledCount = byUserValues.filter((v) => v === true).length;
+  const disabledCount = byUserValues.filter((v) => v === false).length;
+  const statusLabel = cfg.expenseSectionEnabled
+    ? disabledCount > 0
+      ? `Visible globalmente (${disabledCount} usuario(s) oculto(s))`
+      : 'Visible para todos los usuarios'
+    : enabledCount > 0
+      ? `Oculta globalmente (${enabledCount} usuario(s) habilitado(s))`
+      : 'Oculta para todos los usuarios';
+  return `
+    <div class="card">
+      <div class="row-between" style="gap:10px;align-items:flex-start;margin-bottom:10px;">
+        <div>
+          <div class="section-title">Visibilidad Rendición de Gastos (Platinum)</div>
+          <div class="section-subtitle" style="color:${cfg.expenseSectionEnabled ? 'var(--primary)' : 'var(--error)'};font-weight:700;">
+            ${cfg.expenseSectionEnabled ? '👁️' : '🙈'} ${esc(statusLabel)}
+          </div>
+        </div>
+      </div>
+      <div class="muted" style="font-size:12.5px;margin-bottom:10px;">
+        Controla si Rendición de Gastos aparece para todos o solo para usuarios seleccionados en APK y Web.
+      </div>
+      <button type="button" class="btn btn-primary btn-block" data-action="open-expense-visibility-modal">
+        Configurar visibilidad (Todos / Usuario)
+      </button>
+    </div>
+  `;
+}
+
+function openExpenseVisibilitySettingsModal(state, activeProjects) {
+  let workingSettings = normalizeWorkspaceExpenseSettings(state.workspaceExpenseSettings);
+  let selectedProfileEmail = '__ALL__';
+
+  const eligibleProfiles = (() => {
+    const byEmail = new Map();
+    for (const wp of state.workerProfiles || []) {
+      const em = normalizeEmail(wp?.email);
+      if (!em || !em.includes('@')) continue;
+      byEmail.set(em, {
+        email: em,
+        displayName: (wp.displayName || '').trim() || em.split('@')[0],
+        photoUrl: wp.photoUrl || '',
+      });
+    }
+    for (const proj of activeProjects || []) {
+      for (const emRaw of proj?.memberEmails || []) {
+        const em = normalizeEmail(emRaw);
+        if (!em || !em.includes('@') || byEmail.has(em)) continue;
+        const prof = proj?.memberProfiles?.[em] || {};
+        byEmail.set(em, {
+          email: em,
+          displayName: (prof.displayName || '').trim() || em.split('@')[0],
+          photoUrl: prof.photoUrl || '',
+        });
+      }
+    }
+    return [...byEmail.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
+  })();
+
+  const currentVisible = () =>
+    selectedProfileEmail === '__ALL__'
+      ? workingSettings.expenseSectionEnabled !== false
+      : isExpenseSectionVisibleForUser(workingSettings, selectedProfileEmail);
+
+  openModal(
+    'Visibilidad Rendición de Gastos',
+    `<form id="exp-vis-form" class="list-stack">
+      <div class="marking-profile-strip" id="exp-vis-profile-strip"></div>
+      <div id="exp-vis-selected-label" style="font-size:13px;font-weight:800;color:var(--primary);"></div>
+      <label class="gs-switch-row ${currentVisible() ? 'is-active' : ''}" id="exp-vis-switch-row">
+        <span style="display:flex;flex-direction:column;gap:2px;min-width:0;">
+          <strong style="font-size:13.5px;">Mostrar Rendición de Gastos</strong>
+          <span class="muted" id="exp-vis-hint" style="font-size:11.5px;"></span>
+        </span>
+        <span class="gs-switch-control">
+          <input type="checkbox" class="gs-switch-input" id="exp-vis-toggle" />
+          <span class="gs-switch-track" aria-hidden="true"></span>
+        </span>
+      </label>
+      <div style="display:flex;justify-content:flex-end;">
+        <button type="button" class="btn btn-tonal btn-sm" id="exp-vis-reset-user" style="display:none;">Restablecer a regla global</button>
+      </div>
+      <button class="btn btn-danger btn-block" type="button" id="exp-vis-disable-all">Desactivar para todos</button>
+      <button class="btn btn-primary btn-block" type="submit" id="exp-vis-save">Guardar</button>
+    </form>`,
+    (body, close) => {
+      const stripEl = body.querySelector('#exp-vis-profile-strip');
+      const selectedLabelEl = body.querySelector('#exp-vis-selected-label');
+      const switchRowEl = body.querySelector('#exp-vis-switch-row');
+      const toggleCb = body.querySelector('#exp-vis-toggle');
+      const hintEl = body.querySelector('#exp-vis-hint');
+      const resetUserBtn = body.querySelector('#exp-vis-reset-user');
+      const disableAllBtn = body.querySelector('#exp-vis-disable-all');
+      const formEl = body.querySelector('#exp-vis-form');
+      const saveBtn = body.querySelector('#exp-vis-save');
+
+      const syncUi = () => {
+        if (stripEl) {
+          const allDot = workingSettings.expenseSectionEnabled !== false ? '#15803d' : '#dc2626';
+          const allBtnHtml = `<button type="button" class="marking-profile-btn${selectedProfileEmail === '__ALL__' ? ' is-selected' : ''}" data-exp-vis-profile="__ALL__">
+            <span class="marking-profile-dot" style="background:${allDot};"></span>
+            <span class="avatar" style="background:var(--primary);color:var(--on-primary);">👥</span>
+            <span class="marking-profile-name">Todos</span>
+          </button>`;
+          const profHtml = eligibleProfiles
+            .map((p) => {
+              const vis = isExpenseSectionVisibleForUser(workingSettings, p.email);
+              const dot = vis ? '#15803d' : '#dc2626';
+              return `<button type="button" class="marking-profile-btn${selectedProfileEmail === p.email ? ' is-selected' : ''}" data-exp-vis-profile="${esc(p.email)}" title="${esc(p.displayName)}">
+                <span class="marking-profile-dot" style="background:${dot};"></span>
+                ${renderAvatar(p.photoUrl, p.displayName, false)}
+                <span class="marking-profile-name">${esc(p.displayName.split(' ')[0] || p.displayName)}</span>
+              </button>`;
+            })
+            .join('');
+          stripEl.innerHTML = allBtnHtml + profHtml;
+          stripEl.querySelectorAll('[data-exp-vis-profile]').forEach((el) => {
+            el.onclick = () => {
+              selectedProfileEmail = el.dataset.expVisProfile || '__ALL__';
+              syncUi();
+            };
+          });
+        }
+        const vis = currentVisible();
+        if (toggleCb) toggleCb.checked = vis;
+        if (switchRowEl) switchRowEl.classList.toggle('is-active', vis);
+        if (selectedLabelEl) {
+          if (selectedProfileEmail === '__ALL__') {
+            selectedLabelEl.textContent = 'Editando: Configuración general (Todos)';
+          } else {
+            const prof = eligibleProfiles.find((p) => p.email === selectedProfileEmail);
+            selectedLabelEl.textContent = `Editando: ${prof?.displayName || selectedProfileEmail}`;
+          }
+        }
+        if (hintEl) {
+          if (selectedProfileEmail === '__ALL__') {
+            hintEl.textContent = vis
+              ? 'Activa por defecto para todo el equipo.'
+              : 'Oculta por defecto (solo la verán usuarios habilitados).';
+          } else {
+            const hasOverride =
+              typeof workingSettings.expenseEnabledByUser?.[selectedProfileEmail] === 'boolean';
+            const suffix = hasOverride ? ' · Regla individual' : ' · Hereda global';
+            hintEl.textContent = `${vis ? 'Visible para este usuario' : 'Oculta para este usuario'}${suffix}`;
+          }
+        }
+        if (resetUserBtn) {
+          const hasOverride =
+            selectedProfileEmail !== '__ALL__' &&
+            typeof workingSettings.expenseEnabledByUser?.[selectedProfileEmail] === 'boolean';
+          resetUserBtn.style.display = hasOverride ? 'inline-flex' : 'none';
+        }
+      };
+
+      toggleCb?.addEventListener('change', () => {
+        const nextChecked = !!toggleCb.checked;
+        workingSettings = withExpenseSectionVisibility(
+          workingSettings,
+          selectedProfileEmail === '__ALL__' ? '' : selectedProfileEmail,
+          nextChecked
+        );
+        syncUi();
+      });
+
+      resetUserBtn?.addEventListener('click', () => {
+        if (selectedProfileEmail === '__ALL__') return;
+        const nextMap = { ...(workingSettings.expenseEnabledByUser || {}) };
+        delete nextMap[selectedProfileEmail];
+        workingSettings = {
+          ...workingSettings,
+          expenseEnabledByUser: nextMap,
+        };
+        syncUi();
+      });
+
+      disableAllBtn?.addEventListener('click', () => {
+        workingSettings = disableExpenseSectionForAll(workingSettings);
+        syncUi();
+        showToast('Rendición de Gastos oculta para todos. Pulsa Guardar.');
+      });
+
+      formEl.onsubmit = async (ev) => {
+        ev.preventDefault();
+        if (saveBtn) {
+          saveBtn.disabled = true;
+          saveBtn.textContent = 'Guardando…';
+        }
+        try {
+          await updateWorkspaceExpenseSettings(workingSettings, activeProjects);
+          close();
+          showToast('Visibilidad de Rendición de Gastos guardada');
+        } catch (err) {
+          showToast(err?.message || 'No se pudo guardar la visibilidad');
+          if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = 'Guardar';
+          }
+        }
+      };
+
+      syncUi();
+    }
+  );
 }
 
 function openPublishAppReleaseModal(state, activeProjects) {
@@ -1390,6 +1622,20 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
     } else if (action === 'open-publish-app-release') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede publicar actualizaciones APK');
       openPublishAppReleaseModal(state, activeProjects);
+    } else if (action === 'toggle-app-release-notifications') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede gestionar notificaciones APK');
+      const nextEnabled = btn.dataset.nextEnabled !== 'false';
+      btn.disabled = true;
+      try {
+        await setWorkspaceAppReleaseNotificationsEnabled(nextEnabled, activeProjects);
+        showToast(nextEnabled ? 'Notificación de actualización APK reactivada' : 'Notificación de actualización APK desactivada para todos');
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err?.message || 'No se pudo actualizar el estado de la notificación');
+      }
+    } else if (action === 'open-expense-visibility-modal') {
+      if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede cambiar la visibilidad de Rendición de Gastos');
+      openExpenseVisibilitySettingsModal(state, activeProjects);
     } else if (action === 'copy-app-release-notice') {
       if (!state.capabilities?.isPlatinumEffective) return showToast('Solo Administrativo Platinum puede gestionar actualizaciones APK');
       const rel = normalizeAppRelease(state.appRelease);
@@ -1421,6 +1667,9 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
     } else if (action === 'toggle-inbox') {
       setState?.({ inboxExpanded: !state.inboxExpanded });
     } else if (action === 'open-expense-reports') {
+      if (!isExpenseSectionVisibleForUser(state.workspaceExpenseSettings, state.userEmail)) {
+        return showToast('Rendición de Gastos está oculta por configuración de Platinum');
+      }
       setState?.({ showExpenseReportsView: true, editingExpenseReport: null });
     } else if (action === 'set-inbox-filter') {
       const nextFilter = btn.dataset.filter || 'ALL';

@@ -5433,6 +5433,132 @@ test("Rendición de Gastos: Platinum-only workspaceConfig/expenseSettings and pe
   );
 });
 
+test("workspaceConfig/expenseSettings visibility controls & workspaceConfig/appRelease notificationsEnabled enforce Platinum-only rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, DAVE_EMAIL];
+  const admins = [ALICE_EMAIL, BOB_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [BOB_EMAIL]: "NORMAL" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_plat_cfg").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, members, admins, ts, [], adminTiers)
+    )
+  );
+
+  // Non-Platinum cannot create expenseSettings with visibility flags
+  await assertFails(
+    bobDb.collection("workspaceConfig").doc("expenseSettings").set({
+      ownerId: BOB_UID,
+      sourceProjectId: "proj_plat_cfg",
+      defaultRecipientEmail: "finanzas@acme.cl",
+      defaultCcEmails: "",
+      defaultSubjectPrefix: "Rendición de Gastos",
+      showDocNumberInForm: true,
+      expenseSectionEnabled: false,
+      expenseEnabledByUser: { [BOB_EMAIL]: true },
+      updatedByEmail: BOB_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Invalid visibility map/bool rejected even for Platinum
+  await assertFails(
+    aliceDb.collection("workspaceConfig").doc("expenseSettings").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_plat_cfg",
+      defaultRecipientEmail: "finanzas@acme.cl",
+      defaultCcEmails: "",
+      defaultSubjectPrefix: "Rendición de Gastos",
+      showDocNumberInForm: true,
+      expenseSectionEnabled: "no",
+      expenseEnabledByUser: {},
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Platinum creates & updates global and per-user visibility on expenseSettings
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("expenseSettings").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_plat_cfg",
+      defaultRecipientEmail: "finanzas@acme.cl",
+      defaultCcEmails: "",
+      defaultSubjectPrefix: "Rendición de Gastos",
+      showDocNumberInForm: true,
+      expenseSectionEnabled: false,
+      expenseEnabledByUser: { [DAVE_EMAIL]: true },
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("expenseSettings").update({
+      sourceProjectId: "proj_plat_cfg",
+      expenseSectionEnabled: true,
+      expenseEnabledByUser: { [BOB_EMAIL]: false },
+      updatedByEmail: ALICE_EMAIL,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Gold / Tech cannot mutate appRelease notificationsEnabled
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("appRelease").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_plat_cfg",
+      latestVersionCode: 12,
+      latestVersionName: "2.2",
+      apkDownloadUrl: "https://example.com/AvanceWTG.apk",
+      releaseNotes: "Prueba de notificación",
+      mandatory: true,
+      notificationsEnabled: true,
+      publishedAtMillis: Date.now(),
+      publishedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    bobDb.collection("workspaceConfig").doc("appRelease").update({
+      sourceProjectId: "proj_plat_cfg",
+      notificationsEnabled: false,
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+  await assertFails(
+    daveDb.collection("workspaceConfig").doc("appRelease").update({
+      sourceProjectId: "proj_plat_cfg",
+      notificationsEnabled: false,
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+
+  // Platinum can disable and re-enable APK update notification without deleting release
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("appRelease").update({
+      sourceProjectId: "proj_plat_cfg",
+      notificationsEnabled: false,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("workspaceConfig").doc("appRelease").update({
+      sourceProjectId: "proj_plat_cfg",
+      notificationsEnabled: true,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+});
+
+
 
 
 

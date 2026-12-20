@@ -25,12 +25,14 @@ import {
   effectiveIsApproverAdmin,
   evaluateAttendanceRemindersForDay,
   getPendingApprovalQueue,
+  isExpenseSectionVisibleForUser,
   isProjectAdmin,
   isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
   normalizeAttendanceMarkingSettings,
   normalizeEmail,
   normalizeReminderConfig,
+  normalizeWorkspaceExpenseSettings,
   pendingApprovalQueueKeySet,
   recordBelongsToUser,
   removePendingApprovalAction,
@@ -215,13 +217,7 @@ const state = {
     disabledAttendanceApproverEmails: [],
   },
   appRelease: null,
-  workspaceExpenseSettings: {
-    defaultRecipientEmail: '',
-    defaultCcEmails: '',
-    defaultSubjectPrefix: 'Rendición de Gastos',
-    showDocNumberInForm: true,
-    updatedByEmail: '',
-  },
+  workspaceExpenseSettings: normalizeWorkspaceExpenseSettings(null),
   userExpenseProfile: {
     userId: '',
     workerName: '',
@@ -989,7 +985,8 @@ function render() {
   const profileBadgeCount =
     unreadConfirmCount + (caps.canApproveSupervisorInbox ? actionablePendingCount : 0);
 
-  const tabHtml = state.showExpenseReportsView
+  const expenseSectionVisible = isExpenseSectionVisibleForUser(state.workspaceExpenseSettings, state.userEmail);
+  const tabHtml = state.showExpenseReportsView && expenseSectionVisible
     ? renderExpenseReportsView(state)
     : state.activeTab === 'projects' && caps.canSeeProjectsTab
       ? renderProjectsTab(state, { setState })
@@ -1090,7 +1087,7 @@ function render() {
 
   const mainRoot = root.querySelector('#main-tab-root');
   if (mainRoot) {
-    if (state.showExpenseReportsView) {
+    if (state.showExpenseReportsView && expenseSectionVisible) {
       bindExpenseReportsEvents(mainRoot, state, setState);
     } else if (state.activeTab === 'projects' && caps.canSeeProjectsTab) {
       bindProjectEvents(mainRoot, state, { setState });
@@ -1536,13 +1533,12 @@ function startUserSubscriptions(user, email) {
 
   unsubExpenseSettings = observeWorkspaceExpenseSettings(
     (cfg) => {
-      state.workspaceExpenseSettings = cfg || {
-        defaultRecipientEmail: '',
-        defaultCcEmails: '',
-        defaultSubjectPrefix: 'Rendición de Gastos',
-        showDocNumberInForm: true,
-        updatedByEmail: '',
-      };
+      const nextSettings = normalizeWorkspaceExpenseSettings(cfg);
+      state.workspaceExpenseSettings = nextSettings;
+      if (state.showExpenseReportsView && !isExpenseSectionVisibleForUser(nextSettings, state.userEmail)) {
+        state.showExpenseReportsView = false;
+        state.editingExpenseReport = null;
+      }
       render();
     },
     () => {}

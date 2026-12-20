@@ -3060,6 +3060,7 @@ data class AppReleaseInfo(
   val apkDownloadUrl: String = "",
   val releaseNotes: String = "",
   val mandatory: Boolean = false,
+  val notificationsEnabled: Boolean = true,
   val publishedAtMillis: Long = 0L,
   val publishedByEmail: String = "",
 ) {
@@ -3086,6 +3087,7 @@ data class AppReleaseInfo(
     dismissedReleaseKey: String = "",
     ignoreDismissed: Boolean = false,
   ): Boolean {
+    if (!notificationsEnabled) return false
     if (!hasUpdateFor(installedVersionCode, installedVersionName)) return false
     val currentKey = releaseKey()
     val legacyKey = legacyReleaseKey()

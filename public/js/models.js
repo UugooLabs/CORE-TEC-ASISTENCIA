@@ -2873,6 +2873,7 @@ export function normalizeAppRelease(raw) {
     apkDownloadUrl: url,
     releaseNotes: String(raw.releaseNotes || '').trim().slice(0, 400),
     mandatory: !!raw.mandatory,
+    notificationsEnabled: raw.notificationsEnabled !== false,
     publishedAtMillis: Number(raw.publishedAtMillis) || 0,
     publishedByEmail: normalizeEmail(raw.publishedByEmail || ''),
   };
@@ -4095,12 +4096,60 @@ export function formatIsoDateToDashDdMmYyyy(isoDate) {
 
 export function normalizeWorkspaceExpenseSettings(raw = null) {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const byUser = {};
+  const rawByUser = src.expenseEnabledByUser;
+  if (rawByUser && typeof rawByUser === 'object') {
+    for (const [k, v] of Object.entries(rawByUser)) {
+      const cleanEmail = normalizeEmail(k);
+      if (cleanEmail && typeof v === 'boolean') {
+        byUser[cleanEmail] = v;
+      }
+    }
+  }
   return {
     defaultRecipientEmail: String(src.defaultRecipientEmail || '').trim().slice(0, 160),
     defaultCcEmails: String(src.defaultCcEmails || '').trim().slice(0, 240),
     defaultSubjectPrefix: String(src.defaultSubjectPrefix || 'Rendición de Gastos').trim().slice(0, 100) || 'Rendición de Gastos',
     showDocNumberInForm: src.showDocNumberInForm !== false,
+    expenseSectionEnabled: src.expenseSectionEnabled !== false,
+    expenseEnabledByUser: byUser,
     updatedByEmail: String(src.updatedByEmail || '').trim(),
+  };
+}
+
+export function isExpenseSectionVisibleForUser(settings = null, userEmail = '') {
+  const norm = normalizeWorkspaceExpenseSettings(settings);
+  const cleanEmail = normalizeEmail(userEmail);
+  if (cleanEmail && typeof norm.expenseEnabledByUser[cleanEmail] === 'boolean') {
+    return norm.expenseEnabledByUser[cleanEmail];
+  }
+  return norm.expenseSectionEnabled !== false;
+}
+
+export function withExpenseSectionVisibility(settings = null, targetEmail = '', enabled = true) {
+  const norm = normalizeWorkspaceExpenseSettings(settings);
+  const cleanEmail = normalizeEmail(targetEmail);
+  if (!cleanEmail) {
+    return {
+      ...norm,
+      expenseSectionEnabled: !!enabled,
+    };
+  }
+  return {
+    ...norm,
+    expenseEnabledByUser: {
+      ...norm.expenseEnabledByUser,
+      [cleanEmail]: !!enabled,
+    },
+  };
+}
+
+export function disableExpenseSectionForAll(settings = null) {
+  const norm = normalizeWorkspaceExpenseSettings(settings);
+  return {
+    ...norm,
+    expenseSectionEnabled: false,
+    expenseEnabledByUser: {},
   };
 }
 

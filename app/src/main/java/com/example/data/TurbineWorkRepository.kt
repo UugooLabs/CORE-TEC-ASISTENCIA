@@ -4869,6 +4869,7 @@ class TurbineWorkRepository(
                 apkDownloadUrl = url,
                 releaseNotes = snapshot.getString("releaseNotes").orEmpty().trim(),
                 mandatory = snapshot.getBoolean("mandatory") ?: false,
+                notificationsEnabled = snapshot.getBoolean("notificationsEnabled") ?: true,
                 publishedAtMillis = (snapshot.get("publishedAtMillis") as? Number)?.toLong() ?: 0L,
                 publishedByEmail = snapshot.getString("publishedByEmail").orEmpty().trim(),
               )
@@ -4925,6 +4926,7 @@ class TurbineWorkRepository(
           "apkDownloadUrl" to cleanUrl,
           "releaseNotes" to cleanNotes,
           "mandatory" to release.mandatory,
+          "notificationsEnabled" to true,
           "publishedAtMillis" to nowMillis,
           "publishedByEmail" to actorEmail.take(120),
           "createdAt" to FieldValue.serverTimestamp(),
@@ -4939,6 +4941,7 @@ class TurbineWorkRepository(
           "apkDownloadUrl" to cleanUrl,
           "releaseNotes" to cleanNotes,
           "mandatory" to release.mandatory,
+          "notificationsEnabled" to true,
           "publishedAtMillis" to nowMillis,
           "publishedByEmail" to actorEmail.take(120),
           "updatedAt" to FieldValue.serverTimestamp(),
@@ -4952,8 +4955,63 @@ class TurbineWorkRepository(
           apkDownloadUrl = cleanUrl,
           releaseNotes = cleanNotes,
           mandatory = release.mandatory,
+          notificationsEnabled = true,
           publishedAtMillis = nowMillis,
           publishedByEmail = actorEmail.take(120),
+        )
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun setAppReleaseNotificationsEnabled(
+    enabled: Boolean,
+    adminProjects: List<Project>,
+  ): Result<AppReleaseInfo> {
+    val path = "workspaceConfig/appRelease"
+    return try {
+      val uid = requireUserId()
+      val actorEmail = requireUserEmail()
+      val sourceProject = adminProjects.firstOrNull { proj ->
+        !proj.deleted && (
+          proj.ownerId == uid ||
+            proj.ownerEmail.equals(actorEmail, ignoreCase = true) ||
+            proj.adminTierForEmail(actorEmail) == AdminTier.PLATINUM
+          )
+      } ?: return Result.failure(
+        IllegalStateException("Solo Administrativo Platinum con proyecto activo puede cambiar notificaciones de actualización.")
+      )
+      val docRef = workspaceConfigCollection().document("appRelease")
+      val existing = getDocumentCacheFirstOrNull(docRef)
+      if (existing?.exists() != true) {
+        return Result.failure(IllegalStateException("Aún no hay ninguna actualización APK publicada."))
+      }
+      val code = (existing.get("latestVersionCode") as? Number)?.toInt() ?: 0
+      val name = existing.getString("latestVersionName").orEmpty().trim()
+      val url = existing.getString("apkDownloadUrl").orEmpty().trim()
+      if (code <= 0 || name.isBlank() || !url.startsWith("https://")) {
+        return Result.failure(IllegalStateException("La actualización APK publicada no es válida."))
+      }
+      val updates = mapOf(
+        "sourceProjectId" to sourceProject.id,
+        "notificationsEnabled" to enabled,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      docRef.update(updates).awaitQueued()
+      Result.success(
+        AppReleaseInfo(
+          latestVersionCode = code,
+          latestVersionName = name,
+          apkDownloadUrl = url,
+          releaseNotes = existing.getString("releaseNotes").orEmpty().trim(),
+          mandatory = existing.getBoolean("mandatory") ?: false,
+          notificationsEnabled = enabled,
+          publishedAtMillis = (existing.get("publishedAtMillis") as? Number)?.toLong() ?: 0L,
+          publishedByEmail = existing.getString("publishedByEmail").orEmpty().trim(),
         )
       )
     } catch (e: CancellationException) {
@@ -10394,12 +10452,24 @@ class TurbineWorkRepository(
           if (!snapshot.exists()) {
             WorkspaceExpenseSettings()
           } else {
+            val rawByUser = snapshot.get("expenseEnabledByUser") as? Map<*, *>
+            val parsedByUser = buildMap<String, Boolean> {
+              rawByUser?.forEach { (k, v) ->
+                val cleanEmail = (k as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val flag = v as? Boolean
+                if (cleanEmail.isNotBlank() && flag != null) {
+                  put(cleanEmail, flag)
+                }
+              }
+            }
             WorkspaceExpenseSettings(
               defaultRecipientEmail = snapshot.getString("defaultRecipientEmail").orEmpty().trim(),
               defaultCcEmails = snapshot.getString("defaultCcEmails").orEmpty().trim(),
               defaultSubjectPrefix = snapshot.getString("defaultSubjectPrefix").orEmpty().trim()
                 .ifBlank { "Rendición de Gastos" },
               showDocNumberInForm = snapshot.getBoolean("showDocNumberInForm") ?: true,
+              expenseSectionEnabled = snapshot.getBoolean("expenseSectionEnabled") ?: true,
+              expenseEnabledByUser = parsedByUser,
               updatedByEmail = snapshot.getString("updatedByEmail").orEmpty().trim(),
             )
           }
@@ -10436,6 +10506,12 @@ class TurbineWorkRepository(
       }
       val cleanCc = settings.defaultCcEmails.trim().take(300)
       val cleanPrefix = settings.defaultSubjectPrefix.trim().take(80).ifBlank { "Rendición de Gastos" }
+      val cleanByUser = settings.expenseEnabledByUser.entries
+        .mapNotNull { (rawEmail, flag) ->
+          val clean = rawEmail.trim().lowercase(Locale.ROOT)
+          if (clean.isBlank()) null else clean to flag
+        }
+        .toMap()
 
       val docRef = workspaceConfigCollection().document("expenseSettings")
       val existing = getDocumentCacheFirstOrNull(docRef)
@@ -10447,6 +10523,8 @@ class TurbineWorkRepository(
           "defaultCcEmails" to cleanCc,
           "defaultSubjectPrefix" to cleanPrefix,
           "showDocNumberInForm" to settings.showDocNumberInForm,
+          "expenseSectionEnabled" to settings.expenseSectionEnabled,
+          "expenseEnabledByUser" to cleanByUser,
           "updatedByEmail" to actorEmail.take(120),
           "createdAt" to FieldValue.serverTimestamp(),
           "updatedAt" to FieldValue.serverTimestamp(),
@@ -10459,6 +10537,8 @@ class TurbineWorkRepository(
           "defaultCcEmails" to cleanCc,
           "defaultSubjectPrefix" to cleanPrefix,
           "showDocNumberInForm" to settings.showDocNumberInForm,
+          "expenseSectionEnabled" to settings.expenseSectionEnabled,
+          "expenseEnabledByUser" to cleanByUser,
           "updatedByEmail" to actorEmail.take(120),
           "updatedAt" to FieldValue.serverTimestamp(),
         )
@@ -10470,6 +10550,8 @@ class TurbineWorkRepository(
           defaultCcEmails = cleanCc,
           defaultSubjectPrefix = cleanPrefix,
           showDocNumberInForm = settings.showDocNumberInForm,
+          expenseSectionEnabled = settings.expenseSectionEnabled,
+          expenseEnabledByUser = cleanByUser,
           updatedByEmail = actorEmail.take(120),
         )
       )

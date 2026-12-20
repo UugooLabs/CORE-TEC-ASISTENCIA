@@ -4691,6 +4691,37 @@ class ProjectsViewModel(
     }
   }
 
+  fun setAppReleaseNotificationsEnabled(
+    enabled: Boolean,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) {
+      _feedbackMessage.value = "Solo Administrativo Platinum puede gestionar notificaciones de actualización."
+      return
+    }
+    val activeProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.setAppReleaseNotificationsEnabled(
+        enabled = enabled,
+        adminProjects = activeProjects,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (enabled) {
+            "Notificación de actualización APK reactivada"
+          } else {
+            "Notificación de actualización APK desactivada para todos"
+          }
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo cambiar la notificación de actualización"
+        }
+    }
+  }
+
   private fun currentActorLabelAndRole(): Pair<String, String> {
     val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
     val actorName = workerProfilesState.value
@@ -5635,10 +5666,11 @@ class ProjectsViewModel(
       return
     }
     val allProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val current = workspaceExpenseSettings.value
     viewModelScope.launch {
       _isMutating.value = true
       val result = repository.updateWorkspaceExpenseSettings(
-        settings = WorkspaceExpenseSettings(
+        settings = current.copy(
           defaultRecipientEmail = defaultRecipientEmail,
           defaultCcEmails = defaultCcEmails,
           defaultSubjectPrefix = defaultSubjectPrefix,
@@ -5654,6 +5686,37 @@ class ProjectsViewModel(
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la configuración"
+        }
+    }
+  }
+
+  fun saveWorkspaceExpenseVisibilitySettings(
+    visibilitySettings: WorkspaceExpenseSettings,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) {
+      _feedbackMessage.value = "Solo Administrativo Platinum puede cambiar la visibilidad de Rendición de Gastos."
+      return
+    }
+    val allProjects = (projectsState.value as? UiState.Success)?.data ?: emptyList()
+    val current = workspaceExpenseSettings.value
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.updateWorkspaceExpenseSettings(
+        settings = current.copy(
+          expenseSectionEnabled = visibilitySettings.expenseSectionEnabled,
+          expenseEnabledByUser = visibilitySettings.expenseEnabledByUser,
+        ),
+        adminProjects = allProjects,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Visibilidad de Rendición de Gastos guardada"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la visibilidad"
         }
     }
   }

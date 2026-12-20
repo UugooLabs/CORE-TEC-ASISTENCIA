@@ -1435,6 +1435,7 @@ service cloud.firestore {
              data.apkDownloadUrl.matches('^https://[^\\s]+$') &&
              (!('releaseNotes' in data) || (data.releaseNotes is string && data.releaseNotes.size() <= 400)) &&
              (!('mandatory' in data) || data.mandatory is bool) &&
+             (!('notificationsEnabled' in data) || data.notificationsEnabled is bool) &&
              (!('publishedAtMillis' in data) || (data.publishedAtMillis is int && data.publishedAtMillis >= 0)) &&
              (!('publishedByEmail' in data) || (data.publishedByEmail is string && data.publishedByEmail.size() <= 120));
     }
@@ -1457,6 +1458,8 @@ service cloud.firestore {
              (!('defaultCcEmails' in data) || (data.defaultCcEmails is string && data.defaultCcEmails.size() <= 300)) &&
              (!('defaultSubjectPrefix' in data) || (data.defaultSubjectPrefix is string && data.defaultSubjectPrefix.size() <= 80)) &&
              (!('showDocNumberInForm' in data) || data.showDocNumberInForm is bool) &&
+             (!('expenseSectionEnabled' in data) || data.expenseSectionEnabled is bool) &&
+             (!('expenseEnabledByUser' in data) || (data.expenseEnabledByUser is map && data.expenseEnabledByUser.size() <= 200)) &&
              (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120));
     }
 
@@ -1512,7 +1515,7 @@ service cloud.firestore {
                            configId == 'appRelease' &&
                            isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'notificationsEnabled', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidAppRelease(incoming())
                          ) ||
                          (
@@ -1528,7 +1531,7 @@ service cloud.firestore {
                              isWorkspacePlatinumAdmin()
                            ) &&
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'defaultRecipientEmail', 'defaultCcEmails', 'defaultSubjectPrefix', 'showDocNumberInForm', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'defaultRecipientEmail', 'defaultCcEmails', 'defaultSubjectPrefix', 'showDocNumberInForm', 'expenseSectionEnabled', 'expenseEnabledByUser', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidWorkspaceExpenseSettings(incoming())
                          )
                        );
@@ -1583,7 +1586,7 @@ service cloud.firestore {
                            configId == 'appRelease' &&
                            isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
                            incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'notificationsEnabled', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidAppRelease(incoming())
                          ) ||
                          (
@@ -1597,7 +1600,7 @@ service cloud.firestore {
                              isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) ||
                              isWorkspacePlatinumAdmin()
                            ) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'defaultRecipientEmail', 'defaultCcEmails', 'defaultSubjectPrefix', 'showDocNumberInForm', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'defaultRecipientEmail', 'defaultCcEmails', 'defaultSubjectPrefix', 'showDocNumberInForm', 'expenseSectionEnabled', 'expenseEnabledByUser', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
                            isValidWorkspaceExpenseSettings(incoming())
                          )
                        );

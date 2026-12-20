@@ -4801,8 +4801,83 @@ test('Expense Report stability & fixes: resend deduplication, persistent photos,
     'Native Outlook App must appear before Outlook Web'
   );
 
-  // SW v56 bumped & v55 assertion updated
-  assert.ok(swSrc.includes('avance-wtg-pwa-v56'));
+  // SW v57 bumped & v56 assertion updated
+  assert.ok(swSrc.includes('avance-wtg-pwa-v57'));
+});
+
+test('Platinum expense section global/per-user visibility & APK update notification disable toggle', async () => {
+  const {
+    normalizeWorkspaceExpenseSettings,
+    isExpenseSectionVisibleForUser,
+    withExpenseSectionVisibility,
+    disableExpenseSectionForAll,
+    normalizeAppRelease,
+  } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  const defaults = normalizeWorkspaceExpenseSettings(null);
+  assert.equal(defaults.expenseSectionEnabled, true);
+  assert.deepEqual(defaults.expenseEnabledByUser, {});
+  assert.equal(isExpenseSectionVisibleForUser(defaults, 'tec@acme.cl'), true);
+
+  // Global OFF, single user ON override
+  let cfg = withExpenseSectionVisibility(defaults, '', false);
+  cfg = withExpenseSectionVisibility(cfg, 'TEC@ACME.CL', true);
+  assert.equal(isExpenseSectionVisibleForUser(cfg, 'tec@acme.cl'), true);
+  assert.equal(isExpenseSectionVisibleForUser(cfg, 'otro@acme.cl'), false);
+
+  // Disable for all clears per-user overrides and turns global OFF
+  cfg = disableExpenseSectionForAll(cfg);
+  assert.equal(cfg.expenseSectionEnabled, false);
+  assert.deepEqual(cfg.expenseEnabledByUser, {});
+  assert.equal(isExpenseSectionVisibleForUser(cfg, 'tec@acme.cl'), false);
+
+  // Global ON, single user OFF override
+  cfg = withExpenseSectionVisibility(cfg, '', true);
+  cfg = withExpenseSectionVisibility(cfg, 'blocked@acme.cl', false);
+  assert.equal(isExpenseSectionVisibleForUser(cfg, 'blocked@acme.cl'), false);
+  assert.equal(isExpenseSectionVisibleForUser(cfg, 'allowed@acme.cl'), true);
+
+  // AppRelease notificationsEnabled normalization
+  const relActive = normalizeAppRelease({
+    latestVersionCode: 10,
+    latestVersionName: '2.0',
+    apkDownloadUrl: 'https://example.com/AvanceWTG.apk',
+  });
+  assert.equal(relActive?.notificationsEnabled, true);
+  const relMuted = normalizeAppRelease({
+    latestVersionCode: 10,
+    latestVersionName: '2.0',
+    apkDownloadUrl: 'https://example.com/AvanceWTG.apk',
+    notificationsEnabled: false,
+  });
+  assert.equal(relMuted?.notificationsEnabled, false);
+
+  // Cross-platform contracts
+  const profJs = read('public', 'js', 'views-profiles.js');
+  const appJs = read('public', 'js', 'app.js');
+  const repoJs = read('public', 'js', 'repository.js');
+  const profKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProfileScreen.kt');
+  const visKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseVisibilityControls.kt');
+  const mainKt = read('app', 'src', 'main', 'java', 'com', 'example', 'MainActivity.kt');
+  const vmKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectsViewModel.kt');
+  const rules = read('firestore.rules');
+
+  assert.ok(profJs.includes('renderExpenseVisibilitySettingsCard'));
+  assert.ok(profJs.includes('openExpenseVisibilitySettingsModal'));
+  assert.ok(profJs.includes('toggle-app-release-notifications'));
+  assert.ok(profJs.includes('isExpenseSectionVisibleForUser(state.workspaceExpenseSettings, state.userEmail)'));
+  assert.ok(appJs.includes('state.showExpenseReportsView && expenseSectionVisible'));
+  assert.ok(repoJs.includes('setWorkspaceAppReleaseNotificationsEnabled'));
+  assert.ok(profKt.includes('ExpenseVisibilitySettingsCard'));
+  assert.ok(profKt.includes('toggle_app_release_notifications_button'));
+  assert.ok(visKt.includes('ExpenseVisibilitySettingsDialog'));
+  assert.ok(mainKt.includes('currentRoute == ROUTE_EXPENSE_REPORTS'));
+  assert.ok(vmKt.includes('setAppReleaseNotificationsEnabled'));
+  assert.ok(vmKt.includes('saveWorkspaceExpenseVisibilitySettings'));
+  assert.ok(rules.includes('expenseSectionEnabled') && rules.includes('expenseEnabledByUser') && rules.includes('notificationsEnabled'));
 });
 
 
