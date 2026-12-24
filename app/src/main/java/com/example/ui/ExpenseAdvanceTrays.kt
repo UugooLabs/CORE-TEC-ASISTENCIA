@@ -73,10 +73,11 @@ import com.example.model.ExpenseAdvanceRequest
 import com.example.model.ExpenseAdvanceStatus
 import com.example.model.ExpenseAuthorizationRequest
 import com.example.model.ExpenseAuthorizationStatus
+import com.example.model.ExpenseMonthClassification
+import com.example.model.classifyExpenseItemMonth
 import com.example.model.currentTodayDateKey
 import com.example.model.formatClpCurrency
 import com.example.model.formatIsoDateToDashDdMmYyyy
-import com.example.model.isExpenseItemOutOfCycle
 import com.example.ui.components.EmailDispatchStatusBar
 import com.example.ui.components.ManualDateMillisPickerDialog
 import com.example.ui.components.SignaturePadDialog
@@ -391,9 +392,9 @@ fun FinanceTrayAdvanceCard(
                 .height(48.dp)
                 .testTag("finance_advance_review_btn_${advance.id}"),
             ) {
-              Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
+              Icon(Icons.Rounded.AccountBalance, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text("Firmar / Resolver")
+              Text("Aprobar y depositar", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
           }
         }
@@ -401,9 +402,9 @@ fun FinanceTrayAdvanceCard(
           val isDispatchPending = dispatchDisplay.status == EmailDispatchStatus.ENVIANDO ||
             dispatchDisplay.status == EmailDispatchStatus.EN_COLA
           Text(
-            text = "Lista con 3 firmas (Trabajador + Supervisor + Finanzas). Envíala en PDF ADM-FO-06 a Contabilidad.",
+            text = "Aprobado con depósito bancario y abonado en billetera. Envíalo en PDF ADM-FO-06 + comprobante a Contabilidad (para 3ra firma).",
             style = MaterialTheme.typography.labelSmall,
-            color = Color(0xFF92400E),
+            color = Color(0xFF065F46),
           )
           Button(
             onClick = { onSendEmailToAccounting(advance) },
@@ -523,9 +524,9 @@ fun AccountingTrayAdvanceCard(
               .height(48.dp)
               .testTag("accounting_advance_finalize_btn_${advance.id}"),
           ) {
-            Icon(Icons.Rounded.AccountBalance, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Aprobar y acreditar")
+            Text("3ra Firma Contabilidad")
           }
         }
       }
@@ -535,7 +536,7 @@ fun AccountingTrayAdvanceCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AccountingAdvanceCreditDialog(
+fun FinanceAdvanceDepositDialog(
   advance: ExpenseAdvanceRequest,
   isSaving: Boolean,
   onDismiss: () -> Unit,
@@ -595,7 +596,7 @@ fun AccountingAdvanceCreditDialog(
 
   if (showDatePicker) {
     ManualDateMillisPickerDialog(
-      title = "Fecha de transferencia",
+      title = "Fecha del depósito",
       initialUtcMillis = isoDateKeyToUtcMillis(transferDateIso),
       onDismiss = { showDatePicker = false },
       onConfirmUtcMillis = { millis ->
@@ -616,7 +617,7 @@ fun AccountingAdvanceCreditDialog(
     },
     title = {
       Text(
-        text = "Contabilidad · Aprobar y acreditar anticipo",
+        text = "Finanzas · Aprobar y depositar anticipo",
         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
       )
     },
@@ -652,6 +653,19 @@ fun AccountingAdvanceCreditDialog(
           }
         }
 
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = Color(0xFFDBEAFE),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(
+            text = "Al aprobar y adjuntar el comprobante bancario, el anticipo se abona de inmediato en la Billetera del trabajador y pasa a Contabilidad para la 3ra firma (Finanzas no firma).",
+            style = MaterialTheme.typography.labelSmall,
+            color = Color(0xFF1E40AF),
+            modifier = Modifier.padding(10.dp),
+          )
+        }
+
         FlowRow(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
           verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -659,20 +673,20 @@ fun AccountingAdvanceCreditDialog(
           FilterChip(
             selected = approveChoice,
             onClick = { approveChoice = true },
-            label = { Text("Aprobar y abonar saldo") },
-            modifier = Modifier.testTag("acc_advance_approve_chip"),
+            label = { Text("Aprobar y subir depósito") },
+            modifier = Modifier.testTag("fin_advance_approve_chip"),
           )
           FilterChip(
             selected = !approveChoice,
             onClick = { approveChoice = false },
             label = { Text("Rechazar solicitud") },
-            modifier = Modifier.testTag("acc_advance_reject_chip"),
+            modifier = Modifier.testTag("fin_advance_reject_chip"),
           )
         }
 
         if (approveChoice) {
           Text(
-            text = "Comprobante de transferencia (obligatorio para acreditar billetera)",
+            text = "Comprobante bancario de depósito (obligatorio para abonar billetera)",
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
           )
           if (receiptBitmap != null) {
@@ -685,7 +699,7 @@ fun AccountingAdvanceCreditDialog(
             ) {
               Image(
                 bitmap = receiptBitmap,
-                contentDescription = "Comprobante de transferencia de anticipo",
+                contentDescription = "Comprobante de depósito bancario",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                   .fillMaxSize()
@@ -703,7 +717,7 @@ fun AccountingAdvanceCreditDialog(
             modifier = Modifier
               .fillMaxWidth()
               .height(48.dp)
-              .testTag("acc_advance_pick_receipt_btn"),
+              .testTag("fin_advance_pick_receipt_btn"),
           ) {
             Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
@@ -711,7 +725,7 @@ fun AccountingAdvanceCreditDialog(
               when {
                 isEncodingReceipt -> "Comprimiendo comprobante..."
                 transferReceiptDataUrl.isNotBlank() -> "Cambiar comprobante"
-                else -> "Subir comprobante transferencia"
+                else -> "Subir comprobante depósito"
               },
             )
           }
@@ -721,11 +735,11 @@ fun AccountingAdvanceCreditDialog(
             modifier = Modifier
               .fillMaxWidth()
               .height(48.dp)
-              .testTag("acc_advance_transfer_date_btn"),
+              .testTag("fin_advance_transfer_date_btn"),
           ) {
             Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Fecha transferencia: ${formatIsoDateToDashDdMmYyyy(transferDateIso)}")
+            Text("Fecha depósito: ${formatIsoDateToDashDdMmYyyy(transferDateIso)}")
           }
 
           OutlinedTextField(
@@ -735,19 +749,19 @@ fun AccountingAdvanceCreditDialog(
             singleLine = true,
             modifier = Modifier
               .fillMaxWidth()
-              .testTag("acc_advance_transfer_note_input"),
+              .testTag("fin_advance_transfer_note_input"),
           )
         }
 
         OutlinedTextField(
           value = comment,
           onValueChange = { comment = it.take(300) },
-          label = { Text(if (approveChoice) "Comentario Contabilidad (opcional)" else "Motivo del rechazo (obligatorio)") },
+          label = { Text(if (approveChoice) "Comentario Finanzas (opcional)" else "Motivo del rechazo (obligatorio)") },
           minLines = 2,
           maxLines = 3,
           modifier = Modifier
             .fillMaxWidth()
-            .testTag("acc_advance_comment_input"),
+            .testTag("fin_advance_comment_input"),
         )
       }
     },
@@ -770,11 +784,241 @@ fun AccountingAdvanceCreditDialog(
         },
         modifier = Modifier
           .height(48.dp)
-          .testTag("acc_advance_submit_btn"),
+          .testTag("fin_advance_submit_btn"),
       ) {
         Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(modifier = Modifier.width(6.dp))
         Text(if (approveChoice) "Aprobar y acreditar" else "Confirmar rechazo")
+      }
+    },
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        enabled = !isSaving,
+        modifier = Modifier.height(48.dp),
+      ) {
+        Text("Cancelar")
+      }
+    },
+  )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AccountingAdvanceSignatureDialog(
+  advance: ExpenseAdvanceRequest,
+  savedSignatureDataUrl: String,
+  isSaving: Boolean,
+  onDismiss: () -> Unit,
+  onSubmit: (
+    approve: Boolean,
+    accountingSignatureDataUrl: String,
+    comment: String,
+  ) -> Unit,
+) {
+  var approveChoice by remember(advance.id) { mutableStateOf(true) }
+  var signatureDataUrl by remember(advance.id, savedSignatureDataUrl) {
+    mutableStateOf(advance.accountingSignatureDataUrl.ifBlank { savedSignatureDataUrl })
+  }
+  var comment by remember(advance.id) { mutableStateOf("") }
+  var showSignaturePad by remember { mutableStateOf(false) }
+
+  val sigBitmap = remember(signatureDataUrl) { decodeSignatureDataUrlToImageBitmap(signatureDataUrl) }
+  val receiptBitmap = remember(advance.transferReceiptDataUrl) {
+    val bytes = ExpensePhotoHelper.decodeDataUrlImageBytes(advance.transferReceiptDataUrl) ?: return@remember null
+    runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+  }
+
+  val canSubmit = !isSaving && if (approveChoice) {
+    sigBitmap != null
+  } else {
+    comment.trim().isNotBlank()
+  }
+
+  if (showSignaturePad) {
+    SignaturePadDialog(
+      titleText = "3ra Firma · Contabilidad (ADM-FO-06)",
+      subtitleText = "Estampa la 3ra firma de Contabilidad para cerrar y archivar este anticipo.",
+      confirmButtonText = "Usar firma",
+      onDismiss = { showSignaturePad = false },
+      onSaveSignature = { newSig ->
+        signatureDataUrl = newSig
+        showSignaturePad = false
+      },
+    )
+  }
+
+  AlertDialog(
+    onDismissRequest = { if (!isSaving) onDismiss() },
+    icon = {
+      Icon(
+        imageVector = Icons.Rounded.VerifiedUser,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.primary,
+      )
+    },
+    title = {
+      Text(
+        text = "Contabilidad · 3ra Firma Anticipo",
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+      )
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+          ) {
+            Text(
+              text = advance.requesterName.ifBlank { advance.requesterEmail },
+              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            )
+            Text(
+              text = "Monto abonado: ${formatClpCurrency(advance.amount)} · Proyecto: ${advance.projectName.ifBlank { "—" }}",
+              style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+              color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+              text = "Motivo: ${advance.reason}",
+              style = MaterialTheme.typography.bodySmall,
+            )
+            if (advance.transferDateIso.isNotBlank() || advance.transferNote.isNotBlank()) {
+              Text(
+                text = listOfNotNull(
+                  advance.transferDateIso.takeIf { it.isNotBlank() }?.let { "Depósito: ${formatIsoDateToDashDdMmYyyy(it)}" },
+                  advance.transferNote.takeIf { it.isNotBlank() }?.let { "Ref: $it" },
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF065F46),
+              )
+            }
+          }
+        }
+
+        if (receiptBitmap != null) {
+          Text(
+            text = "Comprobante bancario adjunto por Finanzas",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+          )
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(130.dp),
+          ) {
+            Image(
+              bitmap = receiptBitmap,
+              contentDescription = "Comprobante de depósito bancario",
+              contentScale = ContentScale.Fit,
+              modifier = Modifier
+                .fillMaxSize()
+                .padding(6.dp),
+            )
+          }
+        }
+
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          FilterChip(
+            selected = approveChoice,
+            onClick = { approveChoice = true },
+            label = { Text("3ra Firma y cerrar") },
+            modifier = Modifier.testTag("acc_advance_approve_chip"),
+          )
+          FilterChip(
+            selected = !approveChoice,
+            onClick = { approveChoice = false },
+            label = { Text("Rechazar") },
+            modifier = Modifier.testTag("acc_advance_reject_chip"),
+          )
+        }
+
+        if (approveChoice) {
+          Text(
+            text = "Firma Jefatura de Contabilidad (3ra firma obligatoria)",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+          )
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            color = Color.White,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(82.dp),
+          ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+              if (sigBitmap != null) {
+                Image(
+                  bitmap = sigBitmap,
+                  contentDescription = "3ra firma Contabilidad",
+                  contentScale = ContentScale.Fit,
+                  modifier = Modifier
+                    .fillMaxSize()
+                    .padding(6.dp),
+                )
+              } else {
+                Text(
+                  text = "Falta 3ra firma de Contabilidad",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = Color(0xFF64748B),
+                )
+              }
+            }
+          }
+          OutlinedButton(
+            onClick = { showSignaturePad = true },
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("acc_advance_draw_sig_btn"),
+          ) {
+            Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(if (sigBitmap == null) "Dibujar 3ra firma" else "Cambiar firma")
+          }
+        }
+
+        OutlinedTextField(
+          value = comment,
+          onValueChange = { comment = it.take(300) },
+          label = { Text(if (approveChoice) "Comentario Contabilidad (opcional)" else "Motivo del rechazo (obligatorio)") },
+          minLines = 2,
+          maxLines = 3,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("acc_advance_comment_input"),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onSubmit(approveChoice, signatureDataUrl, comment.trim()) },
+        enabled = canSubmit,
+        colors = if (!approveChoice) {
+          ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+        } else {
+          ButtonDefaults.buttonColors()
+        },
+        modifier = Modifier
+          .height(48.dp)
+          .testTag("acc_advance_submit_btn"),
+      ) {
+        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(if (approveChoice) "Firmar y cerrar" else "Confirmar rechazo")
       }
     },
     dismissButton = {
@@ -818,7 +1062,7 @@ fun AccountingTrayRendicionCard(
       Color(0xFF92400E),
     )
     else -> Triple(
-      "Etapa 5 · Pendiente",
+      "Etapa 5 · 3ra Firma",
       MaterialTheme.colorScheme.secondaryContainer,
       MaterialTheme.colorScheme.onSecondaryContainer,
     )
@@ -849,7 +1093,10 @@ fun AccountingTrayRendicionCard(
       ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
           Text(
-            text = authorization.requesterName.ifBlank { authorization.requesterEmail },
+            text = listOf(
+              authorization.rendicionNumber.takeIf { it.isNotBlank() },
+              authorization.requesterName.ifBlank { authorization.requesterEmail },
+            ).filterNotNull().joinToString(" · "),
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -912,15 +1159,15 @@ fun AccountingTrayRendicionCard(
               .height(48.dp)
               .testTag("accounting_rendicion_finalize_btn_${authorization.id}"),
           ) {
-            Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Conforme / N° REN")
+            Text("Revisar / 3ra Firma", maxLines = 1, overflow = TextOverflow.Ellipsis)
           }
         }
       }
       if (isDone) {
         Text(
-          text = "Conforme Contabilidad (${authorization.accountingHeadName.ifBlank { authorization.accountingHeadEmail.ifBlank { "Contabilidad" } }}) · Pasa a Finanzas (Etapa 6)",
+          text = "Conforme Contabilidad · 3ra firma estampada (${authorization.accountingHeadName.ifBlank { authorization.accountingHeadEmail.ifBlank { "Contabilidad" } }}) · Pasa a Finanzas (Etapa 6)",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.primary,
         )
@@ -933,20 +1180,44 @@ fun AccountingTrayRendicionCard(
 @Composable
 fun AccountingRendicionReviewDialog(
   authorization: ExpenseAuthorizationRequest,
+  savedSignatureDataUrl: String,
   isSaving: Boolean,
   onDismiss: () -> Unit,
-  onSubmit: (approve: Boolean, rejectMode: String, comment: String) -> Unit,
+  onSubmit: (approve: Boolean, rejectMode: String, accountingSignatureDataUrl: String, comment: String) -> Unit,
 ) {
   var selectedMode by remember(authorization.id) { mutableStateOf("APROBADA") }
+  var signatureDataUrl by remember(authorization.id, savedSignatureDataUrl) {
+    mutableStateOf(authorization.accountingSignatureDataUrl.ifBlank { savedSignatureDataUrl })
+  }
   var comment by remember(authorization.id) { mutableStateOf(authorization.accountingComment) }
+  var showSignaturePad by remember { mutableStateOf(false) }
+
   val isApprove = selectedMode == "APROBADA"
-  val canSubmit = !isSaving && (isApprove || comment.trim().isNotBlank())
+  val sigBitmap = remember(signatureDataUrl) { decodeSignatureDataUrlToImageBitmap(signatureDataUrl) }
+  val canSubmit = !isSaving && if (isApprove) {
+    sigBitmap != null
+  } else {
+    comment.trim().isNotBlank()
+  }
+
+  if (showSignaturePad) {
+    SignaturePadDialog(
+      titleText = "3ra Firma · Contabilidad (ADM-FO-04)",
+      subtitleText = "Esta 3ra firma confirma la revisión documental de Contabilidad antes de pasar a Finanzas.",
+      confirmButtonText = "Usar firma",
+      onDismiss = { showSignaturePad = false },
+      onSaveSignature = { newSig ->
+        signatureDataUrl = newSig
+        showSignaturePad = false
+      },
+    )
+  }
 
   AlertDialog(
     onDismissRequest = { if (!isSaving) onDismiss() },
     title = {
       Text(
-        text = "Revisión Contabilidad · Etapa 5 (ADM-PR-02)",
+        text = "Contabilidad · 3ra Firma (Etapa 5)",
         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
       )
     },
@@ -967,7 +1238,10 @@ fun AccountingRendicionReviewDialog(
             verticalArrangement = Arrangement.spacedBy(2.dp),
           ) {
             Text(
-              text = authorization.requesterName.ifBlank { authorization.requesterEmail },
+              text = listOf(
+                authorization.rendicionNumber.takeIf { it.isNotBlank() },
+                authorization.requesterName.ifBlank { authorization.requesterEmail },
+              ).filterNotNull().joinToString(" · "),
               style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
             )
             Text(
@@ -997,7 +1271,9 @@ fun AccountingRendicionReviewDialog(
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
               )
               authorization.items.take(10).forEachIndexed { idx, it ->
-                val outOfCycle = isExpenseItemOutOfCycle(it.date, authorization.periodFrom, authorization.periodTo)
+                val monthClass = classifyExpenseItemMonth(it.date, authorization.periodFrom, authorization.periodTo)
+                val isDelayed = monthClass == ExpenseMonthClassification.PRIOR_MONTH_DELAYED
+                val isBlockedFuture = monthClass == ExpenseMonthClassification.FUTURE_MONTH_BLOCKED
                 val sworn = it.effectiveSwornDeclaration
                 Row(
                   modifier = Modifier.fillMaxWidth(),
@@ -1005,18 +1281,19 @@ fun AccountingRendicionReviewDialog(
                 ) {
                   Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
                     Text(
-                      text = "#${idx + 1} ${it.vendor.ifBlank { it.resolvedCategory.label }}",
+                      text = "#${idx + 1}${if (isDelayed) " *" else ""} ${it.vendor.ifBlank { it.resolvedCategory.label }}",
                       style = MaterialTheme.typography.bodySmall,
                     )
-                    if (outOfCycle || sworn) {
+                    if (isDelayed || isBlockedFuture || sworn) {
                       val note = listOfNotNull(
-                        if (outOfCycle) "Fuera de ciclo (${formatIsoDateToDashDdMmYyyy(it.date)})" else null,
+                        if (isDelayed) "Mes anterior (atraso · ${formatIsoDateToDashDdMmYyyy(it.date)})" else null,
+                        if (isBlockedFuture) "Mes posterior (${formatIsoDateToDashDdMmYyyy(it.date)})" else null,
                         if (sworn) "Sin boleta · Decl. Jurada" else null,
                       ).joinToString(" · ")
                       Text(
                         text = note,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (outOfCycle) MaterialTheme.colorScheme.error else Color(0xFFB45309),
+                        color = if (isDelayed || isBlockedFuture) MaterialTheme.colorScheme.error else Color(0xFFB45309),
                       )
                     }
                   }
@@ -1031,7 +1308,7 @@ fun AccountingRendicionReviewDialog(
         }
 
         Text(
-          text = "Al marcar Conforme, Contabilidad asigna automáticamente el correlativo oficial REN-AAAA-NNN y deriva la rendición a Finanzas (Etapa 6) para aprobación final y descuento de billetera.",
+          text = "Al dar Conforme y estampar la 3ra firma de Contabilidad, la rendición pasa a revisión y liquidación final de Finanzas (Etapa 6).",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1043,7 +1320,7 @@ fun AccountingRendicionReviewDialog(
           FilterChip(
             selected = selectedMode == "APROBADA",
             onClick = { selectedMode = "APROBADA" },
-            label = { Text("Conforme (REN)") },
+            label = { Text("Conforme (3ra Firma)") },
             modifier = Modifier.testTag("acc_rend_mode_approve"),
           )
           FilterChip(
@@ -1060,6 +1337,51 @@ fun AccountingRendicionReviewDialog(
           )
         }
 
+        if (isApprove) {
+          Text(
+            text = "Firma Jefatura de Contabilidad (3ra firma obligatoria)",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+          )
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            color = Color.White,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(78.dp),
+          ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+              if (sigBitmap != null) {
+                Image(
+                  bitmap = sigBitmap,
+                  contentDescription = "3ra firma Contabilidad",
+                  contentScale = ContentScale.Fit,
+                  modifier = Modifier
+                    .fillMaxSize()
+                    .padding(6.dp),
+                )
+              } else {
+                Text(
+                  text = "Falta 3ra firma de Contabilidad",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = Color(0xFF64748B),
+                )
+              }
+            }
+          }
+          OutlinedButton(
+            onClick = { showSignaturePad = true },
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("acc_rend_draw_sig_btn"),
+          ) {
+            Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(if (sigBitmap == null) "Dibujar 3ra firma" else "Cambiar firma")
+          }
+        }
+
         OutlinedTextField(
           value = comment,
           onValueChange = { comment = it.take(300) },
@@ -1074,7 +1396,14 @@ fun AccountingRendicionReviewDialog(
     },
     confirmButton = {
       Button(
-        onClick = { onSubmit(isApprove, if (selectedMode == "OBSERVADA") "OBSERVADA" else "RECHAZADA", comment.trim()) },
+        onClick = {
+          onSubmit(
+            isApprove,
+            if (selectedMode == "OBSERVADA") "OBSERVADA" else "RECHAZADA",
+            signatureDataUrl,
+            comment.trim(),
+          )
+        },
         enabled = canSubmit,
         modifier = Modifier
           .height(48.dp)
@@ -1082,7 +1411,7 @@ fun AccountingRendicionReviewDialog(
       ) {
         Text(
           when (selectedMode) {
-            "APROBADA" -> "Conforme y asignar N°"
+            "APROBADA" -> "Conforme y firmar"
             "OBSERVADA" -> "Marcar observada"
             else -> "Rechazar"
           },
@@ -1164,7 +1493,11 @@ fun AccountingArchiveRendicionCard(
       if (authorization.settlementType.isNotBlank()) {
         val setSummary = when (authorization.settlementType.uppercase(Locale.ROOT)) {
           "REEMBOLSO" -> "Reembolso al trabajador: ${formatClpCurrency(authorization.reimbursementAmount.takeIf { it > 0.0 } ?: authorization.settlementAmount)}"
-          "DEVOLUCION" -> "Devolución validada: ${formatClpCurrency(authorization.settlementAmount)}"
+          "DEVOLUCION" -> if (authorization.returnStatus.equals("DEVOLUCION_ENVIADA", ignoreCase = true)) {
+            "Devolución enviada directo por trabajador (${formatClpCurrency(authorization.settlementAmount)}) · Lista para archivo Contabilidad"
+          } else {
+            "Devolución validada: ${formatClpCurrency(authorization.settlementAmount)}"
+          }
           "MANTENER_EN_BILLETERA" -> "Saldo remanente mantenido en Billetera (${formatClpCurrency(authorization.settlementAmount)})"
           else -> "Cuadre exacto (sin diferencia)"
         }
@@ -1182,7 +1515,7 @@ fun AccountingArchiveRendicionCard(
         ) {
           Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(modifier = Modifier.width(4.dp))
-          Text("PDFs")
+          Text("Paquete Mes")
         }
         if (!isClosed) {
           Button(
@@ -1222,7 +1555,7 @@ fun AccountingArchiveDialog(
     },
     title = {
       Text(
-        text = "Archivo y cierre final · Etapa 8",
+        text = "Archivo y cierre mensual · Etapa 8",
         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
       )
     },
@@ -1233,7 +1566,7 @@ fun AccountingArchiveDialog(
           style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
         )
         Text(
-          text = "Al archivar y cerrar, el expediente completo PDF (planilla firmada, respaldos y liquidación) queda cerrado contablemente en ADM-FO-05.",
+          text = "Al archivar y cerrar, el paquete mensual completo PDF (planilla con 3 firmas, respaldos, liquidación y anticipos del mes) queda archivado en ADM-FO-05.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1286,12 +1619,14 @@ fun FinanceTrayRendicionCard(
 ) {
   val isFinApproved = authorization.isFinanceApproved
   val finUpper = authorization.financeStatus.trim().uppercase(Locale.ROOT)
-  val isReturnToValidate = isFinApproved &&
+  val isAwaitingWorkerReturn = isFinApproved &&
+    authorization.settlementType.equals("DEVOLUCION", ignoreCase = true) &&
+    authorization.returnStatus.equals("PENDIENTE_TRABAJADOR", ignoreCase = true)
+  val isDirectReturnToAccounting = isFinApproved &&
     authorization.settlementType.equals("DEVOLUCION", ignoreCase = true) &&
     authorization.returnStatus.equals("DEVOLUCION_ENVIADA", ignoreCase = true)
   val canSendToArchive = isFinApproved &&
-    (!authorization.settlementType.equals("DEVOLUCION", ignoreCase = true) ||
-      authorization.returnStatus.equals("DEVOLUCION_VALIDADA", ignoreCase = true)) &&
+    !isAwaitingWorkerReturn &&
     !authorization.isArchivedClosed
 
   Card(
@@ -1361,6 +1696,20 @@ fun FinanceTrayRendicionCard(
 
       RendicionLifecycleChips(authorization)
 
+      if (isAwaitingWorkerReturn) {
+        Text(
+          text = "Esperando comprobante y firma de devolución del trabajador (pasará directo a Contabilidad c/c Finanzas).",
+          style = MaterialTheme.typography.labelSmall,
+          color = Color(0xFFB45309),
+        )
+      } else if (isDirectReturnToAccounting) {
+        Text(
+          text = "Devolución enviada directo a Archivo de Contabilidad (copia enviada a Finanzas).",
+          style = MaterialTheme.typography.labelSmall,
+          color = Color(0xFF065F46),
+        )
+      }
+
       if (authorization.financeComment.isNotBlank()) {
         Text(
           text = "Nota Finanzas: ${authorization.financeComment}",
@@ -1376,7 +1725,7 @@ fun FinanceTrayRendicionCard(
         ) {
           Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(modifier = Modifier.width(4.dp))
-          Text("PDFs")
+          Text("Paquete Mes")
         }
         if (!isFinApproved && !finUpper.contains("RECHAZ")) {
           Button(
@@ -1387,22 +1736,9 @@ fun FinanceTrayRendicionCard(
               .height(48.dp)
               .testTag("finance_rendicion_review_btn_${authorization.id}"),
           ) {
-            Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
             Text("Aprobar / Liquidar (Et. 6-7)")
-          }
-        } else if (isReturnToValidate) {
-          Button(
-            onClick = { onValidateReturnClick(authorization) },
-            enabled = !isMutating,
-            modifier = Modifier
-              .weight(1f)
-              .height(48.dp)
-              .testTag("finance_rendicion_validate_return_btn_${authorization.id}"),
-          ) {
-            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Validar devolución", maxLines = 1, overflow = TextOverflow.Ellipsis)
           }
         } else if (canSendToArchive) {
           Button(
@@ -1415,7 +1751,7 @@ fun FinanceTrayRendicionCard(
           ) {
             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Enviar PDFs a Contabilidad", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("Enviar Paquete a Contabilidad", maxLines = 1, overflow = TextOverflow.Ellipsis)
           }
         }
       }
@@ -1427,7 +1763,6 @@ fun FinanceTrayRendicionCard(
 @Composable
 fun FinanceRendicionReviewDialog(
   authorization: ExpenseAuthorizationRequest,
-  savedSignatureDataUrl: String,
   isSaving: Boolean,
   onDismiss: () -> Unit,
   onSubmit: (
@@ -1437,7 +1772,6 @@ fun FinanceRendicionReviewDialog(
     reimbursementAmount: Double,
     reimbursementDateIso: String,
     comment: String,
-    financeSignatureDataUrl: String,
   ) -> Unit,
 ) {
   val context = LocalContext.current
@@ -1448,9 +1782,6 @@ fun FinanceRendicionReviewDialog(
 
   var decision by remember(authorization.id) { mutableStateOf("APROBADA_FINANZAS") }
   var underSpendOption by remember(authorization.id) { mutableStateOf("DEVOLUCION") }
-  var signatureDataUrl by remember(authorization.id, savedSignatureDataUrl) {
-    mutableStateOf(authorization.financeSignatureDataUrl.ifBlank { savedSignatureDataUrl })
-  }
   var reimbursementReceiptDataUrl by remember(authorization.id) {
     mutableStateOf(authorization.reimbursementReceiptDataUrl)
   }
@@ -1461,12 +1792,10 @@ fun FinanceRendicionReviewDialog(
     mutableStateOf(authorization.reimbursementDateIso.ifBlank { currentTodayDateKey() })
   }
   var comment by remember(authorization.id) { mutableStateOf(authorization.financeComment) }
-  var showSignaturePad by remember { mutableStateOf(false) }
   var showDatePicker by remember { mutableStateOf(false) }
   var isEncodingReceipt by remember { mutableStateOf(false) }
 
   val isApprove = decision == "APROBADA_FINANZAS"
-  val sigBitmap = remember(signatureDataUrl) { decodeSignatureDataUrlToImageBitmap(signatureDataUrl) }
   val reimbReceiptBitmap = remember(reimbursementReceiptDataUrl) {
     val bytes = ExpensePhotoHelper.decodeDataUrlImageBytes(reimbursementReceiptDataUrl) ?: return@remember null
     runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
@@ -1505,22 +1834,9 @@ fun FinanceRendicionReviewDialog(
   }
 
   val canSubmit = !isSaving && !isEncodingReceipt && if (isApprove) {
-    sigBitmap != null && (!isReimbursementCase || (reimbursementReceiptDataUrl.isNotBlank() && parsedReimbAmount > 0.0))
+    !isReimbursementCase || (reimbursementReceiptDataUrl.isNotBlank() && parsedReimbAmount > 0.0)
   } else {
     comment.trim().isNotBlank()
-  }
-
-  if (showSignaturePad) {
-    SignaturePadDialog(
-      titleText = "Firma Jefatura de Finanzas · Etapa 6",
-      subtitleText = "Esta firma aprueba definitivamente la rendición y ejecuta el descuento en la billetera del trabajador.",
-      confirmButtonText = "Usar firma",
-      onDismiss = { showSignaturePad = false },
-      onSaveSignature = { newSig ->
-        signatureDataUrl = newSig
-        showSignaturePad = false
-      },
-    )
   }
 
   if (showDatePicker) {
@@ -1583,7 +1899,7 @@ fun FinanceRendicionReviewDialog(
           modifier = Modifier.fillMaxWidth(),
         ) {
           Text(
-            text = "ADM-PR-02 Etapa 6: Solo al aprobar Finanzas se ejecuta el descuento atómico en la billetera del trabajador.",
+            text = "ADM-PR-02 Etapa 6: Finanzas revisa, aprueba y ejecuta el descuento atómico en la billetera (Finanzas no firma; Contabilidad ya estampó la 3ra firma).",
             style = MaterialTheme.typography.labelSmall,
             color = Color(0xFF1E40AF),
             modifier = Modifier.padding(10.dp),
@@ -1704,51 +2020,6 @@ fun FinanceRendicionReviewDialog(
           }
         }
 
-        if (isApprove) {
-          Text(
-            text = "Firma Jefatura de Finanzas (obligatoria)",
-            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-          )
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            color = Color.White,
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(78.dp),
-          ) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-              if (sigBitmap != null) {
-                Image(
-                  bitmap = sigBitmap,
-                  contentDescription = "Firma Jefatura de Finanzas",
-                  contentScale = ContentScale.Fit,
-                  modifier = Modifier
-                    .fillMaxSize()
-                    .padding(6.dp),
-                )
-              } else {
-                Text(
-                  text = "Falta firma de Finanzas",
-                  style = MaterialTheme.typography.bodySmall,
-                  color = Color(0xFF64748B),
-                )
-              }
-            }
-          }
-          OutlinedButton(
-            onClick = { showSignaturePad = true },
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(48.dp)
-              .testTag("fin_rend_draw_sig_btn"),
-          ) {
-            Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(if (sigBitmap == null) "Dibujar firma" else "Cambiar firma")
-          }
-        }
-
         OutlinedTextField(
           value = comment,
           onValueChange = { comment = it.take(300) },
@@ -1771,7 +2042,6 @@ fun FinanceRendicionReviewDialog(
             parsedReimbAmount,
             reimbursementDateIso,
             comment.trim(),
-            signatureDataUrl,
           )
         },
         enabled = canSubmit,

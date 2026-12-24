@@ -4,7 +4,9 @@ import {
   currentTodayDateKey,
   formatClpCurrency,
   formatDemoRendicionNumber,
+  isExpenseItemFutureMonth,
   normalizeEmail,
+  normalizeExpenseMonthPeriod,
   resolveRendicionYearFromIso,
 } from './models.js';
 import { stampCorrelativeCornerBadgeOnCanvas } from './outbox-dispatch.js';
@@ -75,6 +77,13 @@ export function loadDemoSandboxState(defaults = {}) {
         normalizedReport = { ...normalizedReport, authStatus: 'RECHAZADA_SUPERVISOR' };
       } else if (normalizedReport.authStatus === 'CONTABILIZADA_APROBADA') {
         normalizedReport = { ...normalizedReport, authStatus: 'ARCHIVADA_CERRADA' };
+      } else if (normalizedReport.authStatus === 'DEVOLUCION_ENVIADA_A_FINANZAS') {
+        normalizedReport = {
+          ...normalizedReport,
+          authStatus: 'PENDIENTE_ARCHIVO',
+          returnStatus: 'DEVOLUCION_ENVIADA',
+          accountingArchiveStatus: 'PENDIENTE_ARCHIVO',
+        };
       }
     }
     return {
@@ -144,7 +153,6 @@ export function computeCurrentDemoStep(demoState) {
     if (
       repStatus === 'PENDIENTE_FINANZAS' ||
       repStatus === 'PENDIENTE_DEVOLUCION_TRABAJADOR' ||
-      repStatus === 'DEVOLUCION_ENVIADA_A_FINANZAS' ||
       repStatus === 'APROBADA_FINANZAS_POR_ENVIAR'
     ) {
       return 9;
@@ -216,6 +224,7 @@ export function createDemoAdvance(demoState, {
     accountingDispatchId: '',
     accountingHeadEmail: cleanEmail,
     accountingHeadName: 'Jefa de Contabilidad (Rol Demo)',
+    accountingSignatureDataUrl: '',
     accountingResolvedDateIso: '',
     transferReceiptDataUrl: '',
     transferDateIso: '',
@@ -294,17 +303,55 @@ export function markDemoAdvanceSentToFinance(demoState, dispatchId = '') {
   };
 }
 
-export function financeApproveDemoAdvance(demoState, { financeSignatureDataUrl = '' } = {}) {
+export function financeApproveDemoAdvance(
+  demoState,
+  {
+    transferReceiptDataUrl = '',
+    transferDateIso = '',
+    transferNote = '',
+  } = {}
+) {
   if (!demoState?.advance || demoState.advance.status !== 'ENVIADA_A_FINANZAS') return demoState;
-  const today = currentTodayDateKey();
+  if (demoState.advance.walletCredited) return demoState;
+  const amount = Math.max(0, Number(demoState.advance.amount) || 0);
+  const newBalance = (Number(demoState.wallet?.balanceClp) || 0) + amount;
+  const today = String(transferDateIso || '').trim() || currentTodayDateKey();
+  const cleanNote = String(transferNote || '').trim() || 'Depósito transferido y abonado por Finanzas (Demo)';
+  const proofUrl = String(transferReceiptDataUrl || '').trim() || buildSampleTransferReceiptDataUrl({
+    title: 'COMPROBANTE DEPÓSITO ANTICIPO FINANZAS (DEMO)',
+    amount,
+    dateIso: today,
+    note: cleanNote,
+  });
+  const tx = {
+    id: `demo_cred_${Date.now()}`,
+    type: 'ANTICIPO_APROBADO',
+    amountClp: amount,
+    balanceAfterClp: newBalance,
+    referenceId: demoState.advance.id,
+    projectName: demoState.advance.projectName,
+    note: `Anticipo depositado por Finanzas (Demo): ${demoState.advance.reason}`,
+    actorEmail: demoState.testEmail,
+    createdAtMillis: Date.now(),
+  };
   return {
     ...demoState,
+    wallet: {
+      balanceClp: newBalance,
+      totalCreditedClp: (Number(demoState.wallet?.totalCreditedClp) || 0) + amount,
+      totalDebitedClp: Number(demoState.wallet?.totalDebitedClp) || 0,
+      transactions: [tx, ...(demoState.wallet?.transactions || [])],
+    },
     advance: {
       ...demoState.advance,
       status: 'APROBADA_FINANZAS_POR_ENVIAR',
-      financeSignatureDataUrl: financeSignatureDataUrl || FALLBACK_TINY_PNG_DATA_URL,
+      financeSignatureDataUrl: '',
       financeApprovedDateIso: today,
       financeResolvedDateIso: today,
+      transferReceiptDataUrl: proofUrl,
+      transferDateIso: today,
+      transferNote: cleanNote,
+      walletCredited: true,
       rejectionComment: '',
     },
   };
@@ -326,50 +373,21 @@ export function markDemoAdvanceSentToAccounting(demoState, dispatchId = '') {
 export function accountingApproveAndCreditDemoAdvance(
   demoState,
   {
-    transferReceiptDataUrl = '',
-    transferDateIso = '',
-    transferNote = '',
+    accountingSignatureDataUrl = '',
+    todayIso = '',
   } = {}
 ) {
-  if (!demoState?.advance || demoState.advance.status !== 'ENVIADA_A_CONTABILIDAD') return demoState;
-  if (demoState.advance.walletCredited) return demoState;
-  const amount = Math.max(0, Number(demoState.advance.amount) || 0);
-  const newBalance = (Number(demoState.wallet?.balanceClp) || 0) + amount;
-  const today = String(transferDateIso || '').trim() || currentTodayDateKey();
-  const cleanNote = String(transferNote || '').trim() || 'Transferencia acreditada en Billetera Demo';
-  const proofUrl = String(transferReceiptDataUrl || '').trim() || buildSampleTransferReceiptDataUrl({
-    title: 'COMPROBANTE ABONO ANTICIPO (DEMO)',
-    amount,
-    dateIso: today,
-    note: cleanNote,
-  });
-  const tx = {
-    id: `demo_cred_${Date.now()}`,
-    type: 'ANTICIPO_APROBADO',
-    amountClp: amount,
-    balanceAfterClp: newBalance,
-    referenceId: demoState.advance.id,
-    projectName: demoState.advance.projectName,
-    note: `Anticipo contabilizado (Demo): ${demoState.advance.reason}`,
-    actorEmail: demoState.testEmail,
-    createdAtMillis: Date.now(),
-  };
+  const adv = demoState?.advance;
+  if (!adv || adv.status !== 'ENVIADA_A_CONTABILIDAD') return demoState;
+  if (!adv.walletCredited || !adv.transferReceiptDataUrl) return demoState;
+  const resolvedToday = String(todayIso || '').trim() || currentTodayDateKey();
   return {
     ...demoState,
-    wallet: {
-      balanceClp: newBalance,
-      totalCreditedClp: (Number(demoState.wallet?.totalCreditedClp) || 0) + amount,
-      totalDebitedClp: Number(demoState.wallet?.totalDebitedClp) || 0,
-      transactions: [tx, ...(demoState.wallet?.transactions || [])],
-    },
     advance: {
-      ...demoState.advance,
+      ...adv,
       status: 'CONTABILIZADA_APROBADA',
-      accountingResolvedDateIso: today,
-      transferReceiptDataUrl: proofUrl,
-      transferDateIso: today,
-      transferNote: cleanNote,
-      walletCredited: true,
+      accountingSignatureDataUrl: accountingSignatureDataUrl || FALLBACK_TINY_PNG_DATA_URL,
+      accountingResolvedDateIso: resolvedToday,
     },
   };
 }
@@ -380,6 +398,28 @@ export function rewindDemoAdvanceStep(demoState) {
   const st = String(adv.status || '');
 
   if (st === 'CONTABILIZADA_APROBADA') {
+    return {
+      ...demoState,
+      advance: {
+        ...adv,
+        status: 'ENVIADA_A_CONTABILIDAD',
+        accountingSignatureDataUrl: '',
+        accountingResolvedDateIso: '',
+      },
+    };
+  }
+  if (st === 'ENVIADA_A_CONTABILIDAD') {
+    return {
+      ...demoState,
+      advance: {
+        ...adv,
+        status: 'APROBADA_FINANZAS_POR_ENVIAR',
+        sentToAccountingAtMillis: 0,
+        accountingDispatchId: '',
+      },
+    };
+  }
+  if (st === 'APROBADA_FINANZAS_POR_ENVIAR') {
     const revertAmt = adv.walletCredited ? Math.max(0, Number(adv.amount) || 0) : 0;
     const nextBalance = Math.max(0, (Number(demoState.wallet?.balanceClp) || 0) - revertAmt);
     const nextCredited = Math.max(0, (Number(demoState.wallet?.totalCreditedClp) || 0) - revertAmt);
@@ -396,35 +436,14 @@ export function rewindDemoAdvanceStep(demoState) {
       },
       advance: {
         ...adv,
-        status: 'ENVIADA_A_CONTABILIDAD',
-        accountingResolvedDateIso: '',
-        transferReceiptDataUrl: '',
-        transferDateIso: '',
-        transferNote: '',
-        walletCredited: false,
-      },
-    };
-  }
-  if (st === 'ENVIADA_A_CONTABILIDAD') {
-    return {
-      ...demoState,
-      advance: {
-        ...adv,
-        status: 'APROBADA_FINANZAS_POR_ENVIAR',
-        sentToAccountingAtMillis: 0,
-        accountingDispatchId: '',
-      },
-    };
-  }
-  if (st === 'APROBADA_FINANZAS_POR_ENVIAR') {
-    return {
-      ...demoState,
-      advance: {
-        ...adv,
         status: 'ENVIADA_A_FINANZAS',
         financeSignatureDataUrl: '',
         financeApprovedDateIso: '',
         financeResolvedDateIso: '',
+        transferReceiptDataUrl: '',
+        transferDateIso: '',
+        transferNote: '',
+        walletCredited: false,
       },
     };
   }
@@ -494,6 +513,7 @@ export function upsertDemoReport(demoState, {
   projectName = '',
   items = [],
   photos = null,
+  periodMonth = '',
   periodFrom = '',
   periodTo = '',
   workerName = '',
@@ -523,6 +543,13 @@ export function upsertDemoReport(demoState, {
   const total = cleanItems.reduce((acc, it) => acc + it.amount, 0);
   const walletApp = computeWalletApplication(walletBalance, total);
   const prev = demoState.report || {};
+  const targetYm = String(
+    periodMonth ||
+      (periodFrom ? String(periodFrom).slice(0, 7) : '') ||
+      (prev.periodFrom ? String(prev.periodFrom).slice(0, 7) : '') ||
+      today.slice(0, 7)
+  ).slice(0, 7);
+  const monthBounds = normalizeExpenseMonthPeriod(targetYm);
   const rep = {
     id: prev.id || `demo_rep_${Date.now()}`,
     userEmail: demoState.testEmail,
@@ -531,8 +558,8 @@ export function upsertDemoReport(demoState, {
     workerRut: String(workerRut || demoState.workerRut || '12.345.678-9').trim(),
     workerRole: String(workerRole || demoState.workerRole || 'Administrador Platinum').trim(),
     projectName: String(projectName || demoState.advance?.projectName || demoState.defaultProjectName || 'Proyecto Demo CORE-TEC').trim(),
-    periodFrom: String(periodFrom || prev.periodFrom || today).trim(),
-    periodTo: String(periodTo || prev.periodTo || today).trim(),
+    periodFrom: monthBounds.periodFrom,
+    periodTo: monthBounds.periodTo,
     submissionDate: today,
     advanceAmount: walletBalance,
     appliedFromWallet: walletApp.appliedFromWallet,
@@ -546,12 +573,13 @@ export function upsertDemoReport(demoState, {
     resolvedDateIso: prev.resolvedDateIso || '',
     accountingStatus: prev.accountingStatus || '',
     accountingHeadName: prev.accountingHeadName || 'Jefa de Contabilidad (Rol Demo)',
+    accountingSignatureDataUrl: prev.accountingSignatureDataUrl || '',
     accountingResolvedDateIso: prev.accountingResolvedDateIso || '',
     sentToAccountingAtMillis: Number(prev.sentToAccountingAtMillis) || 0,
     accountingDispatchId: prev.accountingDispatchId || '',
     financeStatus: prev.financeStatus || '',
     financeHeadName: prev.financeHeadName || 'Jefa de Finanzas (Rol Demo)',
-    financeSignatureDataUrl: prev.financeSignatureDataUrl || '',
+    financeSignatureDataUrl: '',
     financeApprovedDateIso: prev.financeApprovedDateIso || '',
     financeResolvedDateIso: prev.financeResolvedDateIso || '',
     sentToFinanceAtMillis: Number(prev.sentToFinanceAtMillis) || 0,
@@ -597,16 +625,33 @@ export function startNewDemoReportKeepingWallet(demoState) {
   };
 }
 
-// Etapa 1 -> Etapa 2 (Trabajador firma y envía a Supervisor; exige >= 1 foto por ítem)
+// Etapa 1 -> Etapa 2 (Trabajador firma, asigna DEMO-REN-AAAA-NNN y envía a Supervisor; bloquea meses futuros y exige >= 1 foto por ítem)
 export function submitDemoReportForApproval(demoState) {
   const rep = demoState?.report;
   if (!rep || !Array.isArray(rep.items) || rep.items.length === 0) return demoState;
   const photosCount = Array.isArray(demoState.photos) ? demoState.photos.length : 0;
   if (photosCount < rep.items.length) return demoState;
+  if (rep.items.some((it) => isExpenseItemFutureMonth(it.date, rep.periodFrom, rep.periodTo))) {
+    return demoState;
+  }
+  const yearNum = resolveRendicionYearFromIso(rep.periodFrom || rep.submissionDate || currentTodayDateKey());
+  const yearKey = String(yearNum);
+  const prevSeqMap =
+    demoState.demoRendicionSeqByYear && typeof demoState.demoRendicionSeqByYear === 'object'
+      ? { ...demoState.demoRendicionSeqByYear }
+      : {};
+  let assignedDemoNumber = String(rep.rendicionNumber || '').trim();
+  if (!assignedDemoNumber) {
+    const nextSeq = Math.max(0, Math.round(Number(prevSeqMap[yearKey]) || 0)) + 1;
+    prevSeqMap[yearKey] = nextSeq;
+    assignedDemoNumber = formatDemoRendicionNumber(yearNum, nextSeq);
+  }
   return {
     ...demoState,
+    demoRendicionSeqByYear: prevSeqMap,
     report: {
       ...rep,
+      rendicionNumber: assignedDemoNumber,
       authStatus: 'PENDIENTE_SUPERVISOR',
       rejectionComment: '',
     },
@@ -644,11 +689,14 @@ export function markDemoReportSentToAccounting(demoState, dispatchId = '') {
   };
 }
 
-// Etapa 5: Contabilidad revisa respaldos/DJ y asigna DEMO-REN-AAAA-NNN (SIN descontar billetera todavía)
-export function accountingApproveDemoReport(demoState, { todayIso = '', resolvedDateIso = '' } = {}) {
+// Etapa 5: Contabilidad revisa respaldos/DJ, estampa 3ª firma y deriva a Finanzas (SIN descontar billetera todavía)
+export function accountingApproveDemoReport(
+  demoState,
+  { todayIso = '', resolvedDateIso = '', accountingSignatureDataUrl = '' } = {}
+) {
   if (!demoState?.report || demoState.report.authStatus !== 'PENDIENTE_CONTABILIDAD') return demoState;
   const resolvedDate = String(todayIso || resolvedDateIso || '').trim() || currentTodayDateKey();
-  const yearNum = resolveRendicionYearFromIso(resolvedDate);
+  const yearNum = resolveRendicionYearFromIso(demoState.report.periodFrom || resolvedDate);
   const yearKey = String(yearNum);
   const prevSeqMap =
     demoState.demoRendicionSeqByYear && typeof demoState.demoRendicionSeqByYear === 'object'
@@ -667,6 +715,7 @@ export function accountingApproveDemoReport(demoState, { todayIso = '', resolved
       ...demoState.report,
       authStatus: 'CONFORME_CONTABILIDAD_POR_ENVIAR',
       accountingStatus: 'CONFORME_CONTABILIDAD',
+      accountingSignatureDataUrl: accountingSignatureDataUrl || FALLBACK_TINY_PNG_DATA_URL,
       accountingResolvedDateIso: resolvedDate,
       rendicionNumber: assignedDemoNumber,
       rejectionComment: '',
@@ -771,7 +820,7 @@ export function financeApproveAndDebitDemoReport(
       ...rep,
       authStatus: nextAuthStatus,
       financeStatus: 'APROBADA_FINANZAS',
-      financeSignatureDataUrl: financeSignatureDataUrl || FALLBACK_TINY_PNG_DATA_URL,
+      financeSignatureDataUrl: '',
       financeApprovedDateIso: resolvedDate,
       financeResolvedDateIso: resolvedDate,
       walletDebited: true,
@@ -791,7 +840,7 @@ export function financeApproveAndDebitDemoReport(
   };
 }
 
-// Etapa 7 (solo DEVOLUCION): Trabajador firma + adjunta comprobante transferencia devolución
+// Etapa 7 (solo DEVOLUCION): Trabajador firma + adjunta comprobante y pasa DIRECTO a Contabilidad Archivo (con copia Finanzas)
 export function submitDemoReturnProof(
   demoState,
   {
@@ -813,26 +862,12 @@ export function submitDemoReturnProof(
     ...demoState,
     report: {
       ...rep,
-      authStatus: 'DEVOLUCION_ENVIADA_A_FINANZAS',
+      authStatus: 'PENDIENTE_ARCHIVO',
       returnStatus: 'DEVOLUCION_ENVIADA',
+      accountingArchiveStatus: 'PENDIENTE_ARCHIVO',
       returnWorkerSignatureDataUrl: returnWorkerSignatureDataUrl || FALLBACK_TINY_PNG_DATA_URL,
       returnReceiptDataUrl: receipt,
       returnDateIso: dateIso,
-    },
-  };
-}
-
-// Etapa 7 (solo DEVOLUCION): Finanzas valida devolución y deja listo para enviar paquete PDF a Contabilidad Archivo
-export function financeValidateDemoReturn(demoState) {
-  const rep = demoState?.report;
-  if (!rep || rep.authStatus !== 'DEVOLUCION_ENVIADA_A_FINANZAS') return demoState;
-  return {
-    ...demoState,
-    report: {
-      ...rep,
-      authStatus: 'APROBADA_FINANZAS_POR_ENVIAR',
-      returnStatus: 'DEVOLUCION_VALIDADA',
-      accountingArchiveStatus: 'PENDIENTE_ARCHIVO',
     },
   };
 }
@@ -961,6 +996,20 @@ export function rewindDemoReportStep(demoState) {
     };
   }
   if (st === 'PENDIENTE_ARCHIVO') {
+    if (rep.settlementType === 'DEVOLUCION' && rep.returnStatus === 'DEVOLUCION_ENVIADA') {
+      return {
+        ...demoState,
+        report: {
+          ...rep,
+          authStatus: 'PENDIENTE_DEVOLUCION_TRABAJADOR',
+          returnStatus: 'PENDIENTE_TRABAJADOR',
+          accountingArchiveStatus: '',
+          returnWorkerSignatureDataUrl: '',
+          returnReceiptDataUrl: '',
+          returnDateIso: '',
+        },
+      };
+    }
     return {
       ...demoState,
       report: {
@@ -972,32 +1021,8 @@ export function rewindDemoReportStep(demoState) {
     };
   }
   if (st === 'APROBADA_FINANZAS_POR_ENVIAR') {
-    if (rep.settlementType === 'DEVOLUCION') {
-      return {
-        ...demoState,
-        report: {
-          ...rep,
-          authStatus: 'DEVOLUCION_ENVIADA_A_FINANZAS',
-          returnStatus: 'DEVOLUCION_ENVIADA',
-          accountingArchiveStatus: '',
-        },
-      };
-    }
     const reverted = revertWalletDebitInDemo(demoState, rep);
     return { ...demoState, ...reverted };
-  }
-  if (st === 'DEVOLUCION_ENVIADA_A_FINANZAS') {
-    return {
-      ...demoState,
-      report: {
-        ...rep,
-        authStatus: 'PENDIENTE_DEVOLUCION_TRABAJADOR',
-        returnStatus: 'PENDIENTE_TRABAJADOR',
-        returnWorkerSignatureDataUrl: '',
-        returnReceiptDataUrl: '',
-        returnDateIso: '',
-      },
-    };
   }
   if (st === 'PENDIENTE_DEVOLUCION_TRABAJADOR') {
     const reverted = revertWalletDebitInDemo(demoState, rep);
@@ -1016,27 +1041,14 @@ export function rewindDemoReportStep(demoState) {
     };
   }
   if (st === 'CONFORME_CONTABILIDAD_POR_ENVIAR') {
-    const nextSeqMap =
-      demoState.demoRendicionSeqByYear && typeof demoState.demoRendicionSeqByYear === 'object'
-        ? { ...demoState.demoRendicionSeqByYear }
-        : {};
-    const m = /^DEMO-REN-(\d{4})-(\d+)$/.exec(String(rep.rendicionNumber || '').trim());
-    if (m) {
-      const yKey = m[1];
-      const issuedSeq = Number(m[2]);
-      if (Number(nextSeqMap[yKey]) === issuedSeq) {
-        nextSeqMap[yKey] = Math.max(0, issuedSeq - 1);
-      }
-    }
     return {
       ...demoState,
-      demoRendicionSeqByYear: nextSeqMap,
       report: {
         ...rep,
         authStatus: 'PENDIENTE_CONTABILIDAD',
         accountingStatus: 'PENDIENTE_CONTABILIDAD',
+        accountingSignatureDataUrl: '',
         accountingResolvedDateIso: '',
-        rendicionNumber: '',
       },
     };
   }
@@ -1063,11 +1075,25 @@ export function rewindDemoReportStep(demoState) {
       },
     };
   }
+  const nextSeqMap =
+    demoState.demoRendicionSeqByYear && typeof demoState.demoRendicionSeqByYear === 'object'
+      ? { ...demoState.demoRendicionSeqByYear }
+      : {};
+  const m = /^DEMO-REN-(\d{4})-(\d+)$/.exec(String(rep.rendicionNumber || '').trim());
+  if (m) {
+    const yKey = m[1];
+    const issuedSeq = Number(m[2]);
+    if (Number(nextSeqMap[yKey]) === issuedSeq) {
+      nextSeqMap[yKey] = Math.max(0, issuedSeq - 1);
+    }
+  }
   return {
     ...demoState,
+    demoRendicionSeqByYear: nextSeqMap,
     report: {
       ...rep,
       authStatus: 'BORRADOR',
+      rendicionNumber: '',
       rejectionComment: '',
     },
   };

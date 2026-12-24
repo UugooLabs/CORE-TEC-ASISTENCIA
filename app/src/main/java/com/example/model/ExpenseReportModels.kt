@@ -169,6 +169,80 @@ data class UserExpenseProfile(
     get() = signatureDataUrl.startsWith("data:image/png;base64,") && signatureDataUrl.length > 40
 }
 
+enum class ExpenseMonthClassification {
+  IN_MONTH,
+  PRIOR_MONTH_DELAYED,
+  FUTURE_MONTH_BLOCKED,
+}
+
+fun extractExpensePeriodMonth(periodFrom: String, periodTo: String = ""): String {
+  val cleanFrom = sanitizeIsoDateKey(periodFrom)
+  if (cleanFrom.length >= 7) return cleanFrom.take(7)
+  val cleanTo = sanitizeIsoDateKey(periodTo)
+  if (cleanTo.length >= 7) return cleanTo.take(7)
+  return ""
+}
+
+fun normalizeExpenseMonthPeriod(yearMonth: String): Pair<String, String> {
+  val match = Regex("""^(\d{4})-(\d{2})$""").find(yearMonth.trim())
+  val nowCal = java.util.Calendar.getInstance()
+  val year = match?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(2024, 2100)
+    ?: nowCal.get(java.util.Calendar.YEAR)
+  val month = match?.groupValues?.get(2)?.toIntOrNull()?.coerceIn(1, 12)
+    ?: (nowCal.get(java.util.Calendar.MONTH) + 1)
+  val cal = java.util.Calendar.getInstance().apply {
+    set(java.util.Calendar.YEAR, year)
+    set(java.util.Calendar.MONTH, month - 1)
+    set(java.util.Calendar.DAY_OF_MONTH, 1)
+  }
+  val maxDay = cal.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)
+  val ym = "${year.toString().padStart(4, '0')}-${month.toString().padStart(2, '0')}"
+  return "$ym-01" to "$ym-${maxDay.toString().padStart(2, '0')}"
+}
+
+fun formatExpensePeriodMonthLabel(yearMonth: String): String {
+  val clean = yearMonth.trim().take(7)
+  val parts = clean.split("-")
+  if (parts.size != 2) return clean
+  val year = parts[0]
+  val monthName = when (parts[1].toIntOrNull()) {
+    1 -> "Enero"
+    2 -> "Febrero"
+    3 -> "Marzo"
+    4 -> "Abril"
+    5 -> "Mayo"
+    6 -> "Junio"
+    7 -> "Julio"
+    8 -> "Agosto"
+    9 -> "Septiembre"
+    10 -> "Octubre"
+    11 -> "Noviembre"
+    12 -> "Diciembre"
+    else -> parts[1]
+  }
+  return "$monthName $year"
+}
+
+fun classifyExpenseItemMonth(
+  itemDate: String,
+  periodFrom: String,
+  periodTo: String = "",
+): ExpenseMonthClassification {
+  val d = sanitizeIsoDateKey(itemDate)
+  if (d.length < 7) return ExpenseMonthClassification.IN_MONTH
+  val itemMonth = d.take(7)
+  val targetMonth = extractExpensePeriodMonth(periodFrom, periodTo)
+  if (targetMonth.length != 7) return ExpenseMonthClassification.IN_MONTH
+  return when {
+    itemMonth > targetMonth -> ExpenseMonthClassification.FUTURE_MONTH_BLOCKED
+    itemMonth < targetMonth -> ExpenseMonthClassification.PRIOR_MONTH_DELAYED
+    else -> ExpenseMonthClassification.IN_MONTH
+  }
+}
+
+fun isExpenseItemFutureMonth(itemDate: String, periodFrom: String, periodTo: String = ""): Boolean =
+  classifyExpenseItemMonth(itemDate, periodFrom, periodTo) == ExpenseMonthClassification.FUTURE_MONTH_BLOCKED
+
 fun isExpenseItemOutOfCycle(itemDate: String, periodFrom: String, periodTo: String): Boolean {
   val d = sanitizeIsoDateKey(itemDate)
   if (d.length != 10) return false
@@ -316,6 +390,7 @@ data class ExpenseAuthorizationRequest(
   val accountingStatus: String = "",
   val accountingHeadEmail: String = "",
   val accountingHeadName: String = "",
+  val accountingSignatureDataUrl: String = "",
   val accountingResolvedDateIso: String = "",
   val accountingComment: String = "",
   val accountingApprovedAtMillis: Long = 0L,
@@ -353,10 +428,14 @@ data class ExpenseAuthorizationRequest(
       approverSignatureDataUrl.length > 40
 
   @get:Exclude
+  val hasAccountingSignature: Boolean
+    get() = accountingSignatureDataUrl.startsWith("data:image/png;base64,") &&
+      accountingSignatureDataUrl.length > 40
+
+  @get:Exclude
   val isAccountingApproved: Boolean
     get() = accountingStatus.equals("CONFORME_CONTABILIDAD", ignoreCase = true) ||
-      accountingStatus.equals("APROBADA_CONTABILIDAD", ignoreCase = true) ||
-      rendicionNumber.isNotBlank()
+      accountingStatus.equals("APROBADA_CONTABILIDAD", ignoreCase = true)
 
   @get:Exclude
   val isFinanceApproved: Boolean
@@ -670,26 +749,22 @@ fun formatIsoDateToDashDdMmYyyy(isoDate: String): String {
 
 fun buildExpenseReportEmailSubject(
   report: ExpenseReport,
-  subjectPrefix: String = "Rendición de Gastos",
+  subjectPrefix: String = "Rendición",
   stageTag: String = "",
 ): String {
-  val prefix = subjectPrefix.trim().ifBlank { "Rendición de Gastos" }
-  val renNum = report.rendicionNumber.trim()
+  val prefix = subjectPrefix.trim().ifBlank { "Rendición" }
+  val header = if (stageTag.isNotBlank()) "$prefix · $stageTag" else prefix
   val worker = report.workerName.trim().ifBlank { report.userEmail.substringBefore("@") }
   val proj = report.projectName.trim()
-  val date = formatIsoDateToDashDdMmYyyy(report.submissionDate).ifBlank {
-    formatIsoDateToDashDdMmYyyy(report.periodTo)
+  val amt = formatClpCurrency(report.computedTotal)
+  return buildString {
+    append(header)
+    val detail = listOf(worker, proj, amt).filter { it.isNotBlank() }.joinToString(" · ")
+    if (detail.isNotBlank()) {
+      append(" | ")
+      append(detail)
+    }
   }
-  return listOf(
-    if (stageTag.isNotBlank()) "[$stageTag]" else "",
-    prefix,
-    renNum,
-    worker,
-    proj,
-    date,
-  )
-    .filter { it.isNotBlank() }
-    .joinToString(" · ")
 }
 
 fun buildExpenseReportEmailBody(report: ExpenseReport): String = buildString {
@@ -732,12 +807,12 @@ enum class ExpenseAdvanceStatus(val label: String) {
   PENDIENTE_SUPERVISOR("Pendiente Supervisor"),
   RECHAZADA_SUPERVISOR("Rechazada por Supervisor"),
   APROBADA_SUPERVISOR_POR_ENVIAR("Aprobada Sup. · Por enviar a Finanzas"),
-  ENVIADA_A_FINANZAS("En bandeja de Finanzas"),
+  ENVIADA_A_FINANZAS("En Finanzas (Depósito)"),
   RECHAZADA_FINANZAS("Rechazada por Finanzas"),
-  APROBADA_FINANZAS_POR_ENVIAR("Aprobada Finanzas · Por enviar a Contabilidad"),
-  ENVIADA_A_CONTABILIDAD("En bandeja de Contabilidad"),
+  APROBADA_FINANZAS_POR_ENVIAR("Depositada y Abonada · Por enviar a Contabilidad"),
+  ENVIADA_A_CONTABILIDAD("En Contabilidad (3ra Firma)"),
   RECHAZADA_CONTABILIDAD("Rechazada por Contabilidad"),
-  CONTABILIZADA_APROBADA("Aprobada · Abonada en Billetera");
+  CONTABILIZADA_APROBADA("Aprobada y Archivada");
 
   @get:Exclude
   val isRejected: Boolean
@@ -794,6 +869,7 @@ data class ExpenseAdvanceRequest(
   val sentToAccountingByEmail: String = "",
   val accountingHeadEmail: String = "",
   val accountingHeadName: String = "",
+  val accountingSignatureDataUrl: String = "",
   val accountingResolvedDateIso: String = "",
   val accountingComment: String = "",
   val accountingApprovedAtMillis: Long = 0L,
@@ -830,6 +906,11 @@ data class ExpenseAdvanceRequest(
   val hasFinanceSignature: Boolean
     get() = financeSignatureDataUrl.startsWith("data:image/png;base64,") &&
       financeSignatureDataUrl.length > 40
+
+  @get:Exclude
+  val hasAccountingSignature: Boolean
+    get() = accountingSignatureDataUrl.startsWith("data:image/png;base64,") &&
+      accountingSignatureDataUrl.length > 40
 
   @get:Exclude
   val hasTransferReceipt: Boolean
@@ -870,10 +951,12 @@ fun checkAdvanceEligibility(
       auth.returnStatus.equals("PENDIENTE_TRABAJADOR", ignoreCase = true)
   }
 
-  val inTransit = mineAdv.filter { it.resolvedStatus.isInTransit }
   val credited = mineAdv
-    .filter { it.resolvedStatus == ExpenseAdvanceStatus.CONTABILIZADA_APROBADA }
-    .sortedByDescending { maxOf(it.accountingApprovedAtMillis, it.requestedAtMillis) }
+    .filter { it.walletCredited || it.resolvedStatus == ExpenseAdvanceStatus.CONTABILIZADA_APROBADA }
+    .sortedByDescending { maxOf(it.financeApprovedAtMillis, it.accountingApprovedAtMillis, it.requestedAtMillis) }
+  val inTransit = mineAdv.filter {
+    !it.walletCredited && !it.resolvedStatus.isRejected && !it.resolvedStatus.isFinalApproved
+  }
 
   val unrendidoCredited = if (walletBalance != null) {
     var rem = walletBalance.coerceAtLeast(0.0)
@@ -992,15 +1075,14 @@ fun buildAdvanceChainEmails(vararg rawEmails: String): List<String> =
 fun buildAdvanceToFinanceEmailSubject(advance: ExpenseAdvanceRequest): String {
   val worker = advance.requesterName.ifBlank { advance.requesterEmail.substringBefore("@") }
   val proj = advance.projectName.trim()
-  return listOf("Solicitud de Anticipo", worker, proj, formatClpCurrency(advance.amount))
-    .filter { it.isNotBlank() }
-    .joinToString(" · ")
+  val detail = listOf(worker, proj, formatClpCurrency(advance.amount)).filter { it.isNotBlank() }.joinToString(" · ")
+  return if (detail.isNotBlank()) "Anticipo · A Finanzas | $detail" else "Anticipo · A Finanzas"
 }
 
 fun buildAdvanceToFinanceEmailBody(advance: ExpenseAdvanceRequest): String = buildString {
   appendLine("Estimada Jefatura de Finanzas,")
   appendLine()
-  appendLine("Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con la firma del trabajador solicitante y autorización V°B° de su superior:")
+  appendLine("Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con la firma del trabajador solicitante y V°B° de su superior:")
   appendLine()
   appendLine("• Solicitante: ${advance.requesterName.ifBlank { advance.requesterEmail }}${if (advance.requesterRut.isNotBlank()) " (RUT ${advance.requesterRut})" else ""}")
   if (advance.requesterRole.isNotBlank()) appendLine("• Cargo: ${advance.requesterRole}")
@@ -1009,30 +1091,29 @@ fun buildAdvanceToFinanceEmailBody(advance: ExpenseAdvanceRequest): String = bui
   appendLine("• Motivo: ${advance.reason}")
   appendLine("• Autorizado por Supervisor: ${advance.approverName.ifBlank { advance.approverEmail }} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})")
   appendLine()
-  appendLine("Esta solicitud queda disponible en su bandeja dentro de la app Avance WTG para su firma y envío a Contabilidad.")
+  appendLine("Esta solicitud queda disponible en su bandeja de Finanzas en Avance WTG para aprobar, adjuntar comprobante de depósito (acreditando la billetera) y remitir a Contabilidad.")
 }
 
 fun buildAdvanceToAccountingEmailSubject(advance: ExpenseAdvanceRequest): String {
   val worker = advance.requesterName.ifBlank { advance.requesterEmail.substringBefore("@") }
   val proj = advance.projectName.trim()
-  return listOf("Anticipo Autorizado Finanzas", worker, proj, formatClpCurrency(advance.amount))
-    .filter { it.isNotBlank() }
-    .joinToString(" · ")
+  val detail = listOf(worker, proj, formatClpCurrency(advance.amount)).filter { it.isNotBlank() }.joinToString(" · ")
+  return if (detail.isNotBlank()) "Anticipo · A Contabilidad (3ra Firma) | $detail" else "Anticipo · A Contabilidad (3ra Firma)"
 }
 
 fun buildAdvanceToAccountingEmailBody(advance: ExpenseAdvanceRequest): String = buildString {
   appendLine("Estimada Jefatura de Contabilidad,")
   appendLine()
-  appendLine("Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con las 3 firmas aprobatorias (Trabajador, Supervisor y Jefatura de Finanzas):")
+  appendLine("Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo aprobada y depositada por Finanzas, junto con su comprobante bancario de depósito:")
   appendLine()
   appendLine("• Solicitante: ${advance.requesterName.ifBlank { advance.requesterEmail }}${if (advance.requesterRut.isNotBlank()) " (RUT ${advance.requesterRut})" else ""}")
   if (advance.projectName.isNotBlank()) appendLine("• Proyecto: ${advance.projectName}")
-  appendLine("• Monto aprobado: ${formatClpCurrency(advance.amount)}")
+  appendLine("• Monto transferido y abonado: ${formatClpCurrency(advance.amount)}")
   appendLine("• Motivo: ${advance.reason}")
   appendLine("• Supervisor: ${advance.approverName.ifBlank { advance.approverEmail }} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})")
-  appendLine("• Jefatura de Finanzas: ${advance.financeHeadName.ifBlank { advance.financeHeadEmail }} (${formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso)})")
+  appendLine("• Finanzas (depósito): ${advance.financeHeadName.ifBlank { advance.financeHeadEmail }} (${formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso)})")
   appendLine()
-  appendLine("Queda disponible en su bandeja de Contabilidad en Avance WTG para adjuntar comprobante de transferencia y acreditar el saldo en la billetera del trabajador.")
+  appendLine("Queda disponible en su bandeja de Contabilidad en Avance WTG para revisar el respaldo de depósito y estampar la 3ra firma de cierre contable.")
 }
 
 fun countPendingExpenseTabBadges(
@@ -1056,11 +1137,10 @@ fun countPendingExpenseTabBadges(
       !a.returnStatus.equals("PENDIENTE_TRABAJADOR", ignoreCase = true)
     val isFinStage6 = isFin && a.isAccountingApproved &&
       (a.financeStatus.isBlank() || a.financeStatus.equals("PENDIENTE_FINANZAS", ignoreCase = true))
-    val isFinReturnVal = isFin && a.returnStatus.equals("DEVOLUCION_ENVIADA", ignoreCase = true)
     val isWorkerReturn = a.requesterEmail.equals(clean, ignoreCase = true) &&
       a.settlementType.equals("DEVOLUCION", ignoreCase = true) &&
       a.returnStatus.equals("PENDIENTE_TRABAJADOR", ignoreCase = true)
-    isSupPend || isAccStage5 || isAccArchive || isFinStage6 || isFinReturnVal || isWorkerReturn
+    isSupPend || isAccStage5 || isAccArchive || isFinStage6 || isWorkerReturn
   }
   val advanceActionCount = advances.count { adv ->
     val st = adv.resolvedStatus

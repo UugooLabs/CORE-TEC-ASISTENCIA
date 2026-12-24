@@ -158,10 +158,10 @@ class ExpenseWalletAndAdvanceTest {
       "Anticipo_Juan_Perez_2026-12_firmas.pdf",
       com.example.export.ExpensePdfExporter.buildAnticipoPdfFileName(adv),
     )
-    assertTrue(buildAdvanceToFinanceEmailSubject(adv).contains("Solicitud de Anticipo"))
+    assertTrue(buildAdvanceToFinanceEmailSubject(adv).contains("Anticipo · A Finanzas"))
     assertTrue(buildAdvanceToFinanceEmailBody(adv).contains("Combustible y peajes"))
-    assertTrue(buildAdvanceToAccountingEmailSubject(adv).contains("Anticipo Autorizado Finanzas"))
-    assertTrue(buildAdvanceToAccountingEmailBody(adv).contains("3 firmas aprobatorias"))
+    assertTrue(buildAdvanceToAccountingEmailSubject(adv).contains("Anticipo · A Contabilidad (3ra Firma)"))
+    assertTrue(buildAdvanceToAccountingEmailBody(adv).contains("3ra firma de cierre contable"))
 
     val bytes = ExpenseAdvanceExcelExporter.buildWorkbookBytes(adv)
     assertTrue(bytes.size > 1000)

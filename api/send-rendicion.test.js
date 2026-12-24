@@ -314,8 +314,8 @@ test('Demo Mode (TEST- prefix / isDemo:true) prefixes [PRUEBA DEMO], adds amber 
   assert.equal(db.store.get('expenseAdvances/demo_adv_1').status, 'APROBADA_SUPERVISOR_POR_ENVIAR');
 });
 
-test('Renders real amounts, period, advance, difference, and items in Demo and Real RENDICION emails (canonical English & Spanish alias resumen)', async () => {
-  const sendAndCaptureHtml = async (idRendicion, docType, resumen) => {
+test('Renders real amounts, period, advance, difference, and scannable Tarjeton fields in Demo and Real RENDICION/ANTICIPO emails without verbose table', async () => {
+  const sendAndCapture = async (idRendicion, docType, resumen, extra = {}) => {
     const db = createMemoryFirestore();
     let captured = null;
     const h = createSendRendicionHandler({
@@ -350,46 +350,50 @@ test('Renders real amounts, period, advance, difference, and items in Demo and R
           nombreTrabajador: 'Victor Hugo',
           proyecto: 'Cururos Polipasto 2026',
           resumen,
-          excel: {
-            fileName: 'Demo.xlsx',
-            contentBase64: Buffer.from('PK_DEMO').toString('base64'),
-          },
+          pdfs: [
+            {
+              fileName: 'Demo_Firmas.pdf',
+              contentBase64: Buffer.from('%PDF-1.4-DEMO').toString('base64'),
+              sizeBytes: 13,
+            },
+          ],
           fotos: [],
+          ...extra,
         },
       },
       res
     );
     assert.equal(res.statusCode, 200);
-    return captured.html;
+    return captured;
   };
 
   // 1. Canonical English resumen
-  const htmlCanonical = await sendAndCaptureHtml('TEST-REND-20261224-ENG1', 'RENDICION', {
+  const mailCanonical = await sendAndCapture('TEST-REND-20261224-ENG1', 'RENDICION', {
     totalAmount: 110000,
     itemCount: 2,
     advanceAmount: 150000,
     differenceAmount: 40000,
     differenceLabel: 'Saldo a favor empresa / billetera',
-    periodFrom: '2026-12-20',
-    periodTo: '2026-12-24',
+    periodFrom: '2026-12-01',
+    periodTo: '2026-12-31',
     customMessage: 'Adjunto rendición aprobada con 3 firmas.',
     items: [
       { itemNumber: 1, date: '2026-12-20', provider: 'Copec', documentType: 'Boleta', amount: 65000 },
       { itemNumber: 2, date: '2026-12-24', provider: 'Restaurant Ruta 5', documentType: 'Boleta', amount: 45000 },
     ],
-  });
-  assert.match(htmlCanonical, /\$110\.000/);
-  assert.match(htmlCanonical, /2 doc\./);
-  assert.match(htmlCanonical, /\$150\.000/);
-  assert.match(htmlCanonical, /\$40\.000/);
-  assert.match(htmlCanonical, /2026-12-20/);
-  assert.match(htmlCanonical, /2026-12-24/);
-  assert.match(htmlCanonical, /Copec/);
-  assert.match(htmlCanonical, /Adjunto rendición aprobada con 3 firmas\./);
-  assert.doesNotMatch(htmlCanonical, /\$0 \(0 doc\.\)/);
+  }, { rendicionStage: 'accounting_conform' });
+  assert.match(mailCanonical.subject, /Rendición · 3ra Firma Contab\. \| Victor Hugo · Cururos Polipasto 2026 · \$110\.000/);
+  assert.match(mailCanonical.html, /#1D4ED8/); // Blue for review/3rd signature
+  assert.match(mailCanonical.html, /\$110\.000/);
+  assert.match(mailCanonical.html, /2026-12-01 al 2026-12-31/);
+  assert.match(mailCanonical.html, /\$150\.000/);
+  assert.match(mailCanonical.html, /\$40\.000/);
+  assert.match(mailCanonical.html, /¿De qué es la solicitud\?/);
+  assert.match(mailCanonical.html, /Demo_Firmas\.pdf/);
+  assert.doesNotMatch(mailCanonical.html, /Detalle de documentos \(2\)/);
 
   // 2. Legacy Spanish resumen aliases (defensive compatibility)
-  const htmlSpanish = await sendAndCaptureHtml('TEST-REND-20261224-ESP1', 'RENDICION', {
+  const mailSpanish = await sendAndCapture('TEST-REND-20261224-ESP1', 'RENDICION', {
     montoTotal: 110000,
     cantidadDocumentos: 2,
     anticipoAplicado: 150000,
@@ -398,24 +402,24 @@ test('Renders real amounts, period, advance, difference, and items in Demo and R
       { itemNumber: 1, date: '2026-12-21', provider: 'Shell', documentType: 'Factura', amount: 110000 },
     ],
   });
-  assert.match(htmlSpanish, /\$110\.000/);
-  assert.match(htmlSpanish, /2 doc\./);
-  assert.match(htmlSpanish, /\$150\.000/);
-  assert.match(htmlSpanish, /2026-12-21/);
-  assert.match(htmlSpanish, /Rendición demo con alias en español/);
+  assert.match(mailSpanish.html, /\$110\.000/);
+  assert.match(mailSpanish.html, /2 doc\./);
+  assert.match(mailSpanish.html, /\$150\.000/);
+  assert.match(mailSpanish.html, /Rendición demo con alias en español/);
 
-  // 3. ANTICIPO with Spanish montoTotal / motivo / fechaSolicitud aliases
-  const htmlAdvSpanish = await sendAndCaptureHtml('TEST-ANT-20261224-ESP1', 'ANTICIPO', {
+  // 3. ANTICIPO to Finanzas -> Amber payment color + short subject
+  const mailAdvFinance = await sendAndCapture('TEST-ANT-20261224-ESP1', 'ANTICIPO', {
     montoTotal: 250000,
     motivo: 'Viáticos terreno Cururos',
     fechaSolicitud: '2026-12-24',
-  });
-  assert.match(htmlAdvSpanish, /\$250\.000/);
-  assert.match(htmlAdvSpanish, /Viáticos terreno Cururos/);
-  assert.match(htmlAdvSpanish, /2026-12-24/);
+  }, { advanceStage: 'finance' });
+  assert.match(mailAdvFinance.subject, /Anticipo · Depositar \| Victor Hugo · Cururos Polipasto 2026 · \$250\.000/);
+  assert.match(mailAdvFinance.html, /#D97706/);
+  assert.match(mailAdvFinance.html, /\$250\.000/);
+  assert.match(mailAdvFinance.html, /Viáticos terreno Cururos/);
 });
 
-test('Renders CORE-TEC ADM-FO-04 v02 green header and correlative rendicionNumber badge & row when present', async () => {
+test('Renders subtle rendicionNumber in footer (not oversized headline) and green Tarjeton for worker_return with CC Finanzas', async () => {
   const db = createMemoryFirestore();
   let captured = null;
   const h = createSendRendicionHandler({
@@ -424,7 +428,7 @@ test('Renders CORE-TEC ADM-FO-04 v02 green header and correlative rendicionNumbe
     serverTimestamp: () => 'SERVER_TS',
     getAdminServices: () => ({
       db,
-      auth: { verifyIdToken: async () => ({ uid: 'acc1', email: 'jocelyn.nunez@core-tec.cl', email_verified: true }) },
+      auth: { verifyIdToken: async () => ({ uid: 'bob1', email: 'ana@core-tec.cl', email_verified: true }) },
       bucket: null,
     }),
     createResendClient: () => ({
@@ -444,8 +448,10 @@ test('Renders CORE-TEC ADM-FO-04 v02 green header and correlative rendicionNumbe
       body: {
         idRendicion: 'REND-20261224-RN01',
         docType: 'RENDICION',
+        rendicionStage: 'worker_return',
         correoDestino: 'jocelyn.nunez@core-tec.cl',
         correoTrabajador: 'ana@core-tec.cl',
+        ccEmails: 'eyubith.solano@core-tec.cl',
         nombreTrabajador: 'Ana Muñoz',
         proyecto: 'Parque Cururos',
         resumen: {
@@ -455,23 +461,34 @@ test('Renders CORE-TEC ADM-FO-04 v02 green header and correlative rendicionNumbe
           advanceAmount: 100000,
           differenceAmount: -55000,
         },
-        excel: {
-          fileName: 'ADM-FO-04_REN-2026-001_Ana.xlsx',
-          contentBase64: Buffer.from('PK_V02').toString('base64'),
-        },
+        pdfs: [
+          {
+            fileName: 'Rendicion_REN-2026-001_Ana_devolucion.pdf',
+            contentBase64: Buffer.from('%PDF-1.4-DEV').toString('base64'),
+            sizeBytes: 12,
+          },
+          {
+            fileName: 'Anticipo_Ana_2026-12_firmas.pdf',
+            contentBase64: Buffer.from('%PDF-1.4-ANT').toString('base64'),
+            sizeBytes: 12,
+          },
+        ],
         fotos: [],
       },
     },
     res
   );
   assert.equal(res.statusCode, 200);
-  assert.match(captured.html, /#2E6B3E/);
-  assert.match(captured.html, /ADM-FO-04 v02/);
-  assert.match(captured.html, /N° REN-2026-001/);
-  assert.match(captured.html, /N° de rendición:/);
+  assert.deepEqual(captured.to, ['jocelyn.nunez@core-tec.cl']);
+  assert.deepEqual(captured.cc, ['ana@core-tec.cl', 'eyubith.solano@core-tec.cl']);
+  assert.match(captured.subject, /^Devolución · Devolución Lista \| Ana Muñoz · Parque Cururos · \$45\.000$/);
+  assert.match(captured.html, /#15803D/); // Green completed theme
+  assert.match(captured.html, /N° de rendición: REN-2026-001/);
+  assert.match(captured.html, /Anticipo_Ana_2026-12_firmas\.pdf/);
+  assert.doesNotMatch(captured.html, /#0B3D91/);
 });
 
-test('Supports PDF-only package (pdfs array without excel), renders D.J. badge, and preserves primary PDFs directly when >= 18MB', async () => {
+test('Supports PDF-only monthly archive package (>= 18MB STORAGE_LINKS) with Green theme for accounting_archive', async () => {
   const db = createMemoryFirestore();
   let captured = null;
   const hugeDocsSize = RESEND_ATTACHMENT_LIMIT_BYTES + 2048;
@@ -548,13 +565,13 @@ test('Supports PDF-only package (pdfs array without excel), renders D.J. badge, 
 
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.attachmentMode, 'STORAGE_LINKS');
-  assert.match(captured.subject, /REN-2026-005/);
-  assert.match(captured.subject, /Archivo y cierre/);
+  assert.match(captured.subject, /^Rendición · Archivo Mensual \| Ana Muñoz · Cururos · \$55\.000$/);
+  assert.match(captured.html, /#15803D/);
   assert.equal(captured.attachments.length, 2);
   assert.equal(captured.attachments[0].filename, 'Rendicion_Ana_2026-12_firmas.pdf');
   assert.equal(captured.attachments[1].filename, 'Rendicion_Ana_2026-12_reembolso.pdf');
-  assert.match(captured.html, /Sin boleta · D\.J\./);
   assert.match(captured.html, /https:\/\/storage\.example\/Rendicion_Ana_2026-12_documentos\.pdf/);
+  assert.match(captured.html, /N° de rendición: REN-2026-005/);
 });
 
 

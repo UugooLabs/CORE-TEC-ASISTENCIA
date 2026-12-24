@@ -1,22 +1,27 @@
 import {
   EXPENSE_CATEGORIES,
   EXPENSE_DOCUMENT_TYPES,
+  EXPENSE_MONTH_CLASSIFICATION,
   buildExpenseReportEmailBody,
   buildExpenseReportEmailSubject,
   checkAdvanceEligibility,
+  classifyExpenseItemMonth,
   computeExpenseReportTotals,
   computeWalletApplication,
   currentTodayDateKey,
   deduplicateExpenseAuthorizations,
+  extractExpensePeriodMonth,
   formatClpCurrency,
+  formatExpensePeriodMonthLabel,
   formatIsoDateToDashDdMmYyyy,
   isAccountingConformingStatus,
   isAccountingHeadUser,
-  isExpenseItemOutOfCycle,
+  isExpenseItemFutureMonth,
   isExpenseSectionVisibleForUser,
   isFinanceHeadUser,
   isOwnerHeadUser,
   normalizeEmail,
+  normalizeExpenseMonthPeriod,
   normalizeExpenseReport,
   normalizeExpenseReportItem,
   normalizeWorkspaceExpenseSettings,
@@ -38,9 +43,11 @@ import {
   sendExpenseAuthorizationRequest,
   submitAuthorizationReturnProof,
   updateWorkspaceExpenseSettings,
-  validateAuthorizationReturnAndSendToArchive,
 } from './repository.js';
-import { buildRendicionPdfPackage } from './expense-pdf.js';
+import {
+  buildMonthlyArchivePdfPackage,
+  buildRendicionPdfPackage,
+} from './expense-pdf.js';
 import {
   buildAuthPdfPackage,
   exportAdvancePdfBundle,
@@ -487,6 +494,7 @@ async function stampReceiptPhotoCornerBadge(file, itemNumber, reportSlug = '') {
 
 function makeFreshDraft(state) {
   const today = currentTodayDateKey();
+  const monthBounds = normalizeExpenseMonthPeriod(today.slice(0, 7));
   const profile = state.userExpenseProfile || {};
   const workerFicha = resolveWorkerProfileForIdentity(
     state.workerProfiles || [],
@@ -516,8 +524,8 @@ function makeFreshDraft(state) {
       }[workerFicha?.role] || ''),
     projectId: firstProj?.id || '',
     projectName: firstProj?.name || '',
-    periodFrom: today,
-    periodTo: today,
+    periodFrom: monthBounds.periodFrom,
+    periodTo: monthBounds.periodTo,
     submissionDate: today,
     advanceAmount: Math.max(0, Number(state.expenseWallet?.balanceClp) || 0),
     items: [],
@@ -705,14 +713,12 @@ export function renderExpenseReportsView(state) {
           .filter((a) => a.status === 'APROBADA')
           .sort((a, b) => {
             const aPend =
-              !a.rendicionNumber &&
               !isAccountingConformingStatus(a.accountingStatus) &&
               a.accountingStatus !== 'RECHAZADA_CONTABILIDAD' &&
               a.accountingStatus !== 'OBSERVADA_CONTABILIDAD'
                 ? 0
                 : 1;
             const bPend =
-              !b.rendicionNumber &&
               !isAccountingConformingStatus(b.accountingStatus) &&
               b.accountingStatus !== 'RECHAZADA_CONTABILIDAD' &&
               b.accountingStatus !== 'OBSERVADA_CONTABILIDAD'
@@ -735,16 +741,12 @@ export function renderExpenseReportsView(state) {
         (a) => a.status === 'ENVIADA_A_FINANZAS' || a.status === 'APROBADA_FINANZAS_POR_ENVIAR'
       ).length +
       financeTrayRendiciones.filter(
-        (r) =>
-          !r.financeStatus ||
-          r.financeStatus === 'PENDIENTE_FINANZAS' ||
-          r.returnStatus === 'DEVOLUCION_ENVIADA'
+        (r) => !r.financeStatus || r.financeStatus === 'PENDIENTE_FINANZAS'
       ).length;
     const accPendCount =
       accountingTrayAdvances.filter((a) => a.status === 'ENVIADA_A_CONTABILIDAD').length +
       accountingTrayRendiciones.filter(
         (r) =>
-          !r.rendicionNumber &&
           !isAccountingConformingStatus(r.accountingStatus) &&
           r.accountingStatus !== 'RECHAZADA_CONTABILIDAD' &&
           r.accountingStatus !== 'OBSERVADA_CONTABILIDAD'
@@ -1093,20 +1095,23 @@ export function renderExpenseReportsView(state) {
             <label for="exp-f-projectName">Proyecto / Centro de costo</label>
             <input id="exp-f-projectName" type="text" class="input" data-exp-field="projectName" value="${esc(editing.projectName)}" maxlength="120" placeholder="Ej. Parque Eólico" />
           </div>
-          <div class="exp-grid-2">
-            <div class="field">
-              <label for="exp-f-periodFrom">Período desde</label>
-              <input id="exp-f-periodFrom" type="date" class="input" data-exp-field="periodFrom" value="${esc(editing.periodFrom)}" />
-            </div>
-            <div class="field">
-              <label for="exp-f-periodTo">Período hasta</label>
-              <input id="exp-f-periodTo" type="date" class="input" data-exp-field="periodTo" value="${esc(editing.periodTo)}" />
-            </div>
-          </div>
-          <div class="field">
-            <label for="exp-f-submissionDate">Fecha de rendición</label>
-            <input id="exp-f-submissionDate" type="date" class="input" data-exp-field="submissionDate" value="${esc(editing.submissionDate)}" />
-          </div>
+          ${(() => {
+            const activePeriodMonth =
+              extractExpensePeriodMonth(editing.periodFrom, editing.periodTo) ||
+              normalizeExpenseMonthPeriod().yearMonth;
+            return `
+              <div class="exp-grid-2">
+                <div class="field">
+                  <label for="exp-f-periodMonth">Mes de rendición (mes completo)</label>
+                  <input id="exp-f-periodMonth" type="month" class="input" data-exp-field="periodMonth" value="${esc(activePeriodMonth)}" />
+                  <div class="muted" style="font-size:11px;margin-top:4px;">${esc(formatExpensePeriodMonthLabel(activePeriodMonth))} · Bloquea boletas de meses futuros; meses anteriores quedan resaltados por atraso.</div>
+                </div>
+                <div class="field">
+                  <label for="exp-f-submissionDate">Fecha de rendición</label>
+                  <input id="exp-f-submissionDate" type="date" class="input" data-exp-field="submissionDate" value="${esc(editing.submissionDate)}" />
+                </div>
+              </div>`;
+          })()}
           <div class="wallet-auto-apply-card">
             <div class="row-between" style="gap:8px;">
               <div>
@@ -1146,23 +1151,33 @@ export function renderExpenseReportsView(state) {
           <button type="button" class="btn btn-primary btn-sm" data-exp-action="add-item">+ Agregar</button>
         </div>
         ${
+          editing.items.some((it) => isExpenseItemFutureMonth(it.date, editing.periodFrom, editing.periodTo))
+            ? `<div class="banner banner-rejected" style="font-size:12px;margin-bottom:10px;">
+                🚫 Tienes boletas con fecha posterior al mes rendido (${esc(formatExpensePeriodMonthLabel(extractExpensePeriodMonth(editing.periodFrom, editing.periodTo)))}). Corrige la fecha o el mes antes de enviar.
+              </div>`
+            : ''
+        }
+        ${
           editing.items.length === 0
             ? `<div class="muted" style="padding:16px;text-align:center;border:1.5px dashed var(--outline);border-radius:14px;">Aún no hay documentos. Toca "+ Agregar" para registrar tu primer gasto.</div>`
             : `<div class="list-stack">
                 ${editing.items
                   .map((it, idx) => {
-                    const outOfCycle = isExpenseItemOutOfCycle(it.date, editing.periodFrom, editing.periodTo);
+                    const monthCls = classifyExpenseItemMonth(it.date, editing.periodFrom, editing.periodTo);
+                    const isDelayed = monthCls === EXPENSE_MONTH_CLASSIFICATION.PRIOR_MONTH_DELAYED;
+                    const isFuture = monthCls === EXPENSE_MONTH_CLASSIFICATION.FUTURE_MONTH_BLOCKED;
+                    const highlightErr = isDelayed || isFuture;
                     const isDj = Boolean(it.isSwornDeclaration) || !it.hasReceipt;
                     const dateFormatted = formatIsoDateToDashDdMmYyyy(it.date);
                     return `
-                      <div class="exp-item-card">
+                      <div class="exp-item-card" style="${highlightErr ? 'border-color:var(--error);background:rgba(220,38,38,0.04);' : ''}">
                         <div class="exp-item-num">#${idx + 1}</div>
                         <div style="min-width:0;flex:1;">
                           <div style="font-weight:800;font-size:14px;line-height:1.25;">${esc(
                             it.vendor || it.description || it.docType
                           )}</div>
                           <div class="muted" style="font-size:11.5px;margin-top:2px;">
-                            <span style="${outOfCycle ? 'color:var(--error);font-weight:800;' : ''}">${esc(dateFormatted)}</span>
+                            <span style="${highlightErr ? 'color:var(--error);font-weight:800;' : ''}">${esc(dateFormatted)}</span>
                             ${it.docType ? ` · ${esc(it.docType)}` : ''}
                             ${it.docNumber ? ` · N° ${esc(it.docNumber)}` : ''}
                           </div>
@@ -1171,7 +1186,8 @@ export function renderExpenseReportsView(state) {
                             <span class="badge ${it.hasReceipt ? 'badge-oficina' : 'badge-amber'}">${
                               isDj ? 'Sin boleta · Decl. Jurada' : 'Con respaldo'
                             }</span>
-                            ${outOfCycle ? `<span class="badge badge-red">Fuera de ciclo</span>` : ''}
+                            ${isDelayed ? `<span class="badge badge-red">* Mes anterior (atraso)</span>` : ''}
+                            ${isFuture ? `<span class="badge badge-red">🚫 Mes futuro bloqueado</span>` : ''}
                           </div>
                           ${it.description ? `<div style="font-size:12.5px;margin-top:5px;color:var(--text-muted);">${esc(it.description)}</div>` : ''}
                           <div class="exp-item-amount" style="margin-top:6px;">${esc(formatClpCurrency(it.amount))}</div>
@@ -1700,6 +1716,10 @@ function openExpenseItemModal(state, setState, existingItem = null) {
   if (!editing) return;
   const settings = state.workspaceExpenseSettings || {};
   const showDocNumField = settings.showDocNumberInForm !== false;
+  const periodMonth =
+    extractExpensePeriodMonth(editing.periodFrom, editing.periodTo) ||
+    normalizeExpenseMonthPeriod().yearMonth;
+  const periodLabel = formatExpensePeriodMonthLabel(periodMonth);
   const init = existingItem || normalizeExpenseReportItem({
     date: editing.submissionDate || currentTodayDateKey(),
     docType: 'Boleta',
@@ -1707,6 +1727,7 @@ function openExpenseItemModal(state, setState, existingItem = null) {
     hasReceipt: true,
     isSwornDeclaration: false,
   });
+  const initCls = classifyExpenseItemMonth(init.date, editing.periodFrom, editing.periodTo);
 
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
@@ -1725,9 +1746,13 @@ function openExpenseItemModal(state, setState, existingItem = null) {
         </div>
       </div>
       <div id="exp-it-cycle-warn" class="banner banner-rejected" style="font-size:11.5px;display:${
-        isExpenseItemOutOfCycle(init.date, editing.periodFrom, editing.periodTo) ? '' : 'none'
+        initCls === EXPENSE_MONTH_CLASSIFICATION.IN_MONTH ? 'none' : ''
       };">
-        ⚠️ La fecha seleccionada está fuera del período rendido (${esc(formatIsoDateToDashDdMmYyyy(editing.periodFrom))} al ${esc(formatIsoDateToDashDdMmYyyy(editing.periodTo))}) y aparecerá destacada en rojo.
+        ${
+          initCls === EXPENSE_MONTH_CLASSIFICATION.FUTURE_MONTH_BLOCKED
+            ? `🚫 No puedes ingresar boletas de meses posteriores al mes rendido (${esc(periodLabel)}).`
+            : `⚠️ Boleta de mes anterior (atraso) respecto a ${esc(periodLabel)}: aparecerá destacada en rojo en la planilla.`
+        }
       </div>
       ${
         showDocNumField || init.docNumber
@@ -1775,7 +1800,9 @@ function openExpenseItemModal(state, setState, existingItem = null) {
       </div>
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary" style="flex:1;" id="exp-it-cancel">Cancelar</button>
-        <button type="button" class="btn btn-primary" style="flex:1;" id="exp-it-save">${existingItem ? 'Guardar' : 'Agregar'}</button>
+        <button type="button" class="btn btn-primary" style="flex:1;" id="exp-it-save" ${
+          initCls === EXPENSE_MONTH_CLASSIFICATION.FUTURE_MONTH_BLOCKED ? 'disabled' : ''
+        }>${existingItem ? 'Guardar' : 'Agregar'}</button>
       </div>
     </div>
   `;
@@ -1783,13 +1810,21 @@ function openExpenseItemModal(state, setState, existingItem = null) {
   openModal(existingItem ? 'Editar documento' : 'Agregar documento', bodyHtml, (body, close) => {
     const dateInput = body.querySelector('#exp-it-date');
     const cycleWarn = body.querySelector('#exp-it-cycle-warn');
-    dateInput?.addEventListener('change', () => {
+    const saveBtn = body.querySelector('#exp-it-save');
+    const refreshMonthState = () => {
+      const cls = classifyExpenseItemMonth(dateInput?.value || '', editing.periodFrom, editing.periodTo);
+      const isFuture = cls === EXPENSE_MONTH_CLASSIFICATION.FUTURE_MONTH_BLOCKED;
+      const isDelayed = cls === EXPENSE_MONTH_CLASSIFICATION.PRIOR_MONTH_DELAYED;
       if (cycleWarn) {
-        cycleWarn.style.display = isExpenseItemOutOfCycle(dateInput.value, editing.periodFrom, editing.periodTo)
-          ? ''
-          : 'none';
+        cycleWarn.style.display = isFuture || isDelayed ? '' : 'none';
+        cycleWarn.textContent = isFuture
+          ? `🚫 No puedes ingresar boletas de meses posteriores al mes rendido (${periodLabel}).`
+          : `⚠️ Boleta de mes anterior (atraso) respecto a ${periodLabel}: aparecerá destacada en rojo en la planilla.`;
       }
-    });
+      if (saveBtn) saveBtn.disabled = isFuture;
+    };
+    dateInput?.addEventListener('change', refreshMonthState);
+    dateInput?.addEventListener('input', refreshMonthState);
 
     const receiptCb = body.querySelector('#exp-it-receipt');
     const djBox = body.querySelector('#exp-it-dj-box');
@@ -1804,7 +1839,13 @@ function openExpenseItemModal(state, setState, existingItem = null) {
     });
 
     body.querySelector('#exp-it-cancel')?.addEventListener('click', close);
-    body.querySelector('#exp-it-save')?.addEventListener('click', () => {
+    saveBtn?.addEventListener('click', () => {
+      if (
+        classifyExpenseItemMonth(dateInput?.value || '', editing.periodFrom, editing.periodTo) ===
+        EXPENSE_MONTH_CLASSIFICATION.FUTURE_MONTH_BLOCKED
+      ) {
+        return showToast(`No se permiten boletas de un mes posterior a ${periodLabel}`);
+      }
       const amount = parseClpAmount(body.querySelector('#exp-it-amount').value);
       const vendor = body.querySelector('#exp-it-vendor').value.trim();
       const description = body.querySelector('#exp-it-desc').value.trim();
@@ -1983,7 +2024,7 @@ function openPlatinumSettingsModal(state) {
   });
 }
 
-function openWorkerReturnModal(state, auth) {
+function openWorkerReturnModal(state, auth, { onSuccessSendEmail = null } = {}) {
   if (!auth) return;
   const savedSig = state.userExpenseProfile?.signatureDataUrl || '';
   let currentSig = auth.returnWorkerSignatureDataUrl || savedSig || '';
@@ -1995,6 +2036,7 @@ function openWorkerReturnModal(state, auth) {
         <div style="font-weight:800;font-size:14px;color:var(--error);">🏦 Devolución de saldo · ${esc(auth.rendicionNumber || 'Rendición')}</div>
         <div style="font-weight:800;font-size:16px;margin-top:3px;">Monto a devolver: ${esc(formatClpCurrency(auth.settlementAmount || 0))}</div>
         <div class="muted" style="font-size:12px;margin-top:2px;">${esc(auth.projectName || 'General')} · ${esc(auth.financeComment || 'Transferir saldo restante a CORE-TEC')}</div>
+        <div class="muted" style="font-size:11.5px;margin-top:4px;">Pasará directo a <strong>Contabilidad</strong> para archivo mensual con copia CC a <strong>Finanzas</strong>.</div>
       </div>
 
       <div>
@@ -2025,7 +2067,7 @@ function openWorkerReturnModal(state, auth) {
 
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary" style="flex:1;" id="ret-cancel">Cancelar</button>
-        <button type="button" class="btn btn-primary" style="flex:1.4;" id="ret-submit">Enviar devolución a Finanzas</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="ret-submit">Enviar directo a Contabilidad (CC Finanzas)</button>
       </div>
     </div>
   `;
@@ -2091,15 +2133,28 @@ function openWorkerReturnModal(state, auth) {
       if (!finalSig || !finalSig.startsWith('data:image/png;base64,')) {
         return showToast('Dibuja o usa tu firma para respaldar la devolución');
       }
+      const comment = body.querySelector('#ret-comment')?.value.trim() || '';
       submitBtn.disabled = true;
       try {
         await submitAuthorizationReturnProof(auth.id, {
           workerSignatureDataUrl: finalSig,
           returnReceiptDataUrl: receiptDataUrl,
-          comment: body.querySelector('#ret-comment')?.value.trim() || '',
+          comment,
         });
-        showToast('Comprobante y firma de devolución enviados a Finanzas');
+        showToast('Devolución registrada · envía el paquete mensual PDF a Contabilidad (CC Finanzas)');
         close();
+        if (typeof onSuccessSendEmail === 'function') {
+          const updatedAuth = {
+            ...auth,
+            returnStatus: 'DEVOLUCION_ENVIADA',
+            accountingArchiveStatus: 'PENDIENTE_ARCHIVO',
+            returnWorkerSignatureDataUrl: finalSig,
+            returnReceiptDataUrl: receiptDataUrl,
+            returnSubmittedAtMillis: Date.now(),
+            returnComment: comment,
+          };
+          await onSuccessSendEmail(updatedAuth);
+        }
       } catch (err) {
         submitBtn.disabled = false;
         showToast(err?.message || 'No se pudo enviar la devolución');
@@ -2126,14 +2181,17 @@ async function resolvePhotosForAuthorization(state, auth) {
   }
 }
 
-async function openSendArchiveRendicionModal(state, setState, auth) {
+async function openSendArchiveRendicionModal(state, setState, auth, { mode = 'accounting_archive' } = {}) {
   if (!auth) return;
+  const isWorkerReturn = mode === 'worker_return';
   const settings = normalizeWorkspaceExpenseSettings(state.workspaceExpenseSettings);
   const linkedRep = (state.expenseReports || []).find((r) => r.id === auth.reportId) || null;
   const photos = await resolvePhotosForAuthorization(state, auth);
   const repObj = {
     ...(linkedRep || {}),
     id: auth.reportId || linkedRep?.id || '',
+    userId: auth.requesterUid || linkedRep?.userId || '',
+    userEmail: auth.requesterEmail || linkedRep?.userEmail || '',
     workerName: linkedRep?.workerName || auth.requesterName || auth.requesterEmail,
     workerRut: linkedRep?.workerRut || '',
     workerRole: linkedRep?.workerRole || auth.requesterRole || '',
@@ -2146,22 +2204,47 @@ async function openSendArchiveRendicionModal(state, setState, auth) {
     items: (linkedRep?.items?.length ? linkedRep.items : auth.items) || [],
   };
 
-  const pdfBundles = await buildAuthPdfPackage(auth, {
-    workerSig: linkedRep?.includeSignature ? state.userExpenseProfile?.signatureDataUrl || '' : '',
+  const workerSig = linkedRep?.includeSignature ? state.userExpenseProfile?.signatureDataUrl || '' : '';
+  const basePdfBundles = await buildAuthPdfPackage(auth, {
+    workerSig,
     reportOverride: repObj,
     photos,
+  });
+  const pdfBundles = await buildMonthlyArchivePdfPackage({
+    primaryReport: repObj,
+    primaryAuth: auth,
+    primaryPdfFiles: basePdfBundles,
+    allAuthorizations: state.expenseAuthorizations || [],
+    allAdvances: state.expenseAdvances || [],
+    photosByReportId: state.expenseReceiptPhotosByReport || {},
+    loadPhotosForReport: (reportId) => resolvePhotosForAuthorization(state, { reportId }),
+    signatureDataUrl: workerSig,
   });
   const totalBytes = pdfBundles.reduce((acc, p) => acc + (Number(p?.sizeBytes || p?.blob?.size) || 0), 0);
   const totalMbLabel = `${(totalBytes / (1024 * 1024)).toFixed(2)} MB`;
   const initTo = settings.accountingHeadEmail || auth.accountingHeadEmail || settings.defaultRecipientEmail || '';
-  const initCc = [settings.defaultCcEmails, auth.requesterEmail].filter(Boolean).join(', ');
-  const initSubj = buildExpenseReportEmailSubject(repObj, 'Cierre y Archivo Contable', auth.rendicionNumber || 'ADM-PR-02');
+  const ccSet = new Set(
+    [
+      isWorkerReturn ? settings.financeHeadEmail || auth.financeHeadEmail || '' : '',
+      settings.defaultCcEmails,
+      auth.requesterEmail,
+    ]
+      .flatMap((v) => String(v || '').split(/[;,]/))
+      .map((e) => normalizeEmail(e))
+      .filter((e) => e && e.includes('@') && e !== normalizeEmail(initTo))
+  );
+  const initCc = Array.from(ccSet).join(', ');
+  const initSubj = buildExpenseReportEmailSubject(
+    repObj,
+    isWorkerReturn ? 'Devolución Completada → Archivo Contable' : 'Archivo Mensual Contabilidad',
+    auth.rendicionNumber || 'ADM-PR-02'
+  );
   const initBody = buildExpenseReportEmailBody(repObj);
 
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
       <div class="exp-ios-share-banner">
-        <div style="font-weight:800;font-size:13px;">📄 Paquete oficial (${pdfBundles.length} PDFs · ${esc(totalMbLabel)})</div>
+        <div style="font-weight:800;font-size:13px;">📄 Paquete mensual completo (${pdfBundles.length} PDFs · ${esc(totalMbLabel)})</div>
         <div style="font-size:11.5px;margin-top:3px;">${pdfBundles.map((b) => esc(b.fileName)).join(' · ')}</div>
       </div>
 
@@ -2170,7 +2253,7 @@ async function openSendArchiveRendicionModal(state, setState, auth) {
         <input type="email" class="input" id="arch-mail-to" value="${esc(initTo)}" placeholder="jocelyn.nunez@core-tec.cl" />
       </div>
       <div class="field" style="margin-bottom:0;">
-        <label for="arch-mail-cc">CC</label>
+        <label for="arch-mail-cc">${isWorkerReturn ? 'CC (Finanzas y copia trabajador)' : 'CC'}</label>
         <input type="text" class="input" id="arch-mail-cc" value="${esc(initCc)}" />
       </div>
       <div class="field" style="margin-bottom:0;">
@@ -2184,69 +2267,73 @@ async function openSendArchiveRendicionModal(state, setState, auth) {
 
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary" style="flex:1;" id="arch-mail-cancel">Cancelar</button>
-        <button type="button" class="btn btn-primary" style="flex:1.4;" id="arch-mail-send">✉️ Enviar PDFs a Contabilidad</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="arch-mail-send">✉️ Enviar PDFs mensuales a Contabilidad</button>
       </div>
     </div>
   `;
 
-  openModal('✉️ Enviar paquete PDF a Contabilidad', bodyHtml, (body, close) => {
-    body.querySelector('#arch-mail-cancel')?.addEventListener('click', close);
-    const sendBtn = body.querySelector('#arch-mail-send');
-    sendBtn?.addEventListener('click', async () => {
-      const to = body.querySelector('#arch-mail-to')?.value.trim() || '';
-      const cc = body.querySelector('#arch-mail-cc')?.value.trim() || '';
-      const subject = body.querySelector('#arch-mail-subj')?.value.trim() || '';
-      const msgBody = body.querySelector('#arch-mail-body')?.value.trim() || '';
-      if (!to || !to.includes('@')) return showToast('Ingresa un correo válido para Contabilidad');
-      const totals = computeExpenseReportTotals(repObj);
-      sendBtn.disabled = true;
-      try {
-        const dispatchId = generateUniqueDispatchId('RENDICION');
-        await enqueueDispatchItem({
-          idRendicion: dispatchId,
-          docType: 'RENDICION',
-          rendicionStage: 'archive',
-          sourceRecordId: auth.reportId || auth.id,
-          requesterUid: state.userUid || '',
-          nombreTrabajador: repObj.workerName,
-          correoTrabajador: normalizeEmail(state.userEmail),
-          proyecto: repObj.projectName || 'General',
-          correoDestino: to,
-          ccEmails: cc,
-          asunto: subject,
-          resumen: {
-            rendicionNumber: auth.rendicionNumber || '',
-            workerRut: repObj.workerRut || '',
-            workerRole: repObj.workerRole || '',
-            periodFrom: repObj.periodFrom || '',
-            periodTo: repObj.periodTo || '',
-            submissionDate: repObj.submissionDate || '',
-            advanceAmount: totals.advanceAmount,
-            totalAmount: totals.totalAmount,
-            differenceAmount: totals.differenceAmount,
-            differenceLabel: totals.differenceLabel,
-            itemCount: totals.itemCount,
-            items: (repObj.items || []).slice(0, 60),
-            customMessage: msgBody,
-            message: msgBody,
-          },
-          pdfs: pdfBundles.map((b) => ({ fileName: b.fileName, blob: b.blob })),
-          fotos: [],
-        });
-        setState({ outboxDispatches: await idbGetAllOutboxItems() });
-        close();
-        if (!isDeviceOnline()) {
-          showToast(OFFLINE_SAVED_NOTICE);
-        } else {
-          showToast(`Enviando paquete PDF ${dispatchId} a Contabilidad…`);
-          window.dispatchEvent(new CustomEvent('avance:process-email-outbox'));
+  openModal(
+    isWorkerReturn ? '✉️ Enviar devolución y archivo mensual PDF' : '✉️ Enviar paquete mensual PDF a Contabilidad',
+    bodyHtml,
+    (body, close) => {
+      body.querySelector('#arch-mail-cancel')?.addEventListener('click', close);
+      const sendBtn = body.querySelector('#arch-mail-send');
+      sendBtn?.addEventListener('click', async () => {
+        const to = body.querySelector('#arch-mail-to')?.value.trim() || '';
+        const cc = body.querySelector('#arch-mail-cc')?.value.trim() || '';
+        const subject = body.querySelector('#arch-mail-subj')?.value.trim() || '';
+        const msgBody = body.querySelector('#arch-mail-body')?.value.trim() || '';
+        if (!to || !to.includes('@')) return showToast('Ingresa un correo válido para Contabilidad');
+        const totals = computeExpenseReportTotals(repObj);
+        sendBtn.disabled = true;
+        try {
+          const dispatchId = generateUniqueDispatchId('RENDICION');
+          await enqueueDispatchItem({
+            idRendicion: dispatchId,
+            docType: 'RENDICION',
+            rendicionStage: isWorkerReturn ? 'worker_return' : 'accounting_archive',
+            sourceRecordId: auth.reportId || auth.id,
+            requesterUid: state.userUid || '',
+            nombreTrabajador: repObj.workerName,
+            correoTrabajador: normalizeEmail(state.userEmail),
+            proyecto: repObj.projectName || 'General',
+            correoDestino: to,
+            ccEmails: cc,
+            asunto: subject,
+            resumen: {
+              rendicionNumber: auth.rendicionNumber || '',
+              workerRut: repObj.workerRut || '',
+              workerRole: repObj.workerRole || '',
+              periodFrom: repObj.periodFrom || '',
+              periodTo: repObj.periodTo || '',
+              submissionDate: repObj.submissionDate || '',
+              advanceAmount: totals.advanceAmount,
+              totalAmount: totals.totalAmount,
+              differenceAmount: totals.differenceAmount,
+              differenceLabel: totals.differenceLabel,
+              itemCount: totals.itemCount,
+              items: (repObj.items || []).slice(0, 60),
+              customMessage: msgBody,
+              message: msgBody,
+            },
+            pdfs: pdfBundles.map((b) => ({ fileName: b.fileName, blob: b.blob })),
+            fotos: [],
+          });
+          setState({ outboxDispatches: await idbGetAllOutboxItems() });
+          close();
+          if (!isDeviceOnline()) {
+            showToast(OFFLINE_SAVED_NOTICE);
+          } else {
+            showToast(`Enviando paquete mensual PDF ${dispatchId} a Contabilidad…`);
+            window.dispatchEvent(new CustomEvent('avance:process-email-outbox'));
+          }
+        } catch (err) {
+          sendBtn.disabled = false;
+          showToast(err?.message || 'No se pudo enviar el paquete PDF');
         }
-      } catch (err) {
-        sendBtn.disabled = false;
-        showToast(err?.message || 'No se pudo enviar el paquete PDF');
-      }
-    });
-  });
+      });
+    }
+  );
 }
 
 async function persistDraftWithProfile(state, setState, report, { silent = false } = {}) {
@@ -2311,6 +2398,9 @@ async function openDirectSendRendicionModal(state, setState, report) {
   if ((report.items || []).length === 0) {
     return showToast('Agrega al menos un gasto antes de enviar.');
   }
+  if ((report.items || []).some((it) => isExpenseItemFutureMonth(it.date, report.periodFrom, report.periodTo))) {
+    return showToast('No puedes incluir boletas de un mes posterior al mes rendido.');
+  }
   if (photos.length < (report.items || []).length) {
     return showToast(`Debes adjuntar 1 imagen por cada ítem (${photos.length}/${report.items.length}) antes de enviar.`);
   }
@@ -2322,14 +2412,40 @@ async function openDirectSendRendicionModal(state, setState, report) {
     ? { ...report, rendicionNumber: effectiveRendicionNumber }
     : report;
 
-  const pdfBundles = await buildRendicionPdfPackage({
+  const basePdfBundles = await buildRendicionPdfPackage({
     report: reportWithNumber,
     authorization: effectiveAuth,
     photos,
     signatureDataUrl: sigUrl,
     supervisorSignatureDataUrl: effectiveAuth?.approverSignatureDataUrl || '',
-    financeSignatureDataUrl: effectiveAuth?.financeSignatureDataUrl || '',
+    accountingSignatureDataUrl: effectiveAuth?.accountingSignatureDataUrl || '',
+    financeSignatureDataUrl: '',
   });
+  const canonicalStage =
+    effectiveAuth?.returnStatus === 'DEVOLUCION_ENVIADA'
+      ? 'worker_return'
+      : effectiveAuth?.accountingArchiveStatus === 'PENDIENTE_ARCHIVO' ||
+          effectiveAuth?.accountingArchiveStatus === 'ARCHIVADA_CERRADA' ||
+          effectiveAuth?.financeStatus === 'APROBADA_FINANZAS'
+        ? 'accounting_archive'
+        : isAccountingConformingStatus(effectiveAuth?.accountingStatus)
+          ? 'finance_review'
+          : effectiveAuth?.status === 'APROBADA'
+            ? 'accounting_conform'
+            : 'supervisor_vb';
+  const pdfBundles =
+    canonicalStage === 'accounting_archive' || canonicalStage === 'worker_return'
+      ? await buildMonthlyArchivePdfPackage({
+          primaryReport: reportWithNumber,
+          primaryAuth: effectiveAuth,
+          primaryPdfFiles: basePdfBundles,
+          allAuthorizations: state.expenseAuthorizations || [],
+          allAdvances: state.expenseAdvances || [],
+          photosByReportId: state.expenseReceiptPhotosByReport || {},
+          loadPhotosForReport: (reportId) => resolvePhotosForAuthorization(state, { reportId }),
+          signatureDataUrl: sigUrl,
+        })
+      : basePdfBundles;
   const totals = computeExpenseReportTotals(reportWithNumber);
   const totalBytes = pdfBundles.reduce((acc, p) => acc + (Number(p?.sizeBytes || p?.blob?.size) || 0), 0);
   const totalMbLabel = `${(totalBytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -2399,7 +2515,7 @@ async function openDirectSendRendicionModal(state, setState, report) {
         await enqueueDispatchItem({
           idRendicion: dispatchId,
           docType: 'RENDICION',
-          rendicionStage: effectiveAuth?.accountingArchiveStatus === 'PENDIENTE_ARCHIVO' ? 'archive' : 'worker',
+          rendicionStage: canonicalStage,
           sourceRecordId: savedReport.id,
           requesterUid: state.userUid || '',
           nombreTrabajador: savedReport.workerName || state.userDisplayName || workerEmail,
@@ -2528,10 +2644,18 @@ export function bindExpenseReportsEvents(root, state, setState) {
 
   root.querySelectorAll('[data-exp-field]').forEach((el) => {
     const field = el.dataset.expField;
-    const eventName = el.type === 'checkbox' || el.type === 'date' ? 'change' : 'input';
+    const eventName =
+      el.type === 'checkbox' || el.type === 'date' || el.type === 'month' ? 'change' : 'input';
     el.addEventListener(eventName, () => {
       const cur = state.editingExpenseReport;
       if (!cur) return;
+      if (field === 'periodMonth') {
+        const bounds = normalizeExpenseMonthPeriod(el.value);
+        cur.periodFrom = bounds.periodFrom;
+        cur.periodTo = bounds.periodTo;
+        setState({ editingExpenseReport: normalizeExpenseReport(cur, cur.id) });
+        return;
+      }
       let val;
       if (el.type === 'checkbox') {
         val = el.checked;
@@ -2635,27 +2759,15 @@ export function bindExpenseReportsEvents(root, state, setState) {
             onSuccessSendEmail: (updatedAuth) => openSendArchiveRendicionModal(state, setState, updatedAuth),
           });
         }
-      } else if (action === 'validate-fin-return') {
-        const authId = btn.dataset.authId;
-        const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
-        if (found) {
-          try {
-            await validateAuthorizationReturnAndSendToArchive(found.id, {});
-            showToast('Devolución validada · envía el paquete PDF a Contabilidad');
-            const updatedAuth = {
-              ...found,
-              returnStatus: 'DEVOLUCION_VALIDADA',
-              accountingArchiveStatus: 'PENDIENTE_ARCHIVO',
-            };
-            await openSendArchiveRendicionModal(state, setState, updatedAuth);
-          } catch (err) {
-            showToast(err?.message || 'No se pudo validar la devolución');
-          }
-        }
       } else if (action === 'submit-worker-return') {
         const authId = btn.dataset.authId;
         const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
-        if (found) openWorkerReturnModal(state, found);
+        if (found) {
+          openWorkerReturnModal(state, found, {
+            onSuccessSendEmail: (updatedAuth) =>
+              openSendArchiveRendicionModal(state, setState, updatedAuth, { mode: 'worker_return' }),
+          });
+        }
       } else if (action === 'send-rendicion-archive-email') {
         const authId = btn.dataset.authId;
         const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
@@ -2754,6 +2866,9 @@ export function bindExpenseReportsEvents(root, state, setState) {
         if ((cur.items || []).length === 0) {
           return showToast('Agrega al menos un gasto antes de solicitar autorización');
         }
+        if ((cur.items || []).some((it) => isExpenseItemFutureMonth(it.date, cur.periodFrom, cur.periodTo))) {
+          return showToast('No puedes incluir boletas de un mes posterior al mes rendido.');
+        }
         if (photos.length < (cur.items || []).length) {
           return showToast(`Debes adjuntar 1 imagen de respaldo por cada ítem (${photos.length}/${cur.items.length})`);
         }
@@ -2791,11 +2906,12 @@ export function bindExpenseReportsEvents(root, state, setState) {
                 ...saved,
                 authorizationId: created.id,
                 approverEmail: created.approverEmail,
+                rendicionNumber: created.rendicionNumber || saved.rendicionNumber || '',
               },
               saved.id
             ),
           });
-          showToast(`Solicitud enviada a ${cand.displayName}`);
+          showToast(`Solicitud ${created.rendicionNumber || ''} enviada a ${cand.displayName}`);
         } catch (err) {
           showToast(err?.message || 'No se pudo enviar la solicitud');
         }
@@ -2877,7 +2993,8 @@ export function bindExpenseReportsEvents(root, state, setState) {
           photos,
           signatureDataUrl: sigUrl,
           supervisorSignatureDataUrl: effectiveAuth?.approverSignatureDataUrl || '',
-          financeSignatureDataUrl: effectiveAuth?.financeSignatureDataUrl || '',
+          accountingSignatureDataUrl: effectiveAuth?.accountingSignatureDataUrl || '',
+          financeSignatureDataUrl: '',
         });
         await shareOrDownloadPdfBundles(bundles);
         showToast(`${bundles.length} PDF(s) oficiales generados`);

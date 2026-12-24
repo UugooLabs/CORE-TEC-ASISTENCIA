@@ -66,6 +66,7 @@ import {
   normalizeExpenseWallet,
   normalizeExpenseWalletTransaction,
   formatRendicionNumber,
+  isExpenseItemFutureMonth,
   resolveRendicionYearFromIso,
   normalizeOptionalPercent,
   normalizePersonNameForDedup,
@@ -7947,6 +7948,11 @@ export async function saveExpenseReport(report = {}) {
   const safeItems = (Array.isArray(report.items) ? report.items : [])
     .slice(0, 200)
     .map(normalizeExpenseReportItem);
+  const cleanPeriodFrom = sanitizeIsoDateKey(report.periodFrom);
+  const cleanPeriodTo = sanitizeIsoDateKey(report.periodTo);
+  if (safeItems.some((it) => isExpenseItemFutureMonth(it.date, cleanPeriodFrom, cleanPeriodTo))) {
+    throw new Error('No puedes guardar boletas de meses posteriores al mes de la rendición.');
+  }
   const totalAmount = safeItems.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
   const advanceAmount = Math.max(0, Math.min(1_000_000_000, Number(report.advanceAmount) || 0));
   const status = String(report.status || 'BORRADOR').trim().toUpperCase() === 'ENVIADA' ? 'ENVIADA' : 'BORRADOR';
@@ -7954,6 +7960,7 @@ export async function saveExpenseReport(report = {}) {
   const docId = isValidFirestoreId(report.id) ? report.id : makeSubId('exp');
   const ref = doc(db, 'users', uid, 'expenseReports', docId);
   const snap = await getDocCacheFirst(ref);
+  const preservedRen = String(report.rendicionNumber || snap?.data?.()?.rendicionNumber || '').trim().slice(0, 40);
 
   const fields = {
     userId: uid,
@@ -7963,8 +7970,8 @@ export async function saveExpenseReport(report = {}) {
     workerRole: String(report.workerRole || '').trim().slice(0, 80),
     projectId: String(report.projectId || '').trim().slice(0, 80),
     projectName: String(report.projectName || '').trim().slice(0, 120),
-    periodFrom: sanitizeIsoDateKey(report.periodFrom),
-    periodTo: sanitizeIsoDateKey(report.periodTo),
+    periodFrom: cleanPeriodFrom,
+    periodTo: cleanPeriodTo,
     submissionDate: sanitizeIsoDateKey(report.submissionDate),
     advanceAmount,
     items: safeItems,
@@ -7976,6 +7983,7 @@ export async function saveExpenseReport(report = {}) {
     sentAtMillis: Math.max(0, Number(report.sentAtMillis) || 0),
     authorizationId: String(report.authorizationId || '').trim().slice(0, 128),
     approverEmail: normalizeEmail(report.approverEmail || ''),
+    rendicionNumber: preservedRen,
     updatedAt: serverTimestamp(),
   };
 
@@ -8047,8 +8055,10 @@ export async function deleteExpenseReceiptPhotoFromCloud(reportId, photoId) {
   await commitWriteQueued(deleteDoc(doc(db, 'users', uid, 'expenseReports', cleanReportId, 'photos', cleanPhotoId)));
 }
 
-export async function loadExpenseReceiptPhotosForReport(reportId) {
+export async function loadExpenseReceiptPhotosForReport(reportId, ownerUid = '') {
   const { uid } = requireUser();
+  const cleanOwner = String(ownerUid || '').trim();
+  if (cleanOwner && cleanOwner !== uid) return [];
   const cleanReportId = String(reportId || '').trim().slice(0, 128);
   if (!cleanReportId) return [];
   const colRef = collection(db, 'users', uid, 'expenseReports', cleanReportId, 'photos');
@@ -8181,6 +8191,11 @@ export async function sendExpenseAuthorizationRequest(
   if (safeItems.length === 0) {
     throw new Error('Agrega al menos un gasto antes de enviar la rendición.');
   }
+  const cleanPeriodFrom = sanitizeIsoDateKey(report.periodFrom);
+  const cleanPeriodTo = sanitizeIsoDateKey(report.periodTo);
+  if (safeItems.some((it) => isExpenseItemFutureMonth(it.date, cleanPeriodFrom, cleanPeriodTo))) {
+    throw new Error('No puedes incluir boletas de meses posteriores al mes de la rendición.');
+  }
   if (photoCount !== undefined && Number(photoCount) < safeItems.length) {
     throw new Error(
       `Debes adjuntar una imagen de respaldo por cada ítem de gasto (${Number(photoCount)}/${safeItems.length}).`
@@ -8195,39 +8210,9 @@ export async function sendExpenseAuthorizationRequest(
   const totalAmount = safeItems.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
   const advanceAmountSnapshot = Math.max(0, Math.min(1_000_000_000, Number(report.advanceAmount) || 0));
   const nowMs = Date.now();
+  const cleanSubDate = sanitizeIsoDateKey(report.submissionDate);
   const authId = `expauth_${savedReportId.slice(0, 80)}`;
   const authRef = doc(db, 'expenseAuthorizations', authId);
-
-  let existingSnap = null;
-  try {
-    existingSnap = await getDoc(authRef);
-  } catch {
-    try {
-      existingSnap = await getDocCacheFirst(authRef);
-    } catch {}
-  }
-  if (existingSnap?.exists?.() === true) {
-    const exData = existingSnap.data() || {};
-    if (
-      String(exData.financeStatus || '').toUpperCase() === 'APROBADA_FINANZAS' ||
-      exData.walletDebited === true
-    ) {
-      throw new Error('Esta rendición ya fue aprobada por Finanzas y no requiere reenvío.');
-    }
-    const exSup = String(exData.status || '').toUpperCase();
-    const exAcc = String(exData.accountingStatus || '').toUpperCase();
-    const exFin = String(exData.financeStatus || '').toUpperCase();
-    const isObservedOrRejected =
-      exSup === 'OBSERVADA' ||
-      exSup === 'RECHAZADA' ||
-      exAcc === 'OBSERVADA_CONTABILIDAD' ||
-      exAcc === 'RECHAZADA_CONTABILIDAD' ||
-      exFin === 'OBSERVADA_FINANZAS' ||
-      exFin === 'RECHAZADA_FINANZAS';
-    if (exSup === 'APROBADA' && !isObservedOrRejected) {
-      throw new Error('Esta rendición ya está aprobada en curso y no requiere reenvío.');
-    }
-  }
 
   let legacyDocs = [];
   try {
@@ -8256,57 +8241,125 @@ export async function sendExpenseAuthorizationRequest(
     }
   }
 
-  const baseFields = {
-    reportId: savedReportId,
-    requesterUid: uid,
-    requesterEmail: actorEmail.slice(0, 120),
-    requesterName: String(report.workerName || '').trim().slice(0, 100),
-    requesterRole: String(report.workerRole || '').trim().slice(0, 80),
-    projectId: String(report.projectId || '').trim().slice(0, 128),
-    projectName: String(report.projectName || '').trim().slice(0, 120),
-    periodFrom: sanitizeIsoDateKey(report.periodFrom),
-    periodTo: sanitizeIsoDateKey(report.periodTo),
-    submissionDate: sanitizeIsoDateKey(report.submissionDate),
-    totalAmount,
-    advanceAmountSnapshot,
-    itemCount: safeItems.length,
-    items: safeItems,
-    approverEmail: targetEmail.slice(0, 120),
-    approverUid: '',
-    approverName: String(approverName || '').trim().slice(0, 100),
-    approverRole: String(approverRole || '').trim().slice(0, 80),
-    status: 'PENDIENTE',
-    approverSignatureDataUrl: '',
-    resolvedDateIso: '',
-    resolutionComment: '',
-    requestedAtMillis: nowMs,
-    resolvedAtMillis: 0,
-    walletDebited: false,
-    debitedAmount: 0,
-    rendicionNumber: '',
-    accountingStatus: '',
-    financeStatus: '',
-    settlementType: '',
-    settlementAmount: 0,
-    reimbursementReceiptDataUrl: '',
-    reimbursementAmount: 0,
-    reimbursementDateIso: '',
-    returnStatus: '',
-    returnWorkerSignatureDataUrl: '',
-    returnReceiptDataUrl: '',
-    returnSubmittedAtMillis: 0,
-    returnComment: '',
-    accountingArchiveStatus: '',
-    accountingArchivedAtMillis: 0,
-    accountingArchiveComment: '',
-    updatedAt: serverTimestamp(),
-  };
+  const yearNum = resolveRendicionYearFromIso(cleanPeriodFrom || cleanSubDate || currentTodayDateKey());
+  let assignedNumber = '';
+  let finalFields = null;
 
-  if (existingSnap?.exists?.() === true) {
-    await commitWriteQueued(updateDoc(authRef, baseFields));
-  } else {
-    await commitWriteQueued(setDoc(authRef, { ...baseFields, createdAt: serverTimestamp() }));
-  }
+  await runTransaction(db, async (tx) => {
+    const existingSnap = await tx.get(authRef);
+    const existsAuth = existingSnap.exists();
+    if (existsAuth) {
+      const exData = existingSnap.data() || {};
+      if (
+        String(exData.financeStatus || '').toUpperCase() === 'APROBADA_FINANZAS' ||
+        exData.walletDebited === true
+      ) {
+        throw new Error('Esta rendición ya fue aprobada por Finanzas y no requiere reenvío.');
+      }
+      const exSup = String(exData.status || '').toUpperCase();
+      const exAcc = String(exData.accountingStatus || '').toUpperCase();
+      const exFin = String(exData.financeStatus || '').toUpperCase();
+      const isObservedOrRejected =
+        exSup === 'OBSERVADA' ||
+        exSup === 'RECHAZADA' ||
+        exAcc === 'OBSERVADA_CONTABILIDAD' ||
+        exAcc === 'RECHAZADA_CONTABILIDAD' ||
+        exFin === 'OBSERVADA_FINANZAS' ||
+        exFin === 'RECHAZADA_FINANZAS';
+      if (exSup === 'APROBADA' && !isObservedOrRejected) {
+        throw new Error('Esta rendición ya está aprobada en curso y no requiere reenvío.');
+      }
+    }
+
+    const existingRen = String(
+      (existsAuth ? existingSnap.data()?.rendicionNumber : '') || report.rendicionNumber || ''
+    ).trim();
+    const counterRef = doc(db, 'expenseCounters', `rendicion_${yearNum}`);
+    if (existingRen) {
+      assignedNumber = existingRen;
+    } else {
+      const counterSnap = await tx.get(counterRef);
+      const prevSeq = counterSnap.exists()
+        ? Math.max(0, Math.round(Number(counterSnap.data()?.lastSequence) || 0))
+        : 0;
+      const nextSeq = prevSeq + 1;
+      assignedNumber = formatRendicionNumber(yearNum, nextSeq);
+      if (counterSnap.exists()) {
+        tx.update(counterRef, {
+          year: yearNum,
+          lastSequence: nextSeq,
+          lastRendicionNumber: assignedNumber,
+          lastAuthId: authId,
+          updatedByEmail: actorEmail.slice(0, 120),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(counterRef, {
+          year: yearNum,
+          lastSequence: nextSeq,
+          lastRendicionNumber: assignedNumber,
+          lastAuthId: authId,
+          updatedByEmail: actorEmail.slice(0, 120),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const baseFields = {
+      reportId: savedReportId,
+      requesterUid: uid,
+      requesterEmail: actorEmail.slice(0, 120),
+      requesterName: String(report.workerName || '').trim().slice(0, 100),
+      requesterRole: String(report.workerRole || '').trim().slice(0, 80),
+      projectId: String(report.projectId || '').trim().slice(0, 128),
+      projectName: String(report.projectName || '').trim().slice(0, 120),
+      periodFrom: cleanPeriodFrom,
+      periodTo: cleanPeriodTo,
+      submissionDate: cleanSubDate,
+      totalAmount,
+      advanceAmountSnapshot,
+      itemCount: safeItems.length,
+      items: safeItems,
+      approverEmail: targetEmail.slice(0, 120),
+      approverUid: '',
+      approverName: String(approverName || '').trim().slice(0, 100),
+      approverRole: String(approverRole || '').trim().slice(0, 80),
+      status: 'PENDIENTE',
+      approverSignatureDataUrl: '',
+      resolvedDateIso: '',
+      resolutionComment: '',
+      requestedAtMillis: nowMs,
+      resolvedAtMillis: 0,
+      walletDebited: false,
+      debitedAmount: 0,
+      rendicionNumber: assignedNumber,
+      accountingStatus: '',
+      accountingSignatureDataUrl: '',
+      financeStatus: '',
+      financeSignatureDataUrl: '',
+      settlementType: '',
+      settlementAmount: 0,
+      reimbursementReceiptDataUrl: '',
+      reimbursementAmount: 0,
+      reimbursementDateIso: '',
+      returnStatus: '',
+      returnWorkerSignatureDataUrl: '',
+      returnReceiptDataUrl: '',
+      returnSubmittedAtMillis: 0,
+      returnComment: '',
+      accountingArchiveStatus: '',
+      accountingArchivedAtMillis: 0,
+      accountingArchiveComment: '',
+      updatedAt: serverTimestamp(),
+    };
+    finalFields = baseFields;
+    if (existsAuth) {
+      tx.update(authRef, baseFields);
+    } else {
+      tx.set(authRef, { ...baseFields, createdAt: serverTimestamp() });
+    }
+  });
 
   try {
     const repRef = doc(db, 'users', uid, 'expenseReports', savedReportId);
@@ -8316,13 +8369,14 @@ export async function sendExpenseAuthorizationRequest(
         updateDoc(repRef, {
           authorizationId: authId,
           approverEmail: targetEmail.slice(0, 120),
+          rendicionNumber: assignedNumber,
           updatedAt: serverTimestamp(),
         })
       );
     }
   } catch {}
 
-  return normalizeExpenseAuthorization({ ...baseFields, id: authId }, authId);
+  return normalizeExpenseAuthorization({ ...(finalFields || {}), id: authId, rendicionNumber: assignedNumber }, authId);
 }
 
 // Stage 2: Supervisor V°B° (NO debits wallet — ADM-PR-02 passes to Contabilidad Stage 5)
@@ -8394,13 +8448,14 @@ export async function resolveExpenseAuthorization(
   );
 }
 
-// Stage 5: Contabilidad validates documents & Declaraciones Juradas, assigns REN-AAAA-NNN -> Stage 6 Finanzas
+// Stage 5: Contabilidad validates documents & Declaraciones Juradas + 3ra firma -> Stage 6 Finanzas
 export async function finalizeExpenseAuthorizationAsAccounting(
   authorizationId,
   {
     approve = true,
     rejectMode = 'RECHAZADA_CONTABILIDAD',
     accountingHeadName = '',
+    accountingSignatureDataUrl = '',
     comment = '',
   } = {}
 ) {
@@ -8411,6 +8466,10 @@ export async function finalizeExpenseAuthorizationAsAccounting(
 
   const cleanName = String(accountingHeadName || actorEmail).trim().slice(0, 100);
   const cleanComment = String(comment || '').trim().slice(0, 400);
+  const cleanSig = String(accountingSignatureDataUrl || '').trim().slice(0, 350000);
+  if (approve && (!cleanSig.startsWith('data:image/png;base64,') || cleanSig.length <= 40)) {
+    throw new Error('Se requiere la 3ra firma de Contabilidad para dar conformidad.');
+  }
   const todayIso = currentTodayDateKey();
   const nowMs = Date.now();
   const authRef = doc(db, 'expenseAuthorizations', cleanId);
@@ -8426,6 +8485,7 @@ export async function finalizeExpenseAuthorizationAsAccounting(
         accountingStatus: targetAccStatus,
         accountingHeadEmail: actorEmail.slice(0, 120),
         accountingHeadName: cleanName,
+        accountingSignatureDataUrl: '',
         accountingResolvedDateIso: todayIso,
         accountingComment: cleanComment,
         updatedAt: serverTimestamp(),
@@ -8445,19 +8505,17 @@ export async function finalizeExpenseAuthorizationAsAccounting(
     const existingNumber = String(authData.rendicionNumber || '').trim();
     if (existingNumber) {
       assignedNumber = existingNumber;
-      const curAcc = String(authData.accountingStatus || '').toUpperCase();
-      if (curAcc !== 'CONFORME_CONTABILIDAD' && curAcc !== 'APROBADA_CONTABILIDAD') {
-        tx.update(authRef, {
-          accountingStatus: 'CONFORME_CONTABILIDAD',
-          financeStatus: String(authData.financeStatus || '').trim() || 'PENDIENTE_FINANZAS',
-          accountingHeadEmail: actorEmail.slice(0, 120),
-          accountingHeadName: cleanName,
-          accountingResolvedDateIso: todayIso,
-          accountingComment: cleanComment,
-          accountingApprovedAtMillis: nowMs,
-          updatedAt: serverTimestamp(),
-        });
-      }
+      tx.update(authRef, {
+        accountingStatus: 'CONFORME_CONTABILIDAD',
+        financeStatus: String(authData.financeStatus || '').trim() || 'PENDIENTE_FINANZAS',
+        accountingHeadEmail: actorEmail.slice(0, 120),
+        accountingHeadName: cleanName,
+        accountingSignatureDataUrl: cleanSig,
+        accountingResolvedDateIso: todayIso,
+        accountingComment: cleanComment,
+        accountingApprovedAtMillis: nowMs,
+        updatedAt: serverTimestamp(),
+      });
       return;
     }
 
@@ -8497,6 +8555,7 @@ export async function finalizeExpenseAuthorizationAsAccounting(
       financeStatus: 'PENDIENTE_FINANZAS',
       accountingHeadEmail: actorEmail.slice(0, 120),
       accountingHeadName: cleanName,
+      accountingSignatureDataUrl: cleanSig,
       accountingResolvedDateIso: todayIso,
       accountingComment: cleanComment,
       accountingApprovedAtMillis: nowMs,
@@ -8548,7 +8607,7 @@ export async function resolveExpenseAuthorizationAsFinance(
 
   const cleanName = String(financeHeadName || actorEmail).trim().slice(0, 100);
   const cleanComment = String(comment || '').trim().slice(0, 400);
-  const cleanSig = String(financeSignatureDataUrl || '').trim().slice(0, 350000);
+  const cleanSig = ''; // Finanzas no firma documentos PDF
   const todayIso = currentTodayDateKey();
   const nowMs = Date.now();
   const authRef = doc(db, 'expenseAuthorizations', cleanId);
@@ -8560,7 +8619,7 @@ export async function resolveExpenseAuthorizationAsFinance(
         financeStatus: cleanDecision,
         financeHeadEmail: actorEmail.slice(0, 120),
         financeHeadName: cleanName,
-        financeSignatureDataUrl: cleanSig.startsWith('data:image/png;base64,') ? cleanSig : '',
+        financeSignatureDataUrl: cleanSig,
         financeResolvedDateIso: todayIso,
         financeComment: cleanComment,
         walletDebited: false,
@@ -8656,7 +8715,7 @@ export async function resolveExpenseAuthorizationAsFinance(
       financeStatus: 'APROBADA_FINANZAS',
       financeHeadEmail: actorEmail.slice(0, 120),
       financeHeadName: cleanName,
-      financeSignatureDataUrl: cleanSig.startsWith('data:image/png;base64,') ? cleanSig : '',
+      financeSignatureDataUrl: cleanSig,
       financeResolvedDateIso: todayIso,
       financeComment: cleanComment,
       financeApprovedAtMillis: nowMs,
@@ -8731,6 +8790,7 @@ export async function submitAuthorizationReturnProof(
   await commitWriteQueued(
     updateDoc(doc(db, 'expenseAuthorizations', cleanId), {
       returnStatus: 'DEVOLUCION_ENVIADA',
+      accountingArchiveStatus: 'PENDIENTE_ARCHIVO',
       returnWorkerSignatureDataUrl: cleanSig,
       returnReceiptDataUrl: cleanProof,
       returnSubmittedAtMillis: nowMs,
@@ -9030,9 +9090,13 @@ export async function submitOrResubmitExpenseAdvance({
     sentToAccountingByEmail: '',
     accountingHeadEmail: cleanAcc,
     accountingHeadName: '',
+    accountingSignatureDataUrl: '',
     accountingResolvedDateIso: '',
     accountingComment: '',
     accountingApprovedAtMillis: 0,
+    transferReceiptDataUrl: '',
+    transferDateIso: '',
+    transferNote: '',
     rejectedByRole: '',
     rejectedByName: '',
     rejectionComment: '',
@@ -9164,7 +9228,9 @@ export async function resolveAdvanceAsFinance(
   advanceId,
   {
     approve = true,
-    signatureDataUrl = '',
+    transferReceiptDataUrl = '',
+    transferDateIso = '',
+    transferNote = '',
     comment = '',
     financeHeadName = '',
     accountingHeadEmail = '',
@@ -9175,51 +9241,38 @@ export async function resolveAdvanceAsFinance(
   const cleanId = String(advanceId || '').trim();
   if (!cleanId) throw new Error('Solicitud inválida.');
   const cleanComment = String(comment || '').trim().slice(0, 400);
-  const cleanSig = String(signatureDataUrl || '').trim().slice(0, 350000);
-  if (approve && (!cleanSig.startsWith('data:image/png;base64,') || cleanSig.length <= 40)) {
-    throw new Error('Se requiere la firma de Finanzas para aprobar.');
+  const cleanReceipt = String(transferReceiptDataUrl || '').trim().slice(0, 800000);
+  if (approve && !isValidProofDataUrlString(cleanReceipt)) {
+    throw new Error('Debes adjuntar el comprobante bancario del depósito antes de aprobar el anticipo.');
   }
   if (!approve && !cleanComment) {
     throw new Error('Ingresa el motivo del rechazo.');
   }
-  const ref = doc(db, 'expenseAdvances', cleanId);
-  const snap = await getDocCacheFirst(ref);
-  if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
-  const data = snap.data() || {};
-  const accEmail = normalizeEmail(accountingHeadEmail || data.accountingHeadEmail || '').slice(0, 120);
-  const updatedChain = buildAdvanceChainEmails(
-    ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
-    data.requesterEmail,
-    data.approverEmail,
-    actorEmail,
-    accEmail
-  );
+  const advRef = doc(db, 'expenseAdvances', cleanId);
   const cleanName = String(financeHeadName || '').trim().slice(0, 100) || actorEmail;
   const todayIso = currentTodayDateKey();
+  const cleanTransferDate = sanitizeIsoDateKey(transferDateIso) || todayIso;
+  const cleanTransferNote = String(transferNote || '').trim().slice(0, 300);
   const nowMs = Date.now();
 
-  if (approve) {
-    await commitWriteQueued(
-      updateDoc(ref, {
-        financeHeadEmail: actorEmail.slice(0, 120),
-        financeHeadName: cleanName,
-        financeSignatureDataUrl: cleanSig,
-        financeResolvedDateIso: todayIso,
-        financeComment: cleanComment,
-        financeApprovedAtMillis: nowMs,
-        accountingHeadEmail: accEmail,
-        status: 'APROBADA_FINANZAS_POR_ENVIAR',
-        chainEmails: updatedChain,
-        unreadRejectionForEmails: [],
-        updatedAt: serverTimestamp(),
-      })
+  if (!approve) {
+    const snap = await getDocCacheFirst(advRef);
+    if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
+    const data = snap.data() || {};
+    const accEmail = normalizeEmail(accountingHeadEmail || data.accountingHeadEmail || '').slice(0, 120);
+    const updatedChain = buildAdvanceChainEmails(
+      ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
+      data.requesterEmail,
+      data.approverEmail,
+      actorEmail,
+      accEmail
     );
-  } else {
     const notify = updatedChain.filter((em) => em !== actorEmail);
     await commitWriteQueued(
-      updateDoc(ref, {
+      updateDoc(advRef, {
         financeHeadEmail: actorEmail.slice(0, 120),
         financeHeadName: cleanName,
+        financeSignatureDataUrl: '',
         financeResolvedDateIso: todayIso,
         financeComment: cleanComment,
         rejectedByRole: 'Jefa de Finanzas',
@@ -9230,96 +9283,6 @@ export async function resolveAdvanceAsFinance(
         unreadRejectionForEmails: notify.length
           ? notify
           : buildAdvanceChainEmails(data.requesterEmail, data.approverEmail),
-        updatedAt: serverTimestamp(),
-      })
-    );
-  }
-}
-
-export async function confirmAdvanceSentToAccounting(advanceId, { accountingHeadEmail = '' } = {}) {
-  const { email } = requireUser();
-  const actorEmail = normalizeEmail(email);
-  const cleanId = String(advanceId || '').trim();
-  if (!cleanId) throw new Error('Solicitud inválida.');
-  const ref = doc(db, 'expenseAdvances', cleanId);
-  const snap = await getDocCacheFirst(ref);
-  if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
-  const data = snap.data() || {};
-  const accEmail = normalizeEmail(accountingHeadEmail || data.accountingHeadEmail || '').slice(0, 120);
-  const updatedChain = buildAdvanceChainEmails(
-    ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
-    actorEmail,
-    accEmail
-  );
-  await commitWriteQueued(
-    updateDoc(ref, {
-      status: 'ENVIADA_A_CONTABILIDAD',
-      sentToAccountingAtMillis: Date.now(),
-      sentToAccountingByEmail: actorEmail.slice(0, 120),
-      accountingHeadEmail: accEmail,
-      chainEmails: updatedChain,
-      updatedAt: serverTimestamp(),
-    })
-  );
-}
-
-export async function finalizeAdvanceAsAccounting(
-  advanceId,
-  {
-    approve = true,
-    comment = '',
-    accountingHeadName = '',
-    transferReceiptDataUrl = '',
-    transferDateIso = '',
-    transferNote = '',
-  } = {}
-) {
-  const { email } = requireUser();
-  const actorEmail = normalizeEmail(email);
-  const cleanId = String(advanceId || '').trim();
-  if (!cleanId) throw new Error('Solicitud inválida.');
-  const cleanComment = String(comment || '').trim().slice(0, 400);
-  if (!approve && !cleanComment) {
-    throw new Error('Ingresa el motivo del rechazo.');
-  }
-  const cleanReceipt = String(transferReceiptDataUrl || '').trim().slice(0, 800000);
-  if (approve && !isValidProofDataUrlString(cleanReceipt)) {
-    throw new Error('Debes adjuntar el comprobante de transferencia bancaria antes de acreditar el anticipo.');
-  }
-
-  const advRef = doc(db, 'expenseAdvances', cleanId);
-  const cleanAccName = String(accountingHeadName || '').trim().slice(0, 100) || actorEmail;
-  const todayIso = currentTodayDateKey();
-  const cleanTransferDate = sanitizeIsoDateKey(transferDateIso) || todayIso;
-  const cleanTransferNote = String(transferNote || '').trim().slice(0, 300);
-  const nowMs = Date.now();
-
-  if (!approve) {
-    const snap = await getDocCacheFirst(advRef);
-    if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
-    const data = snap.data() || {};
-    const updatedChain = buildAdvanceChainEmails(
-      ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
-      data.requesterEmail,
-      data.approverEmail,
-      data.financeHeadEmail,
-      actorEmail
-    );
-    const notify = updatedChain.filter((em) => em !== actorEmail);
-    await commitWriteQueued(
-      updateDoc(advRef, {
-        accountingHeadEmail: actorEmail.slice(0, 120),
-        accountingHeadName: cleanAccName,
-        accountingResolvedDateIso: todayIso,
-        accountingComment: cleanComment,
-        rejectedByRole: 'Jefa de Contabilidad',
-        rejectedByName: cleanAccName,
-        rejectionComment: cleanComment,
-        status: 'RECHAZADA_CONTABILIDAD',
-        chainEmails: updatedChain,
-        unreadRejectionForEmails: notify.length
-          ? notify
-          : buildAdvanceChainEmails(data.requesterEmail, data.approverEmail, data.financeHeadEmail),
         walletCredited: false,
         updatedAt: serverTimestamp(),
       })
@@ -9329,11 +9292,11 @@ export async function finalizeAdvanceAsAccounting(
 
   await runTransaction(db, async (tx) => {
     const advSnap = await tx.get(advRef);
-    if (!advSnap.exists()) throw new Error('La solicitud de anticipo no existe.');
+    if (!advSnap.exists()) throw new Error('No se encontró la solicitud.');
     const adv = advSnap.data() || {};
-    if (adv.status === 'CONTABILIZADA_APROBADA' && adv.walletCredited === true) return;
-    if (adv.status !== 'ENVIADA_A_CONTABILIDAD') {
-      throw new Error('El anticipo debe estar en bandeja de Contabilidad para acreditarse.');
+    if (adv.status === 'APROBADA_FINANZAS_POR_ENVIAR' && adv.walletCredited === true) return;
+    if (adv.status !== 'ENVIADA_A_FINANZAS') {
+      throw new Error('El anticipo debe estar en bandeja de Finanzas para aprobarse y depositarse.');
     }
 
     const requesterUid = String(adv.requesterUid || '').trim();
@@ -9359,24 +9322,27 @@ export async function finalizeAdvanceAsAccounting(
     const nextBal = curBal + amount;
     const nextCred = curCred + amount;
 
+    const accEmail = normalizeEmail(accountingHeadEmail || adv.accountingHeadEmail || '').slice(0, 120);
     const updatedChain = buildAdvanceChainEmails(
       ...(Array.isArray(adv.chainEmails) ? adv.chainEmails : []),
       requesterEmail,
       adv.approverEmail,
-      adv.financeHeadEmail,
-      actorEmail
+      actorEmail,
+      accEmail
     );
 
     tx.update(advRef, {
-      accountingHeadEmail: actorEmail.slice(0, 120),
-      accountingHeadName: cleanAccName,
-      accountingResolvedDateIso: todayIso,
-      accountingComment: cleanComment,
-      accountingApprovedAtMillis: nowMs,
+      financeHeadEmail: actorEmail.slice(0, 120),
+      financeHeadName: cleanName,
+      financeSignatureDataUrl: '',
+      financeResolvedDateIso: todayIso,
+      financeComment: cleanComment,
+      financeApprovedAtMillis: nowMs,
+      accountingHeadEmail: accEmail,
       transferReceiptDataUrl: cleanReceipt,
       transferDateIso: cleanTransferDate,
       transferNote: cleanTransferNote,
-      status: 'CONTABILIZADA_APROBADA',
+      status: 'APROBADA_FINANZAS_POR_ENVIAR',
       walletCredited: true,
       walletTransactionId: txId,
       chainEmails: updatedChain,
@@ -9417,13 +9383,125 @@ export async function finalizeAdvanceAsAccounting(
       balanceAfterClp: nextBal,
       referenceId: cleanId,
       projectName: String(adv.projectName || '').trim().slice(0, 120),
-      note: String(adv.reason || '').trim().slice(0, 200) || 'Anticipo aprobado y acreditado por Contabilidad',
+      note: String(adv.reason || '').trim().slice(0, 200) || 'Anticipo depositado y abonado por Finanzas',
       actorEmail: actorEmail.slice(0, 120),
       createdAtMillis: nowMs,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   });
+}
+
+export async function confirmAdvanceSentToAccounting(advanceId, { accountingHeadEmail = '' } = {}) {
+  const { email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(advanceId || '').trim();
+  if (!cleanId) throw new Error('Solicitud inválida.');
+  const ref = doc(db, 'expenseAdvances', cleanId);
+  const snap = await getDocCacheFirst(ref);
+  if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
+  const data = snap.data() || {};
+  const accEmail = normalizeEmail(accountingHeadEmail || data.accountingHeadEmail || '').slice(0, 120);
+  const updatedChain = buildAdvanceChainEmails(
+    ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
+    actorEmail,
+    accEmail
+  );
+  await commitWriteQueued(
+    updateDoc(ref, {
+      status: 'ENVIADA_A_CONTABILIDAD',
+      sentToAccountingAtMillis: Date.now(),
+      sentToAccountingByEmail: actorEmail.slice(0, 120),
+      accountingHeadEmail: accEmail,
+      chainEmails: updatedChain,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export async function finalizeAdvanceAsAccounting(
+  advanceId,
+  {
+    approve = true,
+    accountingSignatureDataUrl = '',
+    comment = '',
+    accountingHeadName = '',
+  } = {}
+) {
+  const { email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(advanceId || '').trim();
+  if (!cleanId) throw new Error('Solicitud inválida.');
+  const cleanComment = String(comment || '').trim().slice(0, 400);
+  if (!approve && !cleanComment) {
+    throw new Error('Ingresa el motivo del rechazo.');
+  }
+  const cleanSig = String(accountingSignatureDataUrl || '').trim().slice(0, 350000);
+  if (approve && (!cleanSig.startsWith('data:image/png;base64,') || cleanSig.length <= 40)) {
+    throw new Error('Se requiere la 3ra firma de Contabilidad para cerrar el anticipo.');
+  }
+
+  const advRef = doc(db, 'expenseAdvances', cleanId);
+  const snap = await getDocCacheFirst(advRef);
+  if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
+  const data = snap.data() || {};
+  const cleanAccName = String(accountingHeadName || '').trim().slice(0, 100) || actorEmail;
+  const todayIso = currentTodayDateKey();
+  const nowMs = Date.now();
+  const updatedChain = buildAdvanceChainEmails(
+    ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
+    data.requesterEmail,
+    data.approverEmail,
+    data.financeHeadEmail,
+    actorEmail
+  );
+
+  if (!approve) {
+    const notify = updatedChain.filter((em) => em !== actorEmail);
+    await commitWriteQueued(
+      updateDoc(advRef, {
+        accountingHeadEmail: actorEmail.slice(0, 120),
+        accountingHeadName: cleanAccName,
+        accountingSignatureDataUrl: '',
+        accountingResolvedDateIso: todayIso,
+        accountingComment: cleanComment,
+        rejectedByRole: 'Jefa de Contabilidad',
+        rejectedByName: cleanAccName,
+        rejectionComment: cleanComment,
+        status: 'RECHAZADA_CONTABILIDAD',
+        chainEmails: updatedChain,
+        unreadRejectionForEmails: notify.length
+          ? notify
+          : buildAdvanceChainEmails(data.requesterEmail, data.approverEmail, data.financeHeadEmail),
+        walletCredited: !!data.walletCredited,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    return;
+  }
+
+  if (data.status === 'CONTABILIZADA_APROBADA' && data.walletCredited === true) return;
+  if (data.status !== 'ENVIADA_A_CONTABILIDAD') {
+    throw new Error('El anticipo debe estar en bandeja de Contabilidad para firmarse y archivarse.');
+  }
+  if (data.walletCredited !== true || !isValidProofDataUrlString(data.transferReceiptDataUrl || '')) {
+    throw new Error('El anticipo aún no cuenta con el comprobante de depósito acreditado por Finanzas.');
+  }
+
+  await commitWriteQueued(
+    updateDoc(advRef, {
+      accountingHeadEmail: actorEmail.slice(0, 120),
+      accountingHeadName: cleanAccName,
+      accountingSignatureDataUrl: cleanSig,
+      accountingResolvedDateIso: todayIso,
+      accountingComment: cleanComment,
+      accountingApprovedAtMillis: nowMs,
+      status: 'CONTABILIZADA_APROBADA',
+      chainEmails: updatedChain,
+      unreadRejectionForEmails: [],
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function acknowledgeAdvanceRejection(advanceId) {

@@ -4202,6 +4202,72 @@ export function normalizeUserExpenseProfile(raw = null) {
   };
 }
 
+export const EXPENSE_MONTH_CLASSIFICATION = {
+  IN_MONTH: 'IN_MONTH',
+  PRIOR_MONTH_DELAYED: 'PRIOR_MONTH_DELAYED',
+  FUTURE_MONTH_BLOCKED: 'FUTURE_MONTH_BLOCKED',
+};
+
+export function extractExpensePeriodMonth(periodFrom = '', periodTo = '') {
+  const from = sanitizeIsoDateKey(periodFrom);
+  if (from.length >= 7) return from.slice(0, 7);
+  const to = sanitizeIsoDateKey(periodTo);
+  if (to.length >= 7) return to.slice(0, 7);
+  return '';
+}
+
+export function normalizeExpenseMonthPeriod(yearMonth = '') {
+  const m = String(yearMonth || '').trim().match(/^(\d{4})-(\d{2})$/);
+  const now = new Date();
+  const year = m ? Math.max(2024, Math.min(2100, Number(m[1]))) : now.getFullYear();
+  const month = m ? Math.max(1, Math.min(12, Number(m[2]))) : (now.getMonth() + 1);
+  const maxDay = new Date(year, month, 0).getDate();
+  const ym = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
+  return {
+    yearMonth: ym,
+    periodFrom: `${ym}-01`,
+    periodTo: `${ym}-${String(maxDay).padStart(2, '0')}`,
+  };
+}
+
+export function formatExpensePeriodMonthLabel(yearMonth = '') {
+  const clean = String(yearMonth || '').trim().slice(0, 7);
+  const [y, m] = clean.split('-');
+  const names = [
+    '',
+    'Enero',
+    'Febrero',
+    'Marzo',
+    'Abril',
+    'Mayo',
+    'Junio',
+    'Julio',
+    'Agosto',
+    'Septiembre',
+    'Octubre',
+    'Noviembre',
+    'Diciembre',
+  ];
+  const idx = Number(m);
+  if (!y || !Number.isFinite(idx) || idx < 1 || idx > 12) return clean;
+  return `${names[idx]} ${y}`;
+}
+
+export function classifyExpenseItemMonth(itemDate = '', periodFrom = '', periodTo = '') {
+  const d = sanitizeIsoDateKey(itemDate);
+  if (d.length < 7) return EXPENSE_MONTH_CLASSIFICATION.IN_MONTH;
+  const itemMonth = d.slice(0, 7);
+  const targetMonth = extractExpensePeriodMonth(periodFrom, periodTo);
+  if (targetMonth.length !== 7) return EXPENSE_MONTH_CLASSIFICATION.IN_MONTH;
+  if (itemMonth > targetMonth) return EXPENSE_MONTH_CLASSIFICATION.FUTURE_MONTH_BLOCKED;
+  if (itemMonth < targetMonth) return EXPENSE_MONTH_CLASSIFICATION.PRIOR_MONTH_DELAYED;
+  return EXPENSE_MONTH_CLASSIFICATION.IN_MONTH;
+}
+
+export function isExpenseItemFutureMonth(itemDate = '', periodFrom = '', periodTo = '') {
+  return classifyExpenseItemMonth(itemDate, periodFrom, periodTo) === EXPENSE_MONTH_CLASSIFICATION.FUTURE_MONTH_BLOCKED;
+}
+
 export function isExpenseItemOutOfCycle(itemDate = '', periodFrom = '', periodTo = '') {
   const d = sanitizeIsoDateKey(itemDate);
   if (!d) return false;
@@ -4392,6 +4458,7 @@ export function normalizeExpenseAuthorization(raw = {}, docId = '') {
     accountingStatus,
     accountingHeadEmail: normalizeEmail(src.accountingHeadEmail || ''),
     accountingHeadName: String(src.accountingHeadName || '').trim().slice(0, 100),
+    accountingSignatureDataUrl: sanitizeDataImageUrl(src.accountingSignatureDataUrl, false),
     accountingResolvedDateIso: sanitizeIsoDateKey(src.accountingResolvedDateIso),
     accountingComment: String(src.accountingComment || '').trim().slice(0, 400),
     accountingApprovedAtMillis: Number(src.accountingApprovedAtMillis) || 0,
@@ -4726,15 +4793,14 @@ export function computeExpenseReportTotals(report = {}) {
   };
 }
 
-export function buildExpenseReportEmailSubject(report = {}, subjectPrefix = 'Rendición de Gastos', stageTag = '') {
-  const prefix = String(subjectPrefix || '').trim() || 'Rendición de Gastos';
-  const renNum = String(report.rendicionNumber || '').trim();
+export function buildExpenseReportEmailSubject(report = {}, subjectPrefix = 'Rendición', stageTag = '') {
+  const prefix = String(subjectPrefix || '').trim() || 'Rendición';
+  const header = stageTag ? `${prefix} · ${stageTag}` : prefix;
+  const totals = computeExpenseReportTotals(report);
   const worker = String(report.workerName || '').trim() || String(report.userEmail || '').split('@')[0];
   const proj = String(report.projectName || '').trim();
-  const date =
-    formatIsoDateToDashDdMmYyyy(report.submissionDate) ||
-    formatIsoDateToDashDdMmYyyy(report.periodTo);
-  return [stageTag ? `[${stageTag}]` : '', prefix, renNum, worker, proj, date].filter(Boolean).join(' · ');
+  const detail = [worker, proj, formatClpCurrency(totals.totalAmount)].filter(Boolean).join(' · ');
+  return detail ? `${header} | ${detail}` : header;
 }
 
 export function buildExpenseReportEmailBody(report = {}) {
@@ -4776,12 +4842,12 @@ export const EXPENSE_ADVANCE_STATUS_LABELS = {
   PENDIENTE_SUPERVISOR: 'Pendiente Supervisor',
   RECHAZADA_SUPERVISOR: 'Rechazada por Supervisor',
   APROBADA_SUPERVISOR_POR_ENVIAR: 'Aprobada Sup. · Por enviar a Finanzas',
-  ENVIADA_A_FINANZAS: 'En bandeja de Finanzas',
+  ENVIADA_A_FINANZAS: 'En Finanzas (Depósito)',
   RECHAZADA_FINANZAS: 'Rechazada por Finanzas',
-  APROBADA_FINANZAS_POR_ENVIAR: 'Aprobada Finanzas · Por enviar a Contabilidad',
-  ENVIADA_A_CONTABILIDAD: 'En bandeja de Contabilidad',
+  APROBADA_FINANZAS_POR_ENVIAR: 'Depositada y Abonada · Por enviar a Contabilidad',
+  ENVIADA_A_CONTABILIDAD: 'En Contabilidad (3ra Firma)',
   RECHAZADA_CONTABILIDAD: 'Rechazada por Contabilidad',
-  CONTABILIZADA_APROBADA: 'Aprobada · Abonada en Billetera',
+  CONTABILIZADA_APROBADA: 'Aprobada y Archivada',
 };
 
 export function isAdvanceRejectedStatus(status = '') {
@@ -4814,12 +4880,16 @@ export function checkAdvanceEligibility({
     (auth) => auth.settlementType === 'DEVOLUCION' && auth.returnStatus === 'PENDIENTE_TRABAJADOR'
   );
 
-  const inTransitAdvances = mineAdv.filter(
-    (adv) => adv.status !== 'CONTABILIZADA_APROBADA' && !isAdvanceRejectedStatus(adv.status)
-  );
   const creditedAdvances = mineAdv
-    .filter((adv) => adv.status === 'CONTABILIZADA_APROBADA')
-    .sort((a, b) => (Number(b.accountingApprovedAtMillis || b.requestedAtMillis) || 0) - (Number(a.accountingApprovedAtMillis || a.requestedAtMillis) || 0));
+    .filter((adv) => adv.walletCredited || adv.status === 'CONTABILIZADA_APROBADA')
+    .sort(
+      (a, b) =>
+        (Number(b.financeApprovedAtMillis || b.accountingApprovedAtMillis || b.requestedAtMillis) || 0) -
+        (Number(a.financeApprovedAtMillis || a.accountingApprovedAtMillis || a.requestedAtMillis) || 0)
+    );
+  const inTransitAdvances = mineAdv.filter(
+    (adv) => !adv.walletCredited && adv.status !== 'CONTABILIZADA_APROBADA' && !isAdvanceRejectedStatus(adv.status)
+  );
 
   let unrendidoCreditedCount = 0;
   if (walletBalance !== null && walletBalance !== undefined) {
@@ -4865,6 +4935,7 @@ export function normalizeExpenseAdvance(raw = {}, docId = '') {
   const reqSig = sanitizeDataImageUrl(src.requesterSignatureDataUrl, false);
   const supSig = sanitizeDataImageUrl(src.approverSignatureDataUrl, false);
   const finSig = sanitizeDataImageUrl(src.financeSignatureDataUrl, false);
+  const accSig = sanitizeDataImageUrl(src.accountingSignatureDataUrl, false);
   const amtNum = Number(src.amount);
   const chainEmails = Array.isArray(src.chainEmails)
     ? Array.from(new Set(src.chainEmails.map((e) => normalizeEmail(e)).filter(Boolean))).slice(0, 20)
@@ -4906,6 +4977,7 @@ export function normalizeExpenseAdvance(raw = {}, docId = '') {
     sentToAccountingByEmail: normalizeEmail(src.sentToAccountingByEmail || ''),
     accountingHeadEmail: normalizeEmail(src.accountingHeadEmail || ''),
     accountingHeadName: String(src.accountingHeadName || '').trim().slice(0, 100),
+    accountingSignatureDataUrl: accSig,
     accountingResolvedDateIso: sanitizeIsoDateKey(src.accountingResolvedDateIso),
     accountingComment: String(src.accountingComment || '').trim().slice(0, 400),
     accountingApprovedAtMillis: Number(src.accountingApprovedAtMillis) || 0,
@@ -4985,16 +5057,15 @@ export function buildAdvanceChainEmails(...emails) {
 
 export function buildAdvanceToFinanceEmailSubject(advance = {}) {
   const worker = advance.requesterName || String(advance.requesterEmail || '').split('@')[0];
-  return ['Solicitud de Anticipo', worker, advance.projectName, formatClpCurrency(advance.amount)]
-    .filter(Boolean)
-    .join(' · ');
+  const detail = [worker, advance.projectName, formatClpCurrency(advance.amount)].filter(Boolean).join(' · ');
+  return detail ? `Anticipo · A Finanzas | ${detail}` : 'Anticipo · A Finanzas';
 }
 
 export function buildAdvanceToFinanceEmailBody(advance = {}) {
   const lines = [
     'Estimada Jefatura de Finanzas,',
     '',
-    'Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con la firma del trabajador solicitante y autorización V°B° de su superior:',
+    'Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con la firma del trabajador solicitante y V°B° de su superior:',
     '',
     `• Solicitante: ${advance.requesterName || advance.requesterEmail}${advance.requesterRut ? ` (RUT ${advance.requesterRut})` : ''}`,
   ];
@@ -5004,32 +5075,31 @@ export function buildAdvanceToFinanceEmailBody(advance = {}) {
   lines.push(`• Motivo: ${advance.reason || '—'}`);
   lines.push(`• Autorizado por Supervisor: ${advance.approverName || advance.approverEmail} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})`);
   lines.push('');
-  lines.push('Esta solicitud queda disponible en su bandeja dentro de la app Avance WTG para su firma y envío a Contabilidad.');
+  lines.push('Esta solicitud queda disponible en su bandeja de Finanzas en Avance WTG para aprobar, adjuntar comprobante de depósito (acreditando la billetera) y remitir a Contabilidad.');
   return lines.join('\n');
 }
 
 export function buildAdvanceToAccountingEmailSubject(advance = {}) {
   const worker = advance.requesterName || String(advance.requesterEmail || '').split('@')[0];
-  return ['Anticipo Autorizado Finanzas', worker, advance.projectName, formatClpCurrency(advance.amount)]
-    .filter(Boolean)
-    .join(' · ');
+  const detail = [worker, advance.projectName, formatClpCurrency(advance.amount)].filter(Boolean).join(' · ');
+  return detail ? `Anticipo · A Contabilidad (3ra Firma) | ${detail}` : 'Anticipo · A Contabilidad (3ra Firma)';
 }
 
 export function buildAdvanceToAccountingEmailBody(advance = {}) {
   const lines = [
     'Estimada Jefatura de Contabilidad,',
     '',
-    'Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con las 3 firmas aprobatorias (Trabajador, Supervisor y Jefatura de Finanzas):',
+    'Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo aprobada y depositada por Finanzas, junto con su comprobante bancario de depósito:',
     '',
     `• Solicitante: ${advance.requesterName || advance.requesterEmail}${advance.requesterRut ? ` (RUT ${advance.requesterRut})` : ''}`,
   ];
   if (advance.projectName) lines.push(`• Proyecto: ${advance.projectName}`);
-  lines.push(`• Monto aprobado: ${formatClpCurrency(advance.amount)}`);
+  lines.push(`• Monto transferido y abonado: ${formatClpCurrency(advance.amount)}`);
   lines.push(`• Motivo: ${advance.reason || '—'}`);
   lines.push(`• Supervisor: ${advance.approverName || advance.approverEmail} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})`);
-  lines.push(`• Jefatura de Finanzas: ${advance.financeHeadName || advance.financeHeadEmail} (${formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso)})`);
+  lines.push(`• Finanzas (depósito): ${advance.financeHeadName || advance.financeHeadEmail} (${formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso)})`);
   lines.push('');
-  lines.push('Queda disponible en su bandeja de Contabilidad en Avance WTG para adjuntar comprobante de transferencia y acreditar el saldo en la billetera del trabajador.');
+  lines.push('Queda disponible en su bandeja de Contabilidad en Avance WTG para revisar el respaldo de depósito y estampar la 3ra firma de cierre contable.');
   return lines.join('\n');
 }
 
@@ -5049,9 +5119,8 @@ export function countPendingExpenseTabBadges({
     const isAccStage5 = isAcc && a.status === 'APROBADA' && (!a.accountingStatus || a.accountingStatus === 'PENDIENTE_CONTABILIDAD');
     const isAccArchive = isAcc && a.financeStatus === 'APROBADA_FINANZAS' && a.accountingArchiveStatus !== 'ARCHIVADA_CERRADA' && a.returnStatus !== 'PENDIENTE_TRABAJADOR';
     const isFinStage6 = isFin && isAccountingConformingStatus(a.accountingStatus) && (!a.financeStatus || a.financeStatus === 'PENDIENTE_FINANZAS');
-    const isFinReturnVal = isFin && a.returnStatus === 'DEVOLUCION_ENVIADA';
     const isWorkerReturn = normalizeEmail(a.requesterEmail) === clean && a.settlementType === 'DEVOLUCION' && a.returnStatus === 'PENDIENTE_TRABAJADOR';
-    return isSupPend || isAccStage5 || isAccArchive || isFinStage6 || isFinReturnVal || isWorkerReturn;
+    return isSupPend || isAccStage5 || isAccArchive || isFinStage6 || isWorkerReturn;
   }).length;
   const pendingAdvances = (advances || []).filter((adv) => {
     const st = adv.status;

@@ -84,10 +84,10 @@ import org.json.JSONObject
 private enum class DemoSigTarget {
   ADVANCE_WORKER,
   ADVANCE_SUPERVISOR,
-  ADVANCE_FINANCE,
+  ADVANCE_ACCOUNTING,
   REPORT_WORKER,
   REPORT_SUPERVISOR,
-  REPORT_FINANCE,
+  REPORT_ACCOUNTING,
   REPORT_RETURN_WORKER,
 }
 
@@ -143,7 +143,6 @@ fun ExpenseDemoSandboxTab(
   var proofReceiptDraft by remember { mutableStateOf("") }
   var proofDateDraft by remember { mutableStateOf(currentTodayDateKey()) }
   var proofNoteDraft by remember { mutableStateOf("") }
-  var pendingReimbProof by remember { mutableStateOf<Pair<String, String>?>(null) }
   var pendingReturnProof by remember { mutableStateOf<Pair<String, String>?>(null) }
   var showItemEditor by remember { mutableStateOf(false) }
   var editingDemoItem by remember { mutableStateOf<ExpenseReportItem?>(null) }
@@ -218,14 +217,14 @@ fun ExpenseDemoSandboxTab(
     }
   }
 
-  fun buildDemoReportPdfFiles(): List<GeneratedPdfFile> {
-    val rep = demo.report ?: return emptyList()
+  fun buildDemoReportPdfFiles(sourceState: ExpenseDemoState = demo): List<GeneratedPdfFile> {
+    val rep = sourceState.report ?: return emptyList()
     val asModel = rep.toExpenseReport()
     val asAuth = rep.toExpenseAuthorizationRequest()
-    val photosModel = demo.photos.map { it.toExpenseReceiptPhoto() }
+    val photosModel = sourceState.photos.map { it.toExpenseReceiptPhoto() }
     val workerSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(rep.workerSignatureDataUrl)
     val supSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(rep.approverSignatureDataUrl)
-    val finSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(rep.financeSignatureDataUrl)
+    val accSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(rep.accountingSignatureDataUrl)
     return ExpensePdfExporter.writeRendicionPdfPackage(
       context = context.applicationContext,
       report = asModel,
@@ -233,16 +232,55 @@ fun ExpenseDemoSandboxTab(
       photos = photosModel,
       workerSignaturePngBytes = workerSigBytes,
       supervisorSignaturePngBytes = supSigBytes,
-      financeSignaturePngBytes = finSigBytes,
+      accountingSignaturePngBytes = accSigBytes,
+      isDemo = true,
+    )
+  }
+
+  fun buildDemoMonthlyArchiveFiles(
+    recipient: String,
+    sourceState: ExpenseDemoState = demo,
+  ): List<GeneratedPdfFile> {
+    val rep = sourceState.report ?: return emptyList()
+    val asModel = rep.toExpenseReport()
+    val asAuth = rep.toExpenseAuthorizationRequest()
+    val primaryPdfs = buildDemoReportPdfFiles(sourceState)
+    val advModels = listOfNotNull(
+      sourceState.advance?.toExpenseAdvanceRequest(
+        recipient.ifBlank { sourceState.testEmail.ifBlank { "demo@core-tec.cl" } },
+      ),
+    )
+    val workerSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(rep.workerSignatureDataUrl)
+    return ExpensePdfExporter.writeMonthlyArchivePdfPackage(
+      context = context.applicationContext,
+      primaryReport = asModel,
+      primaryAuth = asAuth,
+      primaryPdfFiles = primaryPdfs,
+      allAuthorizations = listOf(asAuth),
+      allAdvances = advModels,
+      photosByReportId = mapOf(asModel.id to sourceState.photos.map { it.toExpenseReceiptPhoto() }),
+      workerSignaturePngBytes = workerSigBytes,
       isDemo = true,
     )
   }
 
   fun previewDemoReportPdfPackage() {
-    if (demo.report == null) return
+    val rep = demo.report ?: return
+    val includeMonthlyArchive = rep.authStatus in setOf(
+      "APROBADA_FINANZAS_POR_ENVIAR",
+      "PENDIENTE_ARCHIVO",
+      "ARCHIVADA_CERRADA",
+    )
+    val recipient = demo.testEmail.trim().lowercase(Locale.ROOT).ifBlank { "demo@core-tec.cl" }
     scope.launch {
       runCatching {
-        val pdfs = withContext(Dispatchers.IO) { buildDemoReportPdfFiles() }
+        val pdfs = withContext(Dispatchers.IO) {
+          if (includeMonthlyArchive) {
+            buildDemoMonthlyArchiveFiles(recipient, demo)
+          } else {
+            buildDemoReportPdfFiles(demo)
+          }
+        }
         openOrSharePdfFiles(pdfs, "Paquete PDF Rendición ADM-PR-02 (Demo)")
       }.onFailure { err ->
         toast("Error al generar paquete PDF: ${err.localizedMessage ?: "error"}")
@@ -363,8 +401,12 @@ fun ExpenseDemoSandboxTab(
             isDemo = true,
           )
         }
-        val stageLabel = if (stage == "accounting") "Contabilidad (3 firmas)" else "Finanzas (2 firmas)"
-        val subject = "[PRUEBA DEMO] [$dispatchId] Solicitud de Anticipo ADM-FO-06 v02 ($stageLabel) - ${adv.requesterName} - ${adv.projectName}"
+        val stageLabel = if (stage == "accounting") {
+          "Contabilidad (Para 3ª Firma · Depósito Listo)"
+        } else {
+          "Finanzas (2 firmas · Pendiente Depósito)"
+        }
+        val subject = "[PRUEBA DEMO] [$dispatchId] Anticipo ADM-FO-06 v02 ($stageLabel) - ${adv.requesterName} - ${adv.projectName}"
         val resumen = JSONObject().apply {
           put("amount", adv.amount)
           put("totalAmount", adv.amount)
@@ -423,29 +465,38 @@ fun ExpenseDemoSandboxTab(
     }
   }
 
-  fun dispatchDemoReportEmail(stage: String) {
-    val rep = demo.report ?: return
-    val recipient = demo.testEmail.trim().lowercase(Locale.ROOT)
+  fun dispatchDemoReportEmail(stage: String, stateOverride: ExpenseDemoState? = null) {
+    val activeState = stateOverride ?: demo
+    val rep = activeState.report ?: return
+    val recipient = activeState.testEmail.trim().lowercase(Locale.ROOT)
     if (recipient.isBlank() || !recipient.contains("@")) {
       toast("Configura un correo de prueba válido primero")
       return
     }
-    if (rep.items.isNotEmpty() && demo.photos.size < rep.items.size) {
-      toast("Faltan respaldos (${demo.photos.size}/${rep.items.size}). Usa 'Completar respaldos faltantes'.")
+    if (rep.items.isNotEmpty() && activeState.photos.size < rep.items.size) {
+      toast("Faltan respaldos (${activeState.photos.size}/${rep.items.size}). Usa 'Completar respaldos faltantes'.")
       return
     }
     isSending = true
     scope.launch {
       try {
         val dispatchId = ExpenseDemoReducer.generateDemoDispatchId(isAdvance = false)
-        val generatedPdfs = withContext(Dispatchers.IO) { buildDemoReportPdfFiles() }
+        val useMonthlyPackage = stage in setOf("archive", "worker_return", "final")
+        val generatedPdfs = withContext(Dispatchers.IO) {
+          if (useMonthlyPackage) {
+            buildDemoMonthlyArchiveFiles(recipient, activeState)
+          } else {
+            buildDemoReportPdfFiles(activeState)
+          }
+        }
         val pdfFiles = generatedPdfs.map { it.file }
 
         val stageLabel = when (stage) {
-          "accounting" -> "Contabilidad (Etapa 5)"
-          "finance" -> "Jefa de Finanzas (Etapas 6-7)"
-          "archive" -> "Contabilidad Archivo y Cierre (Etapa 8)"
-          else -> "Paquete Final ADM-PR-02"
+          "accounting" -> "Contabilidad (Para 3ª Firma)"
+          "finance" -> "Jefa de Finanzas (Revisión y Liquidación)"
+          "worker_return" -> "Devolución Completada · Archivo Contabilidad (c/c Finanzas)"
+          "archive" -> "Contabilidad Archivo Mensual (Etapa 8)"
+          else -> "Paquete Mensual Final ADM-PR-02"
         }
         val renLabel = rep.rendicionNumber.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
         val subject = "[PRUEBA DEMO] [$dispatchId]$renLabel Rendición ADM-PR-02 ($stageLabel) - ${rep.workerName} - ${rep.projectName}"
@@ -469,18 +520,18 @@ fun ExpenseDemoSandboxTab(
         val effectiveAdvance = when {
           rep.advanceAmount > 0.0 -> rep.advanceAmount
           rep.appliedFromWallet > 0.0 -> rep.appliedFromWallet
-          else -> demo.wallet.balanceClp
+          else -> activeState.wallet.balanceClp
         }
         val diffAmount = rep.totalAmount - effectiveAdvance
         val diffLabel = when {
           diffAmount > 0.5 -> "Saldo a reembolsar al trabajador"
-          diffAmount < -0.5 -> if (rep.settlementType == "DEVOLUCION") "Devolución exigida por Finanzas" else "Remanente mantenido en billetera"
+          diffAmount < -0.5 -> if (rep.settlementType == "DEVOLUCION") "Devolución al trabajador" else "Remanente mantenido en billetera"
           else -> "Sin diferencia"
         }
         val resumen = JSONObject().apply {
           put("rendicionNumber", rep.rendicionNumber)
-          put("workerRut", rep.workerRut.ifBlank { demo.workerRut })
-          put("workerRole", rep.workerRole.ifBlank { demo.workerRole })
+          put("workerRut", rep.workerRut.ifBlank { activeState.workerRut })
+          put("workerRole", rep.workerRole.ifBlank { activeState.workerRole })
           put("periodFrom", rep.periodFrom)
           put("periodTo", rep.periodTo)
           put("submissionDate", rep.submissionDate)
@@ -494,19 +545,29 @@ fun ExpenseDemoSandboxTab(
           put("itemCount", rep.items.size)
           put("items", itemsArr)
           put("pdfNames", JSONArray(generatedPdfs.map { it.fileName }))
-          put("customMessage", "Etapa Demo ADM-PR-02: $stageLabel · ${generatedPdfs.size} PDF(s) corporativo(s) adjunto(s) (fotos embebidas en _documentos.pdf).")
+          put(
+            "customMessage",
+            if (useMonthlyPackage) {
+              "Etapa Demo ADM-PR-02: $stageLabel · Paquete mensual completo con ${generatedPdfs.size} PDF(s) (anticipos y rendiciones del mes)."
+            } else {
+              "Etapa Demo ADM-PR-02: $stageLabel · ${generatedPdfs.size} PDF(s) corporativo(s) adjunto(s)."
+            },
+          )
           put("montoTotal", rep.totalAmount)
           put("anticipoAplicado", effectiveAdvance)
           put("saldoRestanteBilletera", rep.remainingWalletBalance)
           put("montoAReembolsar", rep.reimbursableDifference)
           put("cantidadDocumentos", rep.items.size)
-          put("cantidadFotos", demo.photos.size)
+          put("cantidadFotos", activeState.photos.size)
           put("etapa", stageLabel)
           put("isDemo", true)
         }.toString()
 
         val mappedRendStage = when (stage) {
-          "accounting", "finance", "archive" -> stage
+          "accounting" -> "accounting_conform"
+          "finance" -> "finance_review"
+          "worker_return" -> "worker_return"
+          "archive", "final" -> "accounting_archive"
           else -> ""
         }
 
@@ -532,10 +593,10 @@ fun ExpenseDemoSandboxTab(
 
         val offlineNow = simulatedOffline || !ExpenseDispatchOutbox.isNetworkOnline(context.applicationContext)
         val updatedState = when (stage) {
-          "accounting" -> ExpenseDemoReducer.markReportSentToAccounting(demo, dispatchId = dispatchId)
-          "finance" -> ExpenseDemoReducer.markReportSentToFinance(demo, dispatchId = dispatchId)
-          "archive" -> ExpenseDemoReducer.markReportSentToArchive(demo, dispatchId = dispatchId)
-          else -> demo
+          "accounting" -> ExpenseDemoReducer.markReportSentToAccounting(activeState, dispatchId = dispatchId)
+          "finance" -> ExpenseDemoReducer.markReportSentToFinance(activeState, dispatchId = dispatchId)
+          "archive", "worker_return" -> ExpenseDemoReducer.markReportSentToArchive(activeState, dispatchId = dispatchId)
+          else -> activeState
         }.let {
           ExpenseDemoReducer.markReportSent(
             state = it,
@@ -574,11 +635,11 @@ fun ExpenseDemoSandboxTab(
       "1. Anticipo",
       "2. Sup. Ant.",
       "3. Mail Fin.",
-      "4. Fin. Ant.",
-      "5. Cont. (+$)",
-      "6. Boletas/DJ",
+      "4. Fin. (+$)",
+      "5. Cont. (3ª)",
+      "6. Boletas/REN",
       "7. Sup. V°B°",
-      "8. Cont. REN",
+      "8. Cont. (3ª)",
       "9. Fin. (-$)",
       "10. Archivo",
     )
@@ -825,31 +886,31 @@ fun ExpenseDemoSandboxTab(
           commitDemo(ExpenseDemoReducer.markAdvanceSentToFinance(demo, dispatchId = "SKIP-EMAIL"))
           toast("Correo omitido: avanzaste a Finanzas (Paso 4)")
         },
-        onFinanceApproveQuick = {
-          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
-          commitDemo(ExpenseDemoReducer.financeApproveAdvance(demo, sig))
-          toast("3ª firma (Finanzas) estampada en ADM-FO-06 v02.")
-        },
-        onFinanceApproveDraw = { sigTarget = DemoSigTarget.ADVANCE_FINANCE },
-        onSendToAccounting = { dispatchDemoAdvanceEmail("accounting") },
-        onSkipAccountingEmail = {
-          commitDemo(ExpenseDemoReducer.markAdvanceSentToAccounting(demo, dispatchId = "SKIP-EMAIL"))
-          toast("Correo omitido: avanzaste a Contabilidad (Paso 5)")
-        },
-        onAccountingApproveWithProof = {
+        onFinanceApproveWithProof = {
           val amt = demo.advance?.amount ?: 0.0
           openProofDialog(
             kind = DemoProofKind.ADVANCE_CREDIT,
-            title = "Comprobante Transferencia Anticipo",
+            title = "Comprobante Depósito Anticipo (Finanzas)",
             amount = amt,
             defaultNote = "Transferencia bancaria acreditada en Billetera Demo",
           )
         },
-        onAccountingApproveQuickProof = {
-          val next = ExpenseDemoReducer.accountingApproveAndCredit(demo)
+        onFinanceApproveQuickProof = {
+          val next = ExpenseDemoReducer.financeApproveAdvance(demo)
           commitDemo(next)
-          toast("Anticipo contabilizado con comprobante demo: +${formatClpCurrency(demo.advance?.amount ?: 0.0)}")
+          toast("Finanzas subió comprobante y abonó +${formatClpCurrency(demo.advance?.amount ?: 0.0)}")
         },
+        onSendToAccounting = { dispatchDemoAdvanceEmail("accounting") },
+        onSkipAccountingEmail = {
+          commitDemo(ExpenseDemoReducer.markAdvanceSentToAccounting(demo, dispatchId = "SKIP-EMAIL"))
+          toast("Correo omitido: avanzaste a Contabilidad (Paso 5 · 3ª firma)")
+        },
+        onAccountingApproveQuick = {
+          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Contabilidad Demo")
+          commitDemo(ExpenseDemoReducer.accountingApproveAndCredit(demo, accountingSignatureDataUrl = sig))
+          toast("3ª firma (Contabilidad) estampada en ADM-FO-06 v02. Anticipo contabilizado.")
+        },
+        onAccountingApproveDraw = { sigTarget = DemoSigTarget.ADVANCE_ACCOUNTING },
         onPreviewAdvancePdf = { previewDemoAdvancePdf() },
       )
     }
@@ -951,21 +1012,20 @@ fun ExpenseDemoSandboxTab(
           toast("Correo omitido: rendición en bandeja de Contabilidad (Paso 8)")
         },
         onAccountingApproveReport = {
-          val next = ExpenseDemoReducer.accountingApproveReport(demo)
+          val accSig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Contabilidad Demo")
+          val next = ExpenseDemoReducer.accountingApproveReport(demo, accountingSignatureDataUrl = accSig)
           commitDemo(next)
-          val renTag = next.report?.rendicionNumber.orEmpty()
-          toast("Contabilidad Conforme · Asignado $renTag (aún sin descuento de billetera)")
+          toast("Contabilidad estampó 3ª firma y dio Conforme (aún sin descuento de billetera)")
         },
+        onAccountingApproveReportDraw = { sigTarget = DemoSigTarget.REPORT_ACCOUNTING },
         onSendReportToFinance = { dispatchDemoReportEmail("finance") },
         onSkipReportFinanceEmail = {
           commitDemo(ExpenseDemoReducer.markReportSentToFinance(demo, dispatchId = "SKIP-EMAIL"))
           toast("Correo omitido: rendición en bandeja de Jefa de Finanzas (Paso 9)")
         },
         onFinanceApproveExactOrKeep = {
-          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
           val next = ExpenseDemoReducer.financeApproveAndDebitReport(
             state = demo,
-            financeSignatureDataUrl = sig,
             underSpendChoice = "MANTENER_EN_BILLETERA",
           )
           commitDemo(next)
@@ -973,10 +1033,8 @@ fun ExpenseDemoSandboxTab(
           toast("Finanzas aprobó: -${formatClpCurrency(deb)} descontado. Saldo mantenido en Billetera Demo.")
         },
         onFinanceApproveRequireReturn = {
-          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
           val next = ExpenseDemoReducer.financeApproveAndDebitReport(
             state = demo,
-            financeSignatureDataUrl = sig,
             underSpendChoice = "DEVOLUCION",
           )
           commitDemo(next)
@@ -994,11 +1052,7 @@ fun ExpenseDemoSandboxTab(
           )
         },
         onFinanceApproveQuickReimbursement = {
-          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
-          val next = ExpenseDemoReducer.financeApproveAndDebitReport(
-            state = demo,
-            financeSignatureDataUrl = sig,
-          )
+          val next = ExpenseDemoReducer.financeApproveAndDebitReport(state = demo)
           commitDemo(next)
           toast("Finanzas aprobó con comprobante de reembolso demo (-${formatClpCurrency(next.report?.debitedAmount ?: 0.0)})")
         },
@@ -1013,12 +1067,13 @@ fun ExpenseDemoSandboxTab(
         },
         onWorkerReturnQuick = {
           val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl(demo.workerName)
-          commitDemo(ExpenseDemoReducer.submitDemoReturnProof(demo, returnWorkerSignatureDataUrl = sig))
-          toast("Devolución firmada con comprobante demo. Lista para validación Finanzas.")
-        },
-        onFinanceValidateReturn = {
-          commitDemo(ExpenseDemoReducer.financeValidateDemoReturn(demo))
-          toast("Devolución validada por Finanzas. Lista para Archivo Contabilidad.")
+          val next = ExpenseDemoReducer.submitDemoReturnProof(demo, returnWorkerSignatureDataUrl = sig)
+          commitDemo(next)
+          if (next.testEmail.contains("@")) {
+            dispatchDemoReportEmail("worker_return", next)
+          } else {
+            toast("Devolución firmada y enviada directo a Contabilidad Archivo (c/c Finanzas).")
+          }
         },
         onSendPackageToArchive = { dispatchDemoReportEmail("archive") },
         onSkipArchiveEmail = {
@@ -1076,10 +1131,10 @@ fun ExpenseDemoSandboxTab(
     val title = when (activeSigTarget) {
       DemoSigTarget.ADVANCE_WORKER -> "Firma Solicitante Anticipo (Demo)"
       DemoSigTarget.ADVANCE_SUPERVISOR -> "Firma Supervisor Anticipo · 2ª firma"
-      DemoSigTarget.ADVANCE_FINANCE -> "Firma Finanzas Anticipo · 3ª firma"
+      DemoSigTarget.ADVANCE_ACCOUNTING -> "Firma Contabilidad Anticipo · 3ª firma"
       DemoSigTarget.REPORT_WORKER -> "Firma Trabajador Rendición (Demo)"
-      DemoSigTarget.REPORT_SUPERVISOR -> "Firma V°B° Supervisor Rendición"
-      DemoSigTarget.REPORT_FINANCE -> "Firma Jefa de Finanzas · Aprobación Final"
+      DemoSigTarget.REPORT_SUPERVISOR -> "Firma V°B° Supervisor Rendición · 2ª firma"
+      DemoSigTarget.REPORT_ACCOUNTING -> "Firma Contabilidad Rendición · 3ª firma"
       DemoSigTarget.REPORT_RETURN_WORKER -> "Firma Trabajador · Devolución de Saldo"
     }
     SignaturePadDialog(
@@ -1088,7 +1143,6 @@ fun ExpenseDemoSandboxTab(
       confirmButtonText = "Aplicar firma",
       onDismiss = {
         sigTarget = null
-        pendingReimbProof = null
         pendingReturnProof = null
       },
       onSaveSignature = { pngDataUrl ->
@@ -1112,9 +1166,9 @@ fun ExpenseDemoSandboxTab(
             commitDemo(ExpenseDemoReducer.supervisorApproveAdvance(demo, pngDataUrl))
             toast("Supervisor aprobó con firma dibujada")
           }
-          DemoSigTarget.ADVANCE_FINANCE -> {
-            commitDemo(ExpenseDemoReducer.financeApproveAdvance(demo, pngDataUrl))
-            toast("Finanzas estampó 3ª firma dibujada")
+          DemoSigTarget.ADVANCE_ACCOUNTING -> {
+            commitDemo(ExpenseDemoReducer.accountingApproveAndCredit(demo, accountingSignatureDataUrl = pngDataUrl))
+            toast("Contabilidad estampó 3ª firma dibujada")
           }
           DemoSigTarget.REPORT_WORKER -> {
             val upserted = ExpenseDemoReducer.upsertDemoReport(
@@ -1122,24 +1176,18 @@ fun ExpenseDemoSandboxTab(
               items = demo.report?.items.orEmpty(),
               workerSignatureDataUrl = pngDataUrl,
             )
-            commitDemo(ExpenseDemoReducer.submitReportForApproval(upserted))
-            toast("Rendición firmada y enviada a V°B° Supervisor")
+            val submitted = ExpenseDemoReducer.submitReportForApproval(upserted)
+            commitDemo(submitted)
+            val renNum = submitted.report?.rendicionNumber.orEmpty()
+            toast("Rendición firmada ($renNum) y enviada a V°B° Supervisor")
           }
           DemoSigTarget.REPORT_SUPERVISOR -> {
             commitDemo(ExpenseDemoReducer.supervisorApproveReport(demo, pngDataUrl))
             toast("V°B° Supervisor firmado (sin descontar). Sigue Contabilidad.")
           }
-          DemoSigTarget.REPORT_FINANCE -> {
-            val proof = pendingReimbProof
-            pendingReimbProof = null
-            val next = ExpenseDemoReducer.financeApproveAndDebitReport(
-              state = demo,
-              financeSignatureDataUrl = pngDataUrl,
-              reimbursementReceiptDataUrl = proof?.first.orEmpty(),
-              reimbursementDateIso = proof?.second.orEmpty(),
-            )
-            commitDemo(next)
-            toast("Finanzas aprobó con firma dibujada (-${formatClpCurrency(next.report?.debitedAmount ?: 0.0)})")
+          DemoSigTarget.REPORT_ACCOUNTING -> {
+            commitDemo(ExpenseDemoReducer.accountingApproveReport(demo, accountingSignatureDataUrl = pngDataUrl))
+            toast("Contabilidad estampó 3ª firma dibujada y dio Conforme")
           }
           DemoSigTarget.REPORT_RETURN_WORKER -> {
             val proof = pendingReturnProof
@@ -1151,7 +1199,11 @@ fun ExpenseDemoSandboxTab(
               returnDateIso = proof?.second.orEmpty(),
             )
             commitDemo(next)
-            toast("Devolución firmada con firma dibujada y comprobante")
+            if (next.testEmail.contains("@")) {
+              dispatchDemoReportEmail("worker_return", next)
+            } else {
+              toast("Devolución firmada con comprobante · Pasa directo a Archivo Contabilidad")
+            }
           }
         }
       },
@@ -1254,18 +1306,23 @@ fun ExpenseDemoSandboxTab(
             proofPrompt = null
             when (activeProof.kind) {
               DemoProofKind.ADVANCE_CREDIT -> {
-                val next = ExpenseDemoReducer.accountingApproveAndCredit(
+                val next = ExpenseDemoReducer.financeApproveAdvance(
                   state = demo,
                   transferReceiptDataUrl = effectiveReceipt,
                   transferDateIso = effectiveDate,
                   transferNote = effectiveNote,
                 )
                 commitDemo(next)
-                toast("Anticipo acreditado (+${formatClpCurrency(demo.advance?.amount ?: 0.0)}) con comprobante adjunto")
+                toast("Finanzas acreditó anticipo (+${formatClpCurrency(demo.advance?.amount ?: 0.0)}) con comprobante adjunto")
               }
               DemoProofKind.REIMBURSEMENT_PROOF -> {
-                pendingReimbProof = effectiveReceipt to effectiveDate
-                sigTarget = DemoSigTarget.REPORT_FINANCE
+                val next = ExpenseDemoReducer.financeApproveAndDebitReport(
+                  state = demo,
+                  reimbursementReceiptDataUrl = effectiveReceipt,
+                  reimbursementDateIso = effectiveDate,
+                )
+                commitDemo(next)
+                toast("Finanzas aprobó y adjuntó comprobante de reembolso (-${formatClpCurrency(next.report?.debitedAmount ?: 0.0)})")
               }
               DemoProofKind.WORKER_RETURN_PROOF -> {
                 pendingReturnProof = effectiveReceipt to effectiveDate
@@ -1276,10 +1333,10 @@ fun ExpenseDemoSandboxTab(
           modifier = Modifier.testTag("demo_proof_confirm_button"),
         ) {
           Text(
-            if (activeProof.kind == DemoProofKind.ADVANCE_CREDIT) {
-              "Acreditar Billetera"
-            } else {
-              "Continuar a firma"
+            when (activeProof.kind) {
+              DemoProofKind.ADVANCE_CREDIT -> "Aprobar y Abonar Billetera"
+              DemoProofKind.REIMBURSEMENT_PROOF -> "Aprobar y Descontar"
+              DemoProofKind.WORKER_RETURN_PROOF -> "Continuar a firma"
             },
           )
         }

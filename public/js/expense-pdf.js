@@ -1,6 +1,7 @@
 import {
   EXPENSE_CATEGORIES,
   computeExpenseReportTotals,
+  extractExpensePeriodMonth,
   formatClpCurrency,
   formatIsoDateToDashDdMmYyyy,
 } from './models.js';
@@ -794,6 +795,7 @@ export async function buildRendicionFirmasPdfBlob({
   signatureDataUrl = '',
   supervisorSignatureDataUrl = '',
   financeSignatureDataUrl = '',
+  accountingSignatureDataUrl = '',
   isDemo = false,
 } = {}) {
   const resolvedAdvanceAmt = Math.max(
@@ -826,18 +828,19 @@ export async function buildRendicionFirmasPdfBlob({
     { maxEdge: 700, quality: 0.85 }
   );
   const supSigImg = await preparePdfImage(
-    supervisorSignatureDataUrl || authorization?.supervisorSignatureDataUrl,
+    supervisorSignatureDataUrl || authorization?.supervisorSignatureDataUrl || authorization?.approverSignatureDataUrl,
     { maxEdge: 700, quality: 0.85 }
   );
-  const finSigImg = await preparePdfImage(
-    financeSignatureDataUrl || authorization?.financeSignatureDataUrl,
+  const accSigImg = await preparePdfImage(
+    accountingSignatureDataUrl || authorization?.accountingSignatureDataUrl,
     { maxEdge: 700, quality: 0.85 }
   );
+  void financeSignatureDataUrl;
 
   const pdf = new PdfDocBuilder();
   const workerSigName = workerSigImg ? pdf.registerImage(workerSigImg) : null;
   const supSigName = supSigImg ? pdf.registerImage(supSigImg) : null;
-  const finSigName = finSigImg ? pdf.registerImage(finSigImg) : null;
+  const accSigName = accSigImg ? pdf.registerImage(accSigImg) : null;
 
   let ops = pdf.addPage();
   let y = pdf.drawCorporateHeader(ops, {
@@ -850,7 +853,7 @@ export async function buildRendicionFirmasPdfBlob({
 
   // Instruction box
   const instrText =
-    'Complete todos los documentos respaldados con comprobante. Firme la planilla en PDF y envíela al supervisor junto con el PDF de documentos en el orden correlativo (ADM-PR-02).';
+    'Rendición mensual completa (ADM-PR-02). Todas las transacciones deben incluir comprobante o Declaración Jurada. Firmas: 1° Trabajador, 2° Supervisor, 3° Contabilidad.';
   pdf.rect(ops, MARGIN_X, y, CONTENT_W, 20, { fill: RGB_GRAY_BG, stroke: RGB_BORDER });
   pdf.textLines(ops, wrapText(instrText, CONTENT_W - 10, 7.2, false, 2), MARGIN_X + 5, y + 8.5, {
     font: 'F3',
@@ -863,7 +866,7 @@ export async function buildRendicionFirmasPdfBlob({
   // N° de rendición row
   const renNumText = effectiveReport.rendicionNumber
     ? effectiveReport.rendicionNumber
-    : 'Pendiente (lo asigna Contabilidad)';
+    : 'Pendiente (se asigna al enviar)';
   pdf.rect(ops, MARGIN_X, y, 104, 17, { fill: RGB_MINT, stroke: RGB_BORDER });
   pdf.text(ops, 'N° de rendición', MARGIN_X + 5, y + 11.5, { font: 'F2', size: 8, color: RGB_DARK });
   pdf.rect(ops, MARGIN_X + 104, y, 165, 17, { fill: RGB_YELLOW, stroke: RGB_BORDER });
@@ -875,7 +878,7 @@ export async function buildRendicionFirmasPdfBlob({
   pdf.rect(ops, MARGIN_X + 269, y, CONTENT_W - 269, 17, { fill: RGB_WHITE, stroke: RGB_BORDER });
   pdf.text(
     ops,
-    'Formato REN-AAAA-NNN. Asignado por Contabilidad (ADM-FO-05).',
+    'Formato REN-AAAA-NNN. Asignado al enviar la rendición.',
     MARGIN_X + 274,
     y + 11.5,
     { font: 'F3', size: 7.2, color: RGB_MUTED }
@@ -914,7 +917,7 @@ export async function buildRendicionFirmasPdfBlob({
   // Section 1: DETALLE DE DOCUMENTOS
   pdf.text(
     ops,
-    'DETALLE DE DOCUMENTOS (fechas en rojo indican documentos fuera de ciclo)',
+    'DETALLE DE DOCUMENTOS (fechas en rojo indican boletas de mes anterior por atraso)',
     MARGIN_X,
     y + 8,
     { font: 'F2', size: 8, color: RGB_DARK }
@@ -1061,7 +1064,7 @@ export async function buildRendicionFirmasPdfBlob({
 
   if (anyOutOfCycle || anySwornDecl) {
     const notes = [];
-    if (anyOutOfCycle) notes.push('* Fecha en rojo: comprobante fuera del período rendido.');
+    if (anyOutOfCycle) notes.push('* Fecha en rojo: boleta de mes anterior ingresada por atraso.');
     if (anySwornDecl) notes.push('Decl. Jur.: Sin boleta, requiere Declaración Jurada firmada aprobada por Contabilidad.');
     pdf.text(ops, notes.join('  |  '), MARGIN_X, y + 9, { font: 'F3', size: 7, color: RGB_RED });
     y += 12;
@@ -1187,13 +1190,13 @@ export async function buildRendicionFirmasPdfBlob({
     stroke: RGB_BORDER,
   });
   const stLines = [
-    `N° Rendición: ${effectiveReport.rendicionNumber || 'Pendiente Contabilidad'}`,
+    `N° Rendición: ${effectiveReport.rendicionNumber || 'Pendiente'}`,
     `Supervisor V°B°: ${authorization?.status || 'PENDIENTE'}`,
-    `Contabilidad (Et. 5): ${authorization?.accountingStatus || 'PENDIENTE'}`,
-    `Finanzas (Et. 6): ${authorization?.financeStatus || 'PENDIENTE'}`,
-    `Liquidación (Et. 7): ${authorization?.settlementType || 'SIN_DEFINIR'}`,
+    `Contabilidad (3ra firma): ${authorization?.accountingStatus || 'PENDIENTE'}`,
+    `Finanzas (revisión/pago): ${authorization?.financeStatus || 'PENDIENTE'}`,
+    `Liquidación: ${authorization?.settlementType || 'SIN_DEFINIR'}`,
     `Devolución: ${authorization?.returnStatus || 'N/A'}`,
-    `Archivo (Et. 8): ${authorization?.accountingArchiveStatus || 'PENDIENTE'}`,
+    `Archivo Contable: ${authorization?.accountingArchiveStatus || 'PENDIENTE'}`,
   ];
   pdf.textLines(ops, stLines, rightX + 6, catStartY + 28, {
     font: 'F1',
@@ -1204,7 +1207,7 @@ export async function buildRendicionFirmasPdfBlob({
 
   y += 16;
 
-  // Section 3: 4 Signature Boxes (Worker, Supervisor V°B°, Contabilidad, Jefa de Finanzas)
+  // Section 3: 3 Official Signature Boxes (Worker, Supervisor V°B°, Contabilidad 3ra firma; Finanzas does NOT sign)
   const sigBlockH = 86;
   if (y + sigBlockH > PAGE_H - 36) {
     ops = pdf.addPage();
@@ -1217,8 +1220,8 @@ export async function buildRendicionFirmasPdfBlob({
     });
   }
 
-  const boxGap = 6;
-  const boxW = (CONTENT_W - boxGap * 3) / 4;
+  const boxGap = 8;
+  const boxW = (CONTENT_W - boxGap * 2) / 3;
   const sigBoxes = [
     {
       title: '1. Firma Trabajador',
@@ -1232,61 +1235,42 @@ export async function buildRendicionFirmasPdfBlob({
       sigName: supSigName,
       sigImg: supSigImg,
       line1: authorization?.approverName || authorization?.approverEmail || 'Pendiente V°B°',
-      line2: `${authorization?.status || 'PENDIENTE'} · ${formatIsoDateToDashDdMmYyyy(authorization?.supervisorResolvedDateIso) || '-'}`,
+      line2: `${authorization?.status || 'PENDIENTE'} · ${formatIsoDateToDashDdMmYyyy(authorization?.supervisorResolvedDateIso || authorization?.resolvedDateIso) || '-'}`,
     },
     {
-      title: '3. Contabilidad (Et. 5)',
-      sigName: null,
-      sigImg: null,
-      textInside: authorization?.accountingStatus
-        ? `${authorization.accountingStatus}\n${effectiveReport.rendicionNumber || ''}`
-        : 'Recepción y Control',
-      line1: authorization?.accountingHeadEmail || 'Contabilidad CORE-TEC',
-      line2: `Archivo: ${authorization?.accountingArchiveStatus || 'PENDIENTE'}`,
-    },
-    {
-      title: '4. Jefa de Finanzas (Et. 6)',
-      sigName: finSigName,
-      sigImg: finSigImg,
-      line1: authorization?.financeHeadName || authorization?.financeHeadEmail || 'Pendiente Finanzas',
-      line2: `${authorization?.financeStatus || 'PENDIENTE'} · ${formatIsoDateToDashDdMmYyyy(authorization?.financeResolvedDateIso) || '-'}`,
+      title: '3. Firma Contabilidad (3ra)',
+      sigName: accSigName,
+      sigImg: accSigImg,
+      line1: authorization?.accountingHeadName || authorization?.accountingHeadEmail || 'Pendiente Contabilidad',
+      line2: `${authorization?.accountingStatus || 'PENDIENTE'} · ${formatIsoDateToDashDdMmYyyy(authorization?.accountingResolvedDateIso) || '-'}`,
     },
   ];
 
   sigBoxes.forEach((sb, idx) => {
     const bx = MARGIN_X + idx * (boxW + boxGap);
     pdf.rect(ops, bx, y, boxW, 14, { fill: RGB_MINT, stroke: RGB_BORDER });
-    pdf.text(ops, sb.title, bx + 4, y + 10, { font: 'F2', size: 7, color: RGB_DARK });
+    pdf.text(ops, sb.title, bx + 4, y + 10, { font: 'F2', size: 7.2, color: RGB_DARK });
     pdf.rect(ops, bx, y + 14, boxW, 44, { fill: RGB_WHITE, stroke: RGB_BORDER });
     if (sb.sigName && sb.sigImg) {
       pdf.drawImageFit(ops, sb.sigName, sb.sigImg.width, sb.sigImg.height, bx + 6, y + 17, boxW - 12, 38);
-    } else if (sb.textInside) {
-      pdf.textLines(ops, sb.textInside.split('\n'), bx + 4, y + 32, {
-        font: 'F2',
-        size: 7.2,
-        lineHeight: 11,
-        color: RGB_GREEN,
-        align: 'center',
-        boxWidth: boxW - 8,
-      });
     } else {
       pdf.text(ops, 'Sin firma aún', bx + 4, y + 38, {
         font: 'F3',
-        size: 7,
+        size: 7.2,
         color: RGB_MUTED,
         align: 'center',
         boxWidth: boxW - 8,
       });
     }
     pdf.rect(ops, bx, y + 58, boxW, 24, { fill: RGB_GRAY_BG, stroke: RGB_BORDER });
-    pdf.text(ops, wrapText(sb.line1, boxW - 6, 6.7, true, 1)[0], bx + 3, y + 68, {
+    pdf.text(ops, wrapText(sb.line1, boxW - 8, 6.9, true, 1)[0], bx + 4, y + 68, {
       font: 'F2',
-      size: 6.7,
+      size: 6.9,
       color: RGB_DARK,
     });
-    pdf.text(ops, wrapText(sb.line2, boxW - 6, 6.4, false, 1)[0], bx + 3, y + 78, {
+    pdf.text(ops, wrapText(sb.line2, boxW - 8, 6.6, false, 1)[0], bx + 4, y + 78, {
       font: 'F1',
-      size: 6.4,
+      size: 6.6,
       color: RGB_MUTED,
     });
   });
@@ -1403,7 +1387,7 @@ export async function buildRendicionDocumentosPdfBlob({
     if (sworn || outOfCycle) {
       const alertText = [
         sworn ? 'DECLARACIÓN JURADA POR PÉRDIDA DE BOLETA' : '',
-        outOfCycle ? 'FECHA FUERA DE PERÍODO' : '',
+        outOfCycle ? 'BOLETA DE MES ANTERIOR (ATRASO)' : '',
       ]
         .filter(Boolean)
         .join('  |  ');
@@ -1618,17 +1602,13 @@ export async function buildRendicionReembolsoPdfBlob({
     Boolean(effectiveReport.isDemo) ||
     String(effectiveReport.rendicionNumber || '').toUpperCase().startsWith('DEMO-');
 
-  const sigImg = await preparePdfImage(
-    financeSignatureDataUrl || authorization?.financeSignatureDataUrl,
-    { maxEdge: 700, quality: 0.85 }
-  );
   const receiptImg = await preparePdfImage(
     receiptDataUrl || authorization?.reimbursementReceiptDataUrl,
     { maxEdge: 1400, quality: 0.82 }
   );
+  void financeSignatureDataUrl;
 
   const pdf = new PdfDocBuilder();
-  const sigName = sigImg ? pdf.registerImage(sigImg) : null;
   const receiptName = receiptImg ? pdf.registerImage(receiptImg) : null;
 
   const ops = pdf.addPage();
@@ -1683,30 +1663,30 @@ export async function buildRendicionReembolsoPdfBlob({
   ]);
 
   y += 10;
-  pdf.rect(ops, MARGIN_X, y, CONTENT_W, 64, { fill: RGB_WHITE, stroke: RGB_BORDER });
-  pdf.text(ops, 'Firma Jefatura de Finanzas:', MARGIN_X + 8, y + 14, {
+  pdf.rect(ops, MARGIN_X, y, CONTENT_W, 56, { fill: RGB_GRAY_BG, stroke: RGB_BORDER });
+  pdf.text(ops, 'APROBACIÓN Y TRANSFERENCIA DE REEMBOLSO (FINANZAS):', MARGIN_X + 8, y + 14, {
     font: 'F2',
     size: 8,
-    color: RGB_DARK,
+    color: RGB_GREEN,
   });
-  if (sigName && sigImg) {
-    pdf.drawImageFit(ops, sigName, sigImg.width, sigImg.height, MARGIN_X + 12, y + 20, 170, 38);
-  } else {
-    pdf.text(ops, authorization?.financeHeadName || 'Jefatura de Finanzas', MARGIN_X + 12, y + 40, {
-      font: 'F2',
-      size: 8,
-      color: RGB_GREEN,
-    });
-  }
   const finComment = authorization?.financeComment || 'Reembolso aprobado y transferido por Finanzas.';
   pdf.textLines(
     ops,
-    wrapText(`Finanzas: ${authorization?.financeHeadName || authorization?.financeHeadEmail || '-'}\n${finComment}`, CONTENT_W - 210, 8, false, 3),
-    MARGIN_X + 195,
-    y + 22,
-    { font: 'F1', size: 8, lineHeight: 11, color: RGB_DARK }
+    [
+      wrapText(
+        `Jefatura de Finanzas: ${authorization?.financeHeadName || authorization?.financeHeadEmail || 'Finanzas CORE-TEC'} · Estado: ${authorization?.financeStatus || 'APROBADA_FINANZAS'}`,
+        CONTENT_W - 16,
+        8,
+        false,
+        1
+      )[0],
+      wrapText(`Observación: ${finComment}`, CONTENT_W - 16, 8, false, 1)[0],
+    ],
+    MARGIN_X + 8,
+    y + 29,
+    { font: 'F1', size: 8, lineHeight: 14, color: RGB_DARK }
   );
-  y += 72;
+  y += 64;
 
   pdf.text(ops, 'COMPROBANTE BANCARIO DE REEMBOLSO ADJUNTO:', MARGIN_X, y + 8, {
     font: 'F2',
@@ -1746,6 +1726,7 @@ export async function buildAnticipoFirmasPdfBlob({
   workerSignatureDataUrl = '',
   approverSignatureDataUrl = '',
   financeSignatureDataUrl = '',
+  accountingSignatureDataUrl = '',
   transferReceiptDataUrl = '',
   isDemo = false,
 } = {}) {
@@ -1771,10 +1752,11 @@ export async function buildAnticipoFirmasPdfBlob({
     maxEdge: 700,
     quality: 0.85,
   });
-  const finImg = await preparePdfImage(financeSignatureDataUrl || advance.financeSignatureDataUrl, {
+  const accImg = await preparePdfImage(accountingSignatureDataUrl || advance.accountingSignatureDataUrl, {
     maxEdge: 700,
     quality: 0.85,
   });
+  void financeSignatureDataUrl;
   const transferImg = await preparePdfImage(transferReceiptDataUrl || advance.transferReceiptDataUrl, {
     maxEdge: 1400,
     quality: 0.82,
@@ -1783,7 +1765,7 @@ export async function buildAnticipoFirmasPdfBlob({
   const pdf = new PdfDocBuilder();
   const workerNameSig = workerImg ? pdf.registerImage(workerImg) : null;
   const supNameSig = supImg ? pdf.registerImage(supImg) : null;
-  const finNameSig = finImg ? pdf.registerImage(finImg) : null;
+  const accNameSig = accImg ? pdf.registerImage(accImg) : null;
   const transferNameImg = transferImg ? pdf.registerImage(transferImg) : null;
 
   const ops = pdf.addPage();
@@ -1798,10 +1780,10 @@ export async function buildAnticipoFirmasPdfBlob({
   pdf.rect(ops, MARGIN_X, y, CONTENT_W, 20, { fill: RGB_GRAY_BG, stroke: RGB_BORDER });
   pdf.text(
     ops,
-    'Autorización según Sección 5 ADM-PR-02: Jefatura directa -> Jefa de Finanzas -> Contabilidad (transferencia y carga en billetera).',
+    'Autorización Sección 5 ADM-PR-02: Trabajador -> Jefatura Directa -> Finanzas (depósito y abono) -> Contabilidad (3ra firma y archivo).',
     MARGIN_X + 6,
     y + 13,
-    { font: 'F3', size: 7.2, color: RGB_DARK }
+    { font: 'F3', size: 7.1, color: RGB_DARK }
   );
   y += 24;
 
@@ -1852,7 +1834,7 @@ export async function buildAnticipoFirmasPdfBlob({
   y += 48;
 
   pdf.rect(ops, MARGIN_X, y, CONTENT_W, 52, { fill: RGB_WHITE, stroke: RGB_BORDER });
-  pdf.text(ops, 'Datos bancarios para depósito:', MARGIN_X + 6, y + 12, {
+  pdf.text(ops, 'Datos bancarios y depósito Finanzas (sin firma manuscrita):', MARGIN_X + 6, y + 12, {
     font: 'F2',
     size: 8,
     color: RGB_GREEN,
@@ -1862,11 +1844,13 @@ export async function buildAnticipoFirmasPdfBlob({
     [
       `Banco: ${advance.bankName || '-'}   |   Tipo de cuenta: ${advance.bankAccountType || '-'}`,
       `N° de cuenta: ${advance.bankAccountNumber || '-'}   |   Correo notificación: ${resolvedEmail}`,
-      `Fecha abono Contabilidad: ${formatIsoDateToDashDdMmYyyy(advance.transferDateIso || advance.accountingResolvedDateIso) || '-'}`,
+      `Depósito Finanzas (${advance.financeHeadName || advance.financeHeadEmail || 'Pendiente'}): ${
+        formatIsoDateToDashDdMmYyyy(advance.transferDateIso || advance.financeResolvedDateIso) || '-'
+      } · Billetera: ${advance.walletCredited ? 'ABONADA' : 'Pendiente'}`,
     ],
     MARGIN_X + 6,
     y + 24,
-    { font: 'F1', size: 7.8, lineHeight: 11, color: RGB_DARK }
+    { font: 'F1', size: 7.7, lineHeight: 11, color: RGB_DARK }
   );
   y += 62;
 
@@ -1888,11 +1872,11 @@ export async function buildAnticipoFirmasPdfBlob({
       l2: formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso) || '-',
     },
     {
-      title: '3. Autorización Finanzas',
-      sigName: finNameSig,
-      sigImg: finImg,
-      l1: advance.financeHeadName || advance.financeHeadEmail || 'Pendiente Finanzas',
-      l2: formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso) || '-',
+      title: '3. Firma Contabilidad',
+      sigName: accNameSig,
+      sigImg: accImg,
+      l1: advance.accountingHeadName || advance.accountingHeadEmail || 'Pendiente Contabilidad',
+      l2: formatIsoDateToDashDdMmYyyy(advance.accountingResolvedDateIso) || '-',
     },
   ];
   sigs.forEach((sb, i) => {
@@ -1928,8 +1912,8 @@ export async function buildAnticipoFirmasPdfBlob({
     pdf.rect(ops2, MARGIN_X, y2, CONTENT_W, 28, { fill: RGB_MINT, stroke: RGB_BORDER });
     pdf.text(
       ops2,
-      `Abono Contabilidad: ${formatClpCurrency(advance.amount || 0)} · Fecha: ${
-        formatIsoDateToDashDdMmYyyy(advance.transferDateIso || advance.accountingResolvedDateIso) || '-'
+      `Depósito Finanzas: ${formatClpCurrency(advance.amount || 0)} · Fecha: ${
+        formatIsoDateToDashDdMmYyyy(advance.transferDateIso || advance.financeResolvedDateIso) || '-'
       } · ${advance.transferNote || 'Transferencia acreditada en billetera'}`,
       MARGIN_X + 8,
       y2 + 17,
@@ -1951,6 +1935,7 @@ export async function buildRendicionPdfPackage({
   signatureDataUrl = '',
   supervisorSignatureDataUrl = '',
   financeSignatureDataUrl = '',
+  accountingSignatureDataUrl = '',
   isDemo = false,
 } = {}) {
   const firms = await buildRendicionFirmasPdfBlob({
@@ -1959,6 +1944,7 @@ export async function buildRendicionPdfPackage({
     signatureDataUrl,
     supervisorSignatureDataUrl,
     financeSignatureDataUrl,
+    accountingSignatureDataUrl,
     isDemo,
   });
   const docs = await buildRendicionDocumentosPdfBlob({
@@ -1992,4 +1978,160 @@ export async function buildRendicionPdfPackage({
     );
   }
   return pdfs;
+}
+
+export async function buildMonthlyArchivePdfPackage({
+  primaryReport = {},
+  primaryAuth = null,
+  primaryPdfFiles = [],
+  allAuthorizations = [],
+  allAdvances = [],
+  photosByReportId = {},
+  loadPhotosForReport = null,
+  signatureDataUrl = '',
+  isDemo = false,
+} = {}) {
+  const workerUid = String(primaryAuth?.requesterUid || primaryReport?.userId || '').trim();
+  const workerEmail = String(primaryAuth?.requesterEmail || primaryReport?.userEmail || '')
+    .trim()
+    .toLowerCase();
+  const targetMonth =
+    extractExpensePeriodMonth(primaryReport.periodFrom, primaryReport.periodTo) ||
+    extractPeriodYearMonth(primaryReport);
+
+  const result = [];
+  const usedNames = new Set();
+
+  const appendUnique = (pdfObj, tag = 'extra') => {
+    if (!pdfObj || !pdfObj.fileName) return;
+    let candidate = pdfObj.fileName;
+    if (usedNames.has(candidate)) {
+      const safeTag = slugAscii(tag).slice(0, 24) || 'extra';
+      const base = candidate.replace(/\.pdf$/i, '');
+      candidate = `${base}_${safeTag}.pdf`;
+      let n = 2;
+      while (usedNames.has(candidate)) {
+        candidate = `${base}_${safeTag}_${n}.pdf`;
+        n += 1;
+      }
+    }
+    usedNames.add(candidate);
+    result.push(candidate === pdfObj.fileName ? pdfObj : { ...pdfObj, fileName: candidate });
+  };
+
+  (primaryPdfFiles || []).forEach((p, idx) => appendUnique(p, `p${idx}`));
+
+  const matchesWorker = (reqUid = '', reqEmail = '') => {
+    const uidOk = Boolean(workerUid) && String(reqUid || '').trim() === workerUid;
+    const emailOk = Boolean(workerEmail) && String(reqEmail || '').trim().toLowerCase() === workerEmail;
+    return uidOk || emailOk;
+  };
+
+  const extraAuths = (allAuthorizations || []).filter((auth) => {
+    if (!auth) return false;
+    if (!matchesWorker(auth.requesterUid, auth.requesterEmail)) return false;
+    if (primaryAuth?.id && auth.id === primaryAuth.id) return false;
+    if (primaryReport?.id && auth.reportId === primaryReport.id) return false;
+    const st = String(auth.status || '').toUpperCase();
+    const finSt = String(auth.financeStatus || '').toUpperCase();
+    const archSt = String(auth.accountingArchiveStatus || '').toUpperCase();
+    const isApproved = st === 'APROBADA' || finSt === 'APROBADA_FINANZAS' || archSt === 'ARCHIVADA_CERRADA';
+    if (!isApproved) return false;
+    return extractExpensePeriodMonth(auth.periodFrom, auth.periodTo) === targetMonth;
+  });
+
+  for (let idx = 0; idx < extraAuths.length; idx++) {
+    const extraAuth = extraAuths[idx];
+    const extraReport = {
+      id: extraAuth.reportId || '',
+      userId: extraAuth.requesterUid || '',
+      userEmail: extraAuth.requesterEmail || '',
+      workerName: extraAuth.requesterName || '',
+      workerRole: extraAuth.requesterRole || '',
+      projectId: extraAuth.projectId || '',
+      projectName: extraAuth.projectName || '',
+      periodFrom: extraAuth.periodFrom || '',
+      periodTo: extraAuth.periodTo || '',
+      submissionDate: extraAuth.submissionDate || '',
+      advanceAmount: Number(extraAuth.advanceAmountSnapshot || 0),
+      items: extraAuth.items || [],
+      approverEmail: extraAuth.approverEmail || '',
+      authorizationId: extraAuth.id || '',
+      rendicionNumber: extraAuth.rendicionNumber || '',
+    };
+    let extraPhotos = photosByReportId?.[extraAuth.reportId] || [];
+    if ((!extraPhotos || extraPhotos.length === 0) && typeof loadPhotosForReport === 'function' && extraAuth.reportId) {
+      try {
+        extraPhotos = (await loadPhotosForReport(extraAuth.reportId, extraAuth.requesterUid)) || [];
+      } catch {}
+    }
+    const tag = extraAuth.rendicionNumber || `R${idx + 2}`;
+    const firms = await buildRendicionFirmasPdfBlob({
+      report: extraReport,
+      authorization: extraAuth,
+      signatureDataUrl,
+      supervisorSignatureDataUrl: extraAuth.approverSignatureDataUrl || '',
+      accountingSignatureDataUrl: extraAuth.accountingSignatureDataUrl || '',
+      isDemo,
+    });
+    appendUnique(firms, tag);
+    if (Array.isArray(extraPhotos) && extraPhotos.length > 0) {
+      const docs = await buildRendicionDocumentosPdfBlob({
+        report: extraReport,
+        authorization: extraAuth,
+        photos: extraPhotos,
+        isDemo,
+      });
+      appendUnique(docs, tag);
+    }
+    if (extraAuth.returnReceiptDataUrl) {
+      const retPdf = await buildRendicionDevolucionPdfBlob({
+        report: extraReport,
+        authorization: extraAuth,
+        workerSignatureDataUrl: extraAuth.returnWorkerSignatureDataUrl || '',
+        receiptDataUrl: extraAuth.returnReceiptDataUrl || '',
+        isDemo,
+      });
+      appendUnique(retPdf, tag);
+    }
+    if (extraAuth.reimbursementReceiptDataUrl) {
+      const reimbPdf = await buildRendicionReembolsoPdfBlob({
+        report: extraReport,
+        authorization: extraAuth,
+        receiptDataUrl: extraAuth.reimbursementReceiptDataUrl || '',
+        isDemo,
+      });
+      appendUnique(reimbPdf, tag);
+    }
+  }
+
+  const eligibleAdvanceStatuses = new Set([
+    'APROBADA_FINANZAS_POR_ENVIAR',
+    'ENVIADA_A_CONTABILIDAD',
+    'CONTABILIZADA_APROBADA',
+  ]);
+  const monthlyAdvances = (allAdvances || []).filter((adv) => {
+    if (!adv || !matchesWorker(adv.requesterUid, adv.requesterEmail)) return false;
+    const st = String(adv.status || '').toUpperCase();
+    if (!eligibleAdvanceStatuses.has(st)) return false;
+    const advMonth = extractPeriodYearMonth({
+      transferDateIso: adv.transferDateIso,
+      financeResolvedDateIso: adv.financeResolvedDateIso,
+      accountingResolvedDateIso: adv.accountingResolvedDateIso,
+      supervisorResolvedDateIso: adv.supervisorResolvedDateIso,
+      requestedAtMillis: adv.requestedAtMillis,
+    });
+    return advMonth === targetMonth;
+  });
+
+  for (let idx = 0; idx < monthlyAdvances.length; idx++) {
+    const adv = monthlyAdvances[idx];
+    const advPdf = await buildAnticipoFirmasPdfBlob({
+      advance: adv,
+      isDemo,
+    });
+    appendUnique(advPdf, `A${idx + 1}_${String(adv.id || '').slice(-4)}`);
+  }
+
+  return result;
 }

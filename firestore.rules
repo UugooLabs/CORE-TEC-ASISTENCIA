@@ -2363,7 +2363,7 @@ service cloud.firestore {
                'approverEmail', 'approverUid', 'approverName', 'approverRole',
                'status', 'approverSignatureDataUrl', 'resolvedDateIso', 'resolutionComment',
                'requestedAtMillis', 'resolvedAtMillis', 'walletDebited', 'debitedAmount',
-               'rendicionNumber', 'accountingStatus', 'accountingHeadEmail', 'accountingHeadName',
+               'rendicionNumber', 'accountingStatus', 'accountingHeadEmail', 'accountingHeadName', 'accountingSignatureDataUrl',
                'accountingResolvedDateIso', 'accountingComment', 'accountingApprovedAtMillis',
                'financeStatus', 'financeHeadEmail', 'financeHeadName', 'financeSignatureDataUrl',
                'financeResolvedDateIso', 'financeComment', 'financeApprovedAtMillis',
@@ -2473,8 +2473,9 @@ service cloud.firestore {
                        incoming().get('resolvedAtMillis', 0) == 0 &&
                        incoming().get('walletDebited', false) == false &&
                        incoming().get('debitedAmount', 0) == 0 &&
-                       incoming().get('rendicionNumber', '') == '' &&
+                       (incoming().get('rendicionNumber', '') == '' || incoming().get('rendicionNumber', '').matches('^REN-[0-9]{4}-[0-9]{3,}$')) &&
                        incoming().get('accountingStatus', '') == '' &&
+                       incoming().get('accountingSignatureDataUrl', '') == '' &&
                        incoming().get('financeStatus', '') == '' &&
                        incoming().keys().hasAll(['reportId', 'requesterUid', 'requesterEmail', 'totalAmount', 'itemCount', 'approverEmail', 'status', 'requestedAtMillis', 'createdAt', 'updatedAt']) &&
                        isValidExpenseAuthorization(incoming()) &&
@@ -2511,7 +2512,7 @@ service cloud.firestore {
           !incDeb &&
           incDebAmt == 0
         ) ||
-        // 2. Contabilidad Stage 5 (Validate docs & DJs, assign REN-AAAA-NNN -> Stage 6 Finanzas)
+        // 2. Contabilidad Stage 5 (Validate docs & DJs, 3rd handwritten signature -> Stage 6 Finanzas)
         (
           ex.status == 'APROBADA' &&
           inc.status == 'APROBADA' &&
@@ -2525,6 +2526,7 @@ service cloud.firestore {
           (
             (
               incAcc in ['CONFORME_CONTABILIDAD', 'APROBADA_CONTABILIDAD'] &&
+              isValidPngDataUrl(inc.get('accountingSignatureDataUrl', '')) &&
               inc.get('rendicionNumber', '').matches('^REN-[0-9]{4}-[0-9]{3,}$') &&
               (ex.get('rendicionNumber', '') == '' || inc.rendicionNumber == ex.rendicionNumber) &&
               inc.get('accountingResolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
@@ -2538,7 +2540,7 @@ service cloud.firestore {
             )
           )
         ) ||
-        // 3. Jefa de Finanzas Stage 6 & 7 (Final Approval + Wallet Debit + Reembolso / Devolución / Mantener en Billetera)
+        // 3. Jefa de Finanzas Stage 6 & 7 (Approval + Wallet Debit + Reembolso / Devolución / Mantener en Billetera, sin firma manuscrita)
         (
           ex.status == 'APROBADA' &&
           inc.status == 'APROBADA' &&
@@ -2564,7 +2566,7 @@ service cloud.firestore {
             )
           )
         ) ||
-        // 4. Trabajador Stage 7 Devolución (Firma + Comprobante de transferencia)
+        // 4. Trabajador Stage 7 Devolución (Firma + Comprobante -> pasa directo a Contabilidad para archivo)
         (
           (ex.requesterUid == request.auth.uid || ex.requesterEmail == em) &&
           exFin == 'APROBADA_FINANZAS' &&
@@ -2578,6 +2580,7 @@ service cloud.firestore {
           inc.get('settlementAmount', 0) == ex.get('settlementAmount', 0) &&
           sameCore &&
           inc.get('returnStatus', '') == 'DEVOLUCION_ENVIADA' &&
+          inc.get('accountingArchiveStatus', '') in ['', 'PENDIENTE_ARCHIVO'] &&
           isValidPngDataUrl(inc.get('returnWorkerSignatureDataUrl', '')) &&
           isValidProofDataUrl(inc.get('returnReceiptDataUrl', '')) &&
           inc.get('returnSubmittedAtMillis', 0) > 0
@@ -2594,7 +2597,7 @@ service cloud.firestore {
           inc.get('accountingArchivedAtMillis', 0) > 0 &&
           isAccountingOrPlatinum()
         ) ||
-        // 6. Trabajador Edits & Resubmits after Observation/Rejection (before Finanzas wallet debit)
+        // 6. Trabajador Edits & Resubmits after Observation/Rejection (preserves assigned REN-AAAA-NNN)
         (
           (ex.requesterUid == request.auth.uid || ex.requesterEmail == em) &&
           ex.get('walletDebited', false) == false &&
@@ -2606,10 +2609,11 @@ service cloud.firestore {
           inc.status == 'PENDIENTE' &&
           inc.approverEmail != em &&
           inc.get('approverSignatureDataUrl', '') == '' &&
+          inc.get('accountingSignatureDataUrl', '') == '' &&
           inc.get('resolvedAtMillis', 0) == 0 &&
           incDeb == false &&
           incDebAmt == 0 &&
-          inc.get('rendicionNumber', '') == '' &&
+          (ex.get('rendicionNumber', '') == '' || inc.get('rendicionNumber', '') == ex.rendicionNumber) &&
           incAcc == '' &&
           incFin == ''
         )
@@ -2645,10 +2649,9 @@ service cloud.firestore {
     }
 
     match /expenseCounters/{counterId} {
-      allow get, list: if hasVerifiedEmail() && counterId.matches('^rendicion_[0-9]{4}$') && isAccountingOrPlatinum();
+      allow get, list: if hasVerifiedEmail() && counterId.matches('^rendicion_[0-9]{4}$');
       allow create, update: if hasVerifiedEmail() &&
                                counterId.matches('^rendicion_[0-9]{4}$') &&
-                               isAccountingOrPlatinum() &&
                                isValidExpenseCounter(incoming()) &&
                                isValidTimestamp(incoming().updatedAt) &&
                                (
@@ -2667,7 +2670,7 @@ service cloud.firestore {
                'sentToFinanceAtMillis', 'sentToFinanceByEmail',
                'financeHeadEmail', 'financeHeadName', 'financeSignatureDataUrl', 'financeResolvedDateIso', 'financeComment', 'financeApprovedAtMillis',
                'sentToAccountingAtMillis', 'sentToAccountingByEmail',
-               'accountingHeadEmail', 'accountingHeadName', 'accountingResolvedDateIso', 'accountingComment', 'accountingApprovedAtMillis',
+               'accountingHeadEmail', 'accountingHeadName', 'accountingSignatureDataUrl', 'accountingResolvedDateIso', 'accountingComment', 'accountingApprovedAtMillis',
                'transferReceiptDataUrl', 'transferDateIso', 'transferNote',
                'rejectedByRole', 'rejectedByName', 'rejectionComment',
                'chainEmails', 'unreadRejectionForEmails',
@@ -2756,42 +2759,44 @@ service cloud.firestore {
           notCredited &&
           (ex.approverEmail == em || isWorkspacePlatinumAdmin())
         ) ||
-        // D. Jefa de Finanzas approves/signs (#3) or rejects
+        // D. Jefa de Finanzas aprueba + adjunta comprobante de depósito + abona billetera (sin firma manuscrita) o rechaza
         (
           curSt == 'ENVIADA_A_FINANZAS' &&
           sameCore &&
           inc.approverSignatureDataUrl == ex.approverSignatureDataUrl &&
-          notCredited &&
           (ex.get('financeHeadEmail', '') == em || isFinanceHead()) &&
           (
             (
               nextSt == 'APROBADA_FINANZAS_POR_ENVIAR' &&
-              isValidPngDataUrl(inc.get('financeSignatureDataUrl', '')) &&
-              inc.get('financeResolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+              inc.get('walletCredited', false) == true &&
+              inc.get('financeApprovedAtMillis', 0) > 0 &&
+              inc.get('financeResolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+              isValidProofDataUrl(inc.get('transferReceiptDataUrl', ''))
             ) ||
             (
               nextSt == 'RECHAZADA_FINANZAS' &&
-              inc.get('financeComment', '').size() >= 1
+              inc.get('financeComment', '').size() >= 1 &&
+              notCredited
             )
           )
         ) ||
-        // E. Jefa de Finanzas confirms email was sent to Jefa de Contabilidad
+        // E. Jefa de Finanzas confirma envío de correo con comprobante a Contabilidad
         (
           curSt == 'APROBADA_FINANZAS_POR_ENVIAR' &&
           nextSt == 'ENVIADA_A_CONTABILIDAD' &&
           sameCore &&
           inc.approverSignatureDataUrl == ex.approverSignatureDataUrl &&
-          inc.financeSignatureDataUrl == ex.financeSignatureDataUrl &&
+          inc.get('transferReceiptDataUrl', '') == ex.get('transferReceiptDataUrl', '') &&
+          inc.get('walletCredited', false) == ex.get('walletCredited', false) &&
           inc.get('sentToAccountingAtMillis', 0) > 0 &&
-          notCredited &&
-          (ex.get('financeHeadEmail', '') == em || isFinanceHead() || isWorkspacePlatinumAdmin())
+          (ex.get('financeHeadEmail', '') == em || isFinanceHead())
         ) ||
-        // F. Jefa de Contabilidad final approval (credits wallet + mandatory transfer proof) or rejection
+        // F. Contabilidad firma (#3) y cierra/archiva el anticipo (o rechaza si aún no se abonó)
         (
           curSt == 'ENVIADA_A_CONTABILIDAD' &&
           sameCore &&
           inc.approverSignatureDataUrl == ex.approverSignatureDataUrl &&
-          inc.financeSignatureDataUrl == ex.financeSignatureDataUrl &&
+          inc.get('transferReceiptDataUrl', '') == ex.get('transferReceiptDataUrl', '') &&
           (ex.get('accountingHeadEmail', '') == em || isAccountingHead()) &&
           (
             (
@@ -2799,12 +2804,13 @@ service cloud.firestore {
               inc.get('walletCredited', false) == true &&
               inc.get('accountingApprovedAtMillis', 0) > 0 &&
               inc.get('accountingResolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+              isValidPngDataUrl(inc.get('accountingSignatureDataUrl', '')) &&
               isValidProofDataUrl(inc.get('transferReceiptDataUrl', ''))
             ) ||
             (
               nextSt == 'RECHAZADA_CONTABILIDAD' &&
               inc.get('accountingComment', '').size() >= 1 &&
-              notCredited
+              inc.get('walletCredited', false) == ex.get('walletCredited', false)
             )
           )
         ) ||
@@ -2818,6 +2824,7 @@ service cloud.firestore {
           notCredited &&
           inc.get('approverSignatureDataUrl', '') == '' &&
           inc.get('financeSignatureDataUrl', '') == '' &&
+          inc.get('accountingSignatureDataUrl', '') == '' &&
           inc.get('rejectionComment', '') == ''
         )
       );
@@ -2889,8 +2896,9 @@ service cloud.firestore {
 
     function isApprovedAdvData(d, walletUid) {
       return d.requesterUid == walletUid &&
-             d.status == 'CONTABILIZADA_APROBADA' &&
-             (d.get('accountingHeadEmail', '') == userEmail() || isAccountingHead());
+             d.status in ['APROBADA_FINANZAS_POR_ENVIAR', 'ENVIADA_A_CONTABILIDAD', 'CONTABILIZADA_APROBADA'] &&
+             d.get('walletCredited', false) == true &&
+             (d.get('financeHeadEmail', '') == userEmail() || isFinanceOrAccountingHead());
     }
 
     function isApprovedAdvanceCreditAfter(advId, walletUid) {

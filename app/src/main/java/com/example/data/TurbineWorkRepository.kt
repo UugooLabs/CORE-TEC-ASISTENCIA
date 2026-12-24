@@ -24,6 +24,7 @@ import com.example.model.applySection11TransferOtRules
 import com.example.model.bitacoraDocId
 import com.example.model.computeBitacoraDayTotals
 import com.example.model.formatRendicionNumber
+import com.example.model.isExpenseItemFutureMonth
 import com.example.model.resolveRendicionYearFromIso
 import com.example.model.sortBitacoraSegments
 import com.example.model.ConsumableDailyDraftInput
@@ -10832,10 +10833,20 @@ class TurbineWorkRepository(
     val path = "users/$uid/expenseReports/$docId"
     return try {
       val cleanItems = report.items.take(100)
+      val cleanPeriodFrom = sanitizeIsoDateKey(report.periodFrom)
+      val cleanPeriodTo = sanitizeIsoDateKey(report.periodTo)
+      if (cleanItems.any { isExpenseItemFutureMonth(it.date, cleanPeriodFrom, cleanPeriodTo) }) {
+        return Result.failure(
+          IllegalArgumentException("No puedes guardar boletas de meses posteriores al mes de la rendición."),
+        )
+      }
       val total = cleanItems.sumOf { it.amount.coerceIn(0.0, 1_000_000_000.0) }
       val advance = report.advanceAmount.coerceIn(0.0, 1_000_000_000.0)
       val docRef = userExpenseReportsCollection(uid).document(docId)
       val existing = if (report.id.isNotBlank()) getDocumentCacheFirstOrNull(docRef) else null
+      val preservedRen = report.rendicionNumber.trim().ifBlank {
+        existing?.getString("rendicionNumber")?.trim().orEmpty()
+      }
 
       val baseFields = mapOf(
         "userId" to uid,
@@ -10845,8 +10856,8 @@ class TurbineWorkRepository(
         "workerRole" to report.workerRole.trim().take(80),
         "projectId" to report.projectId.trim().take(128),
         "projectName" to report.projectName.trim().take(120),
-        "periodFrom" to sanitizeIsoDateKey(report.periodFrom),
-        "periodTo" to sanitizeIsoDateKey(report.periodTo),
+        "periodFrom" to cleanPeriodFrom,
+        "periodTo" to cleanPeriodTo,
         "submissionDate" to sanitizeIsoDateKey(report.submissionDate),
         "advanceAmount" to advance,
         "items" to cleanItems.map { it.toMap() },
@@ -10858,6 +10869,7 @@ class TurbineWorkRepository(
         "sentAtMillis" to report.sentAtMillis.coerceAtLeast(0L),
         "authorizationId" to report.authorizationId.trim().take(128),
         "approverEmail" to report.approverEmail.trim().lowercase(Locale.ROOT).take(120),
+        "rendicionNumber" to preservedRen.take(40),
         "updatedAt" to FieldValue.serverTimestamp(),
       )
       if (existing?.exists() != true) {
@@ -10969,8 +10981,13 @@ class TurbineWorkRepository(
 
   suspend fun fetchExpenseReceiptPhotosFromCloud(
     reportId: String,
+    ownerUid: String = "",
   ): Result<List<CloudExpenseReceiptPhoto>> {
     val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val cleanOwner = ownerUid.trim()
+    if (cleanOwner.isNotBlank() && cleanOwner != uid) {
+      return Result.success(emptyList())
+    }
     val cleanReportId = reportId.trim().take(128)
     if (cleanReportId.isBlank()) return Result.success(emptyList())
     val path = "users/$uid/expenseReports/$cleanReportId/photos"
@@ -11050,6 +11067,7 @@ class TurbineWorkRepository(
         accountingStatus = doc.getString("accountingStatus").orEmpty().trim(),
         accountingHeadEmail = doc.getString("accountingHeadEmail").orEmpty().trim().lowercase(Locale.ROOT),
         accountingHeadName = doc.getString("accountingHeadName").orEmpty(),
+        accountingSignatureDataUrl = doc.getString("accountingSignatureDataUrl").orEmpty(),
         accountingResolvedDateIso = doc.getString("accountingResolvedDateIso").orEmpty(),
         accountingComment = doc.getString("accountingComment").orEmpty(),
         accountingApprovedAtMillis = (doc.get("accountingApprovedAtMillis") as? Number)?.toLong() ?: 0L,
@@ -11155,6 +11173,13 @@ class TurbineWorkRepository(
     if (cleanItems.isEmpty()) {
       return Result.failure(IllegalArgumentException("Agrega al menos un gasto antes de enviar la rendición."))
     }
+    val cleanPeriodFrom = sanitizeIsoDateKey(report.periodFrom)
+    val cleanPeriodTo = sanitizeIsoDateKey(report.periodTo)
+    if (cleanItems.any { isExpenseItemFutureMonth(it.date, cleanPeriodFrom, cleanPeriodTo) }) {
+      return Result.failure(
+        IllegalArgumentException("No puedes incluir boletas de meses posteriores al mes de la rendición."),
+      )
+    }
     if (photoCount != null && photoCount < cleanItems.size) {
       return Result.failure(
         IllegalArgumentException(
@@ -11173,25 +11198,6 @@ class TurbineWorkRepository(
     val authId = "expauth_${savedReportId.take(80)}"
     val path = "expenseAuthorizations/$authId"
     return try {
-      val docRef = expenseAuthorizationsCollection().document(authId)
-      val existingMainSnap = runCatching { docRef.get().await() }.getOrNull()
-        ?: getDocumentCacheFirstOrNull(docRef)
-      if (existingMainSnap?.exists() == true) {
-        val finSt = existingMainSnap.getString("financeStatus").orEmpty().uppercase(Locale.ROOT)
-        val debited = existingMainSnap.getBoolean("walletDebited") == true
-        if (finSt == "APROBADA_FINANZAS" || debited) {
-          return Result.failure(IllegalStateException("Esta rendición ya fue aprobada por Finanzas y no requiere reenvío."))
-        }
-        val supSt = existingMainSnap.getString("status").orEmpty().uppercase(Locale.ROOT)
-        val accSt = existingMainSnap.getString("accountingStatus").orEmpty().uppercase(Locale.ROOT)
-        val canResubmit = supSt in setOf("PENDIENTE", "OBSERVADA", "RECHAZADA") ||
-          accSt in setOf("OBSERVADA_CONTABILIDAD", "RECHAZADA_CONTABILIDAD") ||
-          finSt in setOf("OBSERVADA_FINANZAS", "RECHAZADA_FINANZAS")
-        if (supSt == "APROBADA" && !canResubmit) {
-          return Result.failure(IllegalStateException("Esta rendición ya está aprobada en curso y no requiere reenvío."))
-        }
-      }
-
       val legacyDocs = runCatching {
         expenseAuthorizationsCollection()
           .whereEqualTo("requesterUid", uid)
@@ -11211,59 +11217,133 @@ class TurbineWorkRepository(
         runCatching { legacyDoc.reference.delete().awaitQueued() }
       }
 
+      val docRef = expenseAuthorizationsCollection().document(authId)
       val total = cleanItems.sumOf { it.amount.coerceIn(0.0, 1_000_000_000.0) }
       val advanceSnap = report.advanceAmount.coerceIn(0.0, 1_000_000_000.0)
       val nowMs = System.currentTimeMillis()
-      val baseFields = mapOf(
-        "reportId" to savedReportId,
-        "requesterUid" to uid,
-        "requesterEmail" to actorEmail.take(120),
-        "requesterName" to report.workerName.trim().take(100),
-        "requesterRole" to report.workerRole.trim().take(80),
-        "projectId" to report.projectId.trim().take(128),
-        "projectName" to report.projectName.trim().take(120),
-        "periodFrom" to sanitizeIsoDateKey(report.periodFrom),
-        "periodTo" to sanitizeIsoDateKey(report.periodTo),
-        "submissionDate" to sanitizeIsoDateKey(report.submissionDate),
-        "totalAmount" to total,
-        "advanceAmountSnapshot" to advanceSnap,
-        "itemCount" to cleanItems.size,
-        "items" to cleanItems.map { it.toMap() },
-        "approverEmail" to targetEmail.take(120),
-        "approverUid" to "",
-        "approverName" to approverName.trim().take(100),
-        "approverRole" to approverRole.trim().take(80),
-        "status" to ExpenseAuthorizationStatus.PENDIENTE.name,
-        "approverSignatureDataUrl" to "",
-        "resolvedDateIso" to "",
-        "resolutionComment" to "",
-        "requestedAtMillis" to nowMs,
-        "resolvedAtMillis" to 0L,
-        "walletDebited" to false,
-        "debitedAmount" to 0.0,
-        "rendicionNumber" to "",
-        "accountingStatus" to "",
-        "financeStatus" to "",
-        "settlementType" to "",
-        "settlementAmount" to 0.0,
-        "reimbursementReceiptDataUrl" to "",
-        "reimbursementAmount" to 0.0,
-        "reimbursementDateIso" to "",
-        "returnStatus" to "",
-        "returnWorkerSignatureDataUrl" to "",
-        "returnReceiptDataUrl" to "",
-        "returnSubmittedAtMillis" to 0L,
-        "returnComment" to "",
-        "accountingArchiveStatus" to "",
-        "accountingArchivedAtMillis" to 0L,
-        "accountingArchiveComment" to "",
-        "updatedAt" to FieldValue.serverTimestamp(),
-      )
-      if (existingMainSnap?.exists() == true) {
-        docRef.update(baseFields).awaitQueued()
-      } else {
-        docRef.set(baseFields + ("createdAt" to FieldValue.serverTimestamp())).awaitQueued()
-      }
+      val cleanSubDate = sanitizeIsoDateKey(report.submissionDate)
+      val yearNum = resolveRendicionYearFromIso(cleanPeriodFrom.ifBlank { cleanSubDate.ifBlank { currentTodayDateKey() } })
+      var assignedNumber = ""
+
+      db.runTransaction { tx ->
+        val existingMainSnap = tx.get(docRef)
+        val existsAuth = existingMainSnap.exists()
+        if (existsAuth) {
+          val finSt = existingMainSnap.getString("financeStatus").orEmpty().uppercase(Locale.ROOT)
+          val debited = existingMainSnap.getBoolean("walletDebited") == true
+          if (finSt == "APROBADA_FINANZAS" || debited) {
+            throw IllegalStateException("Esta rendición ya fue aprobada por Finanzas y no requiere reenvío.")
+          }
+          val supSt = existingMainSnap.getString("status").orEmpty().uppercase(Locale.ROOT)
+          val accSt = existingMainSnap.getString("accountingStatus").orEmpty().uppercase(Locale.ROOT)
+          val canResubmit = supSt in setOf("PENDIENTE", "OBSERVADA", "RECHAZADA") ||
+            accSt in setOf("OBSERVADA_CONTABILIDAD", "RECHAZADA_CONTABILIDAD") ||
+            finSt in setOf("OBSERVADA_FINANZAS", "RECHAZADA_FINANZAS")
+          if (supSt == "APROBADA" && !canResubmit) {
+            throw IllegalStateException("Esta rendición ya está aprobada en curso y no requiere reenvío.")
+          }
+        }
+
+        val existingRen = if (existsAuth) {
+          existingMainSnap.getString("rendicionNumber").orEmpty().trim()
+        } else {
+          ""
+        }.ifBlank { report.rendicionNumber.trim() }
+
+        val counterRef = db.collection("expenseCounters").document("rendicion_$yearNum")
+        if (existingRen.isNotBlank()) {
+          assignedNumber = existingRen
+        } else {
+          val counterSnap = tx.get(counterRef)
+          val prevSeq = if (counterSnap.exists()) {
+            ((counterSnap.get("lastSequence") as? Number)?.toInt() ?: 0).coerceAtLeast(0)
+          } else {
+            0
+          }
+          val nextSeq = prevSeq + 1
+          assignedNumber = formatRendicionNumber(yearNum, nextSeq)
+          if (counterSnap.exists()) {
+            tx.update(
+              counterRef,
+              mapOf(
+                "year" to yearNum,
+                "lastSequence" to nextSeq,
+                "lastRendicionNumber" to assignedNumber,
+                "lastAuthId" to authId,
+                "updatedByEmail" to actorEmail.take(120),
+                "updatedAt" to FieldValue.serverTimestamp(),
+              ),
+            )
+          } else {
+            tx.set(
+              counterRef,
+              mapOf(
+                "year" to yearNum,
+                "lastSequence" to nextSeq,
+                "lastRendicionNumber" to assignedNumber,
+                "lastAuthId" to authId,
+                "updatedByEmail" to actorEmail.take(120),
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp(),
+              ),
+            )
+          }
+        }
+
+        val baseFields = mapOf(
+          "reportId" to savedReportId,
+          "requesterUid" to uid,
+          "requesterEmail" to actorEmail.take(120),
+          "requesterName" to report.workerName.trim().take(100),
+          "requesterRole" to report.workerRole.trim().take(80),
+          "projectId" to report.projectId.trim().take(128),
+          "projectName" to report.projectName.trim().take(120),
+          "periodFrom" to cleanPeriodFrom,
+          "periodTo" to cleanPeriodTo,
+          "submissionDate" to cleanSubDate,
+          "totalAmount" to total,
+          "advanceAmountSnapshot" to advanceSnap,
+          "itemCount" to cleanItems.size,
+          "items" to cleanItems.map { it.toMap() },
+          "approverEmail" to targetEmail.take(120),
+          "approverUid" to "",
+          "approverName" to approverName.trim().take(100),
+          "approverRole" to approverRole.trim().take(80),
+          "status" to ExpenseAuthorizationStatus.PENDIENTE.name,
+          "approverSignatureDataUrl" to "",
+          "resolvedDateIso" to "",
+          "resolutionComment" to "",
+          "requestedAtMillis" to nowMs,
+          "resolvedAtMillis" to 0L,
+          "walletDebited" to false,
+          "debitedAmount" to 0.0,
+          "rendicionNumber" to assignedNumber,
+          "accountingStatus" to "",
+          "accountingSignatureDataUrl" to "",
+          "financeStatus" to "",
+          "financeSignatureDataUrl" to "",
+          "settlementType" to "",
+          "settlementAmount" to 0.0,
+          "reimbursementReceiptDataUrl" to "",
+          "reimbursementAmount" to 0.0,
+          "reimbursementDateIso" to "",
+          "returnStatus" to "",
+          "returnWorkerSignatureDataUrl" to "",
+          "returnReceiptDataUrl" to "",
+          "returnSubmittedAtMillis" to 0L,
+          "returnComment" to "",
+          "accountingArchiveStatus" to "",
+          "accountingArchivedAtMillis" to 0L,
+          "accountingArchiveComment" to "",
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        if (existsAuth) {
+          tx.update(docRef, baseFields)
+        } else {
+          tx.set(docRef, baseFields + ("createdAt" to FieldValue.serverTimestamp()))
+        }
+      }.await()
+
       val reportDocRef = userExpenseReportsCollection(uid).document(savedReportId)
       val repExisting = getDocumentCacheFirstOrNull(reportDocRef)
       if (repExisting?.exists() == true) {
@@ -11271,6 +11351,7 @@ class TurbineWorkRepository(
           mapOf(
             "authorizationId" to authId,
             "approverEmail" to targetEmail.take(120),
+            "rendicionNumber" to assignedNumber,
             "updatedAt" to FieldValue.serverTimestamp(),
           )
         ).awaitQueued()
@@ -11285,9 +11366,9 @@ class TurbineWorkRepository(
           requesterRole = report.workerRole.trim(),
           projectId = report.projectId.trim(),
           projectName = report.projectName.trim(),
-          periodFrom = sanitizeIsoDateKey(report.periodFrom),
-          periodTo = sanitizeIsoDateKey(report.periodTo),
-          submissionDate = sanitizeIsoDateKey(report.submissionDate),
+          periodFrom = cleanPeriodFrom,
+          periodTo = cleanPeriodTo,
+          submissionDate = cleanSubDate,
           totalAmount = total,
           advanceAmountSnapshot = advanceSnap,
           itemCount = cleanItems.size,
@@ -11296,6 +11377,7 @@ class TurbineWorkRepository(
           approverName = approverName.trim(),
           approverRole = approverRole.trim(),
           status = ExpenseAuthorizationStatus.PENDIENTE.name,
+          rendicionNumber = assignedNumber,
           requestedAtMillis = nowMs,
         )
       )
@@ -11375,11 +11457,12 @@ class TurbineWorkRepository(
     }
   }
 
-  // Stage 5: Contabilidad validates documents & Declaraciones Juradas, assigns REN-AAAA-NNN -> Stage 6 Finanzas
+  // Stage 5: Contabilidad validates documents & Declaraciones Juradas + 3ra firma -> Stage 6 Finanzas
   suspend fun finalizeExpenseAuthorizationAsAccounting(
     authorizationId: String,
     approve: Boolean,
     accountingHeadName: String = "",
+    accountingSignatureDataUrl: String = "",
     comment: String = "",
     observeOnly: Boolean = false,
   ): Result<String> {
@@ -11389,6 +11472,10 @@ class TurbineWorkRepository(
     if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Rendición inválida."))
     val cleanName = accountingHeadName.trim().ifBlank { actorEmail }.take(100)
     val cleanComment = comment.trim().take(400)
+    val cleanSig = accountingSignatureDataUrl.trim().take(350_000)
+    if (approve && (!cleanSig.startsWith("data:image/png;base64,") || cleanSig.length <= 40)) {
+      return Result.failure(IllegalArgumentException("Se requiere la 3ra firma de Contabilidad para dar conformidad."))
+    }
     val todayIso = currentTodayDateKey()
     val nowMs = System.currentTimeMillis()
     val authRef = expenseAuthorizationsCollection().document(cleanId)
@@ -11405,6 +11492,7 @@ class TurbineWorkRepository(
             "accountingStatus" to targetStatus,
             "accountingHeadEmail" to actorEmail.take(120),
             "accountingHeadName" to cleanName,
+            "accountingSignatureDataUrl" to "",
             "accountingResolvedDateIso" to todayIso,
             "accountingComment" to cleanComment,
             "updatedAt" to FieldValue.serverTimestamp(),
@@ -11426,24 +11514,20 @@ class TurbineWorkRepository(
         val existingNumber = authSnap.getString("rendicionNumber").orEmpty().trim()
         if (existingNumber.isNotBlank()) {
           assignedNumber = existingNumber
-          val curAcc = authSnap.getString("accountingStatus").orEmpty()
-          if (!curAcc.equals("CONFORME_CONTABILIDAD", ignoreCase = true) &&
-            !curAcc.equals("APROBADA_CONTABILIDAD", ignoreCase = true)
-          ) {
-            tx.update(
-              authRef,
-              mapOf(
-                "accountingStatus" to "CONFORME_CONTABILIDAD",
-                "financeStatus" to authSnap.getString("financeStatus").orEmpty().ifBlank { "PENDIENTE_FINANZAS" },
-                "accountingHeadEmail" to actorEmail.take(120),
-                "accountingHeadName" to cleanName,
-                "accountingResolvedDateIso" to todayIso,
-                "accountingComment" to cleanComment,
-                "accountingApprovedAtMillis" to nowMs,
-                "updatedAt" to FieldValue.serverTimestamp(),
-              ),
-            )
-          }
+          tx.update(
+            authRef,
+            mapOf(
+              "accountingStatus" to "CONFORME_CONTABILIDAD",
+              "financeStatus" to authSnap.getString("financeStatus").orEmpty().ifBlank { "PENDIENTE_FINANZAS" },
+              "accountingHeadEmail" to actorEmail.take(120),
+              "accountingHeadName" to cleanName,
+              "accountingSignatureDataUrl" to cleanSig,
+              "accountingResolvedDateIso" to todayIso,
+              "accountingComment" to cleanComment,
+              "accountingApprovedAtMillis" to nowMs,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
           return@runTransaction
         }
 
@@ -11493,6 +11577,7 @@ class TurbineWorkRepository(
             "financeStatus" to "PENDIENTE_FINANZAS",
             "accountingHeadEmail" to actorEmail.take(120),
             "accountingHeadName" to cleanName,
+            "accountingSignatureDataUrl" to cleanSig,
             "accountingResolvedDateIso" to todayIso,
             "accountingComment" to cleanComment,
             "accountingApprovedAtMillis" to nowMs,
@@ -11531,8 +11616,7 @@ class TurbineWorkRepository(
     }
     val cleanName = financeHeadName.trim().ifBlank { actorEmail }.take(100)
     val cleanComment = comment.trim().take(400)
-    val cleanSig = financeSignatureDataUrl.trim().take(350_000)
-      .takeIf { it.startsWith("data:image/png;base64,") }.orEmpty()
+    val cleanSig = "" // Finanzas no firma documentos PDF
     val todayIso = currentTodayDateKey()
     val nowMs = System.currentTimeMillis()
     val authRef = expenseAuthorizationsCollection().document(cleanId)
@@ -11745,6 +11829,7 @@ class TurbineWorkRepository(
       expenseAuthorizationsCollection().document(cleanId).update(
         mapOf(
           "returnStatus" to "DEVOLUCION_ENVIADA",
+          "accountingArchiveStatus" to "PENDIENTE_ARCHIVO",
           "returnWorkerSignatureDataUrl" to cleanSig,
           "returnReceiptDataUrl" to cleanProof,
           "returnSubmittedAtMillis" to System.currentTimeMillis(),
@@ -11997,6 +12082,7 @@ class TurbineWorkRepository(
         sentToAccountingByEmail = doc.getString("sentToAccountingByEmail").orEmpty(),
         accountingHeadEmail = doc.getString("accountingHeadEmail").orEmpty().trim().lowercase(Locale.ROOT),
         accountingHeadName = doc.getString("accountingHeadName").orEmpty(),
+        accountingSignatureDataUrl = doc.getString("accountingSignatureDataUrl").orEmpty(),
         accountingResolvedDateIso = doc.getString("accountingResolvedDateIso").orEmpty(),
         accountingComment = doc.getString("accountingComment").orEmpty(),
         accountingApprovedAtMillis = (doc.get("accountingApprovedAtMillis") as? Number)?.toLong() ?: 0L,
@@ -12175,9 +12261,13 @@ class TurbineWorkRepository(
         "sentToAccountingByEmail" to "",
         "accountingHeadEmail" to cleanAcc,
         "accountingHeadName" to "",
+        "accountingSignatureDataUrl" to "",
         "accountingResolvedDateIso" to "",
         "accountingComment" to "",
         "accountingApprovedAtMillis" to 0L,
+        "transferReceiptDataUrl" to "",
+        "transferDateIso" to "",
+        "transferNote" to "",
         "rejectedByRole" to "",
         "rejectedByName" to "",
         "rejectionComment" to "",
@@ -12356,10 +12446,12 @@ class TurbineWorkRepository(
   suspend fun resolveAdvanceAsFinance(
     advanceId: String,
     approve: Boolean,
-    signatureDataUrl: String,
-    comment: String,
-    financeHeadName: String,
-    accountingHeadEmail: String,
+    transferReceiptDataUrl: String = "",
+    transferDateIso: String = "",
+    transferNote: String = "",
+    comment: String = "",
+    financeHeadName: String = "",
+    accountingHeadEmail: String = "",
   ): Result<Unit> {
     runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
     val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
@@ -12367,65 +12459,187 @@ class TurbineWorkRepository(
     val cleanId = advanceId.trim()
     if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Solicitud inválida."))
     val cleanComment = comment.trim().take(400)
-    val cleanSig = signatureDataUrl.trim().take(350_000)
-    if (approve && (!cleanSig.startsWith("data:image/png;base64,") || cleanSig.length <= 40)) {
-      return Result.failure(IllegalArgumentException("Se requiere la firma de Finanzas para aprobar."))
+    val cleanReceipt = transferReceiptDataUrl.trim().take(800_000)
+    if (approve && !isValidProofDataUrl(cleanReceipt)) {
+      return Result.failure(IllegalArgumentException("Debes adjuntar el comprobante bancario del depósito antes de aprobar el anticipo."))
     }
     if (!approve && cleanComment.isBlank()) {
       return Result.failure(IllegalArgumentException("Ingresa el motivo del rechazo."))
     }
     val path = "expenseAdvances/$cleanId"
     return try {
-      val docRef = expenseAdvancesCollection().document(cleanId)
-      val snap = getDocumentCacheFirstOrNull(docRef)
-        ?: return Result.failure(IllegalStateException("No se encontró la solicitud."))
-      @Suppress("UNCHECKED_CAST")
-      val existingChain = (snap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
-      val reqEmail = snap.getString("requesterEmail").orEmpty()
-      val supEmail = snap.getString("approverEmail").orEmpty()
-      val accEmail = accountingHeadEmail.trim().lowercase(Locale.ROOT).ifBlank {
-        snap.getString("accountingHeadEmail").orEmpty()
-      }.take(120)
-      val updatedChain = buildAdvanceChainEmails(
-        *(existingChain + listOf(reqEmail, supEmail, actorEmail, accEmail)).toTypedArray(),
-      )
+      val advRef = expenseAdvancesCollection().document(cleanId)
       val nowMs = System.currentTimeMillis()
       val todayIso = currentTodayDateKey()
       val cleanName = financeHeadName.trim().ifBlank { actorEmail }.take(100)
+      val cleanTransferDate = sanitizeIsoDateKey(transferDateIso).ifBlank { todayIso }
+      val cleanTransferNote = transferNote.trim().take(300)
 
-      val updates = if (approve) {
-        mapOf(
-          "financeHeadEmail" to actorEmail.take(120),
-          "financeHeadName" to cleanName,
-          "financeSignatureDataUrl" to cleanSig,
-          "financeResolvedDateIso" to todayIso,
-          "financeComment" to cleanComment,
-          "financeApprovedAtMillis" to nowMs,
-          "accountingHeadEmail" to accEmail,
-          "status" to ExpenseAdvanceStatus.APROBADA_FINANZAS_POR_ENVIAR.name,
-          "chainEmails" to updatedChain,
-          "unreadRejectionForEmails" to emptyList<String>(),
-          "updatedAt" to FieldValue.serverTimestamp(),
+      if (!approve) {
+        val snap = getDocumentCacheFirstOrNull(advRef)
+          ?: return Result.failure(IllegalStateException("No se encontró la solicitud."))
+        @Suppress("UNCHECKED_CAST")
+        val existingChain = (snap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+        val reqEmail = snap.getString("requesterEmail").orEmpty()
+        val supEmail = snap.getString("approverEmail").orEmpty()
+        val accEmail = accountingHeadEmail.trim().lowercase(Locale.ROOT).ifBlank {
+          snap.getString("accountingHeadEmail").orEmpty()
+        }.take(120)
+        val updatedChain = buildAdvanceChainEmails(
+          *(existingChain + listOf(reqEmail, supEmail, actorEmail, accEmail)).toTypedArray(),
         )
-      } else {
         val notifyEmails = updatedChain.filter { it != actorEmail }.ifEmpty {
           buildAdvanceChainEmails(reqEmail, supEmail)
         }
-        mapOf(
-          "financeHeadEmail" to actorEmail.take(120),
-          "financeHeadName" to cleanName,
-          "financeResolvedDateIso" to todayIso,
-          "financeComment" to cleanComment,
-          "rejectedByRole" to "Jefa de Finanzas",
-          "rejectedByName" to cleanName,
-          "rejectionComment" to cleanComment,
-          "status" to ExpenseAdvanceStatus.RECHAZADA_FINANZAS.name,
-          "chainEmails" to updatedChain,
-          "unreadRejectionForEmails" to notifyEmails,
-          "updatedAt" to FieldValue.serverTimestamp(),
-        )
+        advRef.update(
+          mapOf(
+            "financeHeadEmail" to actorEmail.take(120),
+            "financeHeadName" to cleanName,
+            "financeSignatureDataUrl" to "",
+            "financeResolvedDateIso" to todayIso,
+            "financeComment" to cleanComment,
+            "rejectedByRole" to "Jefa de Finanzas",
+            "rejectedByName" to cleanName,
+            "rejectionComment" to cleanComment,
+            "status" to ExpenseAdvanceStatus.RECHAZADA_FINANZAS.name,
+            "chainEmails" to updatedChain,
+            "unreadRejectionForEmails" to notifyEmails,
+            "walletCredited" to false,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        ).awaitQueued()
+        return Result.success(Unit)
       }
-      docRef.update(updates).awaitQueued()
+
+      db.runTransaction { tx ->
+        val advSnap = tx.get(advRef)
+        if (!advSnap.exists()) {
+          throw IllegalStateException("No se encontró la solicitud.")
+        }
+        val curStatus = ExpenseAdvanceStatus.fromRaw(advSnap.getString("status").orEmpty())
+        if (curStatus == ExpenseAdvanceStatus.APROBADA_FINANZAS_POR_ENVIAR &&
+          advSnap.getBoolean("walletCredited") == true
+        ) {
+          return@runTransaction
+        }
+        if (curStatus != ExpenseAdvanceStatus.ENVIADA_A_FINANZAS) {
+          throw IllegalStateException("El anticipo debe estar en bandeja de Finanzas para aprobarse y depositarse.")
+        }
+        val requesterUid = advSnap.getString("requesterUid").orEmpty().trim()
+        val requesterEmail = advSnap.getString("requesterEmail").orEmpty().trim().lowercase(Locale.ROOT)
+        if (requesterUid.isBlank() || requesterEmail.isBlank()) {
+          throw IllegalStateException("El anticipo no tiene usuario solicitante válido.")
+        }
+        val amount = (advSnap.get("amount") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        if (amount <= 0.0) {
+          throw IllegalStateException("El monto del anticipo debe ser mayor a $0.")
+        }
+        val projectName = advSnap.getString("projectName").orEmpty().trim().take(120)
+        val reasonText = advSnap.getString("reason").orEmpty().trim().take(200)
+        val txId = "cred_$cleanId"
+        val walletRef = expenseWalletDoc(requesterUid)
+        val txRef = expenseWalletTransactionsCollection(requesterUid).document(txId)
+
+        val walletSnap = tx.get(walletRef)
+        val existingTxSnap = tx.get(txRef)
+        if (existingTxSnap.exists()) {
+          throw IllegalStateException("Este anticipo ya fue acreditado anteriormente.")
+        }
+
+        val curBal = if (walletSnap.exists()) {
+          (walletSnap.get("balanceClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        } else 0.0
+        val curCred = if (walletSnap.exists()) {
+          (walletSnap.get("totalCreditedClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        } else 0.0
+        val curDeb = if (walletSnap.exists()) {
+          (walletSnap.get("totalDebitedClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        } else 0.0
+
+        val nextBal = curBal + amount
+        val nextCred = curCred + amount
+
+        @Suppress("UNCHECKED_CAST")
+        val existingChain = (advSnap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+        val supEmail = advSnap.getString("approverEmail").orEmpty()
+        val accEmail = accountingHeadEmail.trim().lowercase(Locale.ROOT).ifBlank {
+          advSnap.getString("accountingHeadEmail").orEmpty()
+        }.take(120)
+        val updatedChain = buildAdvanceChainEmails(
+          *(existingChain + listOf(requesterEmail, supEmail, actorEmail, accEmail)).toTypedArray(),
+        )
+
+        tx.update(
+          advRef,
+          mapOf(
+            "financeHeadEmail" to actorEmail.take(120),
+            "financeHeadName" to cleanName,
+            "financeSignatureDataUrl" to "",
+            "financeResolvedDateIso" to todayIso,
+            "financeComment" to cleanComment,
+            "financeApprovedAtMillis" to nowMs,
+            "accountingHeadEmail" to accEmail,
+            "transferReceiptDataUrl" to cleanReceipt,
+            "transferDateIso" to cleanTransferDate,
+            "transferNote" to cleanTransferNote,
+            "status" to ExpenseAdvanceStatus.APROBADA_FINANZAS_POR_ENVIAR.name,
+            "walletCredited" to true,
+            "walletTransactionId" to txId,
+            "chainEmails" to updatedChain,
+            "unreadRejectionForEmails" to emptyList<String>(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+
+        if (walletSnap.exists()) {
+          tx.update(
+            walletRef,
+            mapOf(
+              "balanceClp" to nextBal,
+              "totalCreditedClp" to nextCred,
+              "lastAdvanceId" to cleanId,
+              "lastTxId" to txId,
+              "lastMovementAtMillis" to nowMs,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+        } else {
+          tx.set(
+            walletRef,
+            mapOf(
+              "userId" to requesterUid,
+              "userEmail" to requesterEmail.take(120),
+              "balanceClp" to nextBal,
+              "totalCreditedClp" to nextCred,
+              "totalDebitedClp" to curDeb,
+              "lastAdvanceId" to cleanId,
+              "lastAuthId" to "",
+              "lastTxId" to txId,
+              "lastMovementAtMillis" to nowMs,
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+        }
+
+        tx.set(
+          txRef,
+          mapOf(
+            "id" to txId,
+            "walletUid" to requesterUid,
+            "type" to ExpenseWalletTransactionType.ANTICIPO_APROBADO.name,
+            "amountClp" to amount,
+            "balanceAfterClp" to nextBal,
+            "referenceId" to cleanId,
+            "projectName" to projectName,
+            "note" to reasonText.ifBlank { "Anticipo depositado y abonado por Finanzas" },
+            "actorEmail" to actorEmail.take(120),
+            "createdAtMillis" to nowMs,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+      }.await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -12477,11 +12691,9 @@ class TurbineWorkRepository(
   suspend fun finalizeAdvanceAsAccounting(
     advanceId: String,
     approve: Boolean,
-    comment: String,
-    accountingHeadName: String,
-    transferReceiptDataUrl: String = "",
-    transferDateIso: String = "",
-    transferNote: String = "",
+    accountingSignatureDataUrl: String = "",
+    comment: String = "",
+    accountingHeadName: String = "",
   ): Result<Unit> {
     runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
     val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
@@ -12492,30 +12704,29 @@ class TurbineWorkRepository(
     if (!approve && cleanComment.isBlank()) {
       return Result.failure(IllegalArgumentException("Ingresa el motivo del rechazo."))
     }
-    val cleanReceipt = transferReceiptDataUrl.trim().take(800_000)
-    if (approve && !isValidProofDataUrl(cleanReceipt)) {
-      return Result.failure(IllegalArgumentException("Debes adjuntar el comprobante de transferencia bancaria antes de acreditar el anticipo."))
+    val cleanSig = accountingSignatureDataUrl.trim().take(350_000)
+    if (approve && (!cleanSig.startsWith("data:image/png;base64,") || cleanSig.length <= 40)) {
+      return Result.failure(IllegalArgumentException("Se requiere la 3ra firma de Contabilidad para cerrar el anticipo."))
     }
     val path = "expenseAdvances/$cleanId"
     return try {
       val advRef = expenseAdvancesCollection().document(cleanId)
+      val snap = getDocumentCacheFirstOrNull(advRef)
+        ?: return Result.failure(IllegalStateException("No se encontró la solicitud."))
       val nowMs = System.currentTimeMillis()
       val todayIso = currentTodayDateKey()
       val cleanAccName = accountingHeadName.trim().ifBlank { actorEmail }.take(100)
-      val cleanTransferDate = sanitizeIsoDateKey(transferDateIso).ifBlank { todayIso }
-      val cleanTransferNote = transferNote.trim().take(300)
+
+      @Suppress("UNCHECKED_CAST")
+      val existingChain = (snap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+      val reqEmail = snap.getString("requesterEmail").orEmpty()
+      val supEmail = snap.getString("approverEmail").orEmpty()
+      val finEmail = snap.getString("financeHeadEmail").orEmpty()
+      val updatedChain = buildAdvanceChainEmails(
+        *(existingChain + listOf(reqEmail, supEmail, finEmail, actorEmail)).toTypedArray(),
+      )
 
       if (!approve) {
-        val snap = getDocumentCacheFirstOrNull(advRef)
-          ?: return Result.failure(IllegalStateException("No se encontró la solicitud."))
-        @Suppress("UNCHECKED_CAST")
-        val existingChain = (snap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
-        val reqEmail = snap.getString("requesterEmail").orEmpty()
-        val supEmail = snap.getString("approverEmail").orEmpty()
-        val finEmail = snap.getString("financeHeadEmail").orEmpty()
-        val updatedChain = buildAdvanceChainEmails(
-          *(existingChain + listOf(reqEmail, supEmail, finEmail, actorEmail)).toTypedArray(),
-        )
         val notifyEmails = updatedChain.filter { it != actorEmail }.ifEmpty {
           buildAdvanceChainEmails(reqEmail, supEmail, finEmail)
         }
@@ -12523,6 +12734,7 @@ class TurbineWorkRepository(
           mapOf(
             "accountingHeadEmail" to actorEmail.take(120),
             "accountingHeadName" to cleanAccName,
+            "accountingSignatureDataUrl" to "",
             "accountingResolvedDateIso" to todayIso,
             "accountingComment" to cleanComment,
             "rejectedByRole" to "Jefa de Contabilidad",
@@ -12531,136 +12743,38 @@ class TurbineWorkRepository(
             "status" to ExpenseAdvanceStatus.RECHAZADA_CONTABILIDAD.name,
             "chainEmails" to updatedChain,
             "unreadRejectionForEmails" to notifyEmails,
-            "walletCredited" to false,
+            "walletCredited" to (snap.getBoolean("walletCredited") ?: false),
             "updatedAt" to FieldValue.serverTimestamp(),
           )
         ).awaitQueued()
         return Result.success(Unit)
       }
 
-      db.runTransaction { tx ->
-        val advSnap = tx.get(advRef)
-        if (!advSnap.exists()) {
-          throw IllegalStateException("La solicitud de anticipo no existe.")
-        }
-        val curStatus = ExpenseAdvanceStatus.fromRaw(advSnap.getString("status").orEmpty())
-        if (curStatus == ExpenseAdvanceStatus.CONTABILIZADA_APROBADA && advSnap.getBoolean("walletCredited") == true) {
-          return@runTransaction
-        }
-        if (curStatus != ExpenseAdvanceStatus.ENVIADA_A_CONTABILIDAD) {
-          throw IllegalStateException("El anticipo debe estar en bandeja de Contabilidad para acreditarse.")
-        }
-        val requesterUid = advSnap.getString("requesterUid").orEmpty().trim()
-        val requesterEmail = advSnap.getString("requesterEmail").orEmpty().trim().lowercase(Locale.ROOT)
-        if (requesterUid.isBlank() || requesterEmail.isBlank()) {
-          throw IllegalStateException("El anticipo no tiene usuario solicitante válido.")
-        }
-        val amount = (advSnap.get("amount") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
-        if (amount <= 0.0) {
-          throw IllegalStateException("El monto del anticipo debe ser mayor a $0.")
-        }
-        val projectName = advSnap.getString("projectName").orEmpty().trim().take(120)
-        val reasonText = advSnap.getString("reason").orEmpty().trim().take(200)
-        val txId = "cred_$cleanId"
-        val walletRef = expenseWalletDoc(requesterUid)
-        val txRef = expenseWalletTransactionsCollection(requesterUid).document(txId)
+      val curStatus = ExpenseAdvanceStatus.fromRaw(snap.getString("status").orEmpty())
+      if (curStatus == ExpenseAdvanceStatus.CONTABILIZADA_APROBADA && snap.getBoolean("walletCredited") == true) {
+        return Result.success(Unit)
+      }
+      if (curStatus != ExpenseAdvanceStatus.ENVIADA_A_CONTABILIDAD) {
+        return Result.failure(IllegalStateException("El anticipo debe estar en bandeja de Contabilidad para firmarse y archivarse."))
+      }
+      if (snap.getBoolean("walletCredited") != true || !isValidProofDataUrl(snap.getString("transferReceiptDataUrl").orEmpty())) {
+        return Result.failure(IllegalStateException("El anticipo aún no cuenta con el comprobante de depósito acreditado por Finanzas."))
+      }
 
-        val walletSnap = tx.get(walletRef)
-        val existingTxSnap = tx.get(txRef)
-        if (existingTxSnap.exists()) {
-          throw IllegalStateException("Este anticipo ya fue acreditado anteriormente.")
-        }
-
-        val curBal = if (walletSnap.exists()) {
-          (walletSnap.get("balanceClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
-        } else 0.0
-        val curCred = if (walletSnap.exists()) {
-          (walletSnap.get("totalCreditedClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
-        } else 0.0
-        val curDeb = if (walletSnap.exists()) {
-          (walletSnap.get("totalDebitedClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
-        } else 0.0
-
-        val nextBal = curBal + amount
-        val nextCred = curCred + amount
-
-        @Suppress("UNCHECKED_CAST")
-        val existingChain = (advSnap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
-        val supEmail = advSnap.getString("approverEmail").orEmpty()
-        val finEmail = advSnap.getString("financeHeadEmail").orEmpty()
-        val updatedChain = buildAdvanceChainEmails(
-          *(existingChain + listOf(requesterEmail, supEmail, finEmail, actorEmail)).toTypedArray(),
+      advRef.update(
+        mapOf(
+          "accountingHeadEmail" to actorEmail.take(120),
+          "accountingHeadName" to cleanAccName,
+          "accountingSignatureDataUrl" to cleanSig,
+          "accountingResolvedDateIso" to todayIso,
+          "accountingComment" to cleanComment,
+          "accountingApprovedAtMillis" to nowMs,
+          "status" to ExpenseAdvanceStatus.CONTABILIZADA_APROBADA.name,
+          "chainEmails" to updatedChain,
+          "unreadRejectionForEmails" to emptyList<String>(),
+          "updatedAt" to FieldValue.serverTimestamp(),
         )
-
-        tx.update(
-          advRef,
-          mapOf(
-            "accountingHeadEmail" to actorEmail.take(120),
-            "accountingHeadName" to cleanAccName,
-            "accountingResolvedDateIso" to todayIso,
-            "accountingComment" to cleanComment,
-            "accountingApprovedAtMillis" to nowMs,
-            "transferReceiptDataUrl" to cleanReceipt,
-            "transferDateIso" to cleanTransferDate,
-            "transferNote" to cleanTransferNote,
-            "status" to ExpenseAdvanceStatus.CONTABILIZADA_APROBADA.name,
-            "walletCredited" to true,
-            "walletTransactionId" to txId,
-            "chainEmails" to updatedChain,
-            "unreadRejectionForEmails" to emptyList<String>(),
-            "updatedAt" to FieldValue.serverTimestamp(),
-          ),
-        )
-
-        if (walletSnap.exists()) {
-          tx.update(
-            walletRef,
-            mapOf(
-              "balanceClp" to nextBal,
-              "totalCreditedClp" to nextCred,
-              "lastAdvanceId" to cleanId,
-              "lastTxId" to txId,
-              "lastMovementAtMillis" to nowMs,
-              "updatedAt" to FieldValue.serverTimestamp(),
-            ),
-          )
-        } else {
-          tx.set(
-            walletRef,
-            mapOf(
-              "userId" to requesterUid,
-              "userEmail" to requesterEmail.take(120),
-              "balanceClp" to nextBal,
-              "totalCreditedClp" to nextCred,
-              "totalDebitedClp" to curDeb,
-              "lastAdvanceId" to cleanId,
-              "lastAuthId" to "",
-              "lastTxId" to txId,
-              "lastMovementAtMillis" to nowMs,
-              "createdAt" to FieldValue.serverTimestamp(),
-              "updatedAt" to FieldValue.serverTimestamp(),
-            ),
-          )
-        }
-
-        tx.set(
-          txRef,
-          mapOf(
-            "id" to txId,
-            "walletUid" to requesterUid,
-            "type" to ExpenseWalletTransactionType.ANTICIPO_APROBADO.name,
-            "amountClp" to amount,
-            "balanceAfterClp" to nextBal,
-            "referenceId" to cleanId,
-            "projectName" to projectName,
-            "note" to reasonText.ifBlank { "Anticipo aprobado y acreditado por Contabilidad" },
-            "actorEmail" to actorEmail.take(120),
-            "createdAtMillis" to nowMs,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp(),
-          ),
-        )
-      }.await()
+      ).awaitQueued()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e

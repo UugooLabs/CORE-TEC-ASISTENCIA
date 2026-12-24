@@ -72,15 +72,8 @@ class ExpenseDemoSandboxTest {
     assertEquals("SKIP-EMAIL", state.advance?.financeDispatchId)
     assertEquals(4, ExpenseDemoReducer.computeCurrentStep(state))
 
-    // Step 4: Finance signs (3rd sig) and sends to Accounting
-    state = ExpenseDemoReducer.financeApproveAdvance(state)
-    val accId = ExpenseDemoReducer.generateDemoDispatchId(isAdvance = true)
-    assertTrue(accId.startsWith("TEST-ANT-"))
-    state = ExpenseDemoReducer.markAdvanceSentToAccounting(state, dispatchId = accId)
-    assertEquals(5, ExpenseDemoReducer.computeCurrentStep(state))
-
-    // Step 5: Accounting attaches transfer proof & credits +$150,000 to Demo Wallet
-    state = ExpenseDemoReducer.accountingApproveAndCredit(
+    // Step 4: Finance attaches bank deposit proof (no signature) & credits +$150,000 to Demo Wallet
+    state = ExpenseDemoReducer.financeApproveAdvance(
       state = state,
       transferReceiptDataUrl = "data:image/jpeg;base64,PROOFTEST",
       transferDateIso = "2026-12-23",
@@ -89,6 +82,18 @@ class ExpenseDemoSandboxTest {
     assertEquals(150000.0, state.wallet.balanceClp, 0.01)
     assertEquals(150000.0, state.wallet.totalCreditedClp, 0.01)
     assertEquals("data:image/jpeg;base64,PROOFTEST", state.advance?.transferReceiptDataUrl)
+    val accId = ExpenseDemoReducer.generateDemoDispatchId(isAdvance = true)
+    assertTrue(accId.startsWith("TEST-ANT-"))
+    state = ExpenseDemoReducer.markAdvanceSentToAccounting(state, dispatchId = accId)
+    assertEquals(5, ExpenseDemoReducer.computeCurrentStep(state))
+
+    // Step 5: Accounting reviews deposit proof & stamps 3rd signature
+    state = ExpenseDemoReducer.accountingApproveAndCredit(
+      state = state,
+      todayIso = "2026-12-23",
+    )
+    assertEquals("CONTABILIZADA_APROBADA", state.advance?.status)
+    assertTrue(state.advance?.accountingSignatureDataUrl?.isNotBlank() == true)
     assertEquals(6, ExpenseDemoReducer.computeCurrentStep(state))
 
     // Step 6: Load 2 default sample items ($65,000 + $45,000 = $110,000)
@@ -157,21 +162,17 @@ class ExpenseDemoSandboxTest {
     assertEquals(40000.0, state.wallet.balanceClp, 0.01)
     assertEquals(110000.0, state.wallet.totalDebitedClp, 0.01)
 
-    // Worker signs & uploads return transfer proof -> Finanzas validates
+    // Worker signs & uploads return transfer proof -> passes DIRECTLY to Contabilidad Archivo (PENDIENTE_ARCHIVO)
     state = ExpenseDemoReducer.submitDemoReturnProof(
       state = state,
       returnReceiptDataUrl = "data:image/jpeg;base64,RETURNPROOF",
       returnDateIso = "2026-12-24",
     )
-    assertEquals("DEVOLUCION_ENVIADA_A_FINANZAS", state.report?.authStatus)
+    assertEquals("PENDIENTE_ARCHIVO", state.report?.authStatus)
     assertEquals("DEVOLUCION_ENVIADA", state.report?.returnStatus)
-
-    state = ExpenseDemoReducer.financeValidateDemoReturn(state)
-    assertEquals("APROBADA_FINANZAS_POR_ENVIAR", state.report?.authStatus)
-    assertEquals("DEVOLUCION_VALIDADA", state.report?.returnStatus)
     assertEquals("PENDIENTE_ARCHIVO", state.report?.accountingArchiveStatus)
 
-    // Step 9 -> Step 10: Finanzas sends PDF package to Contabilidad Archivo
+    // Step 9 -> Step 10: Send PDF package to Contabilidad Archivo
     state = ExpenseDemoReducer.markReportSentToArchive(state, dispatchId = rendId)
     assertEquals("PENDIENTE_ARCHIVO", state.report?.authStatus)
     assertEquals(10, ExpenseDemoReducer.computeCurrentStep(state))
@@ -185,9 +186,8 @@ class ExpenseDemoSandboxTest {
     // Rewind from Step 10 back to PENDIENTE_FINANZAS reverts wallet debit cleanly
     var rewound = ExpenseDemoReducer.rewindReportStep(state) // -> PENDIENTE_ARCHIVO
     assertEquals("PENDIENTE_ARCHIVO", rewound.report?.authStatus)
-    rewound = ExpenseDemoReducer.rewindReportStep(rewound) // -> APROBADA_FINANZAS_POR_ENVIAR
-    rewound = ExpenseDemoReducer.rewindReportStep(rewound) // -> DEVOLUCION_ENVIADA_A_FINANZAS
     rewound = ExpenseDemoReducer.rewindReportStep(rewound) // -> PENDIENTE_DEVOLUCION_TRABAJADOR
+    assertEquals("PENDIENTE_DEVOLUCION_TRABAJADOR", rewound.report?.authStatus)
     rewound = ExpenseDemoReducer.rewindReportStep(rewound) // -> PENDIENTE_FINANZAS (reverts debit)
     assertEquals("PENDIENTE_FINANZAS", rewound.report?.authStatus)
     assertEquals(false, rewound.report?.walletDebited)
@@ -256,11 +256,13 @@ class ExpenseDemoSandboxTest {
       val items = ExpenseDemoReducer.buildDefaultDemoItems(dateIso)
       var s = ExpenseDemoReducer.upsertDemoReport(state = stateIn, items = items, todayIso = dateIso)
         .copy(photos = dummyPhotos(items.size))
-      s = ExpenseDemoReducer.submitReportForApproval(s)
-      s = ExpenseDemoReducer.supervisorApproveReport(s)
-      assertEquals("", s.report?.rendicionNumber ?: "")
+      s = ExpenseDemoReducer.submitReportForApproval(s, todayIso = dateIso)
+      val assignedAtSubmit = s.report?.rendicionNumber.orEmpty()
+      assertTrue(assignedAtSubmit.startsWith("DEMO-REN-"))
+      s = ExpenseDemoReducer.supervisorApproveReport(s, todayIso = dateIso)
+      assertEquals(assignedAtSubmit, s.report?.rendicionNumber ?: "")
       s = ExpenseDemoReducer.markReportSentToAccounting(s, "SKIP-EMAIL")
-      assertEquals("", s.report?.rendicionNumber ?: "")
+      assertEquals(assignedAtSubmit, s.report?.rendicionNumber ?: "")
       return ExpenseDemoReducer.accountingApproveReport(s, todayIso = dateIso)
     }
 
@@ -268,10 +270,15 @@ class ExpenseDemoSandboxTest {
     assertEquals("DEMO-REN-2026-001", d.report?.rendicionNumber)
     assertEquals(1, d.demoRendicionSeqByYear["2026"])
 
-    // Rewind restores demo counter cleanly
-    val rewound = ExpenseDemoReducer.rewindReportStep(d)
-    assertEquals("", rewound.report?.rendicionNumber)
-    assertEquals(0, rewound.demoRendicionSeqByYear["2026"])
+    // Rewind all the way back to BORRADOR clears DEMO-REN-2026-001 & restores demo counter cleanly
+    var rw = ExpenseDemoReducer.rewindReportStep(d) // -> PENDIENTE_CONTABILIDAD
+    assertEquals("DEMO-REN-2026-001", rw.report?.rendicionNumber)
+    rw = ExpenseDemoReducer.rewindReportStep(rw) // -> APROBADA_SUPERVISOR_POR_ENVIAR
+    rw = ExpenseDemoReducer.rewindReportStep(rw) // -> PENDIENTE_SUPERVISOR
+    rw = ExpenseDemoReducer.rewindReportStep(rw) // -> BORRADOR
+    assertEquals("BORRADOR", rw.report?.authStatus)
+    assertEquals("", rw.report?.rendicionNumber)
+    assertEquals(0, rw.demoRendicionSeqByYear["2026"])
 
     // Second 2026 demo report -> DEMO-REN-2026-002
     var d2 = ExpenseDemoReducer.startNewReportKeepingWallet(d)

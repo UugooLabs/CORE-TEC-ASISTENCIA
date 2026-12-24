@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avance-wtg-pwa-v69';
+const CACHE_NAME = 'avance-wtg-pwa-v71';
 const MAP_TILE_CACHE_NAME = 'avance-map-tiles-v1';
 const APP_SHELL = [
   '/',

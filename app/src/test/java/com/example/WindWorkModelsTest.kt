@@ -4901,7 +4901,7 @@ Lote</t></si>
     assertEquals(20000.0, report.categoryTotals()[com.example.model.ExpenseCategory.MATERIALES_HERRAMIENTAS] ?: 0.0, 0.001)
 
     val subject = com.example.model.buildExpenseReportEmailSubject(report, "Rendición de Gastos")
-    assertEquals(true, subject.contains("Juan Pérez") && subject.contains("Parque Chiloé") && subject.contains("16-12-2026"))
+    assertEquals(true, subject.contains("Juan Pérez") && subject.contains("Parque Chiloé") && subject.contains("$65,000"))
     val body = com.example.model.buildExpenseReportEmailBody(report)
     assertEquals(true, body.contains("$65,000") && body.contains("$50,000") && body.contains("Combustible"))
 

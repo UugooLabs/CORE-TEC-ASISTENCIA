@@ -128,34 +128,162 @@ function sanitizeSafeId(raw) {
     .slice(0, 96);
 }
 
+function resolveStageTheme({ docType, advanceStage, rendicionStage, isRejected = false }) {
+  const isAdvance = docType === 'ANTICIPO';
+  const adv = String(advanceStage || '').trim().toLowerCase();
+  const ren = String(rendicionStage || '').trim().toLowerCase();
+
+  if (isRejected || adv.includes('reject') || ren.includes('reject') || ren.includes('observ')) {
+    return {
+      key: 'red',
+      headerBg: '#DC2626',
+      border: '#FCA5A5',
+      pillBg: '#FEE2E2',
+      pillText: '#991B1B',
+      amountColor: '#B91C1C',
+      stageBadge: isAdvance ? 'Anticipo Rechazado' : 'Rendición Observada',
+      shortStage: 'Observado',
+      requestKind: isAdvance ? 'Solicitud de Anticipo' : 'Rendición de Gastos',
+    };
+  }
+
+  if (
+    ren === 'accounting_archive' ||
+    ren === 'worker_return' ||
+    adv === 'accounting_closed'
+  ) {
+    const isReturnDone = ren === 'worker_return';
+    return {
+      key: 'green',
+      headerBg: '#15803D',
+      border: '#86EFAC',
+      pillBg: '#DCFCE7',
+      pillText: '#14532D',
+      amountColor: '#15803D',
+      stageBadge: isReturnDone
+        ? 'Devolución Completada · Para Archivo'
+        : 'Archivo Mensual · Cierre Contabilidad',
+      shortStage: isReturnDone ? 'Devolución Lista' : 'Archivo Mensual',
+      requestKind: isReturnDone ? 'Devolución de Saldo' : 'Rendición Mensual Cerrada',
+    };
+  }
+
+  if (
+    (isAdvance && (adv === 'finance' || adv === 'pending_finance')) ||
+    ren === 'finance_review' ||
+    ren === 'finance_return_request' ||
+    ren === 'finance_reimbursement'
+  ) {
+    const stageBadge = isAdvance
+      ? 'Pendiente Depósito Finanzas'
+      : ren === 'finance_return_request'
+        ? 'Solicitud de Devolución al Trabajador'
+        : ren === 'finance_reimbursement'
+          ? 'Reembolso Transferido · Finanzas'
+          : 'Revisión y Liquidación Finanzas';
+    const shortStage = isAdvance
+      ? 'Depositar'
+      : ren === 'finance_return_request'
+        ? 'Devolver Saldo'
+        : ren === 'finance_reimbursement'
+          ? 'Reembolso Listo'
+          : 'Revisar Finanzas';
+    return {
+      key: 'amber',
+      headerBg: '#D97706',
+      border: '#FCD34D',
+      pillBg: '#FEF3C7',
+      pillText: '#92400E',
+      amountColor: '#B45309',
+      stageBadge,
+      shortStage,
+      requestKind: isAdvance
+        ? 'Solicitud de Anticipo'
+        : ren === 'finance_return_request'
+          ? 'Solicitud de Devolución'
+          : ren === 'finance_reimbursement'
+            ? 'Comprobante de Reembolso'
+            : 'Rendición de Gastos',
+    };
+  }
+
+  const stageBadge = isAdvance
+    ? adv === 'accounting'
+      ? 'Para 3ra Firma Contabilidad (Depósito Listo)'
+      : 'En Revisión'
+    : ren === 'accounting_conform'
+      ? 'Para 3ra Firma Contabilidad'
+      : ren === 'supervisor_vb'
+        ? 'Revisión V°B° Supervisor'
+        : 'Revisión de Rendición';
+  const shortStage = isAdvance
+    ? adv === 'accounting'
+      ? '3ra Firma Contab.'
+      : 'Revisión'
+    : ren === 'accounting_conform'
+      ? '3ra Firma Contab.'
+      : ren === 'supervisor_vb'
+        ? 'V°B° Supervisor'
+        : 'Revisión';
+
+  return {
+    key: 'blue',
+    headerBg: '#1D4ED8',
+    border: '#93C5FD',
+    pillBg: '#DBEAFE',
+    pillText: '#1E3A8A',
+    amountColor: '#1D4ED8',
+    stageBadge,
+    shortStage,
+    requestKind: isAdvance ? 'Solicitud de Anticipo' : 'Rendición de Gastos',
+  };
+}
+
+function resolveDisplayAmount(docType, resumen = {}) {
+  const isAdvance = docType === 'ANTICIPO';
+  const rawItems = Array.isArray(resumen.items)
+    ? resumen.items
+    : Array.isArray(resumen.detalle)
+      ? resumen.detalle
+      : [];
+  const itemsSum = rawItems.reduce((acc, it) => acc + (Number(it?.amount ?? it?.monto) || 0), 0);
+  if (isAdvance) {
+    return Number(resumen.amount ?? resumen.totalAmount ?? resumen.montoTotal ?? 0) || 0;
+  }
+  const resolvedTotal = Number(resumen.totalAmount ?? resumen.montoTotal);
+  if (Number.isFinite(resolvedTotal) && resolvedTotal > 0) return resolvedTotal;
+  return itemsSum;
+}
+
 function buildEmailSubject(body) {
   const custom = String(body.asunto || '').trim();
   const idRendicion = body.idRendicion;
   const isDemo = Boolean(body.isDemo) || String(idRendicion || '').toUpperCase().startsWith('TEST-');
   const worker = String(body.nombreTrabajador || body.correoTrabajador || 'Trabajador').trim();
   const project = String(body.proyecto || 'General').trim();
-  const rendicionStage = String(body.rendicionStage || '').trim().toLowerCase();
-  const renNum = String(body.resumen?.rendicionNumber || '').trim();
+  const docType = String(body.docType || 'RENDICION').trim().toUpperCase() === 'ANTICIPO'
+    ? 'ANTICIPO'
+    : 'RENDICION';
+  const theme = resolveStageTheme({
+    docType,
+    advanceStage: body.advanceStage,
+    rendicionStage: body.rendicionStage,
+    isRejected: Boolean(body.resumen?.isRejected),
+  });
+  const displayAmt = resolveDisplayAmount(docType, body.resumen || {});
+  const amtText = displayAmt > 0 ? formatClp(displayAmt) : '';
+  const typeShort =
+    docType === 'ANTICIPO'
+      ? 'Anticipo'
+      : theme.key === 'green' && String(body.rendicionStage || '').toLowerCase() === 'worker_return'
+        ? 'Devolución'
+        : 'Rendición';
   let base;
   if (custom) {
-    base = custom.includes(idRendicion) ? custom : `[${idRendicion}] ${custom}`;
-  } else if (body.docType === 'ANTICIPO') {
-    const stageLabel =
-      body.advanceStage === 'accounting' ? 'Aprobado Finanzas' : 'Aprobado Supervisor';
-    base = `[${idRendicion}] Solicitud de anticipo (${stageLabel}) - ${worker} - ${project}`;
+    base = custom;
   } else {
-    const tag = renNum || idRendicion;
-    const stageText =
-      rendicionStage === 'finance_return_request'
-        ? 'Solicitud de devolución'
-        : rendicionStage === 'finance_reimbursement'
-          ? 'Comprobante de reembolso'
-          : rendicionStage === 'accounting_archive'
-            ? 'Archivo y cierre'
-            : rendicionStage === 'accounting_conform'
-              ? 'Conforme Contabilidad'
-              : 'Rendición de cuentas';
-    base = `[${tag}] ${stageText} - ${worker} - ${project}`;
+    const rightSide = [worker, project, amtText].filter(Boolean).join(' · ');
+    base = `${typeShort} · ${theme.shortStage} | ${rightSide}`;
   }
   if (isDemo && !base.toUpperCase().includes('[PRUEBA DEMO]')) {
     return `[PRUEBA DEMO] ${base}`;
@@ -175,44 +303,22 @@ function buildHtmlEmail({
   resumen = {},
   attachmentMode,
   storagePhotoLinks = [],
-  pdfCount = 0,
+  attachmentFileNames = [],
 }) {
   const isAdvance = docType === 'ANTICIPO';
-  const stageLow = String(rendicionStage || '').trim().toLowerCase();
-  const title = isAdvance
-    ? advanceStage === 'accounting'
-      ? 'Solicitud de Anticipo · Derivación a Contabilidad'
-      : 'Solicitud de Anticipo · Derivación a Finanzas'
-    : stageLow === 'finance_return_request'
-      ? 'Rendición de Cuentas · Solicitud de Devolución'
-      : stageLow === 'finance_reimbursement'
-        ? 'Rendición de Cuentas · Reembolso al Trabajador'
-        : stageLow === 'accounting_archive'
-          ? 'Rendición de Cuentas · Archivo y Cierre'
-          : stageLow === 'accounting_conform'
-            ? 'Rendición de Cuentas · Conforme Contabilidad'
-            : stageLow === 'supervisor_vb'
-              ? 'Rendición de Cuentas · V°B° Supervisor'
-              : 'Rendición de Cuentas Operacional';
+  const theme = resolveStageTheme({
+    docType,
+    advanceStage,
+    rendicionStage,
+    isRejected: Boolean(resumen.isRejected),
+  });
 
   const rawItems = Array.isArray(resumen.items)
     ? resumen.items
     : Array.isArray(resumen.detalle)
       ? resumen.detalle
       : [];
-  const items = rawItems.map((it) => ({
-    date: it?.date ?? it?.fecha ?? '',
-    vendor: it?.vendor ?? it?.provider ?? it?.merchant ?? it?.proveedor ?? '',
-    docType: it?.docType ?? it?.documentType ?? it?.tipoDoc ?? 'Documento',
-    category: it?.category ?? it?.categoria ?? '',
-    description: it?.description ?? it?.descripcion ?? '',
-    amount: Number(it?.amount ?? it?.monto) || 0,
-    isSwornDeclaration: Boolean(
-      it?.isSwornDeclaration ??
-        String(it?.docType ?? it?.documentType ?? '').toLowerCase().includes('sin boleta')
-    ),
-  }));
-  const itemsSum = items.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+  const itemsSum = rawItems.reduce((acc, it) => acc + (Number(it?.amount ?? it?.monto) || 0), 0);
   const resolvedTotalAmount = Number(
     resumen.totalAmount ?? resumen.montoTotal ?? (isAdvance ? resumen.amount : undefined)
   );
@@ -223,7 +329,7 @@ function buildHtmlEmail({
   const effectiveAdvanceAmount =
     Number(resumen.advanceAmount ?? resumen.anticipoAplicado ?? 0) || 0;
   const effectiveItemCount =
-    Number(resumen.itemCount ?? resumen.cantidadDocumentos) || items.length;
+    Number(resumen.itemCount ?? resumen.cantidadDocumentos) || rawItems.length;
   const rawDiff =
     resumen.differenceAmount !== undefined
       ? Number(resumen.differenceAmount)
@@ -235,178 +341,149 @@ function buildHtmlEmail({
       ? 'A reembolsar'
       : effectiveDiffAmount < 0
         ? 'Saldo a favor / devolver'
-        : 'Diferencia');
+        : 'Sin diferencia');
   const effectiveAdvanceRequestAmount =
     Number(resumen.amount ?? resumen.totalAmount ?? resumen.montoTotal ?? 0) || 0;
   const effectiveReason = String(resumen.reason ?? resumen.motivo ?? '').trim();
   const effectivePeriod =
-    [resumen.periodFrom, resumen.periodTo].filter(Boolean).join(' → ') ||
-    String(resumen.submissionDate || resumen.fecha || resumen.fechaSolicitud || '').trim() ||
-    (items.length > 0
-      ? [items[0].date, items[items.length - 1].date]
-          .filter(Boolean)
-          .filter((v, idx, arr) => arr.indexOf(v) === idx)
-          .join(' → ')
-      : '');
+    [resumen.periodFrom, resumen.periodTo].filter(Boolean).join(' al ') ||
+    String(resumen.submissionDate || resumen.fecha || resumen.fechaSolicitud || '').trim();
   const customMessage = String(
     resumen.customMessage ??
       resumen.message ??
       (typeof resumen.detalle === 'string' ? resumen.detalle : '')
   ).trim();
-  const itemsRowsHtml =
-    !isAdvance && items.length > 0
-      ? `
-        <h3 style="margin:20px 0 8px;font-size:14px;color:#0f3a25;">Detalle de documentos (${items.length})</h3>
-        <table width="100%" cellpadding="6" cellspacing="0" style="border-collapse:collapse;font-size:12.5px;border:1px solid #d1d5db;">
-          <thead>
-            <tr style="background:#f3f4f6;text-align:left;color:#111827;">
-              <th style="border-bottom:1px solid #d1d5db;">#</th>
-              <th style="border-bottom:1px solid #d1d5db;">Fecha</th>
-              <th style="border-bottom:1px solid #d1d5db;">Comercio / Categoría</th>
-              <th style="border-bottom:1px solid #d1d5db;text-align:right;">Monto</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${items
-              .slice(0, 60)
-              .map(
-                (it, idx) => `
-              <tr>
-                <td style="border-bottom:1px solid #e5e7eb;">${idx + 1}</td>
-                <td style="border-bottom:1px solid #e5e7eb;">${escapeHtml(it.date || '')}</td>
-                <td style="border-bottom:1px solid #e5e7eb;">
-                  <strong>${escapeHtml(it.vendor || it.docType || 'Documento')}</strong>
-                  ${
-                    it.isSwornDeclaration
-                      ? `<span style="display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;background:#fef3c7;color:#92400e;font-size:10.5px;font-weight:700;">Sin boleta · D.J.</span>`
-                      : ''
-                  }
-                  <div style="color:#4b5563;font-size:11.5px;">${escapeHtml(it.category || '')}${
-                    it.description ? ` · ${escapeHtml(it.description)}` : ''
-                  }</div>
-                </td>
-                <td style="border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;">${escapeHtml(
-                  formatClp(it.amount)
-                )}</td>
-              </tr>`
-              )
-              .join('')}
-          </tbody>
-        </table>`
+  const renNum = String(resumen.rendicionNumber || '').trim();
+
+  const mainAmount = isAdvance ? effectiveAdvanceRequestAmount : effectiveTotalAmount;
+  const whatIsItText = isAdvance
+    ? [effectiveReason || 'Solicitud de fondos por rendir', effectivePeriod ? `Fecha: ${effectivePeriod}` : '']
+        .filter(Boolean)
+        .join(' · ')
+    : [
+        theme.requestKind,
+        effectivePeriod ? `Período ${effectivePeriod}` : '',
+        effectiveItemCount > 0 ? `${effectiveItemCount} doc.` : '',
+        effectiveReason || '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+  const amountSubnote = isAdvance
+    ? advanceStage === 'accounting'
+      ? 'Comprobante de transferencia adjunto en PDF'
+      : 'Pendiente de revisión y depósito'
+    : effectiveAdvanceAmount > 0 || effectiveDiffAmount !== 0
+      ? `Anticipo ${formatClp(effectiveAdvanceAmount)} · ${effectiveDiffLabel}: ${formatClp(Math.abs(effectiveDiffAmount))}`
+      : `${effectiveItemCount} documento(s) rendido(s)`;
+
+  const attachedFilesListHtml =
+    attachmentFileNames.length > 0
+      ? `<div style="margin-top:16px;padding:12px 14px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;">
+           <div style="font-size:11.5px;font-weight:700;color:#475569;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:6px;">
+             Documentos PDF adjuntos (${attachmentFileNames.length})
+           </div>
+           <div style="font-size:12.5px;color:#1e293b;line-height:1.55;">
+             ${attachmentFileNames.map((fn) => `• ${escapeHtml(fn)}`).join('<br/>')}
+           </div>
+         </div>`
       : '';
 
   const linksSectionHtml =
     attachmentMode === 'STORAGE_LINKS' && storagePhotoLinks.length > 0
-      ? `
-        <div style="margin-top:18px;padding:12px 14px;border-radius:8px;background:#fffbeb;border:1px solid #fcd34d;">
-          <div style="font-weight:700;font-size:13px;color:#92400e;margin-bottom:6px;">
-            Documentos y respaldos mediante enlace seguro (paquete >= 18 MB)
-          </div>
-          <div style="font-size:12px;color:#78350f;margin-bottom:8px;">
-            ${
-              pdfCount > 0
-                ? 'Se adjuntaron los PDF principales al correo. Descarga los documentos complementarios desde estos enlaces:'
-                : 'Se adjuntó la planilla al correo. Descarga los respaldos desde estos enlaces:'
-            }
-          </div>
-          <ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.6;">
-            ${storagePhotoLinks
-              .map(
-                (lk) =>
-                  `<li><a href="${escapeHtml(lk.url)}" style="color:#047857;font-weight:600;">${escapeHtml(
-                    lk.fileName
-                  )}</a></li>`
-              )
-              .join('')}
-          </ul>
-        </div>`
+      ? `<div style="margin-top:14px;padding:12px 14px;border-radius:10px;background:#fffbeb;border:1px solid #fcd34d;">
+           <div style="font-weight:700;font-size:12.5px;color:#92400e;margin-bottom:6px;">
+             Enlaces directos a archivos complementarios (&ge; 18 MB)
+           </div>
+           <ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.6;">
+             ${storagePhotoLinks
+               .map(
+                 (lk) =>
+                   `<li><a href="${escapeHtml(lk.url)}" style="color:#15803d;font-weight:600;">${escapeHtml(
+                     lk.fileName
+                   )}</a></li>`
+               )
+               .join('')}
+           </ul>
+         </div>`
       : '';
 
   return `<!DOCTYPE html>
 <html lang="es">
-<body style="margin:0;padding:16px;background:#f4f7f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;">
-  <div style="max-width:640px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid ${isDemo ? '#f59e0b' : '#d1fae5'};">
+<body style="margin:0;padding:18px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;border:2px solid ${isDemo ? '#f59e0b' : theme.border};box-shadow:0 6px 24px rgba(15,23,42,0.08);">
     ${
       isDemo
-        ? `<div style="background:#fef3c7;color:#92400e;padding:10px 18px;font-size:12px;font-weight:700;border-bottom:1px solid #fcd34d;">
+        ? `<div style="background:#fef3c7;color:#92400e;padding:10px 20px;font-size:12px;font-weight:700;border-bottom:1px solid #fcd34d;">
              🧪 MODO TEST / SIMULACIÓN DEMO · Correo real de verificación (sin impacto en registros contables reales)
            </div>`
         : ''
     }
-    <div style="background:#2E6B3E;color:#ffffff;padding:18px 20px;">
-      <div style="font-size:11px;letter-spacing:0.06em;text-transform:uppercase;opacity:0.9;">CORE-TEC SpA · ${isAdvance ? 'ADM-FO-06 v02' : 'ADM-FO-04 v02'} · ${isDemo ? 'Envío Real · Modo Test' : 'Envío Automático'}</div>
-      <h2 style="margin:4px 0 0;font-size:18px;line-height:1.3;">${escapeHtml(title)}</h2>
-      <div style="margin-top:8px;display:inline-block;padding:3px 10px;border-radius:999px;background:rgba(255,255,255,0.18);font-size:12px;font-weight:700;">
-        ID ${escapeHtml(idRendicion)}
+    <div style="background:${theme.headerBg};color:#ffffff;padding:22px 24px;">
+      <div style="display:inline-block;padding:4px 12px;border-radius:999px;background:rgba(255,255,255,0.2);font-size:11.5px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">
+        ${escapeHtml(theme.stageBadge)}
       </div>
+      <h1 style="margin:10px 0 0;font-size:23px;line-height:1.25;font-weight:800;">
+        ${escapeHtml(theme.requestKind)}
+      </h1>
+    </div>
+
+    <div style="padding:24px;">
+      <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:18px 20px;margin-bottom:18px;">
+        <div style="font-size:11.5px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.05em;">
+          Monto
+        </div>
+        <div style="margin-top:4px;font-size:32px;line-height:1.1;font-weight:800;color:${theme.amountColor};">
+          ${escapeHtml(formatClp(mainAmount))}
+        </div>
+        <div style="margin-top:6px;font-size:13px;color:#475569;font-weight:500;">
+          ${escapeHtml(amountSubnote)}
+        </div>
+      </div>
+
+      <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
+        <tr>
+          <td style="padding:10px 0;border-bottom:1px solid #e2e8f0;">
+            <div style="font-size:11.5px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.04em;">Nombre</div>
+            <div style="margin-top:3px;font-size:17px;font-weight:700;color:#0f172a;">${escapeHtml(
+              nombreTrabajador || correoTrabajador
+            )}</div>
+            <div style="font-size:12px;color:#64748b;">${escapeHtml(correoTrabajador)}</div>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:10px 0;border-bottom:1px solid #e2e8f0;">
+            <div style="font-size:11.5px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.04em;">Proyecto</div>
+            <div style="margin-top:3px;font-size:17px;font-weight:700;color:#0f172a;">${escapeHtml(
+              proyecto || 'General'
+            )}</div>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:10px 0;">
+            <div style="font-size:11.5px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.04em;">¿De qué es la solicitud?</div>
+            <div style="margin-top:3px;font-size:15px;font-weight:600;color:#1e293b;line-height:1.4;">${escapeHtml(
+              whatIsItText
+            )}</div>
+          </td>
+        </tr>
+      </table>
+
       ${
-        String(resumen.rendicionNumber || '').trim()
-          ? `<div style="margin-top:8px;margin-left:6px;display:inline-block;padding:3px 10px;border-radius:999px;background:#E2EFDA;color:#1F4E2B;font-size:12px;font-weight:700;">
-               N° ${escapeHtml(String(resumen.rendicionNumber || '').trim())}
+        customMessage
+          ? `<div style="margin-top:14px;padding:12px 14px;border-radius:10px;background:${theme.pillBg};border-left:4px solid ${theme.headerBg};font-size:13px;color:${theme.pillText};white-space:pre-line;">
+               ${escapeHtml(customMessage)}
              </div>`
           : ''
       }
-    </div>
-    <div style="padding:18px 20px;">
-      <table width="100%" cellpadding="5" cellspacing="0" style="font-size:13px;border-collapse:collapse;">
-        ${
-          !isAdvance && String(resumen.rendicionNumber || '').trim()
-            ? `<tr><td style="color:#6b7280;width:165px;">N° de rendición:</td><td><strong style="color:#0B3D91;font-size:14px;">${escapeHtml(
-                String(resumen.rendicionNumber || '').trim()
-              )}</strong></td></tr>`
-            : ''
-        }
-        <tr><td style="color:#6b7280;width:165px;">Trabajador:</td><td><strong>${escapeHtml(
-          nombreTrabajador || correoTrabajador
-        )}</strong> (${escapeHtml(correoTrabajador)})</td></tr>
-        ${
-          resumen.workerRut
-            ? `<tr><td style="color:#6b7280;">RUT / Cargo:</td><td>${escapeHtml(
-                [resumen.workerRut, resumen.workerRole].filter(Boolean).join(' · ')
-              )}</td></tr>`
-            : ''
-        }
-        <tr><td style="color:#6b7280;">Proyecto:</td><td><strong>${escapeHtml(
-          proyecto || 'General'
-        )}</strong></td></tr>
-        ${
-          isAdvance
-            ? `${
-                effectivePeriod
-                  ? `<tr><td style="color:#6b7280;">Fecha solicitud:</td><td>${escapeHtml(
-                      effectivePeriod
-                    )}</td></tr>`
-                  : ''
-              }
-               <tr><td style="color:#6b7280;">Monto solicitado:</td><td><strong style="color:#2E6B3E;font-size:15px;">${escapeHtml(
-                formatClp(effectiveAdvanceRequestAmount)
-              )}</strong></td></tr>
-               <tr><td style="color:#6b7280;">Motivo:</td><td>${escapeHtml(effectiveReason)}</td></tr>`
-            : `<tr><td style="color:#6b7280;">Período / Fecha:</td><td>${escapeHtml(
-                effectivePeriod
-              )}</td></tr>
-               <tr><td style="color:#6b7280;">Total rendido:</td><td><strong style="color:#2E6B3E;font-size:15px;">${escapeHtml(
-                 formatClp(effectiveTotalAmount)
-               )}</strong> (${effectiveItemCount} doc.)</td></tr>
-               <tr><td style="color:#6b7280;">Anticipo / Saldo:</td><td>${escapeHtml(
-                 formatClp(effectiveAdvanceAmount)
-               )} · ${escapeHtml(effectiveDiffLabel)}: <strong>${escapeHtml(
-                 formatClp(Math.abs(effectiveDiffAmount))
-               )}</strong></td></tr>`
-        }
-      </table>
-      ${
-        customMessage
-          ? `<div style="margin-top:14px;padding:10px 12px;background:#f8fafc;border-left:3px solid #397a50;font-size:12.5px;white-space:pre-line;">${escapeHtml(
-              customMessage
-            )}</div>`
-          : ''
-      }
-      ${itemsRowsHtml}
+
+      ${attachedFilesListHtml}
       ${linksSectionHtml}
-      <p style="margin:20px 0 0;font-size:11.5px;color:#6b7280;">
-        Enviado automáticamente desde Avance WTG (ADM-PR-02) con copia CC al remitente (${escapeHtml(correoTrabajador)}).
-      </p>
+
+      <div style="margin-top:20px;padding-top:12px;border-top:1px solid #e2e8f0;font-size:11.5px;color:#64748b;line-height:1.5;">
+        ${renNum ? `<span>N° de rendición: ${escapeHtml(renNum)}</span> · ` : ''}<span>Ref: ${escapeHtml(idRendicion)}</span><br/>
+        Enviado automáticamente desde Avance WTG con copia CC al remitente (${escapeHtml(correoTrabajador)}).
+      </div>
     </div>
   </div>
 </body>
@@ -702,7 +779,7 @@ function createSendRendicionHandler(overrides = {}) {
       resumen: body.resumen || {},
       attachmentMode,
       storagePhotoLinks,
-      pdfCount: pdfsResolved.length,
+      attachmentFileNames: attachments.map((a) => a.filename),
     });
 
     const resendClient = overrides.createResendClient
@@ -855,6 +932,7 @@ const handler = createSendRendicionHandler();
 handler.createSendRendicionHandler = createSendRendicionHandler;
 handler.RESEND_ATTACHMENT_LIMIT_BYTES = RESEND_ATTACHMENT_LIMIT_BYTES;
 handler.buildEmailSubject = buildEmailSubject;
+handler.resolveStageTheme = resolveStageTheme;
 handler.normalizeEmailList = normalizeEmailList;
 
 module.exports = handler;

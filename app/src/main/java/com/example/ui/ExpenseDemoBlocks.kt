@@ -48,11 +48,14 @@ import com.example.model.DemoRejectionNotice
 import com.example.model.DemoWalletState
 import com.example.model.EmailDispatchStatus
 import com.example.model.ExpenseDemoState
+import com.example.model.ExpenseMonthClassification
 import com.example.model.ExpenseReportItem
 import com.example.model.OutboxDispatchItem
+import com.example.model.classifyExpenseItemMonth
 import com.example.model.computeWalletApplication
+import com.example.model.extractExpensePeriodMonth
 import com.example.model.formatClpCurrency
-import com.example.model.isExpenseItemOutOfCycle
+import com.example.model.formatExpensePeriodMonthLabel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -191,12 +194,12 @@ internal fun DemoAdvanceBlockCard(
   onRejectStage: (String) -> Unit,
   onSendToFinance: () -> Unit,
   onSkipFinanceEmail: () -> Unit,
-  onFinanceApproveQuick: () -> Unit,
-  onFinanceApproveDraw: () -> Unit,
+  onFinanceApproveWithProof: () -> Unit,
+  onFinanceApproveQuickProof: () -> Unit,
   onSendToAccounting: () -> Unit,
   onSkipAccountingEmail: () -> Unit,
-  onAccountingApproveWithProof: () -> Unit,
-  onAccountingApproveQuickProof: () -> Unit,
+  onAccountingApproveQuick: () -> Unit,
+  onAccountingApproveDraw: () -> Unit,
   onPreviewAdvancePdf: () -> Unit,
 ) {
   val adv = demo.advance
@@ -293,7 +296,7 @@ internal fun DemoAdvanceBlockCard(
               style = MaterialTheme.typography.bodySmall,
             )
             Text(
-              text = "Firmas: Trabajador ✓ · Sup. ${if (adv.approverSignatureDataUrl.isNotBlank()) "✓" else "⏳"} · Fin. ${if (adv.financeSignatureDataUrl.isNotBlank()) "✓" else "⏳"} · Comprobante ${if (adv.transferReceiptDataUrl.isNotBlank()) "✓" else "⏳"}",
+              text = "Cadena: Trabajador ✓ · Sup. ${if (adv.approverSignatureDataUrl.isNotBlank()) "✓" else "⏳"} · Depósito Fin. ${if (adv.transferReceiptDataUrl.isNotBlank()) "✓" else "⏳"} · Contab. (3ª Firma) ${if (adv.accountingSignatureDataUrl.isNotBlank()) "✓" else "⏳"}",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.primary,
             )
@@ -362,7 +365,7 @@ internal fun DemoAdvanceBlockCard(
           }
           "ENVIADA_A_FINANZAS" -> {
             Text(
-              text = "Paso 4 · Rol Jefa de Finanzas: estampa la 3ª firma o simula rechazo.",
+              text = "Paso 4 · Rol Jefa de Finanzas (sin firma): aprueba, sube el comprobante de depósito bancario y abona de inmediato +${formatClpCurrency(adv.amount)} a tu Billetera Demo.",
               style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(
@@ -370,13 +373,13 @@ internal fun DemoAdvanceBlockCard(
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Button(
-                onClick = onFinanceApproveQuick,
+                onClick = onFinanceApproveWithProof,
                 modifier = Modifier.testTag("demo_fin_approve_adv_button"),
               ) {
-                Text("4a. Firmar Finanzas (3ª firma)")
+                Text("4a. Subir Comprobante y Abonar +${formatClpCurrency(adv.amount)}")
               }
-              OutlinedButton(onClick = onFinanceApproveDraw) {
-                Text("Dibujar 3ª firma")
+              OutlinedButton(onClick = onFinanceApproveQuickProof) {
+                Text("Abonar c/ comprobante demo")
               }
               OutlinedButton(
                 onClick = { onRejectStage("FINANZAS") },
@@ -388,7 +391,7 @@ internal fun DemoAdvanceBlockCard(
           }
           "APROBADA_FINANZAS_POR_ENVIAR" -> {
             Text(
-              text = "Paso 4b · Envía PDF ADM-FO-06 (3 firmas) a Contabilidad o salta el correo para avanzar rápido.",
+              text = "Paso 4b · Anticipo ya abonado (+${formatClpCurrency(adv.amount)}). Envía PDF ADM-FO-06 + comprobante a Contabilidad para la 3ª firma o salta el correo.",
               style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(
@@ -402,7 +405,7 @@ internal fun DemoAdvanceBlockCard(
               ) {
                 Icon(Icons.Rounded.Send, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("4b. Enviar PDF a Contabilidad")
+                Text("4b. Enviar PDF + Depósito a Contabilidad")
               }
               OutlinedButton(
                 onClick = onSkipAccountingEmail,
@@ -421,7 +424,7 @@ internal fun DemoAdvanceBlockCard(
           }
           "ENVIADA_A_CONTABILIDAD" -> {
             Text(
-              text = "Paso 5 · Rol Contabilidad: adjunta el comprobante de transferencia bancaria para aprobar y abonar +${formatClpCurrency(adv.amount)} a tu Billetera Demo.",
+              text = "Paso 5 · Rol Contabilidad: revisa el comprobante de depósito de Finanzas y estampa la 3ª firma manuscrita para contabilizar.",
               style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(
@@ -429,13 +432,13 @@ internal fun DemoAdvanceBlockCard(
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Button(
-                onClick = onAccountingApproveWithProof,
+                onClick = onAccountingApproveQuick,
                 modifier = Modifier.testTag("demo_acc_credit_button"),
               ) {
-                Text("5. Adjuntar Comprobante y Abonar +${formatClpCurrency(adv.amount)}")
+                Text("5. Firmar Contabilidad (3ª firma)")
               }
-              OutlinedButton(onClick = onAccountingApproveQuickProof) {
-                Text("Abonar c/ comprobante demo")
+              OutlinedButton(onClick = onAccountingApproveDraw) {
+                Text("Dibujar 3ª firma")
               }
               OutlinedButton(
                 onClick = { onRejectStage("CONTABILIDAD") },
@@ -451,7 +454,7 @@ internal fun DemoAdvanceBlockCard(
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Text(
-                text = "✅ Anticipo contabilizado con comprobante en página 2 del PDF ADM-FO-06 y abonado a tu Billetera Demo.",
+                text = "✅ Anticipo contabilizado con 3 firmas (Trabajador, Supervisor, Contabilidad) y comprobante de depósito en página 2 del PDF ADM-FO-06.",
                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.primary,
               )
@@ -488,6 +491,7 @@ internal fun DemoReportBlockCard(
   onSendReportToAccounting: () -> Unit,
   onSkipReportAccountingEmail: () -> Unit,
   onAccountingApproveReport: () -> Unit,
+  onAccountingApproveReportDraw: () -> Unit,
   onSendReportToFinance: () -> Unit,
   onSkipReportFinanceEmail: () -> Unit,
   onFinanceApproveExactOrKeep: () -> Unit,
@@ -496,7 +500,6 @@ internal fun DemoReportBlockCard(
   onFinanceApproveQuickReimbursement: () -> Unit,
   onWorkerReturnWithProof: () -> Unit,
   onWorkerReturnQuick: () -> Unit,
-  onFinanceValidateReturn: () -> Unit,
   onSendPackageToArchive: () -> Unit,
   onSkipArchiveEmail: () -> Unit,
   onAccountingArchiveAndClose: () -> Unit,
@@ -512,7 +515,15 @@ internal fun DemoReportBlockCard(
   val itemCount = rep?.items?.size ?: 0
   val hasRequiredPhotos = itemCount > 0 && demo.photos.size >= itemCount
   val swornCount = rep?.items?.count { it.isSwornDeclaration || !it.hasReceipt } ?: 0
-  val outOfCycleCount = rep?.items?.count { isExpenseItemOutOfCycle(it.date, rep.periodFrom, rep.periodTo) } ?: 0
+  val priorMonthCount = rep?.items?.count {
+    classifyExpenseItemMonth(it.date, rep.periodFrom, rep.periodTo) == ExpenseMonthClassification.PRIOR_MONTH_DELAYED
+  } ?: 0
+  val futureMonthCount = rep?.items?.count {
+    classifyExpenseItemMonth(it.date, rep.periodFrom, rep.periodTo) == ExpenseMonthClassification.FUTURE_MONTH_BLOCKED
+  } ?: 0
+  val periodMonthLabel = rep?.let {
+    formatExpensePeriodMonthLabel(extractExpensePeriodMonth(it.periodFrom, it.periodTo))
+  }.orEmpty()
 
   Card(
     shape = RoundedCornerShape(18.dp),
@@ -600,11 +611,17 @@ internal fun DemoReportBlockCard(
 
       if (rep != null && rep.items.isNotEmpty()) {
         rep.items.forEachIndexed { idx, it ->
-          val outOfCycle = isExpenseItemOutOfCycle(it.date, rep.periodFrom, rep.periodTo)
+          val monthCls = classifyExpenseItemMonth(it.date, rep.periodFrom, rep.periodTo)
+          val flaggedDate = monthCls != ExpenseMonthClassification.IN_MONTH
+          val dateTag = when (monthCls) {
+            ExpenseMonthClassification.PRIOR_MONTH_DELAYED -> " (MES ANTERIOR · ATRASO)"
+            ExpenseMonthClassification.FUTURE_MONTH_BLOCKED -> " (MES POSTERIOR BLOQUEADO)"
+            ExpenseMonthClassification.IN_MONTH -> ""
+          }
           val isDj = it.isSwornDeclaration || !it.hasReceipt
           Surface(
             shape = RoundedCornerShape(10.dp),
-            color = if (outOfCycle) {
+            color = if (flaggedDate) {
               MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
             } else {
               MaterialTheme.colorScheme.surfaceVariant
@@ -624,9 +641,9 @@ internal fun DemoReportBlockCard(
                   style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                 )
                 Text(
-                  text = "${it.date}${if (outOfCycle) " (FUERA DE FECHA)" else ""} · ${it.category} · ${it.description.ifBlank { "Sin descripción" }}",
+                  text = "${it.date}$dateTag · ${it.category} · ${it.description.ifBlank { "Sin descripción" }}",
                   style = MaterialTheme.typography.bodySmall,
-                  color = if (outOfCycle) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                  color = if (flaggedDate) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
                   text = "${formatClpCurrency(it.amount)} · ${if (isDj) "Declaración Jurada (DJ)" else "Con respaldo tributario"}",
@@ -692,20 +709,30 @@ internal fun DemoReportBlockCard(
               text = if (rep.walletDebited) {
                 "Descuento aplicado por Finanzas (Etapa 6)"
               } else {
-                "Proyección ADM-PR-02 (N° DEMO-REN en Paso 8 Contabilidad · Descuento en Paso 9 Finanzas)"
+                "Proyección ADM-PR-02 (DEMO-REN al enviar · Contabilidad 3ª firma · Descuento en Finanzas)"
               },
               style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
             )
-            if (swornCount > 0 || outOfCycleCount > 0) {
+            if (periodMonthLabel.isNotBlank()) {
               Text(
-                text = "Alertas Contabilidad: $swornCount DJ · $outOfCycleCount fecha fuera de ciclo",
+                text = "Mes a rendir (mes completo): $periodMonthLabel (${rep.periodFrom} al ${rep.periodTo})",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+            }
+            if (swornCount > 0 || priorMonthCount > 0 || futureMonthCount > 0) {
+              Text(
+                text = buildString {
+                  append("Alertas Contabilidad: $swornCount DJ · $priorMonthCount mes anterior (atraso)")
+                  if (futureMonthCount > 0) append(" · $futureMonthCount mes posterior BLOQUEADO")
+                },
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.error,
               )
             }
             if (rep.rendicionNumber.isNotBlank()) {
               Text(
-                text = "N° de rendición Demo (Etapa 5): ${rep.rendicionNumber} (aislado, no consume REN-AAAA-NNN reales)",
+                text = "N° de rendición Demo (asignado al enviar): ${rep.rendicionNumber} (aislado, no consume REN reales)",
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.ExtraBold),
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.testTag("demo_assigned_rendicion_number"),
@@ -720,7 +747,7 @@ internal fun DemoReportBlockCard(
               style = MaterialTheme.typography.bodySmall,
             )
             Text(
-              text = "Cadena: Trab. ${if (rep.workerSignatureDataUrl.isNotBlank()) "✓" else "⏳"} → Sup. ${if (rep.approverSignatureDataUrl.isNotBlank()) "✓" else "⏳"} → Contab. ${if (rep.accountingStatus == "CONFORME_CONTABILIDAD") "✓" else "⏳"} → Fin. ${if (rep.financeSignatureDataUrl.isNotBlank()) "✓" else "⏳"} → Archivo ${if (rep.accountingArchiveStatus == "ARCHIVADA_CERRADA") "✓" else "⏳"}",
+              text = "Cadena: Trab. ${if (rep.workerSignatureDataUrl.isNotBlank()) "✓" else "⏳"} → Sup. ${if (rep.approverSignatureDataUrl.isNotBlank()) "✓" else "⏳"} → Contab. (3ª) ${if (rep.accountingSignatureDataUrl.isNotBlank()) "✓" else "⏳"} → Fin. ${if (rep.financeStatus == "APROBADA_FINANZAS") "✓" else "⏳"} → Archivo ${if (rep.accountingArchiveStatus == "ARCHIVADA_CERRADA") "✓" else "⏳"}",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.primary,
             )
@@ -770,14 +797,14 @@ internal fun DemoReportBlockCard(
             ) {
               Button(
                 onClick = onSubmitWorkerReportQuick,
-                enabled = hasRequiredPhotos,
+                enabled = hasRequiredPhotos && futureMonthCount == 0,
                 modifier = Modifier.testTag("demo_submit_report_button"),
               ) {
-                Text("6b. Firmar y Enviar a Supervisor")
+                Text("6b. Enviar y Asignar DEMO-REN")
               }
               OutlinedButton(
                 onClick = onSubmitWorkerReportDraw,
-                enabled = hasRequiredPhotos,
+                enabled = hasRequiredPhotos && futureMonthCount == 0,
               ) {
                 Text("Dibujar firma")
               }
@@ -845,7 +872,7 @@ internal fun DemoReportBlockCard(
           }
           rep.authStatus == "PENDIENTE_CONTABILIDAD" -> {
             Text(
-              text = "Paso 8a · Rol Contabilidad (Etapa 5): valida documentos y DJ, aprueba Conforme y asigna correlativo aislado DEMO-REN-AAAA-NNN (sin descontar billetera todavía).",
+              text = "Paso 8a · Rol Contabilidad (Etapa 5): valida documentos, fechas y DJ, y estampa la 3ª firma manuscrita (sin descontar billetera todavía).",
               style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(
@@ -856,7 +883,10 @@ internal fun DemoReportBlockCard(
                 onClick = onAccountingApproveReport,
                 modifier = Modifier.testTag("demo_approve_report_acc_button"),
               ) {
-                Text("8a. Contabilidad Conforme + Asignar DEMO-REN")
+                Text("8a. Contabilidad Conforme (3ª firma)")
+              }
+              OutlinedButton(onClick = onAccountingApproveReportDraw) {
+                Text("Dibujar 3ª firma")
               }
               OutlinedButton(
                 onClick = { onRejectReportStage("CONTABILIDAD") },
@@ -869,7 +899,7 @@ internal fun DemoReportBlockCard(
           }
           rep.authStatus == "CONFORME_CONTABILIDAD_POR_ENVIAR" -> {
             Text(
-              text = "Paso 8b · Envía la rendición con ${rep.rendicionNumber} en PDF a Jefa de Finanzas o salta el correo.",
+              text = "Paso 8b · Envía la rendición con ${rep.rendicionNumber} (3 firmas en PDF) a Jefa de Finanzas o salta el correo.",
               style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(
@@ -902,7 +932,7 @@ internal fun DemoReportBlockCard(
           }
           rep.authStatus == "PENDIENTE_FINANZAS" -> {
             Text(
-              text = "Paso 9 · Rol Jefa de Finanzas (Etapas 6-7): firma la aprobación final, descuenta -${formatClpCurrency(walletApp.appliedFromWallet)} de la Billetera Demo y resuelve la liquidación.",
+              text = "Paso 9 · Rol Jefa de Finanzas (sin firma): aprueba la liquidación, descuenta -${formatClpCurrency(walletApp.appliedFromWallet)} de la Billetera Demo y resuelve reembolso / devolución.",
               style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(
@@ -915,7 +945,7 @@ internal fun DemoReportBlockCard(
                     onClick = onFinanceApproveWithReimbursementProof,
                     modifier = Modifier.testTag("demo_approve_report_fin_button"),
                   ) {
-                    Text("9. Firmar Finanzas + Adjuntar Reembolso (-${formatClpCurrency(walletApp.appliedFromWallet)})")
+                    Text("9. Aprobar Finanzas + Adjuntar Reembolso (-${formatClpCurrency(walletApp.appliedFromWallet)})")
                   }
                   OutlinedButton(onClick = onFinanceApproveQuickReimbursement) {
                     Text("Aprobar c/ comprobante demo")
@@ -940,7 +970,7 @@ internal fun DemoReportBlockCard(
                     onClick = onFinanceApproveExactOrKeep,
                     modifier = Modifier.testTag("demo_approve_report_fin_button"),
                   ) {
-                    Text("9. Firmar Finanzas y Descontar (-${formatClpCurrency(walletApp.appliedFromWallet)})")
+                    Text("9. Aprobar Finanzas y Descontar (-${formatClpCurrency(walletApp.appliedFromWallet)})")
                   }
                 }
               }
@@ -955,7 +985,7 @@ internal fun DemoReportBlockCard(
           }
           rep.authStatus == "PENDIENTE_DEVOLUCION_TRABAJADOR" -> {
             Text(
-              text = "Paso 9c · Rol Trabajador (Devolución Etapa 7): firma el formulario de devolución y adjunta comprobante bancario por ${formatClpCurrency(rep.returnRequestedAmount)}.",
+              text = "Paso 9c · Rol Trabajador (Devolución Etapa 7): firma la devolución y adjunta comprobante bancario por ${formatClpCurrency(rep.returnRequestedAmount)}. Pasa directo a Archivo Contabilidad (c/c Finanzas) con el paquete mensual del mes.",
               style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(
@@ -969,35 +999,13 @@ internal fun DemoReportBlockCard(
                 Text("9c. Firmar Devolución + Adjuntar Comprobante")
               }
               OutlinedButton(onClick = onWorkerReturnQuick) {
-                Text("Devolución rápida demo")
-              }
-            }
-          }
-          rep.authStatus == "DEVOLUCION_ENVIADA_A_FINANZAS" -> {
-            Text(
-              text = "Paso 9d · Rol Finanzas: valida el comprobante de devolución del trabajador para generar _devolucion.pdf.",
-              style = MaterialTheme.typography.bodySmall,
-            )
-            FlowRow(
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              Button(
-                onClick = onFinanceValidateReturn,
-                modifier = Modifier.testTag("demo_fin_validate_return_button"),
-              ) {
-                Text("9d. Validar Devolución Trabajador")
-              }
-              OutlinedButton(onClick = onPreviewReportPdfPackage) {
-                Icon(Icons.Rounded.PictureAsPdf, contentDescription = null)
-                Spacer(Modifier.width(4.dp))
-                Text("Ver PDF Devolución")
+                Text("Devolución rápida + Enviar Archivo")
               }
             }
           }
           rep.authStatus == "APROBADA_FINANZAS_POR_ENVIAR" -> {
             Text(
-              text = "Paso 9e · Envía el paquete PDF completo a Contabilidad para Archivo y Cierre (Etapa 8) o salta el correo.",
+              text = "Paso 9e · Envía el paquete PDF mensual completo (todos los anticipos y rendiciones del mes) a Contabilidad Archivo (Etapa 8) o salta el correo.",
               style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(
@@ -1011,7 +1019,7 @@ internal fun DemoReportBlockCard(
               ) {
                 Icon(Icons.Rounded.Send, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("9e. Enviar Paquete PDF a Archivo")
+                Text("9e. Enviar Paquete Mensual a Archivo")
               }
               OutlinedButton(
                 onClick = onSkipArchiveEmail,
@@ -1030,7 +1038,11 @@ internal fun DemoReportBlockCard(
           }
           rep.authStatus == "PENDIENTE_ARCHIVO" -> {
             Text(
-              text = "Paso 10 · Rol Contabilidad Archivo y Cierre (Etapa 8): marca la rendición como Archivada y Cerrada.",
+              text = if (rep.returnStatus == "DEVOLUCION_ENVIADA") {
+                "Paso 10 · Devolución del trabajador recibida (notificada con copia a Finanzas). Contabilidad Archivo marca Archivada y Cerrada."
+              } else {
+                "Paso 10 · Rol Contabilidad Archivo y Cierre (Etapa 8): revisa el paquete PDF mensual completo y marca la rendición como Archivada y Cerrada."
+              },
               style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(

@@ -5886,7 +5886,7 @@ test("Expense Wallet & 4-stage Advance Request flow enforces role gates, chain r
     })
   );
 
-  // Fast-forward approval through Supervisor -> Finanzas (Sig #3) -> Sent to Contabilidad
+  // Fast-forward approval through Supervisor -> Finanzas (credits wallet + uploads transfer proof, no signature) -> Sent to Contabilidad -> Contabilidad (#3 signature)
   await assertSucceeds(
     supDb.collection("expenseAdvances").doc("adv_01").update({
       status: "APROBADA_SUPERVISOR_POR_ENVIAR",
@@ -5904,45 +5904,28 @@ test("Expense Wallet & 4-stage Advance Request flow enforces role gates, chain r
       updatedAt: ts,
     })
   );
-  await assertSucceeds(
+  // Finanzas CANNOT approve without attaching transferReceiptDataUrl
+  await assertFails(
     carolDb.collection("expenseAdvances").doc("adv_01").update({
       status: "APROBADA_FINANZAS_POR_ENVIAR",
-      financeSignatureDataUrl: DUMMY_SIG,
       financeResolvedDateIso: "2026-12-20",
       financeApprovedAtMillis: Date.now(),
-      updatedAt: ts,
-    })
-  );
-  await assertSucceeds(
-    carolDb.collection("expenseAdvances").doc("adv_01").update({
-      status: "ENVIADA_A_CONTABILIDAD",
-      sentToAccountingAtMillis: Date.now(),
-      sentToAccountingByEmail: CAROL_EMAIL,
-      updatedAt: ts,
-    })
-  );
-
-  // Stage 4: Dave (Jefa de Contabilidad) MUST attach transferReceiptDataUrl to credit wallet
-  await assertFails(
-    daveDb.collection("expenseAdvances").doc("adv_01").update({
-      status: "CONTABILIZADA_APROBADA",
-      accountingResolvedDateIso: "2026-12-20",
-      accountingApprovedAtMillis: Date.now(),
       walletCredited: true,
       updatedAt: ts,
     })
   );
+  // Stage 3: Finanzas (Carol) uploads bank receipt, approves (no signature) & credits wallet atomically
   await assertSucceeds(
-    daveDb.runTransaction(async (tx) => {
-      const advRef = daveDb.collection("expenseAdvances").doc("adv_01");
-      const wRef = daveDb.collection("expenseWallets").doc(BOB_UID);
+    carolDb.runTransaction(async (tx) => {
+      const advRef = carolDb.collection("expenseAdvances").doc("adv_01");
+      const wRef = carolDb.collection("expenseWallets").doc(BOB_UID);
       const ledgerRef = wRef.collection("transactions").doc("cred_adv_01");
       const wSnap = await tx.get(wRef);
       const curBal = wSnap.exists ? (wSnap.data().balanceClp || 0) : 0;
       tx.update(advRef, {
-        status: "CONTABILIZADA_APROBADA",
-        accountingResolvedDateIso: "2026-12-20",
-        accountingApprovedAtMillis: Date.now(),
+        status: "APROBADA_FINANZAS_POR_ENVIAR",
+        financeResolvedDateIso: "2026-12-20",
+        financeApprovedAtMillis: Date.now(),
         transferReceiptDataUrl: DUMMY_SIG,
         transferDateIso: "2026-12-20",
         transferNote: "Comprobante Banco Santander #991",
@@ -5967,11 +5950,39 @@ test("Expense Wallet & 4-stage Advance Request flow enforces role gates, chain r
         referenceId: "adv_01",
         projectName: "San Pedro II - Reparación",
         note: "Viáticos y combustible semanal (5 días parque)",
-        actorEmail: DAVE_EMAIL,
+        actorEmail: CAROL_EMAIL,
         createdAtMillis: Date.now(),
         createdAt: ts,
         updatedAt: ts,
       });
+    })
+  );
+  // Finanzas confirms email sent to Contabilidad preserving walletCredited & transferReceiptDataUrl
+  await assertSucceeds(
+    carolDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "ENVIADA_A_CONTABILIDAD",
+      sentToAccountingAtMillis: Date.now(),
+      sentToAccountingByEmail: CAROL_EMAIL,
+      updatedAt: ts,
+    })
+  );
+
+  // Stage 4: Dave (Jefa de Contabilidad) MUST stamp 3rd signature (accountingSignatureDataUrl) to close
+  await assertFails(
+    daveDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "CONTABILIZADA_APROBADA",
+      accountingResolvedDateIso: "2026-12-20",
+      accountingApprovedAtMillis: Date.now(),
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    daveDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "CONTABILIZADA_APROBADA",
+      accountingSignatureDataUrl: DUMMY_SIG,
+      accountingResolvedDateIso: "2026-12-20",
+      accountingApprovedAtMillis: Date.now(),
+      updatedAt: ts,
     })
   );
 
@@ -6040,13 +6051,14 @@ test("Expense Wallet & 4-stage Advance Request flow enforces role gates, chain r
     })
   );
 
-  // Stage 5: Contabilidad validates & assigns REN-2026-001
+  // Stage 5: Contabilidad validates & stamps 3rd signature (REN-2026-001)
   await assertSucceeds(
     daveDb.collection("expenseAuthorizations").doc("auth_01").update({
       accountingStatus: "CONFORME_CONTABILIDAD",
       rendicionNumber: "REN-2026-001",
       accountingHeadEmail: DAVE_EMAIL,
       accountingHeadName: "Dave Contabilidad",
+      accountingSignatureDataUrl: DUMMY_SIG,
       accountingResolvedDateIso: "2026-12-20",
       accountingApprovedAtMillis: Date.now(),
       financeStatus: "PENDIENTE_FINANZAS",
@@ -6054,7 +6066,7 @@ test("Expense Wallet & 4-stage Advance Request flow enforces role gates, chain r
     })
   );
 
-  // Stage 6 & 7: Jefa de Finanzas (Carol) approves, debits wallet atomically & requests DEVOLUCION ($60,000)
+  // Stage 6 & 7: Jefa de Finanzas (Carol) approves (NO signature), debits wallet atomically & requests DEVOLUCION ($60,000)
   await assertSucceeds(
     carolDb.runTransaction(async (tx) => {
       const aRef = carolDb.collection("expenseAuthorizations").doc("auth_01");
@@ -6067,7 +6079,6 @@ test("Expense Wallet & 4-stage Advance Request flow enforces role gates, chain r
         financeStatus: "APROBADA_FINANZAS",
         financeHeadEmail: CAROL_EMAIL,
         financeHeadName: "Carol Finanzas",
-        financeSignatureDataUrl: DUMMY_SIG,
         financeResolvedDateIso: "2026-12-20",
         financeApprovedAtMillis: Date.now(),
         walletDebited: true,
@@ -6102,22 +6113,15 @@ test("Expense Wallet & 4-stage Advance Request flow enforces role gates, chain r
     })
   );
 
-  // Stage 7b: Worker (Bob) signs & uploads transfer receipt for Devolución
+  // Stage 7b: Worker (Bob) signs & uploads transfer receipt -> pasa directo a Contabilidad PENDIENTE_ARCHIVO
   await assertSucceeds(
     bobDb.collection("expenseAuthorizations").doc("auth_01").update({
       returnStatus: "DEVOLUCION_ENVIADA",
+      accountingArchiveStatus: "PENDIENTE_ARCHIVO",
       returnWorkerSignatureDataUrl: DUMMY_SIG,
       returnReceiptDataUrl: DUMMY_SIG,
       returnSubmittedAtMillis: Date.now(),
       returnComment: "Transferencia realizada a cuenta CORE-TEC",
-      updatedAt: ts,
-    })
-  );
-
-  // Stage 7c: Finanzas validates Devolución
-  await assertSucceeds(
-    carolDb.collection("expenseAuthorizations").doc("auth_01").update({
-      returnStatus: "DEVOLUCION_VALIDADA",
       updatedAt: ts,
     })
   );
@@ -6236,14 +6240,13 @@ test("Group Standby propagation: project member can upgrade pending PROYECTO app
   );
 });
 
-test("Correlative REN-AAAA-NNN counters: Contabilidad/Platinum atomic monotonic increments, annual rollover, and worker/supervisor blocking", async () => {
+test("Correlative REN-AAAA-NNN counters: Worker atomic allocation at submission, Contabilidad 3rd signature, monotonic increments, annual rollover", async () => {
   const SUP_UID = "sup_ren_uid";
   const SUP_EMAIL = "sup.ren@example.com";
   const ACC_UID = "acc_ren_uid";
   const ACC_EMAIL = "jocelyn.nunez@core-tec.cl";
   const DUMMY_SIG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
   const supDb = testEnv.authenticatedContext(SUP_UID, { email: SUP_EMAIL, email_verified: true }).firestore();
   const accDb = testEnv.authenticatedContext(ACC_UID, { email: ACC_EMAIL, email_verified: true }).firestore();
@@ -6271,62 +6274,7 @@ test("Correlative REN-AAAA-NNN counters: Contabilidad/Platinum atomic monotonic 
     });
   });
 
-  // Seed a supervisor-approved expense authorization ready for Contabilidad reception
-  const auth1Ref = bobDb.collection("expenseAuthorizations").doc("auth_ren_01");
-  await assertSucceeds(
-    auth1Ref.set({
-      reportId: "rep_ren_01",
-      requesterUid: BOB_UID,
-      requesterEmail: BOB_EMAIL,
-      requesterName: "Bob Técnico",
-      projectName: "Parque Cururos",
-      totalAmount: 45000,
-      itemCount: 1,
-      items: [],
-      approverEmail: SUP_EMAIL,
-      status: "PENDIENTE",
-      approverSignatureDataUrl: "",
-      resolvedDateIso: "",
-      resolutionComment: "",
-      requestedAtMillis: Date.now(),
-      resolvedAtMillis: 0,
-      walletDebited: false,
-      debitedAmount: 0,
-      rendicionNumber: "",
-      accountingStatus: "",
-      createdAt: ts,
-      updatedAt: ts,
-    })
-  );
-
-  // Supervisor CANNOT assign rendicionNumber directly during supervisor approval
-  await assertFails(
-    supDb.collection("expenseAuthorizations").doc("auth_ren_01").update({
-      status: "APROBADA",
-      approverSignatureDataUrl: DUMMY_SIG,
-      resolvedDateIso: "2026-12-24",
-      resolvedAtMillis: Date.now(),
-      rendicionNumber: "REN-2026-001",
-      accountingStatus: "PENDIENTE_CONTABILIDAD",
-      updatedAt: new Date(Date.now() - 2000),
-    })
-  );
-
-  // Supervisor approves cleanly without assigning rendicionNumber
-  await assertSucceeds(
-    supDb.collection("expenseAuthorizations").doc("auth_ren_01").update({
-      status: "APROBADA",
-      approverSignatureDataUrl: DUMMY_SIG,
-      resolvedDateIso: "2026-12-24",
-      resolvedAtMillis: Date.now(),
-      accountingStatus: "PENDIENTE_CONTABILIDAD",
-      updatedAt: new Date(Date.now() - 2000),
-    })
-  );
-
-  // Worker and Supervisor CANNOT create or read /expenseCounters/rendicion_2026
   const counter2026Bob = bobDb.collection("expenseCounters").doc("rendicion_2026");
-  const counter2026Sup = supDb.collection("expenseCounters").doc("rendicion_2026");
   const counterPayload = (year, seq, ren, authId, byEmail) => ({
     year,
     lastSequence: seq,
@@ -6336,66 +6284,113 @@ test("Correlative REN-AAAA-NNN counters: Contabilidad/Platinum atomic monotonic 
     createdAt: ts,
     updatedAt: new Date(Date.now() - 1000),
   });
-  await assertFails(counter2026Bob.set(counterPayload(2026, 1, "REN-2026-001", "auth_ren_01", BOB_EMAIL)));
-  await assertFails(counter2026Sup.set(counterPayload(2026, 1, "REN-2026-001", "auth_ren_01", SUP_EMAIL)));
 
-  // Contabilidad CAN atomically create rendicion_2026 (seq=1) & assign REN-2026-001
-  const counter2026Acc = accDb.collection("expenseCounters").doc("rendicion_2026");
+  // Worker (Bob) atomically allocates REN-2026-001 upon submitting authorization
+  const auth1Ref = bobDb.collection("expenseAuthorizations").doc("auth_ren_01");
   await assertSucceeds(
-    accDb.runTransaction(async (tx) => {
-      tx.set(counter2026Acc, counterPayload(2026, 1, "REN-2026-001", "auth_ren_01", ACC_EMAIL));
-      tx.update(accDb.collection("expenseAuthorizations").doc("auth_ren_01"), {
-        accountingStatus: "APROBADA_CONTABILIDAD",
+    bobDb.runTransaction(async (tx) => {
+      tx.set(counter2026Bob, counterPayload(2026, 1, "REN-2026-001", "auth_ren_01", BOB_EMAIL));
+      tx.set(auth1Ref, {
+        reportId: "rep_ren_01",
+        requesterUid: BOB_UID,
+        requesterEmail: BOB_EMAIL,
+        requesterName: "Bob Técnico",
+        projectName: "Parque Cururos",
+        totalAmount: 45000,
+        itemCount: 1,
+        items: [],
+        approverEmail: SUP_EMAIL,
+        status: "PENDIENTE",
+        approverSignatureDataUrl: "",
+        resolvedDateIso: "",
+        resolutionComment: "",
+        requestedAtMillis: Date.now(),
+        resolvedAtMillis: 0,
+        walletDebited: false,
+        debitedAmount: 0,
         rendicionNumber: "REN-2026-001",
-        accountingHeadEmail: ACC_EMAIL,
-        accountingHeadName: "Jocelyn Contabilidad",
-        accountingResolvedDateIso: "2026-12-24",
-        accountingApprovedAtMillis: Date.now(),
-        accountingComment: "",
-        updatedAt: new Date(Date.now() - 1000),
+        accountingStatus: "",
+        createdAt: ts,
+        updatedAt: ts,
       });
     })
   );
 
-  // Second approval increments 1 -> 2 (REN-2026-002)
+  // Supervisor approves cleanly preserving REN-2026-001
   await assertSucceeds(
-    counter2026Acc.update({
+    supDb.collection("expenseAuthorizations").doc("auth_ren_01").update({
+      status: "APROBADA",
+      approverSignatureDataUrl: DUMMY_SIG,
+      resolvedDateIso: "2026-12-24",
+      resolvedAtMillis: Date.now(),
+      accountingStatus: "PENDIENTE_CONTABILIDAD",
+      updatedAt: new Date(Date.now() - 2000),
+    })
+  );
+
+  // Contabilidad MUST stamp 3rd handwritten signature (accountingSignatureDataUrl)
+  await assertFails(
+    accDb.collection("expenseAuthorizations").doc("auth_ren_01").update({
+      accountingStatus: "CONFORME_CONTABILIDAD",
+      accountingHeadEmail: ACC_EMAIL,
+      accountingResolvedDateIso: "2026-12-24",
+      accountingApprovedAtMillis: Date.now(),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertSucceeds(
+    accDb.collection("expenseAuthorizations").doc("auth_ren_01").update({
+      accountingStatus: "CONFORME_CONTABILIDAD",
+      rendicionNumber: "REN-2026-001",
+      accountingHeadEmail: ACC_EMAIL,
+      accountingHeadName: "Jocelyn Contabilidad",
+      accountingSignatureDataUrl: DUMMY_SIG,
+      accountingResolvedDateIso: "2026-12-24",
+      accountingApprovedAtMillis: Date.now(),
+      accountingComment: "",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Second submission increments 1 -> 2 (REN-2026-002)
+  await assertSucceeds(
+    counter2026Bob.update({
       lastSequence: 2,
       lastRendicionNumber: "REN-2026-002",
       lastAuthId: "auth_ren_02",
-      updatedByEmail: ACC_EMAIL,
+      updatedByEmail: BOB_EMAIL,
       updatedAt: new Date(Date.now() - 500),
     })
   );
 
   // Skipping sequence (2 -> 4), decrementing (2 -> 1), invalid counter ID, or deleting MUST FAIL
   await assertFails(
-    counter2026Acc.update({
+    counter2026Bob.update({
       lastSequence: 4,
       lastRendicionNumber: "REN-2026-004",
       lastAuthId: "auth_ren_04",
-      updatedByEmail: ACC_EMAIL,
+      updatedByEmail: BOB_EMAIL,
       updatedAt: new Date(Date.now() - 400),
     })
   );
   await assertFails(
-    counter2026Acc.update({
+    counter2026Bob.update({
       lastSequence: 1,
       lastRendicionNumber: "REN-2026-001",
       lastAuthId: "auth_ren_01",
-      updatedByEmail: ACC_EMAIL,
+      updatedByEmail: BOB_EMAIL,
       updatedAt: new Date(Date.now() - 400),
     })
   );
   await assertFails(
     accDb.collection("expenseCounters").doc("rendicion_abc").set(counterPayload(2026, 1, "REN-2026-001", "auth_ren_01", ACC_EMAIL))
   );
-  await assertFails(counter2026Acc.delete());
+  await assertFails(counter2026Bob.delete());
 
   // Annual rollover: rendicion_2027 begins fresh at lastSequence: 1 -> REN-2027-001
   await assertSucceeds(
-    accDb.collection("expenseCounters").doc("rendicion_2027").set(
-      counterPayload(2027, 1, "REN-2027-001", "auth_ren_2027_01", ACC_EMAIL)
+    bobDb.collection("expenseCounters").doc("rendicion_2027").set(
+      counterPayload(2027, 1, "REN-2027-001", "auth_ren_2027_01", BOB_EMAIL)
     )
   );
 });

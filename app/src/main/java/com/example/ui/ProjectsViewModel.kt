@@ -12,6 +12,7 @@ import com.example.data.BackupRestoreSummary
 import com.example.data.ExpenseDispatchOutbox
 import com.example.data.PendingApprovalAction
 import com.example.data.TurbineWorkRepository
+import com.example.export.ExpensePdfExporter
 import com.example.export.ExpensePhotoHelper
 import com.example.model.AdminTier
 import com.example.model.AppReleaseInfo
@@ -83,6 +84,9 @@ import com.example.model.ExpenseWalletTransaction
 import com.example.model.OFFLINE_DISPATCH_SAVED_NOTICE
 import com.example.model.OutboxDispatchItem
 import com.example.model.UserExpenseProfile
+import com.example.model.buildExpenseReportEmailSubject
+import com.example.model.currentTodayDateKey
+import com.example.model.formatClpCurrency
 import com.example.model.generateUniqueDispatchId
 import com.example.model.WorkerProfile
 import com.example.model.WorkspaceAdminsConfig
@@ -6021,7 +6025,8 @@ class ProjectsViewModel(
           if (localPhotoKey.isNotBlank() && created.reportId.isNotBlank()) {
             migrateAndSyncExpenseReceiptPhotos(context, localPhotoKey, created.reportId)
           }
-          _feedbackMessage.value = "Solicitud de autorización enviada a ${created.approverName.ifBlank { created.approverEmail }}"
+          val renTag = created.rendicionNumber.takeIf { it.isNotBlank() }?.let { " · N° $it" }.orEmpty()
+          _feedbackMessage.value = "Solicitud enviada a ${created.approverName.ifBlank { created.approverEmail }}$renTag"
           onSuccess(created)
         }
         .onFailure { error ->
@@ -6298,8 +6303,10 @@ class ProjectsViewModel(
   fun resolveAdvanceAsFinance(
     advanceId: String,
     approve: Boolean,
-    signatureDataUrl: String,
-    comment: String,
+    transferReceiptDataUrl: String = "",
+    transferDateIso: String = "",
+    transferNote: String = "",
+    comment: String = "",
     onSuccess: () -> Unit = {},
   ) {
     val profile = userExpenseProfileState.value
@@ -6310,7 +6317,9 @@ class ProjectsViewModel(
       val result = repository.resolveAdvanceAsFinance(
         advanceId = advanceId,
         approve = approve,
-        signatureDataUrl = signatureDataUrl,
+        transferReceiptDataUrl = transferReceiptDataUrl,
+        transferDateIso = transferDateIso,
+        transferNote = transferNote,
         comment = comment,
         financeHeadName = resolvedName,
         accountingHeadEmail = accEmail,
@@ -6319,7 +6328,7 @@ class ProjectsViewModel(
       result
         .onSuccess {
           _feedbackMessage.value = if (approve) {
-            "Anticipo firmado por Finanzas. Ahora puedes enviarlo a Contabilidad."
+            "Anticipo aprobado con depósito y abonado a la Billetera. Envíalo por correo a Contabilidad."
           } else {
             "Anticipo rechazado y notificado a toda la cadena"
           }
@@ -6354,10 +6363,8 @@ class ProjectsViewModel(
   fun finalizeAdvanceAsAccounting(
     advanceId: String,
     approve: Boolean,
-    comment: String,
-    transferReceiptDataUrl: String = "",
-    transferDateIso: String = "",
-    transferNote: String = "",
+    accountingSignatureDataUrl: String = "",
+    comment: String = "",
     onSuccess: () -> Unit = {},
   ) {
     val profile = userExpenseProfileState.value
@@ -6367,17 +6374,15 @@ class ProjectsViewModel(
       val result = repository.finalizeAdvanceAsAccounting(
         advanceId = advanceId,
         approve = approve,
+        accountingSignatureDataUrl = accountingSignatureDataUrl,
         comment = comment,
         accountingHeadName = resolvedName,
-        transferReceiptDataUrl = transferReceiptDataUrl,
-        transferDateIso = transferDateIso,
-        transferNote = transferNote,
       )
       _isMutating.value = false
       result
         .onSuccess {
           _feedbackMessage.value = if (approve) {
-            "Anticipo contabilizado con comprobante y acreditado en la Billetera"
+            "Anticipo firmado (3ra firma Contabilidad) y archivado"
           } else {
             "Anticipo rechazado por Contabilidad y notificado a toda la cadena"
           }
@@ -6392,6 +6397,7 @@ class ProjectsViewModel(
   fun finalizeExpenseAuthorizationAsAccounting(
     authorizationId: String,
     approve: Boolean,
+    accountingSignatureDataUrl: String = "",
     comment: String = "",
     observeOnly: Boolean = false,
     onSuccess: (String) -> Unit = {},
@@ -6404,14 +6410,16 @@ class ProjectsViewModel(
         authorizationId = authorizationId,
         approve = approve,
         accountingHeadName = resolvedName,
+        accountingSignatureDataUrl = accountingSignatureDataUrl,
         comment = comment,
         observeOnly = observeOnly,
       )
       _isMutating.value = false
       result
         .onSuccess { assignedNum ->
+          val renTag = assignedNum.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
           _feedbackMessage.value = if (approve) {
-            "Conforme Contabilidad · N° $assignedNum asignado · Pasa a Finanzas"
+            "Conforme Contabilidad (3ra firma)$renTag · Pasa a Finanzas"
           } else if (observeOnly) {
             "Rendición marcada como observada por Contabilidad"
           } else {
@@ -6433,12 +6441,10 @@ class ProjectsViewModel(
     reimbursementAmount: Double = 0.0,
     reimbursementDateIso: String = "",
     comment: String = "",
-    financeSignatureDataUrl: String = "",
     onSuccess: (ExpenseAuthorizationRequest) -> Unit = {},
   ) {
     val profile = userExpenseProfileState.value
     val resolvedName = profile.workerName.ifBlank { currentUserDisplayName }
-    val sig = financeSignatureDataUrl.ifBlank { profile.signatureDataUrl }
     viewModelScope.launch {
       _isMutating.value = true
       val result = repository.resolveExpenseAuthorizationAsFinance(
@@ -6450,7 +6456,6 @@ class ProjectsViewModel(
         reimbursementDateIso = reimbursementDateIso,
         comment = comment,
         financeHeadName = resolvedName,
-        financeSignatureDataUrl = sig,
       )
       _isMutating.value = false
       result
@@ -6478,6 +6483,7 @@ class ProjectsViewModel(
     workerSignatureDataUrl: String,
     returnReceiptDataUrl: String,
     comment: String = "",
+    context: Context? = null,
     onSuccess: () -> Unit = {},
   ) {
     viewModelScope.launch {
@@ -6491,7 +6497,96 @@ class ProjectsViewModel(
       _isMutating.value = false
       result
         .onSuccess {
-          _feedbackMessage.value = "Comprobante y firma de devolución enviados a Finanzas"
+          val baseAuth = expenseAuthorizationsState.value.firstOrNull { it.id == authorizationId }
+          val settings = workspaceExpenseSettings.value
+          if (context != null && baseAuth != null) {
+            val updatedAuth = baseAuth.copy(
+              returnStatus = "DEVOLUCION_ENVIADA",
+              accountingArchiveStatus = "PENDIENTE_ARCHIVO",
+              returnWorkerSignatureDataUrl = workerSignatureDataUrl,
+              returnReceiptDataUrl = returnReceiptDataUrl,
+              returnSubmittedAtMillis = System.currentTimeMillis(),
+              returnComment = comment,
+            )
+            val savedRep = expenseReportsState.value.firstOrNull {
+              (updatedAuth.reportId.isNotBlank() && it.id == updatedAuth.reportId) ||
+                (updatedAuth.id.isNotBlank() && it.authorizationId == updatedAuth.id)
+            } ?: ExpenseReport(
+              id = updatedAuth.reportId,
+              userId = updatedAuth.requesterUid,
+              userEmail = updatedAuth.requesterEmail,
+              workerName = updatedAuth.requesterName,
+              workerRole = updatedAuth.requesterRole,
+              projectId = updatedAuth.projectId,
+              projectName = updatedAuth.projectName,
+              periodFrom = updatedAuth.periodFrom,
+              periodTo = updatedAuth.periodTo,
+              submissionDate = updatedAuth.submissionDate.ifBlank { currentTodayDateKey() },
+              advanceAmount = updatedAuth.advanceAmountSnapshot,
+              items = updatedAuth.items,
+              totalAmount = updatedAuth.totalAmount,
+              itemCount = updatedAuth.itemCount,
+              authorizationId = updatedAuth.id,
+              approverEmail = updatedAuth.approverEmail,
+              rendicionNumber = updatedAuth.rendicionNumber,
+            )
+            val reportForArchive = if (updatedAuth.rendicionNumber.isNotBlank() && savedRep.rendicionNumber.isBlank()) {
+              savedRep.copy(rendicionNumber = updatedAuth.rendicionNumber)
+            } else {
+              savedRep
+            }
+            val accEmail = settings.accountingHeadEmail.ifBlank { updatedAuth.accountingHeadEmail }.trim()
+            val finEmail = settings.financeHeadEmail.ifBlank { updatedAuth.financeHeadEmail }.trim()
+            if (accEmail.contains("@")) {
+              val pdfFiles = withContext(Dispatchers.IO) {
+                val workerSig = ExpensePhotoHelper.decodeDataUrlImageBytes(userExpenseProfileState.value.signatureDataUrl)
+                val supSig = ExpensePhotoHelper.decodeDataUrlImageBytes(updatedAuth.approverSignatureDataUrl)
+                val accSig = ExpensePhotoHelper.decodeDataUrlImageBytes(updatedAuth.accountingSignatureDataUrl)
+                val primaryPdfs = ExpensePdfExporter.writeRendicionPdfPackage(
+                  context = context,
+                  report = reportForArchive,
+                  authorization = updatedAuth,
+                  photos = expenseReceiptPhotosState.value[reportForArchive.id].orEmpty(),
+                  workerSignaturePngBytes = workerSig,
+                  supervisorSignaturePngBytes = supSig,
+                  accountingSignaturePngBytes = accSig,
+                )
+                ExpensePdfExporter.writeMonthlyArchivePdfPackage(
+                  context = context,
+                  primaryReport = reportForArchive,
+                  primaryAuth = updatedAuth,
+                  primaryPdfFiles = primaryPdfs,
+                  allAuthorizations = expenseAuthorizationsState.value,
+                  allAdvances = expenseAdvancesState.value,
+                  photosByReportId = expenseReceiptPhotosState.value,
+                  workerSignaturePngBytes = workerSig,
+                )
+              }
+              if (pdfFiles.isNotEmpty()) {
+                val ccList = listOf(finEmail, settings.defaultCcEmails)
+                  .filter { it.isNotBlank() }
+                  .distinct()
+                  .joinToString(", ")
+                enqueueExpenseReportEmail(
+                  context = context.applicationContext,
+                  report = reportForArchive,
+                  pdfFiles = pdfFiles.map { it.file },
+                  rendicionStage = "worker_return",
+                  settlementType = "DEVOLUCION",
+                  toEmail = accEmail,
+                  ccEmails = ccList,
+                  subject = buildExpenseReportEmailSubject(
+                    reportForArchive,
+                    "Devolución",
+                    updatedAuth.rendicionNumber,
+                  ),
+                  customMessage = "Devolución firmada por el trabajador (${formatClpCurrency(updatedAuth.settlementAmount)}). Se adjunta comprobante y expediente mensual completo directo para archivo de Contabilidad con copia a Finanzas.",
+                  workerCopyEmail = updatedAuth.requesterEmail.ifBlank { currentUserEmail },
+                )
+              }
+            }
+          }
+          _feedbackMessage.value = "Comprobante y firma de devolución enviados directo a Contabilidad (c/c Finanzas)"
           onSuccess()
         }
         .onFailure { error ->
@@ -6876,6 +6971,7 @@ class ProjectsViewModel(
     excelFile: File? = null,
     photoFiles: List<File> = emptyList(),
     rendicionStage: String = "",
+    settlementType: String = "",
     toEmail: String,
     ccEmails: String,
     subject: String,
@@ -6931,6 +7027,7 @@ class ProjectsViewModel(
         put("advanceAmount", report.advanceAmount)
         put("differenceAmount", diffAmount)
         put("differenceLabel", diffLabel)
+        if (settlementType.isNotBlank()) put("settlementType", settlementType)
         put("itemCount", report.items.size)
         put("periodFrom", report.periodFrom)
         put("periodTo", report.periodTo)

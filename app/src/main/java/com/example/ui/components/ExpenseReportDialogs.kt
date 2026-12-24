@@ -78,6 +78,7 @@ import com.example.model.ExpenseAuthorizationRequest
 import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseCategory
 import com.example.model.ExpenseDocumentType
+import com.example.model.ExpenseMonthClassification
 import com.example.model.ExpenseReport
 import com.example.model.ExpenseReportItem
 import com.example.model.OFFLINE_DISPATCH_SAVED_NOTICE
@@ -85,10 +86,10 @@ import com.example.model.WorkerProfile
 import com.example.model.WorkspaceExpenseSettings
 import com.example.model.buildExpenseReportEmailBody
 import com.example.model.buildExpenseReportEmailSubject
+import com.example.model.classifyExpenseItemMonth
 import com.example.model.currentTodayDateKey
 import com.example.model.formatClpCurrency
 import com.example.model.formatIsoDateToDashDdMmYyyy
-import com.example.model.isExpenseItemOutOfCycle
 import com.example.model.shouldUseStorageFallback
 import java.io.File
 import java.util.Locale
@@ -260,8 +261,12 @@ fun ExpenseItemEditorDialog(
   var showDatePicker by remember { mutableStateOf(false) }
 
   val parsedAmount = parseClpInputAmount(amountText)
-  val isOutOfCycle = isExpenseItemOutOfCycle(dateIso, periodFrom, periodTo)
-  val canSave = (parsedAmount > 0.0 || vendor.isNotBlank() || description.isNotBlank()) &&
+  val monthClass = classifyExpenseItemMonth(dateIso, periodFrom, periodTo)
+  val isFutureBlocked = monthClass == ExpenseMonthClassification.FUTURE_MONTH_BLOCKED
+  val isPriorDelayed = monthClass == ExpenseMonthClassification.PRIOR_MONTH_DELAYED
+  val isOutOfCycle = isFutureBlocked || isPriorDelayed
+  val canSave = !isFutureBlocked &&
+    (parsedAmount > 0.0 || vendor.isNotBlank() || description.isNotBlank()) &&
     (hasReceipt || swornConfirmed)
 
   if (showDatePicker) {
@@ -314,12 +319,16 @@ fun ExpenseItemEditorDialog(
           )
           Spacer(modifier = Modifier.width(8.dp))
           Text(
-            text = "Fecha: ${formatIsoDateToDashDdMmYyyy(dateIso)}" + if (isOutOfCycle) " (Fuera de ciclo)" else "",
+            text = "Fecha: ${formatIsoDateToDashDdMmYyyy(dateIso)}" + when {
+              isFutureBlocked -> " (Mes posterior bloqueado)"
+              isPriorDelayed -> " (Mes anterior · atraso)"
+              else -> ""
+            },
             color = if (isOutOfCycle) MaterialTheme.colorScheme.error else Color.Unspecified,
           )
         }
 
-        if (isOutOfCycle) {
+        if (isFutureBlocked) {
           Surface(
             shape = RoundedCornerShape(10.dp),
             color = MaterialTheme.colorScheme.errorContainer,
@@ -337,9 +346,34 @@ fun ExpenseItemEditorDialog(
                 modifier = Modifier.size(18.dp),
               )
               Text(
-                text = "Fecha fuera del período rendido (${formatIsoDateToDashDdMmYyyy(periodFrom)} al ${formatIsoDateToDashDdMmYyyy(periodTo)}). Se resaltará en rojo en la planilla PDF.",
+                text = "Fecha bloqueada: no puedes rendir boletas de meses posteriores al mes seleccionado (${formatIsoDateToDashDdMmYyyy(periodFrom)} al ${formatIsoDateToDashDdMmYyyy(periodTo)}).",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
+              )
+            }
+          }
+        } else if (isPriorDelayed) {
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFFFEF3C7),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                text = "Boleta de mes anterior (atraso): permitida, pero se marcará en rojo con * en la planilla PDF.",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF991B1B),
               )
             }
           }
@@ -1004,7 +1038,7 @@ fun PlatinumExpenseSettingsDialog(
           label = { Text("Correo Jefa de Contabilidad") },
           placeholder = { Text("jocelyn.nunez@core-tec.cl") },
           supportingText = {
-            Text("Asigna N° REN-AAAA-NNN (Etapa 5), archiva (Etapa 8) y acredita anticipos.")
+            Text("Estampa la 3ra firma en Anticipos/Rendiciones y realiza el archivo mensual Etapa 8.")
           },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
           singleLine = true,
@@ -1416,7 +1450,9 @@ fun ExpenseAuthorizationReviewDialog(
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
               )
               request.items.take(8).forEachIndexed { idx, it ->
-                val outOfCycle = isExpenseItemOutOfCycle(it.date, request.periodFrom, request.periodTo)
+                val monthClass = classifyExpenseItemMonth(it.date, request.periodFrom, request.periodTo)
+                val isDelayed = monthClass == ExpenseMonthClassification.PRIOR_MONTH_DELAYED
+                val isBlockedFuture = monthClass == ExpenseMonthClassification.FUTURE_MONTH_BLOCKED
                 val sworn = it.effectiveSwornDeclaration
                 Row(
                   modifier = Modifier.fillMaxWidth(),
@@ -1429,18 +1465,19 @@ fun ExpenseAuthorizationReviewDialog(
                       .padding(end = 6.dp),
                   ) {
                     Text(
-                      text = "#${idx + 1} ${it.vendor.ifBlank { it.resolvedCategory.label }}",
+                      text = "#${idx + 1}${if (isDelayed) " *" else ""} ${it.vendor.ifBlank { it.resolvedCategory.label }}",
                       style = MaterialTheme.typography.bodySmall,
                     )
-                    if (outOfCycle || sworn) {
+                    if (isDelayed || isBlockedFuture || sworn) {
                       val note = listOfNotNull(
-                        if (outOfCycle) "Fecha fuera de ciclo (${formatIsoDateToDashDdMmYyyy(it.date)})" else null,
+                        if (isDelayed) "Boleta mes anterior (atraso · ${formatIsoDateToDashDdMmYyyy(it.date)})" else null,
+                        if (isBlockedFuture) "Mes posterior (${formatIsoDateToDashDdMmYyyy(it.date)})" else null,
                         if (sworn) "Sin boleta · Declaración Jurada" else null,
                       ).joinToString(" · ")
                       Text(
                         text = note,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (outOfCycle) MaterialTheme.colorScheme.error else Color(0xFFB45309),
+                        color = if (isDelayed || isBlockedFuture) MaterialTheme.colorScheme.error else Color(0xFFB45309),
                       )
                     }
                   }

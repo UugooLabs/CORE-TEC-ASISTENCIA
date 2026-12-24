@@ -35,6 +35,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
@@ -109,6 +111,7 @@ import com.example.model.ExpenseAdvanceStatus
 import com.example.model.ExpenseAuthorizationRequest
 import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseCategory
+import com.example.model.ExpenseMonthClassification
 import com.example.model.ExpenseReceiptPhoto
 import com.example.model.ExpenseReport
 import com.example.model.ExpenseReportItem
@@ -125,12 +128,15 @@ import com.example.model.buildAdvanceToAccountingEmailSubject
 import com.example.model.buildAdvanceToFinanceEmailBody
 import com.example.model.buildAdvanceToFinanceEmailSubject
 import com.example.model.checkAdvanceEligibility
+import com.example.model.classifyExpenseItemMonth
 import com.example.model.computeWalletApplication
 import com.example.model.currentTodayDateKey
 import com.example.model.deduplicateExpenseAuthorizations
+import com.example.model.extractExpensePeriodMonth
 import com.example.model.formatClpCurrency
+import com.example.model.formatExpensePeriodMonthLabel
 import com.example.model.formatIsoDateToDashDdMmYyyy
-import com.example.model.isExpenseItemOutOfCycle
+import com.example.model.normalizeExpenseMonthPeriod
 import com.example.model.resolveEffectiveAuthorizationForReport
 import com.example.model.resolveEffectiveDispatchDisplay
 import com.example.model.resolveExpenseSuperiorCandidates
@@ -156,8 +162,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private enum class ExpenseDateTarget {
-  PERIOD_FROM,
-  PERIOD_TO,
   SUBMISSION_DATE,
 }
 
@@ -585,6 +589,7 @@ fun ExpenseReportsScreen(
 
   fun startNewReport() {
     val today = currentTodayDateKey()
+    val (pFrom, pTo) = normalizeExpenseMonthPeriod(today.take(7))
     val defaultName = userExpenseProfile.workerName
       .ifBlank { myWorkerProfile?.bestDisplayName().orEmpty() }
       .ifBlank { userDisplayName }
@@ -601,8 +606,8 @@ fun ExpenseReportsScreen(
       workerRole = defaultRole,
       projectId = defaultProject?.id.orEmpty(),
       projectName = defaultProject?.name.orEmpty(),
-      periodFrom = today,
-      periodTo = today,
+      periodFrom = pFrom,
+      periodTo = pTo,
       submissionDate = today,
       advanceAmount = expenseWallet.balanceClp,
       items = emptyList(),
@@ -721,7 +726,7 @@ fun ExpenseReportsScreen(
         null
       }
       val supSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(effectiveAuth?.approverSignatureDataUrl)
-      val finSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(effectiveAuth?.financeSignatureDataUrl)
+      val accSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(effectiveAuth?.accountingSignatureDataUrl)
       ExpensePdfExporter.writeRendicionPdfPackage(
         context = context,
         report = report,
@@ -729,7 +734,7 @@ fun ExpenseReportsScreen(
         photos = photos,
         workerSignaturePngBytes = workerSigBytes,
         supervisorSignaturePngBytes = supSigBytes,
-        financeSignaturePngBytes = finSigBytes,
+        accountingSignaturePngBytes = accSigBytes,
       )
     }.onFailure { err ->
       Toast.makeText(
@@ -738,6 +743,42 @@ fun ExpenseReportsScreen(
         Toast.LENGTH_LONG,
       ).show()
     }.getOrDefault(emptyList())
+  }
+
+  fun buildMonthlyArchivePackageFor(
+    report: ExpenseReport,
+    authorizationOverride: ExpenseAuthorizationRequest? = null,
+  ): List<GeneratedPdfFile> {
+    val effectiveAuth = authorizationOverride ?: resolveEffectiveAuthorizationForReport(report, authorizations)
+    val primaryPdfs = buildPdfPackageFor(report, effectiveAuth)
+    if (primaryPdfs.isEmpty()) return emptyList()
+    val workerSigBytes = if (
+      report.userEmail.equals(cleanUserEmail, ignoreCase = true) &&
+      report.includeSignature &&
+      userExpenseProfile.hasSignature
+    ) {
+      ExpensePhotoHelper.decodeDataUrlImageBytes(userExpenseProfile.signatureDataUrl)
+    } else {
+      null
+    }
+    return runCatching {
+      ExpensePdfExporter.writeMonthlyArchivePdfPackage(
+        context = context,
+        primaryReport = report,
+        primaryAuth = effectiveAuth,
+        primaryPdfFiles = primaryPdfs,
+        allAuthorizations = authorizations,
+        allAdvances = expenseAdvances,
+        photosByReportId = receiptPhotosMap,
+        workerSignaturePngBytes = workerSigBytes,
+      )
+    }.onFailure { err ->
+      Toast.makeText(
+        context,
+        "No se pudo compilar el paquete mensual PDF: ${err.localizedMessage ?: "error"}",
+        Toast.LENGTH_LONG,
+      ).show()
+    }.getOrDefault(primaryPdfs)
   }
 
   Scaffold(
@@ -858,7 +899,6 @@ fun ExpenseReportsScreen(
                       it.resolvedStatus == ExpenseAdvanceStatus.APROBADA_FINANZAS_POR_ENVIAR
                   } + financeTrayRendiciones.count {
                     (!it.isFinanceApproved && !it.financeStatus.contains("RECHAZ", ignoreCase = true)) ||
-                      it.returnStatus.equals("DEVOLUCION_ENVIADA", ignoreCase = true) ||
                       (it.isFinanceApproved && !it.isArchivedClosed && !it.settlementType.equals("DEVOLUCION", ignoreCase = true))
                   }
                 }
@@ -1077,19 +1117,17 @@ fun ExpenseReportsScreen(
                     authorization = auth,
                     isMutating = isMutating,
                     onReviewClick = { reviewingFinanceRendicion = it },
-                    onValidateReturnClick = { target ->
-                      viewModel.validateAuthorizationReturnAndSendToArchive(target.id)
-                    },
+                    onValidateReturnClick = {},
                     onSendArchiveEmailClick = { target ->
                       val rep = resolveReportForAuthorization(target)
-                      val pdfs = buildPdfPackageFor(rep, target)
+                      val pdfs = buildMonthlyArchivePackageFor(rep, target)
                       if (pdfs.isNotEmpty()) {
                         archiveEmailLaunchTarget = RendicionArchiveEmailLaunchTarget(rep, target, pdfs)
                       }
                     },
                     onExportPdf = { target ->
                       val rep = resolveReportForAuthorization(target)
-                      val pdfs = buildPdfPackageFor(rep, target)
+                      val pdfs = buildMonthlyArchivePackageFor(rep, target)
                       if (pdfs.isNotEmpty()) {
                         generatedPdfsForDialog = rep to pdfs
                       }
@@ -1232,7 +1270,7 @@ fun ExpenseReportsScreen(
                     onArchiveClick = { archivingRendicion = it },
                     onExportPdf = { target ->
                       val rep = resolveReportForAuthorization(target)
-                      val pdfs = buildPdfPackageFor(rep, target)
+                      val pdfs = buildMonthlyArchivePackageFor(rep, target)
                       if (pdfs.isNotEmpty()) {
                         generatedPdfsForDialog = rep to pdfs
                       }
@@ -1353,6 +1391,18 @@ fun ExpenseReportsScreen(
             ).show()
             return@ExpenseReportEditorContent
           }
+          if (currentReport.items.any {
+              classifyExpenseItemMonth(it.date, currentReport.periodFrom, currentReport.periodTo) ==
+                ExpenseMonthClassification.FUTURE_MONTH_BLOCKED
+            }
+          ) {
+            Toast.makeText(
+              context,
+              "Hay boletas con fecha de un mes posterior al período rendido. Corrígelas antes de enviar.",
+              Toast.LENGTH_LONG,
+            ).show()
+            return@ExpenseReportEditorContent
+          }
           persistCurrentReport(currentReport, showFeedback = false) { saved ->
             viewModel.sendExpenseAuthorizationRequest(
               report = saved,
@@ -1365,6 +1415,7 @@ fun ExpenseReportsScreen(
                 editingReport = saved.copy(
                   authorizationId = created.id,
                   approverEmail = created.approverEmail,
+                  rendicionNumber = created.rendicionNumber.ifBlank { saved.rendicionNumber },
                 )
               },
             )
@@ -1554,6 +1605,7 @@ fun ExpenseReportsScreen(
           workerSignatureDataUrl = sigUrl,
           returnReceiptDataUrl = receiptUrl,
           comment = comment,
+          context = context.applicationContext,
           onSuccess = { returningAuthorization = null },
         )
       },
@@ -1584,19 +1636,17 @@ fun ExpenseReportsScreen(
 
   val finAdvToReview = reviewingFinanceAdvance
   if (finAdvToReview != null) {
-    AdvanceReviewSignatureDialog(
-      titleText = "Bandeja de Finanzas · Autorizar",
-      approveActionLabel = "Firmar como Finanzas",
-      requireSignature = true,
-      savedSignatureDataUrl = userExpenseProfile.signatureDataUrl,
+    FinanceAdvanceDepositDialog(
       advance = finAdvToReview,
       isSaving = isMutating,
       onDismiss = { reviewingFinanceAdvance = null },
-      onSubmit = { approve, sigUrl, comment ->
+      onSubmit = { approve, transferReceiptDataUrl, transferDateIso, transferNote, comment ->
         viewModel.resolveAdvanceAsFinance(
           advanceId = finAdvToReview.id,
           approve = approve,
-          signatureDataUrl = sigUrl,
+          transferReceiptDataUrl = transferReceiptDataUrl,
+          transferDateIso = transferDateIso,
+          transferNote = transferNote,
           comment = comment,
           onSuccess = { reviewingFinanceAdvance = null },
         )
@@ -1606,18 +1656,17 @@ fun ExpenseReportsScreen(
 
   val accAdvToReview = reviewingAccountingAdvance
   if (accAdvToReview != null) {
-    AccountingAdvanceCreditDialog(
+    AccountingAdvanceSignatureDialog(
       advance = accAdvToReview,
+      savedSignatureDataUrl = userExpenseProfile.signatureDataUrl,
       isSaving = isMutating,
       onDismiss = { reviewingAccountingAdvance = null },
-      onSubmit = { approve, transferReceiptDataUrl, transferDateIso, transferNote, comment ->
+      onSubmit = { approve, accSigUrl, comment ->
         viewModel.finalizeAdvanceAsAccounting(
           advanceId = accAdvToReview.id,
           approve = approve,
+          accountingSignatureDataUrl = accSigUrl,
           comment = comment,
-          transferReceiptDataUrl = transferReceiptDataUrl,
-          transferDateIso = transferDateIso,
-          transferNote = transferNote,
           onSuccess = { reviewingAccountingAdvance = null },
         )
       },
@@ -1628,12 +1677,14 @@ fun ExpenseReportsScreen(
   if (accRendToReview != null) {
     AccountingRendicionReviewDialog(
       authorization = accRendToReview,
+      savedSignatureDataUrl = userExpenseProfile.signatureDataUrl,
       isSaving = isMutating,
       onDismiss = { reviewingAccountingRendicion = null },
-      onSubmit = { approve, rejectMode, comment ->
+      onSubmit = { approve, rejectMode, accSigUrl, comment ->
         viewModel.finalizeExpenseAuthorizationAsAccounting(
           authorizationId = accRendToReview.id,
           approve = approve,
+          accountingSignatureDataUrl = accSigUrl,
           comment = comment,
           observeOnly = rejectMode == "OBSERVADA",
           onSuccess = { reviewingAccountingRendicion = null },
@@ -1646,10 +1697,9 @@ fun ExpenseReportsScreen(
   if (finRendToReview != null) {
     FinanceRendicionReviewDialog(
       authorization = finRendToReview,
-      savedSignatureDataUrl = userExpenseProfile.signatureDataUrl,
       isSaving = isMutating,
       onDismiss = { reviewingFinanceRendicion = null },
-      onSubmit = { decision, settlementType, reimbReceiptUrl, reimbAmount, reimbDateIso, comment, sigUrl ->
+      onSubmit = { decision, settlementType, reimbReceiptUrl, reimbAmount, reimbDateIso, comment ->
         viewModel.resolveExpenseAuthorizationAsFinance(
           authorizationId = finRendToReview.id,
           decision = decision,
@@ -1658,7 +1708,6 @@ fun ExpenseReportsScreen(
           reimbursementAmount = reimbAmount,
           reimbursementDateIso = reimbDateIso,
           comment = comment,
-          financeSignatureDataUrl = sigUrl,
           onSuccess = { reviewingFinanceRendicion = null },
         )
       },
@@ -1786,22 +1835,13 @@ fun ExpenseReportsScreen(
   val activeDateTarget = datePickerTarget
   val currentForDate = editingReport
   if (activeDateTarget != null && currentForDate != null) {
-    val (title, currentIso) = when (activeDateTarget) {
-      ExpenseDateTarget.PERIOD_FROM -> "Período desde" to currentForDate.periodFrom
-      ExpenseDateTarget.PERIOD_TO -> "Período hasta" to currentForDate.periodTo
-      ExpenseDateTarget.SUBMISSION_DATE -> "Fecha de rendición" to currentForDate.submissionDate
-    }
     ManualDateMillisPickerDialog(
-      title = title,
-      initialUtcMillis = isoDateKeyToUtcMillis(currentIso),
+      title = "Fecha de rendición",
+      initialUtcMillis = isoDateKeyToUtcMillis(currentForDate.submissionDate),
       onDismiss = { datePickerTarget = null },
       onConfirmUtcMillis = { millis ->
         val iso = formatUtcMillisToIsoDateKey(millis)
-        editingReport = when (activeDateTarget) {
-          ExpenseDateTarget.PERIOD_FROM -> currentForDate.copy(periodFrom = iso)
-          ExpenseDateTarget.PERIOD_TO -> currentForDate.copy(periodTo = iso)
-          ExpenseDateTarget.SUBMISSION_DATE -> currentForDate.copy(submissionDate = iso)
-        }
+        editingReport = currentForDate.copy(submissionDate = iso)
         datePickerTarget = null
       },
     )
@@ -1888,7 +1928,8 @@ fun ExpenseReportsScreen(
           report = reportForEmail,
           pdfFiles = emailPdfs.map { it.file },
           photoFiles = attachedPhotoFiles,
-          rendicionStage = "supervisor",
+          rendicionStage = "supervisor_vb",
+          settlementType = effectiveAuthForEmail?.settlementType.orEmpty(),
           toEmail = toEmail,
           ccEmails = ccEmails,
           subject = subject,
@@ -1917,7 +1958,7 @@ fun ExpenseReportsScreen(
       pdfFiles = archiveEmailTarget.pdfFiles.map { it.file },
       photoFiles = emptyList(),
       hasEmbeddedSignature = true,
-      titleText = "Enviar expediente PDF a Contabilidad (Etapa 8)",
+      titleText = "Enviar paquete mensual PDF a Contabilidad (Etapa 8)",
       defaultToEmailOverride = expenseSettings.accountingHeadEmail.ifBlank {
         archiveEmailTarget.authorization.accountingHeadEmail
       },
@@ -1930,7 +1971,8 @@ fun ExpenseReportsScreen(
           report = archiveEmailTarget.report,
           pdfFiles = archiveEmailTarget.pdfFiles.map { it.file },
           photoFiles = emptyList(),
-          rendicionStage = "archive",
+          rendicionStage = "accounting_archive",
+          settlementType = archiveEmailTarget.authorization.settlementType,
           toEmail = toEmail,
           ccEmails = ccEmails,
           subject = subject,
@@ -2652,39 +2694,74 @@ private fun ExpenseReportEditorContent(
               .testTag("expense_project_name_input"),
           )
 
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            OutlinedButton(
-              onClick = { onPickDate(ExpenseDateTarget.PERIOD_FROM) },
-              modifier = Modifier
-                .weight(1f)
-                .height(48.dp)
-                .testTag("expense_period_from_button"),
-            ) {
-              Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(modifier = Modifier.width(4.dp))
-              Text(
-                text = "Desde: ${formatIsoDateToDashDdMmYyyy(report.periodFrom).ifBlank { "—" }}",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
+          val activePeriodMonth = remember(report.periodFrom, report.periodTo, report.submissionDate) {
+            extractExpensePeriodMonth(report.periodFrom, report.periodTo)
+              .ifBlank { currentTodayDateKey().take(7) }
+          }
+          val (normalizedFrom, normalizedTo) = remember(activePeriodMonth) {
+            normalizeExpenseMonthPeriod(activePeriodMonth)
+          }
+          fun shiftExpenseMonth(delta: Int): String {
+            val parts = activePeriodMonth.split("-")
+            val y = parts.getOrNull(0)?.toIntOrNull() ?: 2026
+            val m = parts.getOrNull(1)?.toIntOrNull() ?: 1
+            val cal = java.util.Calendar.getInstance().apply {
+              set(java.util.Calendar.YEAR, y)
+              set(java.util.Calendar.MONTH, m - 1)
+              set(java.util.Calendar.DAY_OF_MONTH, 1)
+              add(java.util.Calendar.MONTH, delta)
             }
-            OutlinedButton(
-              onClick = { onPickDate(ExpenseDateTarget.PERIOD_TO) },
+            val ny = cal.get(java.util.Calendar.YEAR).toString().padStart(4, '0')
+            val nm = (cal.get(java.util.Calendar.MONTH) + 1).toString().padStart(2, '0')
+            return "$ny-$nm"
+          }
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
               modifier = Modifier
-                .weight(1f)
-                .height(48.dp)
-                .testTag("expense_period_to_button"),
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-              Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(modifier = Modifier.width(4.dp))
-              Text(
-                text = "Hasta: ${formatIsoDateToDashDdMmYyyy(report.periodTo).ifBlank { "—" }}",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
+              IconButton(
+                onClick = {
+                  val (nf, nt) = normalizeExpenseMonthPeriod(shiftExpenseMonth(-1))
+                  onUpdateReport(report.copy(periodFrom = nf, periodTo = nt))
+                },
+                modifier = Modifier.testTag("expense_period_prev_month_btn"),
+              ) {
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = "Mes anterior")
+              }
+              Column(
+                modifier = Modifier.weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+              ) {
+                Text(
+                  text = "Mes a rendir: ${formatExpensePeriodMonthLabel(activePeriodMonth)}",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = "Período completo: ${formatIsoDateToDashDdMmYyyy(normalizedFrom)} al ${formatIsoDateToDashDdMmYyyy(normalizedTo)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              IconButton(
+                onClick = {
+                  val (nf, nt) = normalizeExpenseMonthPeriod(shiftExpenseMonth(1))
+                  onUpdateReport(report.copy(periodFrom = nf, periodTo = nt))
+                },
+                modifier = Modifier.testTag("expense_period_next_month_btn"),
+              ) {
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = "Mes siguiente")
+              }
             }
           }
 
@@ -2776,14 +2853,17 @@ private fun ExpenseReportEditorContent(
             }
           } else {
             report.items.forEachIndexed { idx, item ->
-              val isOutOfCycle = isExpenseItemOutOfCycle(item.date, report.periodFrom, report.periodTo)
+              val monthClass = classifyExpenseItemMonth(item.date, report.periodFrom, report.periodTo)
+              val isPriorDelayed = monthClass == ExpenseMonthClassification.PRIOR_MONTH_DELAYED
+              val isFutureBlocked = monthClass == ExpenseMonthClassification.FUTURE_MONTH_BLOCKED
+              val hasDateFlag = isPriorDelayed || isFutureBlocked
               val isSworn = item.effectiveSwornDeclaration
               Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 border = BorderStroke(
                   1.dp,
-                  if (isOutOfCycle) MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
+                  if (hasDateFlag) MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
                   else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                 ),
                 modifier = Modifier
@@ -2806,8 +2886,9 @@ private fun ExpenseReportEditorContent(
                       horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                       Text(
-                        text = "#${idx + 1} · ${item.vendor.ifBlank { item.description.ifBlank { item.resolvedDocType.label } }}",
+                        text = "#${idx + 1}${if (isPriorDelayed) " *" else ""} · ${item.vendor.ifBlank { item.description.ifBlank { item.resolvedDocType.label } }}",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = if (hasDateFlag) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
@@ -2821,19 +2902,28 @@ private fun ExpenseReportEditorContent(
                         item.resolvedCategory.label,
                       ).joinToString(" · "),
                       style = MaterialTheme.typography.bodySmall,
-                      color = if (isOutOfCycle) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                      color = if (hasDateFlag) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                       maxLines = 2,
                       overflow = TextOverflow.Ellipsis,
                     )
-                    if (isOutOfCycle || isSworn) {
+                    if (hasDateFlag || isSworn) {
                       FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                       ) {
-                        if (isOutOfCycle) {
+                        if (isPriorDelayed) {
                           Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.errorContainer) {
                             Text(
-                              text = "Fecha fuera de ciclo",
+                              text = "Mes anterior (atraso)",
+                              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                              color = MaterialTheme.colorScheme.onErrorContainer,
+                              modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                          }
+                        } else if (isFutureBlocked) {
+                          Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.errorContainer) {
+                            Text(
+                              text = "Mes posterior bloqueado",
                               style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                               color = MaterialTheme.colorScheme.onErrorContainer,
                               modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),

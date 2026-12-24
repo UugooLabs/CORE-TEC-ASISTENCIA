@@ -11,9 +11,11 @@ import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import com.example.model.ExpenseAdvanceRequest
 import com.example.model.ExpenseAuthorizationRequest
+import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseCategory
 import com.example.model.ExpenseReceiptPhoto
 import com.example.model.ExpenseReport
+import com.example.model.extractExpensePeriodMonth
 import com.example.model.formatClpCurrency
 import com.example.model.formatIsoDateToDashDdMmYyyy
 import com.example.model.isExpenseItemOutOfCycle
@@ -418,6 +420,7 @@ object ExpensePdfExporter {
     workerSignaturePngBytes: ByteArray? = null,
     supervisorSignaturePngBytes: ByteArray? = null,
     financeSignaturePngBytes: ByteArray? = null,
+    accountingSignaturePngBytes: ByteArray? = null,
     isDemo: Boolean = false,
   ): GeneratedPdfFile {
     val effectiveRenNum = authorization?.rendicionNumber?.takeIf { it.isNotBlank() } ?: report.rendicionNumber
@@ -431,10 +434,12 @@ object ExpensePdfExporter {
       supervisorSignaturePngBytes
         ?: ExpensePhotoHelper.decodeDataUrlImageBytes(authorization?.approverSignatureDataUrl),
     )
-    val finSig = decodeImageBytes(
-      financeSignaturePngBytes
-        ?: ExpensePhotoHelper.decodeDataUrlImageBytes(authorization?.financeSignatureDataUrl),
+    val accSig = decodeImageBytes(
+      accountingSignaturePngBytes
+        ?: ExpensePhotoHelper.decodeDataUrlImageBytes(authorization?.accountingSignatureDataUrl),
     )
+    @Suppress("UNUSED_VARIABLE")
+    val unusedFinSig = financeSignaturePngBytes
 
     // Pre-estimate total pages so footer can stamp Página X de Y accurately
     val items = effectiveReport.items
@@ -462,7 +467,7 @@ object ExpensePdfExporter {
       typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.ITALIC)
     }
     val instrLines = wrapText(
-      "Complete todos los documentos respaldados con comprobante. Firme la planilla en PDF y envíela al supervisor junto con el PDF de documentos en el orden correlativo (ADM-PR-02).",
+      "Rendición mensual completa (ADM-PR-02). Todas las transacciones deben incluir comprobante o Declaración Jurada. Firmas: 1° Trabajador, 2° Supervisor, 3° Contabilidad.",
       instrPaint,
       CONTENT_W - 10f,
       2,
@@ -485,7 +490,7 @@ object ExpensePdfExporter {
     }
     drawTextInBox(
       canvas,
-      effectiveRenNum.ifBlank { "Pendiente (lo asigna Contabilidad)" },
+      effectiveRenNum.ifBlank { "Pendiente (se asigna al enviar)" },
       MARGIN_X + 104f,
       y,
       165f,
@@ -495,7 +500,7 @@ object ExpensePdfExporter {
     drawBox(canvas, MARGIN_X + 269f, y, CONTENT_W - 269f, 17f, Color.WHITE)
     drawTextInBox(
       canvas,
-      "Formato REN-AAAA-NNN. Asignado por Contabilidad (ADM-FO-05).",
+      "Formato REN-AAAA-NNN. Asignado al enviar la rendición.",
       MARGIN_X + 269f,
       y,
       CONTENT_W - 269f,
@@ -532,7 +537,7 @@ object ExpensePdfExporter {
     y += 8f
 
     canvas.drawText(
-      "DETALLE DE DOCUMENTOS (fechas en rojo indican documentos fuera de ciclo)",
+      "DETALLE DE DOCUMENTOS (fechas en rojo indican boletas de mes anterior por atraso)",
       MARGIN_X,
       y + 8f,
       Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -659,7 +664,7 @@ object ExpensePdfExporter {
 
     if (anyOutOfCycle || anySworn) {
       val notes = buildList {
-        if (anyOutOfCycle) add("* Fecha en rojo: comprobante fuera del período rendido.")
+        if (anyOutOfCycle) add("* Fecha en rojo: boleta de mes anterior ingresada por atraso.")
         if (anySworn) add("Decl. Jur.: Sin boleta, requiere Declaración Jurada firmada aprobada por Contabilidad.")
       }
       canvas.drawText(
@@ -834,22 +839,22 @@ object ExpensePdfExporter {
     drawBox(canvas, rightX, catStartY + 15f, rightW, panelH - 15f, COLOR_GRAY_BG)
     val stagePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_DARK; textSize = 7.3f }
     listOf(
-      "N° Rendición: ${effectiveRenNum.ifBlank { "Pendiente Contabilidad" }}",
+      "N° Rendición: ${effectiveRenNum.ifBlank { "Pendiente" }}",
       "Supervisor V°B°: ${authorization?.status ?: "PENDIENTE"}",
-      "Contabilidad (Et. 5): ${authorization?.accountingStatus?.ifBlank { "PENDIENTE" } ?: "PENDIENTE"}",
-      "Finanzas (Et. 6): ${authorization?.financeStatus?.ifBlank { "PENDIENTE" } ?: "PENDIENTE"}",
-      "Liquidación (Et. 7): ${authorization?.settlementType?.ifBlank { "SIN_DEFINIR" } ?: "SIN_DEFINIR"}",
+      "Contabilidad (3ra firma): ${authorization?.accountingStatus?.ifBlank { "PENDIENTE" } ?: "PENDIENTE"}",
+      "Finanzas (revisión/pago): ${authorization?.financeStatus?.ifBlank { "PENDIENTE" } ?: "PENDIENTE"}",
+      "Liquidación: ${authorization?.settlementType?.ifBlank { "SIN_DEFINIR" } ?: "SIN_DEFINIR"}",
       "Devolución: ${authorization?.returnStatus?.ifBlank { "N/A" } ?: "N/A"}",
-      "Archivo (Et. 8): ${authorization?.accountingArchiveStatus?.ifBlank { "PENDIENTE" } ?: "PENDIENTE"}",
+      "Archivo Contable: ${authorization?.accountingArchiveStatus?.ifBlank { "PENDIENTE" } ?: "PENDIENTE"}",
     ).forEachIndexed { idx, line ->
       canvas.drawText(line, rightX + 6f, catStartY + 28f + idx * 13.5f, stagePaint)
     }
 
     y += 16f
 
-    // 4 Signature boxes
-    val boxGap = 6f
-    val boxW = (CONTENT_W - boxGap * 3) / 4f
+    // 3 Official Signature boxes (Trabajador, Supervisor V°B°, Contabilidad 3ra firma; Finanzas NO firma)
+    val boxGap = 8f
+    val boxW = (CONTENT_W - boxGap * 2) / 3f
     data class SigBox(val title: String, val bmp: Bitmap?, val centerMsg: String, val l1: String, val l2: String)
     val boxes = listOf(
       SigBox(
@@ -867,22 +872,11 @@ object ExpensePdfExporter {
         "${authorization?.status ?: "PENDIENTE"} · ${formatIsoDateToDashDdMmYyyy(authorization?.resolvedDateIso.orEmpty())}",
       ),
       SigBox(
-        "3. Contabilidad (Et. 5)",
-        null,
-        if (!authorization?.accountingStatus.isNullOrBlank()) {
-          "${authorization?.accountingStatus} ${effectiveRenNum}"
-        } else {
-          "Recepción y Control"
-        },
-        authorization?.accountingHeadEmail?.ifBlank { "Contabilidad CORE-TEC" } ?: "Contabilidad CORE-TEC",
-        "Archivo: ${authorization?.accountingArchiveStatus?.ifBlank { "PENDIENTE" } ?: "PENDIENTE"}",
-      ),
-      SigBox(
-        "4. Jefa de Finanzas (Et. 6)",
-        finSig,
+        "3. Firma Contabilidad (3ra)",
+        accSig,
         "Sin firma aún",
-        authorization?.financeHeadName?.ifBlank { authorization.financeHeadEmail } ?: "Pendiente Finanzas",
-        "${authorization?.financeStatus?.ifBlank { "PENDIENTE" } ?: "PENDIENTE"} · ${formatIsoDateToDashDdMmYyyy(authorization?.financeResolvedDateIso.orEmpty())}",
+        authorization?.accountingHeadName?.ifBlank { authorization.accountingHeadEmail } ?: "Pendiente Contabilidad",
+        "${authorization?.accountingStatus?.ifBlank { "PENDIENTE" } ?: "PENDIENTE"} · ${formatIsoDateToDashDdMmYyyy(authorization?.accountingResolvedDateIso.orEmpty())}",
       ),
     )
     boxes.forEachIndexed { i, sb ->
@@ -895,7 +889,7 @@ object ExpensePdfExporter {
         y,
         boxW,
         14f,
-        Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_DARK; textSize = 7f; typeface = Typeface.DEFAULT_BOLD },
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_DARK; textSize = 7.2f; typeface = Typeface.DEFAULT_BOLD },
       )
       drawBox(canvas, bx, y + 14f, boxW, 44f, Color.WHITE)
       if (sb.bmp != null) {
@@ -908,15 +902,15 @@ object ExpensePdfExporter {
           y + 14f,
           boxW,
           44f,
-          Paint(Paint.ANTI_ALIAS_FLAG).apply { color = if (i == 2) COLOR_GREEN else COLOR_MUTED; textSize = 7f; typeface = Typeface.DEFAULT_BOLD },
+          Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_MUTED; textSize = 7.2f; typeface = Typeface.DEFAULT_BOLD },
           Paint.Align.CENTER,
         )
       }
       drawBox(canvas, bx, y + 58f, boxW, 24f, COLOR_GRAY_BG)
-      val f1 = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_DARK; textSize = 6.7f; typeface = Typeface.DEFAULT_BOLD }
-      val f2 = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_MUTED; textSize = 6.4f }
-      canvas.drawText(wrapText(sb.l1, f1, boxW - 6f, 1).firstOrNull().orEmpty(), bx + 3f, y + 68f, f1)
-      canvas.drawText(wrapText(sb.l2, f2, boxW - 6f, 1).firstOrNull().orEmpty(), bx + 3f, y + 78f, f2)
+      val f1 = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_DARK; textSize = 6.9f; typeface = Typeface.DEFAULT_BOLD }
+      val f2 = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_MUTED; textSize = 6.6f }
+      canvas.drawText(wrapText(sb.l1, f1, boxW - 8f, 1).firstOrNull().orEmpty(), bx + 4f, y + 68f, f1)
+      canvas.drawText(wrapText(sb.l2, f2, boxW - 8f, 1).firstOrNull().orEmpty(), bx + 4f, y + 78f, f2)
     }
 
     drawCorporateFooter(canvas, pageNum, pageNum)
@@ -924,7 +918,7 @@ object ExpensePdfExporter {
 
     workerSig?.recycle()
     if (supervisorSignaturePngBytes == null) supSig?.recycle()
-    if (financeSignaturePngBytes == null) finSig?.recycle()
+    if (accountingSignaturePngBytes == null) accSig?.recycle()
 
     return finalizePdfToFile(context, doc, fileName, pageNum)
   }
@@ -1010,7 +1004,7 @@ object ExpensePdfExporter {
       if (sworn || outOfCycle) {
         val alert = listOfNotNull(
           if (sworn) "DECLARACIÓN JURADA POR PÉRDIDA DE BOLETA" else null,
-          if (outOfCycle) "FECHA FUERA DE PERÍODO" else null,
+          if (outOfCycle) "BOLETA DE MES ANTERIOR (ATRASO)" else null,
         ).joinToString("  |  ")
         drawBox(
           canvas,
@@ -1205,25 +1199,27 @@ object ExpensePdfExporter {
       ),
     )
     y += 10f
-    drawBox(canvas, MARGIN_X, y, CONTENT_W, 64f, Color.WHITE)
+    drawBox(canvas, MARGIN_X, y, CONTENT_W, 56f, COLOR_GRAY_BG)
     canvas.drawText(
-      "Firma Jefatura de Finanzas:",
+      "APROBACIÓN Y TRANSFERENCIA DE REEMBOLSO (FINANZAS):",
       MARGIN_X + 8f,
       y + 14f,
-      Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_DARK; textSize = 8f; typeface = Typeface.DEFAULT_BOLD },
+      Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_GREEN; textSize = 8f; typeface = Typeface.DEFAULT_BOLD },
     )
-    val sigBmp = decodeImageBytes(ExpensePhotoHelper.decodeDataUrlImageBytes(authorization.financeSignatureDataUrl))
-    drawBitmapFit(canvas, sigBmp, RectF(MARGIN_X + 12f, y + 20f, MARGIN_X + 182f, y + 58f))
-    sigBmp?.recycle()
-    val commentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_DARK; textSize = 8f }
-    val commentLines = wrapText(
-      "Finanzas: ${authorization.financeHeadName.ifBlank { authorization.financeHeadEmail }} · ${authorization.financeComment.ifBlank { "Reembolso aprobado y transferido por Finanzas." }}",
-      commentPaint,
-      CONTENT_W - 210f,
-      3,
+    val finMeta = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_DARK; textSize = 8f }
+    val finSummary = listOf(
+      "Jefatura de Finanzas: ${authorization.financeHeadName.ifBlank { authorization.financeHeadEmail }.ifBlank { "Finanzas CORE-TEC" }} · Estado: ${authorization.financeStatus.ifBlank { "APROBADA_FINANZAS" }}",
+      "Observación: ${authorization.financeComment.ifBlank { "Reembolso aprobado y transferido por Finanzas." }}",
     )
-    commentLines.forEachIndexed { idx, ln -> canvas.drawText(ln, MARGIN_X + 195f, y + 22f + idx * 11f, commentPaint) }
-    y += 72f
+    finSummary.forEachIndexed { idx, ln ->
+      canvas.drawText(
+        wrapText(ln, finMeta, CONTENT_W - 16f, 1).firstOrNull().orEmpty(),
+        MARGIN_X + 8f,
+        y + 29f + idx * 14f,
+        finMeta,
+      )
+    }
+    y += 64f
 
     canvas.drawText(
       "COMPROBANTE BANCARIO DE REEMBOLSO ADJUNTO:",
@@ -1279,7 +1275,7 @@ object ExpensePdfExporter {
     drawBox(c1, MARGIN_X, y, CONTENT_W, 20f, COLOR_GRAY_BG)
     drawTextInBox(
       c1,
-      "Autorización Sección 5 ADM-PR-02: Jefatura directa -> Jefa de Finanzas -> Contabilidad (transferencia y abono).",
+      "Autorización Sección 5 ADM-PR-02: Trabajador -> Jefatura Directa -> Finanzas (depósito y abono) -> Contabilidad (3ra firma y archivo).",
       MARGIN_X,
       y,
       CONTENT_W,
@@ -1307,15 +1303,29 @@ object ExpensePdfExporter {
     val rp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_BLUE_INPUT; textSize = 8f }
     wrapText(advance.reason.ifBlank { "Gastos operacionales de proyecto en faena." }, rp, CONTENT_W - 14f, 2)
       .forEachIndexed { idx, ln -> c1.drawText(ln, MARGIN_X + 6f, y + 25f + idx * 11f, rp) }
-    y += 50f
+    y += 48f
+
+    drawBox(c1, MARGIN_X, y, CONTENT_W, 24f, COLOR_MINT)
+    val finLabel = advance.financeHeadName.ifBlank { advance.financeHeadEmail }.ifBlank { "Pendiente revisión y depósito Finanzas" }
+    val finDate = formatIsoDateToDashDdMmYyyy(advance.transferDateIso.ifBlank { advance.financeResolvedDateIso }).ifBlank { "-" }
+    drawTextInBox(
+      c1,
+      "Revisión y Depósito Finanzas (sin firma): $finLabel · Fecha depósito: $finDate · Billetera: ${if (advance.walletCredited) "ABONADA" else "Pendiente"}",
+      MARGIN_X + 4f,
+      y,
+      CONTENT_W - 8f,
+      24f,
+      Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_DARK; textSize = 7.4f; typeface = Typeface.DEFAULT_BOLD },
+    )
+    y += 32f
 
     val boxGap = 8f
     val boxW = (CONTENT_W - boxGap * 2) / 3f
     data class AdvSig(val title: String, val dataUrl: String, val l1: String, val l2: String)
     listOf(
       AdvSig("1. Firma Trabajador", advance.requesterSignatureDataUrl, advance.requesterName.ifBlank { "-" }, "-"),
-      AdvSig("2. V°B° Jefatura Directa", advance.approverSignatureDataUrl, advance.approverName.ifBlank { advance.approverEmail }, formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)),
-      AdvSig("3. Autorización Finanzas", advance.financeSignatureDataUrl, advance.financeHeadName.ifBlank { advance.financeHeadEmail }, formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso)),
+      AdvSig("2. V°B° Jefatura Directa", advance.approverSignatureDataUrl, advance.approverName.ifBlank { advance.approverEmail }.ifBlank { "Pendiente V°B°" }, formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso).ifBlank { "-" }),
+      AdvSig("3. Firma Contabilidad", advance.accountingSignatureDataUrl, advance.accountingHeadName.ifBlank { advance.accountingHeadEmail }.ifBlank { "Pendiente Contabilidad" }, formatIsoDateToDashDdMmYyyy(advance.accountingResolvedDateIso).ifBlank { "-" }),
     ).forEachIndexed { i, sb ->
       val bx = MARGIN_X + i * (boxW + boxGap)
       drawBox(c1, bx, y, boxW, 15f, COLOR_MINT)
@@ -1352,7 +1362,7 @@ object ExpensePdfExporter {
       drawBox(c2, MARGIN_X, y2, CONTENT_W, 26f, COLOR_MINT)
       drawTextInBox(
         c2,
-        "Abono Contabilidad: ${formatClpCurrency(advance.amount)} · Fecha: ${formatIsoDateToDashDdMmYyyy(advance.transferDateIso.ifBlank { advance.accountingResolvedDateIso })} · ${advance.transferNote.ifBlank { "Transferencia acreditada" }}",
+        "Depósito Finanzas: ${formatClpCurrency(advance.amount)} · Fecha: ${formatIsoDateToDashDdMmYyyy(advance.transferDateIso.ifBlank { advance.financeResolvedDateIso })} · ${advance.transferNote.ifBlank { "Transferencia acreditada en billetera" }}",
         MARGIN_X,
         y2,
         CONTENT_W,
@@ -1382,6 +1392,7 @@ object ExpensePdfExporter {
     workerSignaturePngBytes: ByteArray? = null,
     supervisorSignaturePngBytes: ByteArray? = null,
     financeSignaturePngBytes: ByteArray? = null,
+    accountingSignaturePngBytes: ByteArray? = null,
     isDemo: Boolean = false,
   ): List<GeneratedPdfFile> {
     val result = mutableListOf<GeneratedPdfFile>()
@@ -1392,6 +1403,7 @@ object ExpensePdfExporter {
       workerSignaturePngBytes = workerSignaturePngBytes,
       supervisorSignaturePngBytes = supervisorSignaturePngBytes,
       financeSignaturePngBytes = financeSignaturePngBytes,
+      accountingSignaturePngBytes = accountingSignaturePngBytes,
       isDemo = isDemo,
     )
     if (photos.isNotEmpty()) {
@@ -1419,6 +1431,178 @@ object ExpensePdfExporter {
         isDemo = isDemo,
       )
     }
+    return result
+  }
+
+  private fun formatMillisYearMonth(millis: Long): String {
+    if (millis <= 0L) return ""
+    val cal = java.util.Calendar.getInstance().apply { timeInMillis = millis }
+    val yyyy = cal.get(java.util.Calendar.YEAR)
+    val mm = (cal.get(java.util.Calendar.MONTH) + 1).toString().padStart(2, '0')
+    return "$yyyy-$mm"
+  }
+
+  fun decodeBase64DataUrlToBytes(dataUrl: String): ByteArray? {
+    val idx = dataUrl.indexOf("base64,")
+    if (idx < 0) return null
+    val b64 = dataUrl.substring(idx + 7).trim()
+    if (b64.isBlank()) return null
+    return runCatching { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) }.getOrNull()
+  }
+
+  fun writeMonthlyArchivePdfPackage(
+    context: Context,
+    primaryReport: ExpenseReport,
+    primaryAuth: ExpenseAuthorizationRequest? = null,
+    primaryPdfFiles: List<GeneratedPdfFile> = emptyList(),
+    allAuthorizations: List<ExpenseAuthorizationRequest> = emptyList(),
+    allAdvances: List<ExpenseAdvanceRequest> = emptyList(),
+    photosByReportId: Map<String, List<ExpenseReceiptPhoto>> = emptyMap(),
+    workerSignaturePngBytes: ByteArray? = null,
+    isDemo: Boolean = false,
+  ): List<GeneratedPdfFile> {
+    val workerUid = primaryAuth?.requesterUid?.trim().orEmpty().ifBlank { primaryReport.userId.trim() }
+    val workerEmail = primaryAuth?.requesterEmail?.trim()?.lowercase(Locale.ROOT).orEmpty()
+      .ifBlank { primaryReport.userEmail.trim().lowercase(Locale.ROOT) }
+    val targetMonth = extractExpensePeriodMonth(primaryReport.periodFrom, primaryReport.periodTo)
+      .ifBlank { extractYearMonth(primaryReport.submissionDate) }
+
+    val result = mutableListOf<GeneratedPdfFile>()
+    val usedNames = mutableSetOf<String>()
+
+    fun appendUnique(pdf: GeneratedPdfFile, tag: String) {
+      var candidate = pdf.fileName
+      if (candidate in usedNames) {
+        val safeTag = slugAscii(tag).take(24).ifBlank { "extra" }
+        val base = candidate.removeSuffix(".pdf")
+        candidate = "${base}_${safeTag}.pdf"
+        var n = 2
+        while (candidate in usedNames) {
+          candidate = "${base}_${safeTag}_$n.pdf"
+          n++
+        }
+      }
+      val finalFile = if (candidate != pdf.fileName) {
+        val renamed = File(exportsDir(context), candidate)
+        runCatching { pdf.file.copyTo(renamed, overwrite = true) }.getOrElse { pdf.file }
+      } else {
+        pdf.file
+      }
+      usedNames += candidate
+      result += pdf.copy(file = finalFile, fileName = candidate)
+    }
+
+    primaryPdfFiles.forEachIndexed { idx, pdf ->
+      appendUnique(pdf, "p$idx")
+    }
+
+    fun matchesWorker(reqUid: String, reqEmail: String): Boolean {
+      val uidOk = workerUid.isNotBlank() && reqUid.trim() == workerUid
+      val emailOk = workerEmail.isNotBlank() && reqEmail.trim().lowercase(Locale.ROOT) == workerEmail
+      return uidOk || emailOk
+    }
+
+    allAuthorizations
+      .filter { auth ->
+        matchesWorker(auth.requesterUid, auth.requesterEmail) &&
+          auth.id != primaryAuth?.id &&
+          auth.reportId != primaryReport.id &&
+          (auth.resolvedStatus == ExpenseAuthorizationStatus.APROBADA || auth.isFinanceApproved || auth.isArchivedClosed) &&
+          extractExpensePeriodMonth(auth.periodFrom, auth.periodTo) == targetMonth
+      }
+      .forEachIndexed { idx, extraAuth ->
+        val extraReport = ExpenseReport(
+          id = extraAuth.reportId,
+          userId = extraAuth.requesterUid,
+          userEmail = extraAuth.requesterEmail,
+          workerName = extraAuth.requesterName,
+          workerRole = extraAuth.requesterRole,
+          projectId = extraAuth.projectId,
+          projectName = extraAuth.projectName,
+          periodFrom = extraAuth.periodFrom,
+          periodTo = extraAuth.periodTo,
+          submissionDate = extraAuth.submissionDate,
+          advanceAmount = extraAuth.advanceAmountSnapshot,
+          items = extraAuth.items,
+          approverEmail = extraAuth.approverEmail,
+          authorizationId = extraAuth.id,
+          rendicionNumber = extraAuth.rendicionNumber,
+        )
+        val extraPhotos = photosByReportId[extraAuth.reportId].orEmpty()
+        val tag = extraAuth.rendicionNumber.ifBlank { "R${idx + 2}" }
+        val supBytes = decodeBase64DataUrlToBytes(extraAuth.approverSignatureDataUrl)
+        val accBytes = decodeBase64DataUrlToBytes(extraAuth.accountingSignatureDataUrl)
+        val extraFirmas = writeRendicionFirmasPdfToCache(
+          context = context,
+          report = extraReport,
+          authorization = extraAuth,
+          workerSignaturePngBytes = workerSignaturePngBytes,
+          supervisorSignaturePngBytes = supBytes,
+          accountingSignaturePngBytes = accBytes,
+          isDemo = isDemo,
+        )
+        appendUnique(extraFirmas, tag)
+        if (extraPhotos.isNotEmpty()) {
+          appendUnique(
+            writeRendicionDocumentosPdfToCache(
+              context = context,
+              report = extraReport,
+              authorization = extraAuth,
+              photos = extraPhotos,
+              isDemo = isDemo,
+            ),
+            tag,
+          )
+        }
+        if (extraAuth.returnReceiptDataUrl.isNotBlank()) {
+          appendUnique(
+            writeRendicionDevolucionPdfToCache(
+              context = context,
+              report = extraReport,
+              authorization = extraAuth,
+              isDemo = isDemo,
+            ),
+            tag,
+          )
+        }
+        if (extraAuth.reimbursementReceiptDataUrl.isNotBlank()) {
+          appendUnique(
+            writeRendicionReembolsoPdfToCache(
+              context = context,
+              report = extraReport,
+              authorization = extraAuth,
+              isDemo = isDemo,
+            ),
+            tag,
+          )
+        }
+      }
+
+    allAdvances
+      .filter { adv ->
+        val st = adv.status.trim().uppercase(Locale.ROOT)
+        val eligibleStatus = st in setOf(
+          "APROBADA_FINANZAS_POR_ENVIAR",
+          "ENVIADA_A_CONTABILIDAD",
+          "CONTABILIZADA_APROBADA",
+        )
+        val advMonth = extractYearMonth(
+          adv.transferDateIso,
+          adv.financeResolvedDateIso,
+          adv.accountingResolvedDateIso,
+          adv.supervisorResolvedDateIso,
+        ).ifBlank { formatMillisYearMonth(adv.requestedAtMillis) }
+        matchesWorker(adv.requesterUid, adv.requesterEmail) && eligibleStatus && advMonth == targetMonth
+      }
+      .forEachIndexed { idx, adv ->
+        val advPdf = writeAnticipoFirmasPdfToCache(
+          context = context,
+          advance = adv,
+          isDemo = isDemo,
+        )
+        appendUnique(advPdf, "A${idx + 1}_${adv.id.takeLast(4)}")
+      }
+
     return result
   }
 
