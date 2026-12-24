@@ -216,8 +216,13 @@ fun AttendanceScreen(
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
   var bitacoraSelectedDateKey by remember { mutableStateOf(currentTodayDateKey()) }
+  var showPlatinumGpsMap by remember { mutableStateOf(false) }
 
-  BackHandler(enabled = isAttendanceAdvancedMode && capabilities.isPlatinumEffective) {
+  BackHandler(enabled = showPlatinumGpsMap && capabilities.isPlatinumEffective) {
+    showPlatinumGpsMap = false
+  }
+
+  BackHandler(enabled = !showPlatinumGpsMap && isAttendanceAdvancedMode && capabilities.isPlatinumEffective) {
     viewModel.setAttendanceAdvancedMode(false)
   }
 
@@ -807,7 +812,16 @@ fun AttendanceScreen(
         }
       }
 
-      if (isAttendanceAdvancedMode && capabilities.isPlatinumEffective) {
+      if (showPlatinumGpsMap && capabilities.isPlatinumEffective) {
+        AttendanceGpsMapScreen(
+          activeProjects = activeProjects,
+          allRecords = allRecords,
+          workerProfiles = workerProfiles,
+          initialProjectId = selectedProjectId ?: effectiveClockProject?.id,
+          onBack = { showPlatinumGpsMap = false },
+          modifier = Modifier.widthIn(max = 840.dp).fillMaxSize(),
+        )
+      } else if (isAttendanceAdvancedMode && capabilities.isPlatinumEffective) {
         AttendanceBitacoraView(
           activeProjects = activeProjects,
           selectedProject = effectiveClockProject,
@@ -980,6 +994,55 @@ fun AttendanceScreen(
                 attendanceRejectTarget = req
               },
             )
+          }
+        }
+
+        // 1.5 Solo Administrativo Platinum: Mapa GPS de Marcaciones por Proyecto y Bodega
+        if (capabilities.isPlatinumEffective) {
+          item {
+            Card(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(18.dp),
+              colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.LocationOn,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(26.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Mapa GPS de Marcaciones",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                    text = "Por proyecto y bodega · Diario / Semanal / Mensual",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                Button(
+                  onClick = { showPlatinumGpsMap = true },
+                  modifier = Modifier
+                    .height(48.dp)
+                    .testTag("open_platinum_gps_map_button"),
+                  shape = RoundedCornerShape(12.dp),
+                ) {
+                  Text("Abrir")
+                }
+              }
+            }
           }
         }
 

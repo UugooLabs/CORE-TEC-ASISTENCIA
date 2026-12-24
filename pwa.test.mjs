@@ -4800,7 +4800,7 @@ test('Expense Report stability & fixes: resend deduplication, persistent photos,
   assert.ok(webExpenses.includes('openDirectSendRendicionModal'));
   assert.ok(webExpenses.includes('enqueueDispatchItem'));
   assert.ok(!webExpenses.includes('mailto:'));
-  assert.ok(swSrc.includes('avance-wtg-pwa-v63'));
+  assert.ok(swSrc.includes('avance-wtg-pwa-v65'));
 });
 
 test('Platinum expense section global/per-user visibility & APK update notification disable toggle', async () => {
@@ -5402,7 +5402,7 @@ test('Attendance Excel sorting (Hora de Marcado -> Nombre alfabetico + resumen a
   assert.ok(rulesSrc.includes("'modality'") && rulesSrc.includes("req.modality == 'STANDBY'"));
 });
 
-test('Platinum Expense Demo Sandbox (Modo Test): full 8-step lifecycle, Demo Wallet isolation, chain rejection & cross-platform parity', async () => {
+test('Platinum Expense Demo Sandbox (Modo Test): full 9-step lifecycle, Accounting-only debit, rejections, rewind, skip-email & realistic item form parity', async () => {
   const {
     createEmptyDemoState,
     computeCurrentDemoStep,
@@ -5414,10 +5414,19 @@ test('Platinum Expense Demo Sandbox (Modo Test): full 8-step lifecycle, Demo Wal
     markDemoAdvanceSentToAccounting,
     accountingApproveAndCreditDemoAdvance,
     rejectDemoAdvanceAtStage,
+    rewindDemoAdvanceStep,
     buildDefaultDemoExpenseItems,
     upsertDemoReport,
     submitDemoReportForApproval,
-    supervisorApproveAndDebitDemoReport,
+    supervisorApproveDemoReport,
+    markDemoReportSentToFinance,
+    financeApproveDemoReport,
+    markDemoReportSentToAccounting,
+    accountingApproveAndDebitDemoReport,
+    rejectDemoReportAtStage,
+    rewindDemoReportStep,
+    jumpToDemoStep,
+    startNewDemoReportKeepingWallet,
   } = await import('./public/js/expense-demo.js');
   const fs = await import('node:fs');
   const path = await import('node:path');
@@ -5427,7 +5436,7 @@ test('Platinum Expense Demo Sandbox (Modo Test): full 8-step lifecycle, Demo Wal
   assert.match(generateDemoDispatchId('ANTICIPO'), /^TEST-ANT-\d{8}-[A-Z0-9]{4}$/);
   assert.match(generateDemoDispatchId('RENDICION'), /^TEST-REND-\d{8}-[A-Z0-9]{4}$/);
 
-  // 2. Full 8-step lifecycle from $0 Demo Wallet
+  // 2. Full 9-step lifecycle from $0 Demo Wallet
   let d = createEmptyDemoState({
     userEmail: 'platinum@core-tec.cl',
     userName: 'Victor Platinum',
@@ -5439,58 +5448,356 @@ test('Platinum Expense Demo Sandbox (Modo Test): full 8-step lifecycle, Demo Wal
   d = createDemoAdvance(d, { amount: 150000, reason: 'Peajes demo', projectName: 'Cururos' });
   assert.equal(computeCurrentDemoStep(d), 2);
 
-  // Test rejection notice to full chain, then recreate
-  const rejected = rejectDemoAdvanceAtStage(d, 'SUPERVISOR', 'Falta detalle');
-  assert.equal(rejected.advance.status, 'RECHAZADA_SUPERVISOR');
-  assert.equal(rejected.rejectionNotices.length, 1);
+  // Test rejection notice to full chain, then continue on non-rejected branch
+  const rejectedAdv = rejectDemoAdvanceAtStage(d, { stage: 'SUPERVISOR', comment: 'Falta detalle' });
+  assert.equal(rejectedAdv.advance.status, 'RECHAZADA_SUPERVISOR');
+  assert.equal(rejectedAdv.rejectionNotices.length, 1);
 
   d = supervisorApproveDemoAdvance(d, {});
   assert.equal(computeCurrentDemoStep(d), 3);
 
-  d = markDemoAdvanceSentToFinance(d, { dispatchId: 'TEST-ANT-20261223-AAA1' });
+  // Skip-email advances to Finance with SKIP-EMAIL marker
+  d = markDemoAdvanceSentToFinance(d, 'SKIP-EMAIL');
+  assert.equal(d.advance.financeDispatchId, 'SKIP-EMAIL');
   assert.equal(computeCurrentDemoStep(d), 4);
 
   d = financeApproveDemoAdvance(d, {});
-  d = markDemoAdvanceSentToAccounting(d, { dispatchId: 'TEST-ANT-20261223-BBB2' });
+  d = markDemoAdvanceSentToAccounting(d, 'TEST-ANT-20261223-BBB2');
   assert.equal(computeCurrentDemoStep(d), 5);
 
-  d = accountingApproveAndCreditDemoAdvance(d, {});
+  d = accountingApproveAndCreditDemoAdvance(d);
   assert.equal(d.wallet.balanceClp, 150000);
   assert.equal(d.wallet.totalCreditedClp, 150000);
   assert.equal(computeCurrentDemoStep(d), 6);
 
-  // Block B: 2 default receipts totaling 110,000 CLP -> leaves 40,000 CLP remainder in Demo Wallet
+  // Block B: 2 default receipts totaling 110,000 CLP
   const items = buildDefaultDemoExpenseItems('2026-12-23');
   assert.equal(items.length, 2);
   d = upsertDemoReport(d, { items });
   d = submitDemoReportForApproval(d);
   assert.equal(computeCurrentDemoStep(d), 7);
 
-  d = supervisorApproveAndDebitDemoReport(d, {});
+  // Step 7: Supervisor signs (2nd sig) -> MUST NOT debit Demo Wallet yet!
+  d = supervisorApproveDemoReport(d, {});
+  assert.equal(d.report.authStatus, 'APROBADA_SUPERVISOR_POR_ENVIAR');
+  assert.equal(d.wallet.balanceClp, 150000);
+  assert.equal(d.report.walletDebited, false);
+
+  // Skip-email to Finance -> Step 8
+  d = markDemoReportSentToFinance(d, 'SKIP-EMAIL');
+  assert.equal(d.report.authStatus, 'ENVIADA_A_FINANZAS');
+  assert.equal(d.report.financeDispatchId, 'SKIP-EMAIL');
+  assert.equal(computeCurrentDemoStep(d), 8);
+
+  // Rejection at Finanzas -> notifies chain, zero wallet debit
+  const rejectedFin = rejectDemoReportAtStage(d, { stage: 'FINANZAS', comment: 'Boleta ilegible' });
+  assert.equal(rejectedFin.report.authStatus, 'RECHAZADA_FINANZAS');
+  assert.equal(rejectedFin.wallet.balanceClp, 150000);
+  assert.equal(rejectedFin.rejectionNotices[0].stage, 'RENDICION_FINANZAS');
+
+  // Step 8: Finanzas signs (3rd sig) -> STILL MUST NOT debit Demo Wallet!
+  d = financeApproveDemoReport(d, {});
+  assert.equal(d.report.authStatus, 'APROBADA_FINANZAS_POR_ENVIAR');
+  assert.equal(d.wallet.balanceClp, 150000);
+  assert.equal(d.report.walletDebited, false);
+
+  // Send/Skip to Contabilidad -> Step 9
+  d = markDemoReportSentToAccounting(d, 'SKIP-EMAIL');
+  assert.equal(d.report.authStatus, 'ENVIADA_A_CONTABILIDAD');
+  assert.equal(computeCurrentDemoStep(d), 9);
+
+  // Rejection at Contabilidad -> notifies 4-role chain, zero wallet debit
+  const rejectedAcc = rejectDemoReportAtStage(d, { stage: 'CONTABILIDAD', comment: 'Falta respaldo' });
+  assert.equal(rejectedAcc.report.authStatus, 'RECHAZADA_CONTABILIDAD');
+  assert.equal(rejectedAcc.wallet.balanceClp, 150000);
+  assert.equal(rejectedAcc.rejectionNotices[0].chainEmails.length, 4);
+
+  // Step 9: Contabilidad approves -> ONLY NOW debits $110,000, leaving $40,000 remainder
+  d = accountingApproveAndDebitDemoReport(d);
+  assert.equal(d.report.authStatus, 'CONTABILIZADA_APROBADA');
   assert.equal(d.wallet.balanceClp, 40000);
   assert.equal(d.wallet.totalDebitedClp, 110000);
+  assert.equal(d.report.walletDebited, true);
   assert.equal(d.report.appliedFromWallet, 110000);
   assert.equal(d.report.remainingWalletBalance, 40000);
-  assert.equal(computeCurrentDemoStep(d), 8);
+  assert.equal(computeCurrentDemoStep(d), 9);
+
+  // Rewind past Accounting restores $150,000 cleanly
+  const rewoundRep = rewindDemoReportStep(d);
+  assert.equal(rewoundRep.report.authStatus, 'ENVIADA_A_CONTABILIDAD');
+  assert.equal(rewoundRep.wallet.balanceClp, 150000);
+  assert.equal(rewoundRep.wallet.totalDebitedClp, 0);
+  assert.equal(rewoundRep.report.walletDebited, false);
+
+  // Jump back to Step 2 reverts both report debit and advance credit cleanly
+  const jumpedTo2 = jumpToDemoStep(d, 2);
+  assert.equal(computeCurrentDemoStep(jumpedTo2), 2);
+  assert.equal(jumpedTo2.wallet.balanceClp, 0);
+  assert.equal(jumpedTo2.wallet.totalCreditedClp, 0);
+  assert.equal(jumpedTo2.advance.walletCredited, false);
+  assert.equal(jumpedTo2.report, null);
+
+  // Rewind Advance single step from Step 2 returns to Step 1
+  const rewoundAdv = rewindDemoAdvanceStep(jumpedTo2);
+  assert.equal(computeCurrentDemoStep(rewoundAdv), 1);
+
+  // Start new report keeping $40,000 wallet balance
+  const nextCycle = startNewDemoReportKeepingWallet(d);
+  assert.equal(nextCycle.wallet.balanceClp, 40000);
+  assert.equal(nextCycle.report, null);
 
   // 3. Cross-platform parity contracts (PWA + Android + Backend + .env.example)
   const envExample = read('.env.example');
   const apiSend = read('api', 'send-rendicion.js');
   const swJs = read('public', 'sw.js');
   const webExpenses = read('public', 'js', 'views-expenses.js');
+  const webDemoView = read('public', 'js', 'views-expense-demo.js');
   const webOutbox = read('public', 'js', 'outbox-dispatch.js');
   const ktScreen = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseReportsScreen.kt');
   const ktDemo = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseDemoScreen.kt');
+  const ktDemoBlocks = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseDemoBlocks.kt');
   const ktOutbox = read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'ExpenseDispatchOutbox.kt');
 
   assert.ok(envExample.includes('API_BASE_URL=https://core-tec-avances.vercel.app'));
   assert.ok(apiSend.includes('[PRUEBA DEMO]') && apiSend.includes('if (!isDemo && docType'));
   assert.ok(swJs.includes('/js/expense-demo.js') && swJs.includes('/js/views-expense-demo.js'));
   assert.ok(webExpenses.includes("id: 'demo'") && webExpenses.includes('renderExpenseDemoSandboxHtml'));
+  assert.ok(webDemoView.includes('openDemoRealisticItemModal') && webDemoView.includes('openDemoRejectionReasonModal'));
+  assert.ok(webDemoView.includes('adv-skip-finance-email') && webDemoView.includes('rep-skip-finance-email'));
+  assert.ok(webDemoView.includes('data-demo-jump-step') && webDemoView.includes('rep-rewind'));
   assert.ok(webOutbox.includes('setSimulatedOfflineMode') && webOutbox.includes('compressImageFileToJpeg'));
   assert.ok(ktScreen.includes('DEMO_SANDBOX') && ktScreen.includes('ExpenseDemoSandboxTab'));
-  assert.ok(ktDemo.includes('demo_offline_switch') && ktDemo.includes('PickVisualMedia'));
+  assert.ok(ktDemo.includes('demo_offline_switch') && ktDemo.includes('ExpenseItemEditorDialog'));
+  assert.ok(ktDemo.includes('demo_step_chip_') && ktDemo.includes('DemoRejectionReasonDialog'));
+  assert.ok(ktDemoBlocks.includes('demo_skip_rep_finance_button') && ktDemoBlocks.includes('demo_rep_rewind_button'));
+  assert.ok(ktDemoBlocks.includes('demo_approve_report_acc_button') && ktDemoBlocks.includes('demo_reject_report_fin_button'));
   assert.ok(ktOutbox.includes('DispatchServerTelemetry') && ktOutbox.includes('setSimulatedOfflineMode'));
+});
+
+test('Platinum GPS Attendance Map (Projects & Bodega, Day/Week/Month, Outliers, Audit Observations, Static Tiles) & PWA Light/Dark Theme Overhaul', async () => {
+  const {
+    GPS_MAP_USER_PALETTE,
+    computeMapPeriodWindow,
+    shiftMapAnchorDate,
+    stableUserColor,
+    buildAvailableMapPlaces,
+    buildAttendanceGpsMapSnapshot,
+    computeStaticTileViewport,
+    buildStaticTileUrl,
+    formatDistanceKmShort,
+  } = await import('./public/js/attendance-gps-map.js');
+  const { STANDALONE_BODEGA_PROJECT_ID } = await import('./public/js/models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  // 1. Period window math: DAY, WEEK (ISO Mon-Sun), MONTH + anchor shifting
+  const dayWin = computeMapPeriodWindow('2026-12-23', 'DAY');
+  assert.equal(dayWin.startDateKey, '2026-12-23');
+  assert.equal(dayWin.endDateKey, '2026-12-23');
+  assert.equal(shiftMapAnchorDate('2026-12-23', 'DAY', -1), '2026-12-22');
+
+  const weekWin = computeMapPeriodWindow('2026-12-23', 'WEEK'); // Wed Dec 23 -> Mon Dec 21 .. Sun Dec 27
+  assert.equal(weekWin.startDateKey, '2026-12-21');
+  assert.equal(weekWin.endDateKey, '2026-12-27');
+  assert.equal(shiftMapAnchorDate('2026-12-23', 'WEEK', 1), '2026-12-30');
+
+  const monthWin = computeMapPeriodWindow('2026-12-23', 'MONTH');
+  assert.equal(monthWin.startDateKey, '2026-12-01');
+  assert.equal(monthWin.endDateKey, '2026-12-31');
+  assert.equal(shiftMapAnchorDate('2026-12-23', 'MONTH', -1), '2026-11-01');
+
+  // 2. Deterministic distinct user colors
+  assert.equal(GPS_MAP_USER_PALETTE.length, 16);
+  const used = new Set();
+  const c1 = stableUserColor('ana@core-tec.cl', used);
+  const c2 = stableUserColor('bruno@core-tec.cl', used);
+  assert.notEqual(c1, c2);
+  assert.equal(stableUserColor('ana@core-tec.cl'), stableUserColor('ANA@CORE-TEC.CL'));
+
+  // 3. Snapshot with Project + Bodega, normal zone, distant outlier, audit observations & no-GPS record
+  const projects = [
+    {
+      id: 'proj_cururos',
+      name: 'Cururos',
+      code: '101',
+      adminEmails: ['admin@core-tec.cl'],
+      memberEmails: ['ana@core-tec.cl', 'bruno@core-tec.cl', 'carla@core-tec.cl', 'diego@core-tec.cl'],
+    },
+  ];
+  const workerProfiles = [
+    { id: 'w1', email: 'ana@core-tec.cl', displayName: 'Ana Muñoz', role: 'WORKER' },
+    { id: 'w2', email: 'bruno@core-tec.cl', displayName: 'Bruno Castro', role: 'WORKER' },
+    { id: 'w3', email: 'carla@core-tec.cl', displayName: 'Carla Díaz', role: 'WORKER' },
+    { id: 'w4', email: 'diego@core-tec.cl', displayName: 'Diego Tapia', role: 'WORKER' },
+    { id: 'w5', email: 'admin@core-tec.cl', displayName: 'Victor Admin', role: 'ADMIN', adminTier: 'PLATINUM' },
+  ];
+
+  const places = buildAvailableMapPlaces(projects);
+  assert.equal(places.length, 2);
+  assert.equal(places[0].key, 'PROJECT:proj_cururos');
+  assert.equal(places[1].key, 'BODEGA');
+
+  // Cururos normal zone around (-30.92, -71.63); Outlier ~120km south (-32.02, -71.51)
+  const sameDayMillis = new Date(2026, 11, 22, 8, 5, 0).getTime();
+  const nextDayMillis = new Date(2026, 11, 23, 10, 0, 0).getTime();
+
+  const records = [
+    // Normal self-marked record (Entry + Exit)
+    {
+      id: 'r1',
+      projectId: 'proj_cururos',
+      workType: 'PROYECTO',
+      userEmail: 'ana@core-tec.cl',
+      userName: 'Ana Muñoz',
+      dateKey: '2026-12-22',
+      entryTime: '08:00',
+      exitTime: '17:00',
+      entryLat: -30.9201,
+      entryLon: -71.6302,
+      exitLat: -30.9212,
+      exitLon: -71.6311,
+      markedAtMillis: sameDayMillis,
+      markedByEmail: 'ana@core-tec.cl',
+    },
+    // Normal zone + Marked in group by peer Ana
+    {
+      id: 'r2',
+      projectId: 'proj_cururos',
+      workType: 'PROYECTO',
+      userEmail: 'bruno@core-tec.cl',
+      userName: 'Bruno Castro',
+      dateKey: '2026-12-22',
+      entryTime: '08:02',
+      entryLat: -30.9225,
+      entryLon: -71.6295,
+      markedAtMillis: sameDayMillis,
+      markedByEmail: 'ana@core-tec.cl',
+    },
+    // Distant outlier (~122 km south) + Manual + Out-of-Date + Registered by Admin
+    {
+      id: 'r3',
+      projectId: 'proj_cururos',
+      workType: 'PROYECTO',
+      userEmail: 'carla@core-tec.cl',
+      userName: 'Carla Díaz',
+      dateKey: '2026-12-22',
+      entryTime: '08:30',
+      entryLat: -32.0200,
+      entryLon: -71.5100,
+      manualTime: true,
+      markedAtMillis: nextDayMillis,
+      markedByEmail: 'admin@core-tec.cl',
+      note: 'Ajuste de terreno',
+    },
+    // No GPS record (registered by Admin manually)
+    {
+      id: 'r4',
+      projectId: 'proj_cururos',
+      workType: 'PROYECTO',
+      userEmail: 'diego@core-tec.cl',
+      userName: 'Diego Tapia',
+      dateKey: '2026-12-22',
+      entryTime: '08:00',
+      exitTime: '17:00',
+      manualTime: true,
+      markedAtMillis: nextDayMillis,
+      markedByEmail: 'admin@core-tec.cl',
+    },
+    // Bodega record (should ONLY appear in BODEGA scope)
+    {
+      id: 'r5',
+      projectId: STANDALONE_BODEGA_PROJECT_ID,
+      workType: 'BODEGA',
+      userEmail: 'ana@core-tec.cl',
+      userName: 'Ana Muñoz',
+      dateKey: '2026-12-22',
+      entryTime: '08:15',
+      entryLat: -33.4489,
+      entryLon: -70.6693,
+      markedAtMillis: sameDayMillis,
+      markedByEmail: 'ana@core-tec.cl',
+    },
+  ];
+
+  const snap = buildAttendanceGpsMapSnapshot({
+    records,
+    projects,
+    workerProfiles,
+    workspaceAdmins: { platinumEmails: ['admin@core-tec.cl'] },
+    placeKey: 'PROJECT:proj_cururos',
+    periodMode: 'WEEK',
+    anchorDateKey: '2026-12-23',
+    normalRadiusKm: 8,
+  });
+
+  // Normal center stays anchored near Cururos (-30.92), NOT pulled by Carla's 122 km outlier
+  assert.ok(snap.normalZone);
+  assert.ok(Math.abs(snap.normalZone.centerLat - -30.921) < 0.05);
+  assert.equal(snap.normalZone.points.length, 3); // Ana entry + Ana exit + Bruno entry
+  assert.equal(snap.normalZone.segments.length, 1); // Ana entry -> exit
+  assert.equal(snap.outlierZones.length, 1);
+  assert.equal(snap.outlierZones[0].points.length, 1);
+  assert.ok(snap.outlierZones[0].distanceFromNormalKm > 100);
+  assert.equal(snap.noGpsRecords.length, 1);
+  assert.equal(snap.noGpsRecords[0].displayName, 'Diego Tapia');
+
+  // Verify audit observation badges
+  const brunoPt = snap.normalZone.points.find((p) => p.userKey === 'bruno@core-tec.cl');
+  assert.equal(brunoPt.observations.isMarkedByPeer, true);
+  assert.equal(brunoPt.observations.isRegisteredByAdmin, false);
+
+  const carlaPt = snap.outlierZones[0].points[0];
+  assert.equal(carlaPt.observations.isManual, true);
+  assert.equal(carlaPt.observations.isOutOfDate, true);
+  assert.equal(carlaPt.observations.isRegisteredByAdmin, true);
+  assert.equal(carlaPt.observations.badges.length, 3);
+
+  // Bodega scope filters exclusively Bodega record
+  const bodegaSnap = buildAttendanceGpsMapSnapshot({
+    records,
+    projects,
+    workerProfiles,
+    placeKey: 'BODEGA',
+    periodMode: 'WEEK',
+    anchorDateKey: '2026-12-23',
+  });
+  assert.equal(bodegaSnap.activePlace.key, 'BODEGA');
+  assert.equal(bodegaSnap.normalZone.points.length, 1);
+  assert.equal(bodegaSnap.outlierZones.length, 0);
+
+  // Web Mercator static tile viewport & URLs
+  const vp = computeStaticTileViewport(snap.normalZone.bbox, 600, 360);
+  assert.ok(vp.zoom >= 10 && vp.zoom <= 17);
+  assert.ok(vp.tiles.length >= 1 && vp.tiles.length <= 16);
+  const centerProj = vp.project(snap.normalZone.centerLat, snap.normalZone.centerLon);
+  assert.ok(Math.abs(centerProj.x - 300) < 2);
+  assert.ok(Math.abs(centerProj.y - 180) < 2);
+  assert.ok(buildStaticTileUrl('SATELLITE', 14, 100, 200).includes('World_Imagery'));
+  assert.ok(buildStaticTileUrl('STREET', 14, 100, 200).includes('openstreetmap.org'));
+  assert.equal(formatDistanceKmShort(0.45), '450 m');
+  assert.equal(formatDistanceKmShort(122.4), '122 km');
+
+  // 4. Cross-platform contracts (PWA Theme Overhaul + PWA Map + SW Tile Cache + Android Map)
+  const indexHtml = read('public', 'index.html');
+  const stylesCss = read('public', 'styles.css');
+  const appJs = read('public', 'js', 'app.js');
+  const swJs = read('public', 'sw.js');
+  const webAtt = read('public', 'js', 'views-attendance.js');
+  const webMap = read('public', 'js', 'views-attendance-map.js');
+  const ktEngine = read('app', 'src', 'main', 'java', 'com', 'example', 'model', 'AttendanceGpsMapEngine.kt');
+  const ktScreen = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceGpsMapScreen.kt');
+  const ktAtt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceScreen.kt');
+
+  assert.ok(indexHtml.includes('id="meta-theme-color"') && indexHtml.includes('avance_wtg_theme'));
+  assert.ok(stylesCss.includes('color-scheme: dark') && stylesCss.includes('--status-ok') && stylesCss.includes('.gps-map-canvas'));
+  assert.ok(appJs.includes('attMapOpen') && appJs.includes('renderThemeToggleButtonInner'));
+  assert.ok(swJs.includes('avance-wtg-pwa-v65') && swJs.includes('avance-map-tiles-v1'));
+  assert.ok(webAtt.includes('open-platinum-gps-map') && webAtt.includes('renderPlatinumGpsMapView'));
+  assert.ok(webMap.includes('avance-map-tiles-v1') && webMap.includes('Mapas adicionales'));
+  assert.ok(ktEngine.includes('computeRobustNormalCenter') && ktEngine.includes('computeStaticTileViewport'));
+  assert.ok(ktScreen.includes('StaticMapTileDiskCache') && ktScreen.includes('gps_main_map_canvas'));
+  assert.ok(ktAtt.includes('open_platinum_gps_map_button') && ktAtt.includes('AttendanceGpsMapScreen'));
 });
 
 

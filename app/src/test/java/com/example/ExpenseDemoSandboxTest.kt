@@ -9,7 +9,7 @@ import org.junit.Test
 class ExpenseDemoSandboxTest {
 
   @Test
-  fun fullEightStepLifecycleUpdatesIsolatedDemoWalletAndPreservesRemainder() {
+  fun fullNineStepLifecycleDebitsOnlyAtAccountingAndSupportsRewindAndRejections() {
     var state = ExpenseDemoReducer.createEmpty(
       userEmail = "platinum@core-tec.cl",
       userName = "Admin Platinum",
@@ -37,15 +37,15 @@ class ExpenseDemoSandboxTest {
     state = ExpenseDemoReducer.supervisorApproveAdvance(state)
     assertEquals(3, ExpenseDemoReducer.computeCurrentStep(state))
 
-    // Step 3: Sent to Finance
-    val finId = ExpenseDemoReducer.generateDemoDispatchId(isAdvance = true)
-    assertTrue(finId.startsWith("TEST-ANT-"))
-    state = ExpenseDemoReducer.markAdvanceSentToFinance(state, dispatchId = finId)
+    // Step 3: Skip email to Finance (verifies SKIP-EMAIL path)
+    state = ExpenseDemoReducer.markAdvanceSentToFinance(state, dispatchId = "SKIP-EMAIL")
+    assertEquals("SKIP-EMAIL", state.advance?.financeDispatchId)
     assertEquals(4, ExpenseDemoReducer.computeCurrentStep(state))
 
     // Step 4: Finance signs (3rd sig) and sends to Accounting
     state = ExpenseDemoReducer.financeApproveAdvance(state)
     val accId = ExpenseDemoReducer.generateDemoDispatchId(isAdvance = true)
+    assertTrue(accId.startsWith("TEST-ANT-"))
     state = ExpenseDemoReducer.markAdvanceSentToAccounting(state, dispatchId = accId)
     assertEquals(5, ExpenseDemoReducer.computeCurrentStep(state))
 
@@ -62,18 +62,73 @@ class ExpenseDemoSandboxTest {
     state = ExpenseDemoReducer.submitReportForApproval(state)
     assertEquals(7, ExpenseDemoReducer.computeCurrentStep(state))
 
-    // Step 7: Supervisor approves -> debits $110,000, preserves $40,000 remainder
-    state = ExpenseDemoReducer.supervisorApproveAndDebitReport(state)
+    // Step 7: Supervisor approves (2nd sig) -> MUST NOT debit Demo Wallet yet
+    state = ExpenseDemoReducer.supervisorApproveReport(state)
+    assertEquals("APROBADA_SUPERVISOR_POR_ENVIAR", state.report?.authStatus)
+    assertEquals(150000.0, state.wallet.balanceClp, 0.01)
+    assertEquals(false, state.report?.walletDebited)
+
+    // Skip email to Finanzas -> Step 8
+    state = ExpenseDemoReducer.markReportSentToFinance(state, dispatchId = "SKIP-EMAIL")
+    assertEquals("ENVIADA_A_FINANZAS", state.report?.authStatus)
+    assertEquals(8, ExpenseDemoReducer.computeCurrentStep(state))
+
+    // Test rejection at Finanzas -> notifies chain, leaves wallet untouched
+    val rejectedFin = ExpenseDemoReducer.rejectReportAtStage(state, "FINANZAS", "Boleta sin folio")
+    assertEquals("RECHAZADA_FINANZAS", rejectedFin.report?.authStatus)
+    assertEquals(150000.0, rejectedFin.wallet.balanceClp, 0.01)
+    assertEquals("RENDICION_FINANZAS", rejectedFin.rejectionNotices.first().stage)
+
+    // Step 8: Finanzas approves (3rd sig) -> STILL MUST NOT debit Demo Wallet
+    state = ExpenseDemoReducer.financeApproveReport(state)
+    assertEquals("APROBADA_FINANZAS_POR_ENVIAR", state.report?.authStatus)
+    assertEquals(150000.0, state.wallet.balanceClp, 0.01)
+    assertEquals(false, state.report?.walletDebited)
+
+    // Send/Skip to Contabilidad -> Step 9
+    val rendId = ExpenseDemoReducer.generateDemoDispatchId(isAdvance = false)
+    assertTrue(rendId.startsWith("TEST-REND-"))
+    state = ExpenseDemoReducer.markReportSentToAccounting(state, dispatchId = rendId)
+    assertEquals("ENVIADA_A_CONTABILIDAD", state.report?.authStatus)
+    assertEquals(9, ExpenseDemoReducer.computeCurrentStep(state))
+
+    // Test rejection at Contabilidad -> 4-role chain notice, zero wallet debit
+    val rejectedAcc = ExpenseDemoReducer.rejectReportAtStage(state, "CONTABILIDAD", "Falta foto respaldo")
+    assertEquals("RECHAZADA_CONTABILIDAD", rejectedAcc.report?.authStatus)
+    assertEquals(150000.0, rejectedAcc.wallet.balanceClp, 0.01)
+    assertEquals(4, rejectedAcc.rejectionNotices.first().chainEmails.size)
+
+    // Step 9: Contabilidad approves -> ONLY NOW debits $110,000, preserves $40,000 remainder
+    state = ExpenseDemoReducer.accountingApproveAndDebitReport(state)
+    assertEquals("CONTABILIZADA_APROBADA", state.report?.authStatus)
     assertEquals(40000.0, state.wallet.balanceClp, 0.01)
     assertEquals(110000.0, state.wallet.totalDebitedClp, 0.01)
+    assertEquals(true, state.report?.walletDebited)
     assertEquals(110000.0, state.report?.appliedFromWallet ?: 0.0, 0.01)
     assertEquals(40000.0, state.report?.remainingWalletBalance ?: 0.0, 0.01)
     assertEquals(0.0, state.report?.reimbursableDifference ?: -1.0, 0.01)
-    assertEquals(8, ExpenseDemoReducer.computeCurrentStep(state))
+    assertEquals(9, ExpenseDemoReducer.computeCurrentStep(state))
 
-    // Step 8: Mark final report email sent
-    val rendId = ExpenseDemoReducer.generateDemoDispatchId(isAdvance = false)
-    assertTrue(rendId.startsWith("TEST-REND-"))
+    // Rewind 1 step restores $150,000 cleanly
+    val rewoundReport = ExpenseDemoReducer.rewindReportStep(state)
+    assertEquals("ENVIADA_A_CONTABILIDAD", rewoundReport.report?.authStatus)
+    assertEquals(150000.0, rewoundReport.wallet.balanceClp, 0.01)
+    assertEquals(0.0, rewoundReport.wallet.totalDebitedClp, 0.01)
+    assertEquals(false, rewoundReport.report?.walletDebited)
+
+    // Jump back to Step 2 reverts both report debit and advance credit back to $0
+    val jumpedTo2 = ExpenseDemoReducer.jumpToStep(state, 2)
+    assertEquals(2, ExpenseDemoReducer.computeCurrentStep(jumpedTo2))
+    assertEquals(0.0, jumpedTo2.wallet.balanceClp, 0.01)
+    assertEquals(0.0, jumpedTo2.wallet.totalCreditedClp, 0.01)
+    assertEquals(null, jumpedTo2.report)
+
+    // Start new report cycle preserving $40,000 remainder
+    val nextCycle = ExpenseDemoReducer.startNewReportKeepingWallet(state)
+    assertEquals(40000.0, nextCycle.wallet.balanceClp, 0.01)
+    assertEquals(null, nextCycle.report)
+
+    // Mark final report email sent
     state = ExpenseDemoReducer.markReportSent(state, dispatchId = rendId, sentStatus = "ENVIADO")
     assertEquals("ENVIADO", state.report?.sentStatus)
   }

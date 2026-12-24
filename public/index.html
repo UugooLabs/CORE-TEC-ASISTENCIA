@@ -5,7 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>Avance WTG · Control en Campo</title>
   <meta name="description" content="Control de avance en turbinas eólicas, asistencia en parque, aprobaciones y exportación Excel." />
-  <meta name="theme-color" content="#397A50" />
+  <meta name="theme-color" id="meta-theme-color" content="#EEF3F0" />
+  <script>
+    (function () {
+      try {
+        var mode = localStorage.getItem('avance_wtg_theme') || 'system';
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var dark = mode === 'dark' || (mode !== 'light' && prefersDark);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+        var meta = document.getElementById('meta-theme-color');
+        if (meta) meta.setAttribute('content', dark ? '#090F0C' : '#EEF3F0');
+      } catch (e) {}
+    })();
+  </script>
 
   <!-- iOS Safari / PWA Support -->
   <meta name="apple-mobile-web-app-capable" content="yes" />

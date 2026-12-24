@@ -194,7 +194,7 @@ export function renderProfilesTab(state) {
           ? `<div style="margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;" class="list-stack">
               ${
                 offlineQueuedCount > 0
-                  ? `<div class="card-subtle" style="border-color:#d97706;background:rgba(217,119,6,0.1);font-size:12px;font-weight:600;color:#b45309;">
+                  ? `<div class="card-subtle theme-warn-callout">
                       ${offlineQueuedCount} resolución(es) en cola offline · prevalecerá quien apruebe primero con red
                     </div>`
                   : ''

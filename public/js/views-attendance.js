@@ -91,6 +91,10 @@ import {
   bindBitacoraEvents,
   renderBitacoraAdvancedView,
 } from './views-bitacora.js';
+import {
+  bindPlatinumGpsMapEvents,
+  renderPlatinumGpsMapView,
+} from './views-attendance-map.js';
 
 const MONTHS_ES = [
   'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
@@ -523,6 +527,10 @@ export function renderAttendanceTab(state) {
   const canAccessAdvancedMode = !!state.capabilities?.isPlatinumEffective;
   const isAdvancedMode = canAccessAdvancedMode && !!state.attAdvancedMode;
 
+  if (canAccessAdvancedMode && state.attMapOpen) {
+    return renderPlatinumGpsMapView(state, activeProjects, allRecords);
+  }
+
   const advancedToggleBtn = canAccessAdvancedMode
     ? `<button type="button" class="btn ${isAdvancedMode ? 'btn-primary' : 'btn-tonal'} btn-sm att-advanced-toggle-btn" data-action="toggle-att-advanced-mode">
         ${isAdvancedMode ? '← Modo Clásico' : '✨ Modo Avanzado'}
@@ -693,6 +701,23 @@ export function renderAttendanceTab(state) {
       }
 
       ${
+        canAccessAdvancedMode
+          ? `<div class="card att-excel-card">
+              <div class="row-between" style="gap:12px;">
+                <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;">
+                  <span class="att-icon-badge" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg></span>
+                  <div style="min-width:0;">
+                    <div class="section-title" style="line-height:1.25;">Mapa GPS de Marcaciones</div>
+                    <div class="section-subtitle">Por proyecto y bodega · Diario / Semanal / Mensual</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" data-action="open-platinum-gps-map">🗺️ Abrir</button>
+              </div>
+            </div>`
+          : ''
+      }
+
+      ${
         isAdminPlatinumOrGold
           ? `<div class="card att-excel-card">
               <div class="row-between" style="gap:12px;">
@@ -704,9 +729,9 @@ export function renderAttendanceTab(state) {
               </div>
             </div>
             <div class="att-color-legend" role="region" aria-label="Códigos de colores de asistencia">
-              <span class="att-legend-item"><span class="att-legend-dot" style="background:#15803d;"></span>Marcó</span>
-              <span class="att-legend-item"><span class="att-legend-dot" style="background:#d97706;"></span>Solo ingreso</span>
-              <span class="att-legend-item"><span class="att-legend-dot" style="background:#64748b;"></span>Sin marcar</span>
+              <span class="att-legend-item"><span class="att-legend-dot is-marked"></span>Marcó</span>
+              <span class="att-legend-item"><span class="att-legend-dot is-entry-only"></span>Solo ingreso</span>
+              <span class="att-legend-item"><span class="att-legend-dot is-unmarked"></span>Sin marcar</span>
             </div>
             ${renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, allApprovals, codeCatalog)}`
           : ''
@@ -808,7 +833,7 @@ function renderInlinePendingApprovalsCard({
           ? `<div style="margin-top:10px;border-top:1px solid var(--outline-variant);padding-top:10px;" class="list-stack">
               ${
                 offlineQueuedCount > 0
-                  ? `<div class="card-subtle" style="border-color:#d97706;background:rgba(217,119,6,0.1);font-size:12px;font-weight:600;color:#b45309;">
+                  ? `<div class="card-subtle theme-warn-callout">
                       ${offlineQueuedCount} resolución(es) en cola offline · prevalecerá quien apruebe primero con red
                     </div>`
                   : ''
@@ -943,7 +968,7 @@ function renderGeneralAttendanceCalendarCard(state, activeProjects, allRecords, 
       </div>
 
       <div style="margin-bottom:10px;">
-        <div style="font-size:12.5px;font-weight:800;color:#15803d;margin-bottom:6px;">
+        <div style="font-size:12.5px;font-weight:800;color:var(--status-ok);margin-bottom:6px;">
           Marcando (${overview.markingMembers.length})
         </div>
         ${
@@ -1131,6 +1156,13 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
 
   bindBitacoraEvents(root, getState, { setState });
 
+  const initialState = getState();
+  if (initialState.capabilities?.isPlatinumEffective && initialState.attMapOpen) {
+    const activeProjs = initialState.projects.filter((p) => !p.deleted);
+    const allRecs = Object.values(initialState.attendanceByProject || {}).flat();
+    bindPlatinumGpsMapEvents(root, getState, setState, activeProjs, allRecs);
+  }
+
   root.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
@@ -1145,6 +1177,19 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
     const project = resolveClockTargetProject(state, activeProjects, codeCatalog);
     const action = btn.dataset.action;
     const allRecords = Object.values(state.attendanceByProject).flat();
+
+    if (action === 'open-platinum-gps-map') {
+      if (!state.capabilities?.isPlatinumEffective) return;
+      const defaultKey =
+        state.attMapPlaceKey ||
+        (selectedRealProject?.id ? `PROJECT:${selectedRealProject.id}` : 'BODEGA');
+      setState({
+        attMapOpen: true,
+        attMapPlaceKey: defaultKey,
+        attMapSelectedPointId: '',
+      });
+      return;
+    }
 
     if (action === 'toggle-att-advanced-mode') {
       if (!state.capabilities?.isPlatinumEffective) return;

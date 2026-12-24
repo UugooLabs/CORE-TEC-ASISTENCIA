@@ -119,7 +119,17 @@ data class DemoReportState(
   val approverName: String,
   val approverSignatureDataUrl: String = "",
   val resolvedDateIso: String = "",
-  val authStatus: String = "BORRADOR", // BORRADOR | PENDIENTE | APROBADA | RECHAZADA
+  val sentToFinanceAtMillis: Long = 0L,
+  val financeDispatchId: String = "",
+  val financeHeadName: String = "Jefa de Finanzas (Rol Demo)",
+  val financeSignatureDataUrl: String = "",
+  val financeApprovedDateIso: String = "",
+  val sentToAccountingAtMillis: Long = 0L,
+  val accountingDispatchId: String = "",
+  val accountingHeadName: String = "Jefa de Contabilidad (Rol Demo)",
+  val accountingResolvedDateIso: String = "",
+  // BORRADOR | PENDIENTE_SUPERVISOR | APROBADA_SUPERVISOR_POR_ENVIAR | ENVIADA_A_FINANZAS | APROBADA_FINANZAS_POR_ENVIAR | ENVIADA_A_CONTABILIDAD | CONTABILIZADA_APROBADA | RECHAZADA_*
+  val authStatus: String = "BORRADOR",
   val walletDebited: Boolean = false,
   val debitedAmount: Double = 0.0,
   val sentStatus: String = "NONE", // NONE | EN_COLA | ENVIADO | ERROR
@@ -144,7 +154,11 @@ data class DemoReportState(
     submissionDate = submissionDate,
     advanceAmount = advanceAmount,
     includeSignature = true,
-    status = if (sentStatus == "ENVIADO") ExpenseReportStatus.ENVIADA.name else ExpenseReportStatus.BORRADOR.name,
+    status = if (sentStatus == "ENVIADO" || authStatus == "CONTABILIZADA_APROBADA") {
+      ExpenseReportStatus.ENVIADA.name
+    } else {
+      ExpenseReportStatus.BORRADOR.name
+    },
     items = items,
   )
 }
@@ -213,10 +227,21 @@ object ExpenseDemoReducer {
   fun computeCurrentStep(state: ExpenseDemoState): Int {
     val adv = state.advance
     val rep = state.report
+
+    fun resolveReportStep(): Int {
+      val r = rep ?: return 6
+      return when {
+        r.authStatus == "BORRADOR" || r.authStatus.startsWith("RECHAZADA") -> 6
+        r.authStatus == "PENDIENTE_SUPERVISOR" || r.authStatus == "APROBADA_SUPERVISOR_POR_ENVIAR" -> 7
+        r.authStatus == "ENVIADA_A_FINANZAS" || r.authStatus == "APROBADA_FINANZAS_POR_ENVIAR" -> 8
+        r.authStatus == "ENVIADA_A_CONTABILIDAD" || r.authStatus == "CONTABILIZADA_APROBADA" -> 9
+        else -> 6
+      }
+    }
+
     if (adv == null || adv.status.startsWith("RECHAZADA_")) {
-      if (rep != null && (rep.sentStatus == "ENVIADO" || rep.authStatus == "APROBADA")) return 8
-      if (rep != null && rep.authStatus == "PENDIENTE") return 7
-      if (state.wallet.balanceClp > 0.0 || rep != null) return 6
+      if (rep != null) return resolveReportStep()
+      if (state.wallet.balanceClp > 0.0) return 6
       return 1
     }
     return when (adv.status) {
@@ -224,11 +249,7 @@ object ExpenseDemoReducer {
       "APROBADA_SUPERVISOR_POR_ENVIAR" -> 3
       "ENVIADA_A_FINANZAS", "APROBADA_FINANZAS_POR_ENVIAR" -> 4
       "ENVIADA_A_CONTABILIDAD" -> 5
-      else -> when {
-        rep == null || rep.authStatus == "BORRADOR" || rep.authStatus == "RECHAZADA" -> 6
-        rep.authStatus == "PENDIENTE" -> 7
-        else -> 8
-      }
+      else -> resolveReportStep()
     }
   }
 
@@ -293,7 +314,7 @@ object ExpenseDemoReducer {
     val cleanComment = comment.trim().ifBlank { "Rechazado en etapa $stageUpper (prueba demo)" }
     val notice = DemoRejectionNotice(
       id = "rej_$nowMillis",
-      stage = stageUpper,
+      stage = "ANTICIPO_$stageUpper",
       comment = cleanComment,
       chainEmails = listOf(state.testEmail, "Supervisor (Demo)", "Finanzas (Demo)", "Contabilidad (Demo)").filter { it.isNotBlank() },
       timestampMillis = nowMillis,
@@ -314,7 +335,7 @@ object ExpenseDemoReducer {
       advance = adv.copy(
         status = "ENVIADA_A_FINANZAS",
         sentToFinanceAtMillis = nowMillis,
-        financeDispatchId = dispatchId.ifBlank { adv.financeDispatchId },
+        financeDispatchId = dispatchId.ifBlank { adv.financeDispatchId.ifBlank { "SKIP-EMAIL" } },
       ),
     )
   }
@@ -346,7 +367,7 @@ object ExpenseDemoReducer {
       advance = adv.copy(
         status = "ENVIADA_A_CONTABILIDAD",
         sentToAccountingAtMillis = nowMillis,
-        accountingDispatchId = dispatchId.ifBlank { adv.accountingDispatchId },
+        accountingDispatchId = dispatchId.ifBlank { adv.accountingDispatchId.ifBlank { "SKIP-EMAIL" } },
       ),
     )
   }
@@ -383,6 +404,58 @@ object ExpenseDemoReducer {
         walletCredited = true,
       ),
     )
+  }
+
+  fun rewindAdvanceStep(state: ExpenseDemoState): ExpenseDemoState {
+    val adv = state.advance ?: return state
+    return when (adv.status) {
+      "CONTABILIZADA_APROBADA" -> {
+        val revertAmt = if (adv.walletCredited) adv.amount.coerceAtLeast(0.0) else 0.0
+        state.copy(
+          wallet = state.wallet.copy(
+            balanceClp = (state.wallet.balanceClp - revertAmt).coerceAtLeast(0.0),
+            totalCreditedClp = (state.wallet.totalCreditedClp - revertAmt).coerceAtLeast(0.0),
+            transactions = state.wallet.transactions.filterNot {
+              it.referenceId == adv.id && it.type == "ANTICIPO_APROBADO"
+            },
+          ),
+          advance = adv.copy(
+            status = "ENVIADA_A_CONTABILIDAD",
+            accountingResolvedDateIso = "",
+            walletCredited = false,
+          ),
+        )
+      }
+      "ENVIADA_A_CONTABILIDAD" -> state.copy(
+        advance = adv.copy(
+          status = "APROBADA_FINANZAS_POR_ENVIAR",
+          sentToAccountingAtMillis = 0L,
+          accountingDispatchId = "",
+        ),
+      )
+      "APROBADA_FINANZAS_POR_ENVIAR" -> state.copy(
+        advance = adv.copy(
+          status = "ENVIADA_A_FINANZAS",
+          financeSignatureDataUrl = "",
+          financeApprovedDateIso = "",
+        ),
+      )
+      "ENVIADA_A_FINANZAS" -> state.copy(
+        advance = adv.copy(
+          status = "APROBADA_SUPERVISOR_POR_ENVIAR",
+          sentToFinanceAtMillis = 0L,
+          financeDispatchId = "",
+        ),
+      )
+      "APROBADA_SUPERVISOR_POR_ENVIAR" -> state.copy(
+        advance = adv.copy(
+          status = "PENDIENTE_SUPERVISOR",
+          approverSignatureDataUrl = "",
+          supervisorApprovedDateIso = "",
+        ),
+      )
+      else -> state.copy(advance = null)
+    }
   }
 
   fun buildDefaultDemoItems(todayIso: String = currentTodayDateKey()): List<ExpenseReportItem> = listOf(
@@ -439,31 +512,111 @@ object ExpenseDemoReducer {
       approverName = "${state.workerName} (Rol Supervisor Demo)",
       approverSignatureDataUrl = prev?.approverSignatureDataUrl.orEmpty(),
       resolvedDateIso = prev?.resolvedDateIso.orEmpty(),
-      authStatus = if (prev?.authStatus == "APROBADA") "APROBADA" else prev?.authStatus ?: "BORRADOR",
+      sentToFinanceAtMillis = prev?.sentToFinanceAtMillis ?: 0L,
+      financeDispatchId = prev?.financeDispatchId.orEmpty(),
+      financeHeadName = prev?.financeHeadName ?: "Jefa de Finanzas (Rol Demo)",
+      financeSignatureDataUrl = prev?.financeSignatureDataUrl.orEmpty(),
+      financeApprovedDateIso = prev?.financeApprovedDateIso.orEmpty(),
+      sentToAccountingAtMillis = prev?.sentToAccountingAtMillis ?: 0L,
+      accountingDispatchId = prev?.accountingDispatchId.orEmpty(),
+      accountingHeadName = prev?.accountingHeadName ?: "Jefa de Contabilidad (Rol Demo)",
+      accountingResolvedDateIso = prev?.accountingResolvedDateIso.orEmpty(),
+      authStatus = if (prev?.authStatus == "CONTABILIZADA_APROBADA") "CONTABILIZADA_APROBADA" else prev?.authStatus ?: "BORRADOR",
       walletDebited = prev?.walletDebited ?: false,
       debitedAmount = prev?.debitedAmount ?: 0.0,
       sentStatus = prev?.sentStatus ?: "NONE",
       dispatchId = prev?.dispatchId.orEmpty(),
       sentAtMillis = prev?.sentAtMillis ?: 0L,
+      rejectionComment = prev?.rejectionComment.orEmpty(),
       items = items,
     )
     return state.copy(report = nextReport)
   }
 
+  fun startNewReportKeepingWallet(state: ExpenseDemoState): ExpenseDemoState =
+    state.copy(report = null, photos = emptyList())
+
   fun submitReportForApproval(state: ExpenseDemoState): ExpenseDemoState {
     val rep = state.report ?: return state
     if (rep.items.isEmpty()) return state
-    return state.copy(report = rep.copy(authStatus = "PENDIENTE", rejectionComment = ""))
+    return state.copy(report = rep.copy(authStatus = "PENDIENTE_SUPERVISOR", rejectionComment = ""))
   }
 
-  fun supervisorApproveAndDebitReport(
+  fun supervisorApproveReport(
     state: ExpenseDemoState,
     approverSignatureDataUrl: String = "",
+    todayIso: String = currentTodayDateKey(),
+  ): ExpenseDemoState {
+    val rep = state.report ?: return state
+    if (rep.authStatus != "PENDIENTE_SUPERVISOR") return state
+    return state.copy(
+      report = rep.copy(
+        authStatus = "APROBADA_SUPERVISOR_POR_ENVIAR",
+        approverSignatureDataUrl = approverSignatureDataUrl.ifBlank { DEMO_FALLBACK_TINY_PNG },
+        resolvedDateIso = todayIso,
+        rejectionComment = "",
+      ),
+    )
+  }
+
+  fun markReportSentToFinance(
+    state: ExpenseDemoState,
+    dispatchId: String = "",
+    nowMillis: Long = System.currentTimeMillis(),
+  ): ExpenseDemoState {
+    val rep = state.report ?: return state
+    val cleanId = dispatchId.ifBlank { rep.financeDispatchId.ifBlank { "SKIP-EMAIL" } }
+    return state.copy(
+      report = rep.copy(
+        authStatus = "ENVIADA_A_FINANZAS",
+        sentToFinanceAtMillis = nowMillis,
+        financeDispatchId = cleanId,
+        dispatchId = cleanId,
+      ),
+    )
+  }
+
+  fun financeApproveReport(
+    state: ExpenseDemoState,
+    financeSignatureDataUrl: String = "",
+    todayIso: String = currentTodayDateKey(),
+  ): ExpenseDemoState {
+    val rep = state.report ?: return state
+    if (rep.authStatus != "ENVIADA_A_FINANZAS") return state
+    return state.copy(
+      report = rep.copy(
+        authStatus = "APROBADA_FINANZAS_POR_ENVIAR",
+        financeSignatureDataUrl = financeSignatureDataUrl.ifBlank { DEMO_FALLBACK_TINY_PNG },
+        financeApprovedDateIso = todayIso,
+        rejectionComment = "",
+      ),
+    )
+  }
+
+  fun markReportSentToAccounting(
+    state: ExpenseDemoState,
+    dispatchId: String = "",
+    nowMillis: Long = System.currentTimeMillis(),
+  ): ExpenseDemoState {
+    val rep = state.report ?: return state
+    val cleanId = dispatchId.ifBlank { rep.accountingDispatchId.ifBlank { "SKIP-EMAIL" } }
+    return state.copy(
+      report = rep.copy(
+        authStatus = "ENVIADA_A_CONTABILIDAD",
+        sentToAccountingAtMillis = nowMillis,
+        accountingDispatchId = cleanId,
+        dispatchId = cleanId,
+      ),
+    )
+  }
+
+  fun accountingApproveAndDebitReport(
+    state: ExpenseDemoState,
     todayIso: String = currentTodayDateKey(),
     nowMillis: Long = System.currentTimeMillis(),
   ): ExpenseDemoState {
     val rep = state.report ?: return state
-    if (rep.authStatus != "PENDIENTE" || rep.walletDebited) return state
+    if (rep.authStatus != "ENVIADA_A_CONTABILIDAD" || rep.walletDebited) return state
     val total = rep.totalAmount
     val walletApp = computeWalletApplication(state.wallet.balanceClp, total)
     val debit = walletApp.appliedFromWallet
@@ -477,7 +630,7 @@ object ExpenseDemoReducer {
           balanceAfterClp = newBalance,
           referenceId = rep.id,
           projectName = rep.projectName,
-          note = "Descuento por rendición aprobada (Demo · ${rep.items.size} doc.)",
+          note = "Descuento contabilizado por rendición (Demo · ${rep.items.size} doc.)",
           actorEmail = state.testEmail,
           createdAtMillis = nowMillis,
         ),
@@ -492,9 +645,8 @@ object ExpenseDemoReducer {
         transactions = nextTx,
       ),
       report = rep.copy(
-        authStatus = "APROBADA",
-        approverSignatureDataUrl = approverSignatureDataUrl.ifBlank { DEMO_FALLBACK_TINY_PNG },
-        resolvedDateIso = todayIso,
+        authStatus = "CONTABILIZADA_APROBADA",
+        accountingResolvedDateIso = todayIso,
         walletDebited = true,
         debitedAmount = debit,
         appliedFromWallet = debit,
@@ -504,24 +656,118 @@ object ExpenseDemoReducer {
     )
   }
 
-  fun supervisorRejectReport(
+  fun rejectReportAtStage(
     state: ExpenseDemoState,
+    stage: String,
     comment: String = "",
     nowMillis: Long = System.currentTimeMillis(),
   ): ExpenseDemoState {
     val rep = state.report ?: return state
-    val cleanComment = comment.trim().ifBlank { "Boleta ilegible o monto observado (prueba demo)" }
+    val stageUpper = stage.trim().uppercase(Locale.ROOT)
+    val nextStatus = when (stageUpper) {
+      "CONTABILIDAD" -> "RECHAZADA_CONTABILIDAD"
+      "FINANZAS" -> "RECHAZADA_FINANZAS"
+      else -> "RECHAZADA_SUPERVISOR"
+    }
+    val cleanComment = comment.trim().ifBlank { "Rendición observada/rechazada en $stageUpper (prueba demo)" }
+    val chain = when (stageUpper) {
+      "CONTABILIDAD" -> listOf(state.testEmail, "Supervisor (Demo)", "Finanzas (Demo)", "Contabilidad (Demo)")
+      "FINANZAS" -> listOf(state.testEmail, "Supervisor (Demo)", "Finanzas (Demo)")
+      else -> listOf(state.testEmail, "Supervisor (Demo)")
+    }.filter { it.isNotBlank() }
     val notice = DemoRejectionNotice(
       id = "rej_rep_$nowMillis",
-      stage = "RENDICION_SUPERVISOR",
+      stage = "RENDICION_$stageUpper",
       comment = cleanComment,
-      chainEmails = listOf(state.testEmail, "Supervisor (Demo)").filter { it.isNotBlank() },
+      chainEmails = chain,
       timestampMillis = nowMillis,
     )
     return state.copy(
-      report = rep.copy(authStatus = "RECHAZADA", rejectionComment = cleanComment),
+      report = rep.copy(authStatus = nextStatus, rejectionComment = cleanComment),
       rejectionNotices = (listOf(notice) + state.rejectionNotices).take(10),
     )
+  }
+
+  fun rewindReportStep(state: ExpenseDemoState): ExpenseDemoState {
+    val rep = state.report ?: return state
+    return when (rep.authStatus) {
+      "CONTABILIZADA_APROBADA" -> {
+        val revertDebit = if (rep.walletDebited) rep.debitedAmount.coerceAtLeast(0.0) else 0.0
+        state.copy(
+          wallet = state.wallet.copy(
+            balanceClp = state.wallet.balanceClp + revertDebit,
+            totalDebitedClp = (state.wallet.totalDebitedClp - revertDebit).coerceAtLeast(0.0),
+            transactions = state.wallet.transactions.filterNot {
+              it.referenceId == rep.id && it.type == "RENDICION_APROBADA"
+            },
+          ),
+          report = rep.copy(
+            authStatus = "ENVIADA_A_CONTABILIDAD",
+            accountingResolvedDateIso = "",
+            walletDebited = false,
+            debitedAmount = 0.0,
+          ),
+        )
+      }
+      "ENVIADA_A_CONTABILIDAD" -> state.copy(
+        report = rep.copy(
+          authStatus = "APROBADA_FINANZAS_POR_ENVIAR",
+          sentToAccountingAtMillis = 0L,
+          accountingDispatchId = "",
+        ),
+      )
+      "APROBADA_FINANZAS_POR_ENVIAR" -> state.copy(
+        report = rep.copy(
+          authStatus = "ENVIADA_A_FINANZAS",
+          financeSignatureDataUrl = "",
+          financeApprovedDateIso = "",
+        ),
+      )
+      "ENVIADA_A_FINANZAS" -> state.copy(
+        report = rep.copy(
+          authStatus = "APROBADA_SUPERVISOR_POR_ENVIAR",
+          sentToFinanceAtMillis = 0L,
+          financeDispatchId = "",
+        ),
+      )
+      "APROBADA_SUPERVISOR_POR_ENVIAR" -> state.copy(
+        report = rep.copy(
+          authStatus = "PENDIENTE_SUPERVISOR",
+          approverSignatureDataUrl = "",
+          resolvedDateIso = "",
+        ),
+      )
+      else -> state.copy(
+        report = rep.copy(authStatus = "BORRADOR", rejectionComment = ""),
+      )
+    }
+  }
+
+  fun jumpToStep(state: ExpenseDemoState, targetStep: Int): ExpenseDemoState {
+    val safeTarget = targetStep.coerceIn(1, 9)
+    var cur = state
+    repeat(18) {
+      if (computeCurrentStep(cur) <= safeTarget) return cur
+      if (safeTarget <= 5) {
+        if (cur.report != null) {
+          if (cur.report?.walletDebited == true) {
+            cur = rewindReportStep(cur)
+          }
+          cur = cur.copy(report = null)
+        } else if (cur.advance != null) {
+          cur = rewindAdvanceStep(cur)
+        } else {
+          return cur
+        }
+      } else {
+        if (cur.report != null && cur.report?.authStatus != "BORRADOR") {
+          cur = rewindReportStep(cur)
+        } else {
+          return cur
+        }
+      }
+    }
+    return cur
   }
 
   fun markReportSent(
@@ -731,6 +977,15 @@ object ExpenseDemoStorage {
             put("approverName", rep.approverName)
             put("approverSignatureDataUrl", rep.approverSignatureDataUrl)
             put("resolvedDateIso", rep.resolvedDateIso)
+            put("sentToFinanceAtMillis", rep.sentToFinanceAtMillis)
+            put("financeDispatchId", rep.financeDispatchId)
+            put("financeHeadName", rep.financeHeadName)
+            put("financeSignatureDataUrl", rep.financeSignatureDataUrl)
+            put("financeApprovedDateIso", rep.financeApprovedDateIso)
+            put("sentToAccountingAtMillis", rep.sentToAccountingAtMillis)
+            put("accountingDispatchId", rep.accountingDispatchId)
+            put("accountingHeadName", rep.accountingHeadName)
+            put("accountingResolvedDateIso", rep.accountingResolvedDateIso)
             put("authStatus", rep.authStatus)
             put("walletDebited", rep.walletDebited)
             put("debitedAmount", rep.debitedAmount)
@@ -858,6 +1113,13 @@ object ExpenseDemoStorage {
           )
         }
       }
+      val rawAuth = o.optString("authStatus", "BORRADOR")
+      val normalizedAuth = when (rawAuth) {
+        "PENDIENTE" -> "PENDIENTE_SUPERVISOR"
+        "APROBADA" -> "CONTABILIZADA_APROBADA"
+        "RECHAZADA" -> "RECHAZADA_SUPERVISOR"
+        else -> rawAuth
+      }
       DemoReportState(
         id = o.optString("id"),
         userEmail = o.optString("userEmail"),
@@ -876,7 +1138,16 @@ object ExpenseDemoStorage {
         approverName = o.optString("approverName"),
         approverSignatureDataUrl = o.optString("approverSignatureDataUrl"),
         resolvedDateIso = o.optString("resolvedDateIso"),
-        authStatus = o.optString("authStatus", "BORRADOR"),
+        sentToFinanceAtMillis = o.optLong("sentToFinanceAtMillis", 0L),
+        financeDispatchId = o.optString("financeDispatchId"),
+        financeHeadName = o.optString("financeHeadName", "Jefa de Finanzas (Rol Demo)"),
+        financeSignatureDataUrl = o.optString("financeSignatureDataUrl"),
+        financeApprovedDateIso = o.optString("financeApprovedDateIso"),
+        sentToAccountingAtMillis = o.optLong("sentToAccountingAtMillis", 0L),
+        accountingDispatchId = o.optString("accountingDispatchId"),
+        accountingHeadName = o.optString("accountingHeadName", "Jefa de Contabilidad (Rol Demo)"),
+        accountingResolvedDateIso = o.optString("accountingResolvedDateIso"),
+        authStatus = normalizedAuth,
         walletDebited = o.optBoolean("walletDebited", false),
         debitedAmount = o.optDouble("debitedAmount", 0.0),
         sentStatus = o.optString("sentStatus", "NONE"),

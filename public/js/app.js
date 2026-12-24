@@ -219,6 +219,17 @@ const state = {
   attAdvancedWtg: '',
   attAdvancedOt: '',
   attendanceBitacoras: [],
+  attMapOpen: false,
+  attMapPlaceKey: '',
+  attMapPeriodMode: 'WEEK',
+  attMapAnchorDate: currentTodayDateKey(),
+  attMapLayerMode: 'SATELLITE',
+  attMapPointFilter: 'ALL',
+  attMapRadiusKm: null,
+  attMapSelectedUserKey: '',
+  attMapSelectedPointId: '',
+  attMapShowLines: true,
+  attMapNoGpsExpanded: false,
   inboxHistoryFilter: 'ALL',
   attSelectedMembers: [],
   attExtraMembersByProject: {},
@@ -356,7 +367,21 @@ function resolveEffectiveDarkTheme(mode = state.themeMode) {
 }
 
 function applyTheme() {
-  document.documentElement.setAttribute('data-theme', resolveEffectiveDarkTheme() ? 'dark' : 'light');
+  const isDark = resolveEffectiveDarkTheme();
+  document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
+  document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+  const meta = document.getElementById('meta-theme-color') || document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', isDark ? '#090F0C' : '#EEF3F0');
+}
+
+function renderThemeToggleButtonInner(mode = state.themeMode) {
+  if (mode === 'system') {
+    return `<svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>`;
+  }
+  if (resolveEffectiveDarkTheme(mode)) {
+    return `<svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`;
+  }
+  return `<svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`;
 }
 
 function recomputeCapabilities() {
@@ -1172,11 +1197,7 @@ function render() {
         <div class="topbar-actions">
           ${caps.canRotateRoles ? `<button class="icon-btn" data-shell-action="rotate-role" title="Probar vistas de rol">🎭 ${esc(caps.activePreview?.shortLabel || 'Platinum')}</button>` : ''}
           ${isIosSafari() && !isIosStandalone() ? `<button class="icon-btn" data-shell-action="ios-install" title="Instalar en iPhone">📲 iPhone</button>` : ''}
-          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Tema">${
-            resolveEffectiveDarkTheme()
-              ? `<svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`
-              : `<svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`
-          }</button>
+          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Cambiar tema (${state.themeMode === 'system' ? 'Automático' : state.themeMode === 'dark' ? 'Oscuro' : 'Claro'})" title="Tema: ${state.themeMode === 'system' ? 'Automático' : state.themeMode === 'dark' ? 'Oscuro' : 'Claro'}">${renderThemeToggleButtonInner(state.themeMode)}</button>
           <button class="icon-btn" data-shell-action="sign-out" aria-label="Cerrar sesión">Salir</button>
         </div>
       </header>
@@ -1321,7 +1342,7 @@ function renderPendingAssignmentScreen() {
           </div>
         </div>
         <div class="topbar-actions">
-          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Tema">${state.themeMode === 'dark' ? '☀️' : '🌙'}</button>
+          <button class="icon-btn" data-shell-action="toggle-theme" aria-label="Cambiar tema">${renderThemeToggleButtonInner(state.themeMode)}</button>
           <button class="icon-btn" data-shell-action="sign-out" aria-label="Cerrar sesión">Salir</button>
         </div>
       </header>
@@ -1445,9 +1466,11 @@ document.getElementById('app')?.addEventListener('click', async (e) => {
     clearSubscriptions();
     await signOut(auth);
   } else if (act === 'toggle-theme') {
-    const next = resolveEffectiveDarkTheme() ? 'light' : 'dark';
+    const cur = state.themeMode || 'light';
+    const next = cur === 'light' ? 'dark' : cur === 'dark' ? 'system' : 'light';
     localStorage.setItem(THEME_KEY, next);
     setState({ themeMode: next });
+    showToast(next === 'dark' ? 'Tema oscuro activado' : next === 'system' ? 'Tema automático (sistema)' : 'Tema claro activado');
   } else if (act === 'reset-role') {
     setState({ activePreviewId: null });
   } else if (act === 'rotate-role') {

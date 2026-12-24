@@ -56,7 +56,6 @@ import com.example.export.ExpenseAdvanceExcelExporter
 import com.example.export.ExpensePhotoHelper
 import com.example.export.ExpenseReportExcelExporter
 import com.example.model.DemoReceiptPhoto
-import com.example.model.ExpenseCategory
 import com.example.model.ExpenseDemoAssets
 import com.example.model.ExpenseDemoReducer
 import com.example.model.ExpenseDemoState
@@ -64,6 +63,7 @@ import com.example.model.ExpenseDemoStorage
 import com.example.model.ExpenseReportItem
 import com.example.model.currentTodayDateKey
 import com.example.model.formatClpCurrency
+import com.example.ui.components.ExpenseItemEditorDialog
 import com.example.ui.components.SignaturePadDialog
 import java.io.File
 import java.util.Locale
@@ -79,7 +79,13 @@ private enum class DemoSigTarget {
   ADVANCE_FINANCE,
   REPORT_WORKER,
   REPORT_SUPERVISOR,
+  REPORT_FINANCE,
 }
+
+private data class DemoRejectPrompt(
+  val isAdvance: Boolean,
+  val stage: String,
+)
 
 @Composable
 fun ExpenseDemoSandboxTab(
@@ -110,7 +116,9 @@ fun ExpenseDemoSandboxTab(
   var advProjectDraft by remember(demo.defaultProjectName) { mutableStateOf(demo.defaultProjectName) }
   var advReasonDraft by remember { mutableStateOf("Peajes, combustible y alimentación en terreno (Demo)") }
   var sigTarget by remember { mutableStateOf<DemoSigTarget?>(null) }
-  var showAddManualItemDialog by remember { mutableStateOf(false) }
+  var rejectPrompt by remember { mutableStateOf<DemoRejectPrompt?>(null) }
+  var showItemEditor by remember { mutableStateOf(false) }
+  var editingDemoItem by remember { mutableStateOf<ExpenseReportItem?>(null) }
   var isSending by remember { mutableStateOf(false) }
 
   val outboxItems by ExpenseDispatchOutbox.items.collectAsStateWithLifecycle()
@@ -235,7 +243,7 @@ fun ExpenseDemoSandboxTab(
     }
   }
 
-  fun dispatchDemoReportEmail() {
+  fun dispatchDemoReportEmail(stage: String) {
     val rep = demo.report ?: return
     val recipient = demo.testEmail.trim().lowercase(Locale.ROOT)
     if (recipient.isBlank() || !recipient.contains("@")) {
@@ -258,11 +266,16 @@ fun ExpenseDemoSandboxTab(
             authorizationStatus = rep.authStatus,
             authorizationDateIso = rep.resolvedDateIso,
             approverName = rep.approverName,
-            fileName = "DEMO_Rendicion_Gastos_${dispatchId}.xlsx",
+            fileName = "DEMO_${stage}_Rendicion_Gastos_${dispatchId}.xlsx",
           )
         }
         val photoFiles = demo.photos.map { File(it.localPath) }.filter { it.exists() }
-        val subject = "[PRUEBA DEMO] [$dispatchId] Rendición de cuentas - ${rep.workerName} - ${rep.projectName}"
+        val stageLabel = when (stage) {
+          "finance" -> "Finanzas"
+          "accounting" -> "Contabilidad"
+          else -> "Comprobante Final"
+        }
+        val subject = "[PRUEBA DEMO] [$dispatchId] Rendición de cuentas ($stageLabel) - ${rep.workerName} - ${rep.projectName}"
         val itemsArr = JSONArray().apply {
           rep.items.forEach { it ->
             put(
@@ -285,6 +298,7 @@ fun ExpenseDemoSandboxTab(
           put("montoAReembolsar", rep.reimbursableDifference)
           put("cantidadDocumentos", rep.items.size)
           put("cantidadFotos", photoFiles.size)
+          put("etapa", stageLabel)
           put("detalle", itemsArr)
           put("isDemo", true)
         }.toString()
@@ -293,7 +307,7 @@ fun ExpenseDemoSandboxTab(
           context = context.applicationContext,
           idRendicion = dispatchId,
           docType = "RENDICION",
-          advanceStage = "",
+          advanceStage = if (stage == "final") "" else stage,
           sourceRecordId = rep.id,
           requesterUid = userId,
           nombreTrabajador = rep.workerName,
@@ -308,13 +322,18 @@ fun ExpenseDemoSandboxTab(
         )
 
         val offlineNow = simulatedOffline || !ExpenseDispatchOutbox.isNetworkOnline(context.applicationContext)
-        commitDemo(
+        val updatedState = when (stage) {
+          "finance" -> ExpenseDemoReducer.markReportSentToFinance(demo, dispatchId = dispatchId)
+          "accounting" -> ExpenseDemoReducer.markReportSentToAccounting(demo, dispatchId = dispatchId)
+          else -> demo
+        }.let {
           ExpenseDemoReducer.markReportSent(
-            state = demo,
+            state = it,
             dispatchId = dispatchId,
             sentStatus = if (offlineNow) "EN_COLA" else "ENVIADO",
-          ),
-        )
+          )
+        }
+        commitDemo(updatedState)
 
         if (offlineNow) {
           toast("Rendición $dispatchId guardada en cola offline. Se enviará al recuperar señal.")
@@ -343,13 +362,14 @@ fun ExpenseDemoSandboxTab(
   val stepLabels = remember {
     listOf(
       "1. Anticipo",
-      "2. Firma Sup.",
-      "3. Mail Finanzas",
-      "4. Firma Fin.",
-      "5. Contab. (+$)",
+      "2. Sup. Ant.",
+      "3. Mail Fin.",
+      "4. Fin. Ant.",
+      "5. Cont. (+$)",
       "6. Boletas",
-      "7. Aprobar (-$)",
-      "8. Mail Final",
+      "7. Sup. Rend.",
+      "8. Fin. Rend.",
+      "9. Cont. (-$)",
     )
   }
 
@@ -415,7 +435,7 @@ fun ExpenseDemoSandboxTab(
             }
           }
           Text(
-            text = "Simulador integral en 1 usuario. Los correos reales con Excel y fotos se envían SOLO a tu correo de prueba con prefijo [PRUEBA DEMO], sin afectar billeteras ni contabilidad real.",
+            text = "Cadena completa en 1 usuario (Trabajador → Supervisor → Finanzas → Contabilidad). Puedes retroceder a pasos anteriores, probar rechazos en cualquier etapa y saltar el envío de correos cuando no necesites recibir emails.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onTertiaryContainer,
           )
@@ -497,27 +517,42 @@ fun ExpenseDemoSandboxTab(
       }
     }
 
-    // 8-step horizontal tracker
+    // 9-step clickable horizontal tracker (tap completed chip to rewind!)
     item {
-      LazyRow(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.fillMaxWidth(),
-      ) {
-        itemsIndexed(stepLabels) { idx, label ->
-          val stepNum = idx + 1
-          val done = stepNum < currentStep || (stepNum == 8 && demo.report?.sentStatus == "ENVIADO")
-          val active = stepNum == currentStep && !done
-          FilterChip(
-            selected = done || active,
-            onClick = {},
-            label = {
-              Text(
-                text = if (done) "✓ $label" else label,
-                style = MaterialTheme.typography.labelMedium,
-              )
-            },
-          )
+      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        LazyRow(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          itemsIndexed(stepLabels) { idx, label ->
+            val stepNum = idx + 1
+            val repFinal = demo.report?.authStatus == "CONTABILIZADA_APROBADA"
+            val done = stepNum < currentStep || (stepNum == 9 && repFinal)
+            val active = stepNum == currentStep && !done
+            FilterChip(
+              selected = done || active,
+              onClick = {
+                if (done) {
+                  commitDemo(ExpenseDemoReducer.jumpToStep(demo, stepNum))
+                  toast("Volviste al Paso $stepNum (saldos Demo sincronizados)")
+                }
+              },
+              label = {
+                Text(
+                  text = if (done) "↩ $label" else label,
+                  style = MaterialTheme.typography.labelMedium,
+                )
+              },
+              modifier = Modifier.testTag("demo_step_chip_$stepNum"),
+            )
+          }
         }
+        Text(
+          text = "Toca un paso completado (↩) para volver y probar otra variable o rechazo.",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.padding(horizontal = 4.dp),
+        )
       }
     }
 
@@ -547,6 +582,10 @@ fun ExpenseDemoSandboxTab(
         reasonDraft = advReasonDraft,
         onReasonChange = { advReasonDraft = it },
         isSending = isSending,
+        onRewindStep = {
+          commitDemo(ExpenseDemoReducer.rewindAdvanceStep(demo))
+          toast("Retrocediste 1 paso en Bloque A")
+        },
         onCreateQuickSig = {
           val parsed = advAmountDraft.replace(Regex("[^0-9]"), "").toDoubleOrNull() ?: 150000.0
           val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl(demo.workerName)
@@ -560,27 +599,32 @@ fun ExpenseDemoSandboxTab(
               testEmail = demo.testEmail,
             ),
           )
-          toast("Anticipo creado con firma demo. Pasa a etapa Supervisor.")
+          toast("Anticipo creado con firma demo. Pasa a Supervisor.")
         },
         onCreateDrawSig = { sigTarget = DemoSigTarget.ADVANCE_WORKER },
         onSupervisorApproveQuick = {
           val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Supervisor Demo")
           commitDemo(ExpenseDemoReducer.supervisorApproveAdvance(demo, sig))
-          toast("Aprobado por Supervisor (2 firmas). Listo para enviar a Finanzas.")
+          toast("Aprobado por Supervisor (2 firmas). Listo para enviar o saltar correo.")
         },
         onSupervisorApproveDraw = { sigTarget = DemoSigTarget.ADVANCE_SUPERVISOR },
-        onRejectStage = { stage ->
-          commitDemo(ExpenseDemoReducer.rejectAdvanceAtStage(demo, stage))
-          toast("Rechazo simulado en $stage y notificado a toda la cadena")
-        },
+        onRejectStage = { stage -> rejectPrompt = DemoRejectPrompt(isAdvance = true, stage = stage) },
         onSendToFinance = { dispatchDemoAdvanceEmail("finance") },
+        onSkipFinanceEmail = {
+          commitDemo(ExpenseDemoReducer.markAdvanceSentToFinance(demo, dispatchId = "SKIP-EMAIL"))
+          toast("Correo omitido: avanzaste a Finanzas (Paso 4)")
+        },
         onFinanceApproveQuick = {
           val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
           commitDemo(ExpenseDemoReducer.financeApproveAdvance(demo, sig))
-          toast("3ª firma (Finanzas) estampada. Listo para enviar a Contabilidad.")
+          toast("3ª firma (Finanzas) estampada.")
         },
         onFinanceApproveDraw = { sigTarget = DemoSigTarget.ADVANCE_FINANCE },
         onSendToAccounting = { dispatchDemoAdvanceEmail("accounting") },
+        onSkipAccountingEmail = {
+          commitDemo(ExpenseDemoReducer.markAdvanceSentToAccounting(demo, dispatchId = "SKIP-EMAIL"))
+          toast("Correo omitido: avanzaste a Contabilidad (Paso 5)")
+        },
         onAccountingApproveAndCredit = {
           val next = ExpenseDemoReducer.accountingApproveAndCredit(demo)
           commitDemo(next)
@@ -589,11 +633,15 @@ fun ExpenseDemoSandboxTab(
       )
     }
 
-    // Bloque B: Rendición + Fotos + Billetera Demo (Steps 6-8)
+    // Bloque B: Rendición Completa 4 Roles (Steps 6-9)
     item {
       DemoReportBlockCard(
         demo = demo,
         isSending = isSending,
+        onRewindStep = {
+          commitDemo(ExpenseDemoReducer.rewindReportStep(demo))
+          toast("Retrocediste 1 paso en Bloque B")
+        },
         onLoadSampleItemsAndPhotos = {
           scope.launch {
             val today = currentTodayDateKey()
@@ -622,7 +670,19 @@ fun ExpenseDemoSandboxTab(
             toast("2 boletas y 2 fotos JPEG (0.72) cargadas en el Demo")
           }
         },
-        onAddManualItem = { showAddManualItemDialog = true },
+        onAddRealisticItem = {
+          editingDemoItem = null
+          showItemEditor = true
+        },
+        onEditItem = { item ->
+          editingDemoItem = item
+          showItemEditor = true
+        },
+        onDeleteItem = { itemId ->
+          val remaining = demo.report?.items.orEmpty().filterNot { it.id == itemId }
+          commitDemo(ExpenseDemoReducer.upsertDemoReport(demo, items = remaining))
+          toast("Documento eliminado del Demo")
+        },
         onPickRealPhoto = {
           photoPickerLauncher.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
@@ -642,22 +702,43 @@ fun ExpenseDemoSandboxTab(
             demo
           }
           commitDemo(ExpenseDemoReducer.submitReportForApproval(ensured))
-          toast("Rendición enviada a revisión de Supervisor Demo")
+          toast("Rendición enviada a revisión de Supervisor (Paso 7)")
         },
         onSubmitWorkerReportDraw = { sigTarget = DemoSigTarget.REPORT_WORKER },
         onSupervisorApproveReportQuick = {
           val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Supervisor Demo")
-          val next = ExpenseDemoReducer.supervisorApproveAndDebitReport(demo, sig)
-          commitDemo(next)
-          val deb = next.report?.debitedAmount ?: 0.0
-          toast("Rendición aprobada: -${formatClpCurrency(deb)} descontado de Billetera Demo")
+          commitDemo(ExpenseDemoReducer.supervisorApproveReport(demo, sig))
+          toast("Supervisor firmó (sin descontar aún). Sigue Finanzas.")
         },
         onSupervisorApproveReportDraw = { sigTarget = DemoSigTarget.REPORT_SUPERVISOR },
-        onSupervisorRejectReport = {
-          commitDemo(ExpenseDemoReducer.supervisorRejectReport(demo))
-          toast("Rendición rechazada por Supervisor Demo")
+        onSendReportToFinance = { dispatchDemoReportEmail("finance") },
+        onSkipReportFinanceEmail = {
+          commitDemo(ExpenseDemoReducer.markReportSentToFinance(demo, dispatchId = "SKIP-EMAIL"))
+          toast("Correo omitido: rendición en bandeja de Finanzas (Paso 8)")
         },
-        onSendFinalReportEmail = { dispatchDemoReportEmail() },
+        onFinanceApproveReportQuick = {
+          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
+          commitDemo(ExpenseDemoReducer.financeApproveReport(demo, sig))
+          toast("Finanzas firmó (3ª firma, sin descontar aún). Sigue Contabilidad.")
+        },
+        onFinanceApproveReportDraw = { sigTarget = DemoSigTarget.REPORT_FINANCE },
+        onSendReportToAccounting = { dispatchDemoReportEmail("accounting") },
+        onSkipReportAccountingEmail = {
+          commitDemo(ExpenseDemoReducer.markReportSentToAccounting(demo, dispatchId = "SKIP-EMAIL"))
+          toast("Correo omitido: rendición en bandeja de Contabilidad (Paso 9)")
+        },
+        onAccountingApproveAndDebit = {
+          val next = ExpenseDemoReducer.accountingApproveAndDebitReport(demo)
+          commitDemo(next)
+          val deb = next.report?.debitedAmount ?: 0.0
+          toast("Contabilidad aprobó: -${formatClpCurrency(deb)} descontado de Billetera Demo")
+        },
+        onRejectReportStage = { stage -> rejectPrompt = DemoRejectPrompt(isAdvance = false, stage = stage) },
+        onSendFinalReportEmail = { dispatchDemoReportEmail("final") },
+        onStartNewReportKeepingWallet = {
+          commitDemo(ExpenseDemoReducer.startNewReportKeepingWallet(demo))
+          toast("Listo para nueva rendición usando el saldo remanente")
+        },
       )
     }
 
@@ -685,15 +766,16 @@ fun ExpenseDemoSandboxTab(
     item { Spacer(Modifier.height(36.dp)) }
   }
 
-  // Optional Real Signature Pad Dialog for any stage
+  // Real Signature Pad Dialog for any stage
   val activeSigTarget = sigTarget
   if (activeSigTarget != null) {
     val title = when (activeSigTarget) {
-      DemoSigTarget.ADVANCE_WORKER -> "Firma Solicitante (Demo)"
-      DemoSigTarget.ADVANCE_SUPERVISOR -> "Firma Supervisor · 2ª firma (Demo)"
-      DemoSigTarget.ADVANCE_FINANCE -> "Firma Jefa de Finanzas · 3ª firma (Demo)"
+      DemoSigTarget.ADVANCE_WORKER -> "Firma Solicitante Anticipo (Demo)"
+      DemoSigTarget.ADVANCE_SUPERVISOR -> "Firma Supervisor Anticipo · 2ª firma"
+      DemoSigTarget.ADVANCE_FINANCE -> "Firma Finanzas Anticipo · 3ª firma"
       DemoSigTarget.REPORT_WORKER -> "Firma Trabajador Rendición (Demo)"
-      DemoSigTarget.REPORT_SUPERVISOR -> "Firma Supervisor Rendición (Demo)"
+      DemoSigTarget.REPORT_SUPERVISOR -> "Firma Supervisor Rendición · 2ª firma"
+      DemoSigTarget.REPORT_FINANCE -> "Firma Finanzas Rendición · 3ª firma"
     }
     SignaturePadDialog(
       titleText = title,
@@ -732,106 +814,115 @@ fun ExpenseDemoSandboxTab(
               workerSignatureDataUrl = pngDataUrl,
             )
             commitDemo(ExpenseDemoReducer.submitReportForApproval(upserted))
-            toast("Rendición firmada y enviada a Supervisor Demo")
+            toast("Rendición firmada y enviada a Supervisor")
           }
           DemoSigTarget.REPORT_SUPERVISOR -> {
-            commitDemo(ExpenseDemoReducer.supervisorApproveAndDebitReport(demo, pngDataUrl))
-            toast("Rendición aprobada y descontada de Billetera Demo")
+            commitDemo(ExpenseDemoReducer.supervisorApproveReport(demo, pngDataUrl))
+            toast("Supervisor firmó rendición (sin descontar aún)")
+          }
+          DemoSigTarget.REPORT_FINANCE -> {
+            commitDemo(ExpenseDemoReducer.financeApproveReport(demo, pngDataUrl))
+            toast("Finanzas firmó rendición (sin descontar aún)")
           }
         }
       },
     )
   }
 
-  if (showAddManualItemDialog) {
-    AddDemoManualExpenseItemDialog(
-      onDismiss = { showAddManualItemDialog = false },
-      onAdd = { item ->
-        showAddManualItemDialog = false
+  // Realistic Expense Item Editor Dialog (reusing real production form!)
+  if (showItemEditor) {
+    ExpenseItemEditorDialog(
+      initialItem = editingDemoItem,
+      defaultDateIso = currentTodayDateKey(),
+      showDocNumberField = true,
+      onDismiss = {
+        showItemEditor = false
+        editingDemoItem = null
+      },
+      onConfirm = { savedItem ->
         val currentItems = demo.report?.items.orEmpty()
+        val isEdit = editingDemoItem != null
+        val updatedItems = if (isEdit) {
+          currentItems.map { if (it.id == savedItem.id) savedItem else it }
+        } else {
+          currentItems + savedItem
+        }
         commitDemo(
           ExpenseDemoReducer.upsertDemoReport(
             state = demo,
-            items = currentItems + item,
+            items = updatedItems,
             workerSignatureDataUrl = demo.report?.workerSignatureDataUrl.orEmpty()
               .ifBlank { ExpenseDemoAssets.buildSampleSignatureDataUrl(demo.workerName) },
           ),
         )
-        toast("Gasto agregado al Demo")
+        showItemEditor = false
+        editingDemoItem = null
+        toast(if (isEdit) "Documento actualizado en el Demo" else "Documento agregado al Demo")
+      },
+    )
+  }
+
+  // Custom Rejection Reason Dialog for any stage in Block A or Block B
+  val activeReject = rejectPrompt
+  if (activeReject != null) {
+    DemoRejectionReasonDialog(
+      title = "Rechazar ${if (activeReject.isAdvance) "Anticipo" else "Rendición"} (${activeReject.stage})",
+      defaultReason = if (activeReject.isAdvance) {
+        "Monto o motivo observado en ${activeReject.stage} (Demo)"
+      } else {
+        "Boleta ilegible o monto observado en ${activeReject.stage} (Demo)"
+      },
+      onDismiss = { rejectPrompt = null },
+      onConfirm = { reason ->
+        rejectPrompt = null
+        if (activeReject.isAdvance) {
+          commitDemo(ExpenseDemoReducer.rejectAdvanceAtStage(demo, activeReject.stage, reason))
+          toast("Anticipo rechazado en ${activeReject.stage} y notificado a la cadena")
+        } else {
+          commitDemo(ExpenseDemoReducer.rejectReportAtStage(demo, activeReject.stage, reason))
+          toast("Rendición rechazada en ${activeReject.stage} (sin descuento en billetera)")
+        }
       },
     )
   }
 }
 
 @Composable
-private fun AddDemoManualExpenseItemDialog(
+private fun DemoRejectionReasonDialog(
+  title: String,
+  defaultReason: String,
   onDismiss: () -> Unit,
-  onAdd: (ExpenseReportItem) -> Unit,
+  onConfirm: (String) -> Unit,
 ) {
-  var vendor by remember { mutableStateOf("Estación Servicio Demo") }
-  var docNumber by remember { mutableStateOf("789456") }
-  var amountText by remember { mutableStateOf("25000") }
-  var description by remember { mutableStateOf("Peaje / estacionamiento faena (Demo)") }
-  var category by remember { mutableStateOf(ExpenseCategory.TRANSPORTE_PASAJES.label) }
+  var reasonText by remember(defaultReason) { mutableStateOf(defaultReason) }
 
   AlertDialog(
     onDismissRequest = onDismiss,
-    title = { Text("Agregar boleta manual (Demo)", fontWeight = FontWeight.Bold) },
+    title = { Text(title, fontWeight = FontWeight.Bold) },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(
-          value = vendor,
-          onValueChange = { vendor = it },
-          label = { Text("Proveedor / Comercio") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
+        Text(
+          text = "Se registrará el rechazo y se notificará a toda la cadena sin afectar el saldo de la Billetera Demo.",
+          style = MaterialTheme.typography.bodySmall,
         )
         OutlinedTextField(
-          value = docNumber,
-          onValueChange = { docNumber = it },
-          label = { Text("N° Boleta / Factura") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-          value = amountText,
-          onValueChange = { amountText = it },
-          label = { Text("Monto CLP") },
-          singleLine = true,
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-          modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-          value = description,
-          onValueChange = { description = it },
-          label = { Text("Descripción") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
+          value = reasonText,
+          onValueChange = { reasonText = it.take(200) },
+          label = { Text("Motivo del rechazo") },
+          maxLines = 3,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("demo_reject_reason_input"),
         )
       }
     },
     confirmButton = {
       Button(
-        onClick = {
-          val amt = amountText.replace(Regex("[^0-9]"), "").toDoubleOrNull() ?: 0.0
-          if (amt <= 0.0) return@Button
-          onAdd(
-            ExpenseReportItem(
-              id = "demo_manual_${System.currentTimeMillis()}",
-              date = currentTodayDateKey(),
-              docType = "Boleta",
-              docNumber = docNumber.trim().ifBlank { "S/N" },
-              vendor = vendor.trim().ifBlank { "Comercio Demo" },
-              category = category,
-              description = description.trim().ifBlank { "Gasto operacional demo" },
-              amount = amt,
-              hasReceipt = true,
-            ),
-          )
-        },
-        colors = ButtonDefaults.buttonColors(),
+        onClick = { onConfirm(reasonText.trim().ifBlank { defaultReason }) },
+        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+        modifier = Modifier.testTag("demo_reject_confirm_button"),
       ) {
-        Text("Agregar")
+        Text("Confirmar rechazo")
       }
     },
     dismissButton = {

@@ -1,4 +1,5 @@
-const CACHE_NAME = 'avance-wtg-pwa-v63';
+const CACHE_NAME = 'avance-wtg-pwa-v65';
+const MAP_TILE_CACHE_NAME = 'avance-map-tiles-v1';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -23,6 +24,8 @@ const APP_SHELL = [
   '/js/expense-advance-excel.js',
   '/js/expense-demo.js',
   '/js/outbox-dispatch.js',
+  '/js/gps-zone-map.js',
+  '/js/attendance-gps-map.js',
   '/js/repository.js',
   '/js/ui-helpers.js',
   '/js/views-consumables.js',
@@ -33,6 +36,7 @@ const APP_SHELL = [
   '/js/views-inventory.js',
   '/js/views-projects.js',
   '/js/views-bitacora.js',
+  '/js/views-attendance-map.js',
   '/js/views-attendance.js',
   '/js/views-profiles.js',
   '/js/app.js',
@@ -83,7 +87,13 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => k !== CACHE_NAME && k !== MAP_TILE_CACHE_NAME)
+            .map((k) => caches.delete(k))
+        )
+      )
       .then(() => self.clients.claim())
   );
 });
