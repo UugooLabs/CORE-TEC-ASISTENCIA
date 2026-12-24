@@ -91,8 +91,29 @@ data class WorkspaceExpenseSettings(
   val showDocNumberInForm: Boolean = true,
   val expenseSectionEnabled: Boolean = true,
   val expenseEnabledByUser: Map<String, Boolean> = emptyMap(),
+  val financeHeadEmail: String = "",
+  val accountingHeadEmail: String = "",
   val updatedByEmail: String = "",
 ) {
+  fun normalizedFinanceHeadEmail(): String = financeHeadEmail.trim().lowercase(Locale.ROOT)
+
+  fun normalizedAccountingHeadEmail(): String = accountingHeadEmail.trim().lowercase(Locale.ROOT)
+
+  fun isFinanceHead(email: String): Boolean {
+    val fin = normalizedFinanceHeadEmail()
+    val clean = email.trim().lowercase(Locale.ROOT)
+    return fin.isNotBlank() && clean.isNotBlank() && fin == clean
+  }
+
+  fun isAccountingHead(email: String): Boolean {
+    val acc = normalizedAccountingHeadEmail()
+    val clean = email.trim().lowercase(Locale.ROOT)
+    return acc.isNotBlank() && clean.isNotBlank() && acc == clean
+  }
+
+  fun isSpecialExpenseTrayUser(email: String): Boolean =
+    isFinanceHead(email) || isAccountingHead(email)
+
   fun isExpenseSectionVisibleFor(email: String): Boolean {
     val clean = email.trim().lowercase(Locale.ROOT)
     if (clean.isNotBlank()) {
@@ -100,6 +121,9 @@ data class WorkspaceExpenseSettings(
     }
     return expenseSectionEnabled
   }
+
+  fun canAccessExpenseModuleFor(email: String): Boolean =
+    isExpenseSectionVisibleFor(email) || isSpecialExpenseTrayUser(email)
 
   fun withExpenseSectionVisibility(email: String?, enabled: Boolean): WorkspaceExpenseSettings {
     val clean = email?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -259,6 +283,8 @@ data class ExpenseAuthorizationRequest(
   val resolutionComment: String = "",
   val requestedAtMillis: Long = 0L,
   val resolvedAtMillis: Long = 0L,
+  val walletDebited: Boolean = false,
+  val debitedAmount: Double = 0.0,
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
   @get:Exclude val hasPendingWrites: Boolean = false,
@@ -539,3 +565,505 @@ fun buildExpenseReportEmailBody(report: ExpenseReport): String = buildString {
     append(report.workerName)
   }
 }
+
+enum class ExpenseAdvanceStatus(val label: String) {
+  PENDIENTE_SUPERVISOR("Pendiente Supervisor"),
+  RECHAZADA_SUPERVISOR("Rechazada por Supervisor"),
+  APROBADA_SUPERVISOR_POR_ENVIAR("Aprobada Sup. · Por enviar a Finanzas"),
+  ENVIADA_A_FINANZAS("En bandeja de Finanzas"),
+  RECHAZADA_FINANZAS("Rechazada por Finanzas"),
+  APROBADA_FINANZAS_POR_ENVIAR("Aprobada Finanzas · Por enviar a Contabilidad"),
+  ENVIADA_A_CONTABILIDAD("En bandeja de Contabilidad"),
+  RECHAZADA_CONTABILIDAD("Rechazada por Contabilidad"),
+  CONTABILIZADA_APROBADA("Aprobada · Abonada en Billetera");
+
+  @get:Exclude
+  val isRejected: Boolean
+    get() = this == RECHAZADA_SUPERVISOR ||
+      this == RECHAZADA_FINANZAS ||
+      this == RECHAZADA_CONTABILIDAD
+
+  @get:Exclude
+  val isFinalApproved: Boolean
+    get() = this == CONTABILIZADA_APROBADA
+
+  @get:Exclude
+  val isInTransit: Boolean
+    get() = !isRejected && !isFinalApproved
+
+  companion object {
+    fun fromRaw(raw: String): ExpenseAdvanceStatus =
+      entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: PENDIENTE_SUPERVISOR
+  }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ExpenseAdvanceRequest(
+  @DocumentId val id: String = "",
+  val requesterUid: String = "",
+  val requesterEmail: String = "",
+  val requesterName: String = "",
+  val requesterRut: String = "",
+  val requesterRole: String = "",
+  val projectId: String = "",
+  val projectName: String = "",
+  val amount: Double = 0.0,
+  val reason: String = "",
+  val status: String = ExpenseAdvanceStatus.PENDIENTE_SUPERVISOR.name,
+  val requesterSignatureDataUrl: String = "",
+  val approverEmail: String = "",
+  val approverUid: String = "",
+  val approverName: String = "",
+  val approverRole: String = "",
+  val approverSignatureDataUrl: String = "",
+  val supervisorResolvedDateIso: String = "",
+  val supervisorComment: String = "",
+  val supervisorApprovedAtMillis: Long = 0L,
+  val sentToFinanceAtMillis: Long = 0L,
+  val sentToFinanceByEmail: String = "",
+  val financeHeadEmail: String = "",
+  val financeHeadName: String = "",
+  val financeSignatureDataUrl: String = "",
+  val financeResolvedDateIso: String = "",
+  val financeComment: String = "",
+  val financeApprovedAtMillis: Long = 0L,
+  val sentToAccountingAtMillis: Long = 0L,
+  val sentToAccountingByEmail: String = "",
+  val accountingHeadEmail: String = "",
+  val accountingHeadName: String = "",
+  val accountingResolvedDateIso: String = "",
+  val accountingComment: String = "",
+  val accountingApprovedAtMillis: Long = 0L,
+  val rejectedByRole: String = "",
+  val rejectedByName: String = "",
+  val rejectionComment: String = "",
+  val chainEmails: List<String> = emptyList(),
+  val unreadRejectionForEmails: List<String> = emptyList(),
+  val walletCredited: Boolean = false,
+  val walletTransactionId: String = "",
+  val requestedAtMillis: Long = 0L,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+  @get:Exclude val hasPendingWrites: Boolean = false,
+) {
+  @get:Exclude
+  val resolvedStatus: ExpenseAdvanceStatus
+    get() = ExpenseAdvanceStatus.fromRaw(status)
+
+  @get:Exclude
+  val hasRequesterSignature: Boolean
+    get() = requesterSignatureDataUrl.startsWith("data:image/png;base64,") &&
+      requesterSignatureDataUrl.length > 40
+
+  @get:Exclude
+  val hasApproverSignature: Boolean
+    get() = approverSignatureDataUrl.startsWith("data:image/png;base64,") &&
+      approverSignatureDataUrl.length > 40
+
+  @get:Exclude
+  val hasFinanceSignature: Boolean
+    get() = financeSignatureDataUrl.startsWith("data:image/png;base64,") &&
+      financeSignatureDataUrl.length > 40
+}
+
+enum class ExpenseWalletTransactionType(val label: String) {
+  ANTICIPO_APROBADO("Abono por anticipo aprobado"),
+  RENDICION_APROBADA("Descuento por rendición aprobada");
+
+  companion object {
+    fun fromRaw(raw: String): ExpenseWalletTransactionType =
+      entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: ANTICIPO_APROBADO
+  }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ExpenseWallet(
+  @DocumentId val id: String = "",
+  val userId: String = "",
+  val userEmail: String = "",
+  val balanceClp: Double = 0.0,
+  val totalCreditedClp: Double = 0.0,
+  val totalDebitedClp: Double = 0.0,
+  val lastAdvanceId: String = "",
+  val lastAuthId: String = "",
+  val lastTxId: String = "",
+  val lastMovementAtMillis: Long = 0L,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class ExpenseWalletTransaction(
+  @DocumentId val docId: String = "",
+  val id: String = "",
+  val walletUid: String = "",
+  val type: String = ExpenseWalletTransactionType.ANTICIPO_APROBADO.name,
+  val amountClp: Double = 0.0,
+  val balanceAfterClp: Double = 0.0,
+  val referenceId: String = "",
+  val projectName: String = "",
+  val note: String = "",
+  val actorEmail: String = "",
+  val createdAtMillis: Long = 0L,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+  @get:Exclude
+  val resolvedType: ExpenseWalletTransactionType
+    get() = ExpenseWalletTransactionType.fromRaw(type)
+}
+
+data class WalletApplicationResult(
+  val walletBalanceBefore: Double,
+  val reportTotal: Double,
+  val appliedFromWallet: Double,
+  val remainingWalletBalance: Double,
+  val reimbursableDifference: Double,
+)
+
+fun computeWalletApplication(
+  walletBalance: Double,
+  reportTotal: Double,
+): WalletApplicationResult {
+  val safeBalance = walletBalance.coerceAtLeast(0.0)
+  val safeTotal = reportTotal.coerceAtLeast(0.0)
+  val applied = minOf(safeBalance, safeTotal)
+  val remaining = (safeBalance - applied).coerceAtLeast(0.0)
+  val reimbursable = (safeTotal - safeBalance).coerceAtLeast(0.0)
+  return WalletApplicationResult(
+    walletBalanceBefore = safeBalance,
+    reportTotal = safeTotal,
+    appliedFromWallet = applied,
+    remainingWalletBalance = remaining,
+    reimbursableDifference = reimbursable,
+  )
+}
+
+fun buildAdvanceChainEmails(vararg rawEmails: String): List<String> =
+  rawEmails
+    .map { it.trim().lowercase(Locale.ROOT) }
+    .filter { it.contains("@") && it.length <= 120 }
+    .distinct()
+    .take(20)
+
+fun buildAdvanceToFinanceEmailSubject(advance: ExpenseAdvanceRequest): String {
+  val worker = advance.requesterName.ifBlank { advance.requesterEmail.substringBefore("@") }
+  val proj = advance.projectName.trim()
+  return listOf("Solicitud de Anticipo", worker, proj, formatClpCurrency(advance.amount))
+    .filter { it.isNotBlank() }
+    .joinToString(" · ")
+}
+
+fun buildAdvanceToFinanceEmailBody(advance: ExpenseAdvanceRequest): String = buildString {
+  appendLine("Estimada Jefatura de Finanzas,")
+  appendLine()
+  appendLine("Adjunto planilla Excel de Solicitud de Anticipo con la firma del trabajador solicitante y autorización V°B° de su superior:")
+  appendLine()
+  appendLine("• Solicitante: ${advance.requesterName.ifBlank { advance.requesterEmail }}${if (advance.requesterRut.isNotBlank()) " (RUT ${advance.requesterRut})" else ""}")
+  if (advance.requesterRole.isNotBlank()) appendLine("• Cargo: ${advance.requesterRole}")
+  if (advance.projectName.isNotBlank()) appendLine("• Proyecto: ${advance.projectName}")
+  appendLine("• Monto solicitado: ${formatClpCurrency(advance.amount)}")
+  appendLine("• Motivo: ${advance.reason}")
+  appendLine("• Autorizado por Supervisor: ${advance.approverName.ifBlank { advance.approverEmail }} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})")
+  appendLine()
+  appendLine("Esta solicitud queda disponible en su bandeja dentro de la app Avance WTG para su firma y envío a Contabilidad.")
+}
+
+fun buildAdvanceToAccountingEmailSubject(advance: ExpenseAdvanceRequest): String {
+  val worker = advance.requesterName.ifBlank { advance.requesterEmail.substringBefore("@") }
+  val proj = advance.projectName.trim()
+  return listOf("Anticipo Autorizado Finanzas", worker, proj, formatClpCurrency(advance.amount))
+    .filter { it.isNotBlank() }
+    .joinToString(" · ")
+}
+
+fun buildAdvanceToAccountingEmailBody(advance: ExpenseAdvanceRequest): String = buildString {
+  appendLine("Estimada Jefatura de Contabilidad,")
+  appendLine()
+  appendLine("Adjunto planilla Excel de Solicitud de Anticipo con las 3 firmas aprobatorias (Trabajador, Supervisor y Jefatura de Finanzas):")
+  appendLine()
+  appendLine("• Solicitante: ${advance.requesterName.ifBlank { advance.requesterEmail }}${if (advance.requesterRut.isNotBlank()) " (RUT ${advance.requesterRut})" else ""}")
+  if (advance.projectName.isNotBlank()) appendLine("• Proyecto: ${advance.projectName}")
+  appendLine("• Monto aprobado: ${formatClpCurrency(advance.amount)}")
+  appendLine("• Motivo: ${advance.reason}")
+  appendLine("• Supervisor: ${advance.approverName.ifBlank { advance.approverEmail }} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})")
+  appendLine("• Jefatura de Finanzas: ${advance.financeHeadName.ifBlank { advance.financeHeadEmail }} (${formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso)})")
+  appendLine()
+  appendLine("Queda disponible en su bandeja de Contabilidad en Avance WTG para acreditar el saldo en la billetera del trabajador.")
+}
+
+fun countPendingExpenseTabBadges(
+  userEmail: String,
+  settings: WorkspaceExpenseSettings,
+  authorizations: List<ExpenseAuthorizationRequest>,
+  advances: List<ExpenseAdvanceRequest>,
+): Int {
+  val clean = userEmail.trim().lowercase(Locale.ROOT)
+  if (clean.isBlank()) return 0
+  val isFin = settings.isFinanceHead(clean)
+  val isAcc = settings.isAccountingHead(clean)
+
+  val pendingAuths = deduplicateExpenseAuthorizations(authorizations).count {
+    it.approverEmail.equals(clean, ignoreCase = true) &&
+      it.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE
+  }
+  val advanceActionCount = advances.count { adv ->
+    val st = adv.resolvedStatus
+    val isSupAction = adv.approverEmail.equals(clean, ignoreCase = true) &&
+      (st == ExpenseAdvanceStatus.PENDIENTE_SUPERVISOR || st == ExpenseAdvanceStatus.APROBADA_SUPERVISOR_POR_ENVIAR)
+    val isFinAction = isFin &&
+      (st == ExpenseAdvanceStatus.ENVIADA_A_FINANZAS || st == ExpenseAdvanceStatus.APROBADA_FINANZAS_POR_ENVIAR)
+    val isAccAction = isAcc && st == ExpenseAdvanceStatus.ENVIADA_A_CONTABILIDAD
+    val hasUnreadRej = adv.unreadRejectionForEmails.any { it.equals(clean, ignoreCase = true) }
+    isSupAction || isFinAction || isAccAction || hasUnreadRej
+  }
+  return pendingAuths + advanceActionCount
+}
+
+const val CLIENT_STORAGE_THRESHOLD_BYTES: Long = 2_300_000L
+
+const val OFFLINE_DISPATCH_SAVED_NOTICE: String =
+  "Guardado en tu equipo. Se enviará automáticamente con copia a tu correo apenas recuperes señal"
+
+enum class EmailDispatchStatus(val label: String) {
+  NONE(""),
+  EN_COLA("En cola (sin señal)"),
+  ENVIANDO("Enviando..."),
+  ENVIADO("Enviado"),
+  ERROR("Error de envío");
+
+  companion object {
+    fun fromRaw(raw: String): EmailDispatchStatus =
+      entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: NONE
+  }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class EmailDispatchServerRecord(
+  @DocumentId val id: String = "",
+  val idRendicion: String = "",
+  val docType: String = "RENDICION",
+  val advanceStage: String = "",
+  val sourceRecordId: String = "",
+  val requesterUid: String = "",
+  val correoTrabajador: String = "",
+  val correoDestino: String = "",
+  val ccEmails: String = "",
+  val subject: String = "",
+  val estado: String = "",
+  val resendEmailId: String = "",
+  val attachmentMode: String = "",
+  val totalDecodedBytes: Long = 0L,
+  val fechaEnvioMillis: Long = 0L,
+  val errorMessage: String = "",
+  val updatedAtMillis: Long = 0L,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+  @get:Exclude
+  val resolvedEstado: EmailDispatchStatus
+    get() = EmailDispatchStatus.fromRaw(estado)
+
+  @get:Exclude
+  val effectiveId: String
+    get() = idRendicion.ifBlank { id }
+}
+
+data class OutboxPhotoEntry(
+  val fileName: String,
+  val localPath: String,
+  val sizeBytes: Long,
+)
+
+data class OutboxDispatchItem(
+  val idRendicion: String,
+  val docType: String = "RENDICION",
+  val advanceStage: String = "",
+  val sourceRecordId: String = "",
+  val requesterUid: String = "",
+  val nombreTrabajador: String = "",
+  val correoTrabajador: String = "",
+  val proyecto: String = "",
+  val correoDestino: String = "",
+  val ccEmails: String = "",
+  val asunto: String = "",
+  val resumenJson: String = "{}",
+  val excelFileName: String = "",
+  val excelPath: String = "",
+  val excelSizeBytes: Long = 0L,
+  val fotos: List<OutboxPhotoEntry> = emptyList(),
+  val estado: EmailDispatchStatus = EmailDispatchStatus.EN_COLA,
+  val errorMessage: String = "",
+  val createdAtMillis: Long = 0L,
+  val updatedAtMillis: Long = 0L,
+)
+
+data class EmailDispatchDisplay(
+  val status: EmailDispatchStatus = EmailDispatchStatus.NONE,
+  val badgeText: String = "",
+  val detailText: String = "",
+  val idRendicion: String = "",
+  val sentAtMillis: Long = 0L,
+  val sentToEmail: String = "",
+  val workerCopyEmail: String = "",
+  val errorMessage: String = "",
+) {
+  val hasBadge: Boolean
+    get() = status != EmailDispatchStatus.NONE && badgeText.isNotBlank()
+}
+
+fun shouldUseStorageFallback(totalRawBytes: Long): Boolean =
+  totalRawBytes > CLIENT_STORAGE_THRESHOLD_BYTES
+
+fun generateUniqueDispatchId(
+  docType: String = "RENDICION",
+  nowMs: Long = System.currentTimeMillis(),
+): String {
+  val prefix = if (docType.trim().uppercase(Locale.ROOT) == "ANTICIPO") "ANT" else "REND"
+  val cal = java.util.Calendar.getInstance().apply { timeInMillis = nowMs }
+  val yyyy = cal.get(java.util.Calendar.YEAR)
+  val mm = (cal.get(java.util.Calendar.MONTH) + 1).toString().padStart(2, '0')
+  val dd = cal.get(java.util.Calendar.DAY_OF_MONTH).toString().padStart(2, '0')
+  val suffix = UUID.randomUUID().toString()
+    .replace("-", "")
+    .take(4)
+    .uppercase(Locale.ROOT)
+  return "$prefix-$yyyy$mm$dd-$suffix"
+}
+
+fun formatDispatchDateTimeExact(ms: Long): String {
+  if (ms <= 0L) return ""
+  val cal = java.util.Calendar.getInstance().apply { timeInMillis = ms }
+  val dd = cal.get(java.util.Calendar.DAY_OF_MONTH).toString().padStart(2, '0')
+  val mm = (cal.get(java.util.Calendar.MONTH) + 1).toString().padStart(2, '0')
+  val yyyy = cal.get(java.util.Calendar.YEAR)
+  val hh = cal.get(java.util.Calendar.HOUR_OF_DAY).toString().padStart(2, '0')
+  val min = cal.get(java.util.Calendar.MINUTE).toString().padStart(2, '0')
+  return "$dd/$mm/$yyyy $hh:$min"
+}
+
+fun resolveEffectiveDispatchDisplay(
+  sourceRecordId: String,
+  docType: String = "RENDICION",
+  advanceStage: String = "",
+  outboxItems: List<OutboxDispatchItem> = emptyList(),
+  serverDispatches: List<EmailDispatchServerRecord> = emptyList(),
+  legacySentAtMillis: Long = 0L,
+  legacySentToEmail: String = "",
+): EmailDispatchDisplay {
+  val cleanSourceId = sourceRecordId.trim()
+  val cleanDocType = docType.trim().uppercase(Locale.ROOT)
+  val cleanStage = advanceStage.trim().lowercase(Locale.ROOT)
+
+  val matchingOutbox = outboxItems
+    .filter { item ->
+      item.sourceRecordId == cleanSourceId &&
+        item.docType.equals(cleanDocType, ignoreCase = true) &&
+        (cleanStage.isBlank() || item.advanceStage.equals(cleanStage, ignoreCase = true))
+    }
+    .maxByOrNull { maxOf(it.updatedAtMillis, it.createdAtMillis) }
+
+  if (matchingOutbox != null) {
+    return when (matchingOutbox.estado) {
+      EmailDispatchStatus.ENVIANDO -> EmailDispatchDisplay(
+        status = EmailDispatchStatus.ENVIANDO,
+        badgeText = EmailDispatchStatus.ENVIANDO.label,
+        detailText = "Subiendo comprobantes y enviando con copia a ${matchingOutbox.correoTrabajador.ifBlank { "tu correo" }}...",
+        idRendicion = matchingOutbox.idRendicion,
+        sentToEmail = matchingOutbox.correoDestino,
+        workerCopyEmail = matchingOutbox.correoTrabajador,
+      )
+      EmailDispatchStatus.ERROR -> EmailDispatchDisplay(
+        status = EmailDispatchStatus.ERROR,
+        badgeText = EmailDispatchStatus.ERROR.label,
+        detailText = matchingOutbox.errorMessage.ifBlank { "No se pudo completar el envío automático." },
+        idRendicion = matchingOutbox.idRendicion,
+        sentToEmail = matchingOutbox.correoDestino,
+        workerCopyEmail = matchingOutbox.correoTrabajador,
+        errorMessage = matchingOutbox.errorMessage,
+      )
+      EmailDispatchStatus.ENVIADO -> {
+        val ts = matchingOutbox.updatedAtMillis.takeIf { it > 0L } ?: matchingOutbox.createdAtMillis
+        val dateText = formatDispatchDateTimeExact(ts)
+        EmailDispatchDisplay(
+          status = EmailDispatchStatus.ENVIADO,
+          badgeText = if (dateText.isNotBlank()) "Enviado · $dateText" else "Enviado",
+          detailText = listOfNotNull(
+            matchingOutbox.correoDestino.takeIf { it.isNotBlank() }?.let { "Para: $it" },
+            matchingOutbox.correoTrabajador.takeIf { it.isNotBlank() }?.let { "CC: $it" },
+          ).joinToString(" · "),
+          idRendicion = matchingOutbox.idRendicion,
+          sentAtMillis = ts,
+          sentToEmail = matchingOutbox.correoDestino,
+          workerCopyEmail = matchingOutbox.correoTrabajador,
+        )
+      }
+      EmailDispatchStatus.EN_COLA, EmailDispatchStatus.NONE -> EmailDispatchDisplay(
+        status = EmailDispatchStatus.EN_COLA,
+        badgeText = EmailDispatchStatus.EN_COLA.label,
+        detailText = OFFLINE_DISPATCH_SAVED_NOTICE,
+        idRendicion = matchingOutbox.idRendicion,
+        sentToEmail = matchingOutbox.correoDestino,
+        workerCopyEmail = matchingOutbox.correoTrabajador,
+      )
+    }
+  }
+
+  val matchingServer = serverDispatches
+    .filter { rec ->
+      rec.sourceRecordId == cleanSourceId &&
+        rec.docType.equals(cleanDocType, ignoreCase = true) &&
+        (cleanStage.isBlank() || rec.advanceStage.equals(cleanStage, ignoreCase = true))
+    }
+    .maxByOrNull { maxOf(it.fechaEnvioMillis, it.updatedAtMillis) }
+
+  if (matchingServer != null) {
+    return when (matchingServer.resolvedEstado) {
+      EmailDispatchStatus.ENVIADO -> {
+        val ts = matchingServer.fechaEnvioMillis.takeIf { it > 0L } ?: matchingServer.updatedAtMillis
+        val dateText = formatDispatchDateTimeExact(ts)
+        EmailDispatchDisplay(
+          status = EmailDispatchStatus.ENVIADO,
+          badgeText = if (dateText.isNotBlank()) "Enviado · $dateText" else "Enviado",
+          detailText = listOfNotNull(
+            matchingServer.correoDestino.takeIf { it.isNotBlank() }?.let { "Para: $it" },
+            matchingServer.correoTrabajador.takeIf { it.isNotBlank() }?.let { "CC: $it" },
+          ).joinToString(" · "),
+          idRendicion = matchingServer.effectiveId,
+          sentAtMillis = ts,
+          sentToEmail = matchingServer.correoDestino,
+          workerCopyEmail = matchingServer.correoTrabajador,
+        )
+      }
+      EmailDispatchStatus.ERROR -> EmailDispatchDisplay(
+        status = EmailDispatchStatus.ERROR,
+        badgeText = EmailDispatchStatus.ERROR.label,
+        detailText = matchingServer.errorMessage.ifBlank { "Error registrado en el servidor." },
+        idRendicion = matchingServer.effectiveId,
+        sentToEmail = matchingServer.correoDestino,
+        workerCopyEmail = matchingServer.correoTrabajador,
+        errorMessage = matchingServer.errorMessage,
+      )
+      else -> EmailDispatchDisplay()
+    }
+  }
+
+  if (legacySentAtMillis > 0L) {
+    val dateText = formatDispatchDateTimeExact(legacySentAtMillis)
+    return EmailDispatchDisplay(
+      status = EmailDispatchStatus.ENVIADO,
+      badgeText = if (dateText.isNotBlank()) "Enviado · $dateText" else "Enviado",
+      detailText = legacySentToEmail.takeIf { it.isNotBlank() }?.let { "Para: $it" } ?: "",
+      sentAtMillis = legacySentAtMillis,
+      sentToEmail = legacySentToEmail,
+    )
+  }
+
+  return EmailDispatchDisplay()
+}
+
+

@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.content.Intent
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -36,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -64,6 +66,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -99,6 +102,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.export.AttendanceExcelExporter
+import com.example.export.BitacoraExcelExporter
 import com.example.location.DeviceCoordinates
 import com.example.location.DeviceLocationHelper
 import com.example.model.ApprovalRequestType
@@ -118,6 +122,7 @@ import com.example.model.Project
 import com.example.model.STANDALONE_BODEGA_PROJECT_ID
 import com.example.model.STANDALONE_OFICINA_PROJECT_ID
 import com.example.model.WorkerProfile
+import com.example.model.currentTodayDateKey
 import com.example.model.WorkspaceCodeCatalog
 import com.example.model.approvalNotificationKey
 import com.example.model.buildGeneralAttendanceDayOverview
@@ -206,8 +211,15 @@ fun AttendanceScreen(
   val workspaceCodeCatalog by viewModel.workspaceCodeCatalog.collectAsStateWithLifecycle()
   val selectedMonth by viewModel.selectedAttendanceMonth.collectAsStateWithLifecycle()
   val capabilities by viewModel.effectiveCapabilities.collectAsStateWithLifecycle()
+  val isAttendanceAdvancedMode by viewModel.isAttendanceAdvancedMode.collectAsStateWithLifecycle()
+  val attendanceBitacoras by viewModel.attendanceBitacorasState.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
+  var bitacoraSelectedDateKey by remember { mutableStateOf(currentTodayDateKey()) }
+
+  BackHandler(enabled = isAttendanceAdvancedMode && capabilities.isPlatinumEffective) {
+    viewModel.setAttendanceAdvancedMode(false)
+  }
 
   val queuedApprovalKeys = remember(pendingApprovalQueue) {
     pendingApprovalQueue.map { "${it.projectId}_${it.requestId}" }.toSet()
@@ -583,9 +595,48 @@ fun AttendanceScreen(
       TopAppBar(
         title = {
           Text(
-            text = "Asistencia",
+            text = if (isAttendanceAdvancedMode && capabilities.isPlatinumEffective) "Asistencia · Avanzado" else "Asistencia",
             style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
+        },
+        actions = {
+          if (capabilities.isPlatinumEffective) {
+            FilledTonalButton(
+              onClick = { viewModel.setAttendanceAdvancedMode(!isAttendanceAdvancedMode) },
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+              shape = RoundedCornerShape(12.dp),
+              colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = if (isAttendanceAdvancedMode) {
+                  MaterialTheme.colorScheme.primary
+                } else {
+                  MaterialTheme.colorScheme.primaryContainer
+                },
+                contentColor = if (isAttendanceAdvancedMode) {
+                  MaterialTheme.colorScheme.onPrimary
+                } else {
+                  MaterialTheme.colorScheme.onPrimaryContainer
+                },
+              ),
+              modifier = Modifier
+                .padding(end = 10.dp)
+                .heightIn(min = 48.dp)
+                .testTag("attendance_advanced_mode_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = if (isAttendanceAdvancedMode) "Modo Clásico" else "Modo Avanzado",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                maxLines = 1,
+              )
+            }
+          }
         },
         colors = TopAppBarDefaults.topAppBarColors(
           containerColor = MaterialTheme.colorScheme.background,
@@ -599,14 +650,216 @@ fun AttendanceScreen(
         .padding(innerPadding),
       contentAlignment = Alignment.TopCenter,
     ) {
-      LazyColumn(
-        state = lazyListState,
-        modifier = Modifier
-          .widthIn(max = 760.dp)
-          .fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-      ) {
+      val todayClockSlot: @Composable () -> Unit = {
+        if (effectiveClockProject == null) {
+          Card(
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("today_clock_card"),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          ) {
+            Text(
+              text = "Sin proyectos asignados.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.padding(18.dp),
+            )
+          }
+        } else {
+          TodayClockCard(
+            projects = if (isSoloRestricted) emptyList() else activeProjects,
+            selectedProject = effectiveClockProject,
+            selectedWorkType = selectedTodayWorkType,
+            selectedCustomActivityId = selectedTodayCustomActivityId,
+            selectedModality = if (isSoloRestricted) AttendanceModality.NORMAL else selectedTodayModality,
+            todayRecordsForProject = todayRecordsForSelected,
+            todayPendingRequestsForSelected = todayPendingForSelected,
+            isMutating = isMutating,
+            pendingUploadCountToday = pendingUploadCountToday,
+            isCorporateSolo = isCorporateSolo,
+            isBodegueroSolo = isBodegueroSolo,
+            includeOficina = isAdminPlatinumOrGold,
+            isAttendanceExempt = !isSoloRestricted && effectiveClockProject.isAttendanceExempt(currentUserEmail),
+            isApproverForSelected = viewModel.effectiveIsApproverAdmin(effectiveClockProject, capabilities.activePreview),
+            currentUserEmail = currentUserEmail,
+            markingSettings = attendanceMarkingSettings,
+            codeCatalog = workspaceCodeCatalog,
+            onSelectProject = { proj ->
+              if (!isSoloRestricted) {
+                selectedTodayWorkType = AttendanceWorkType.PROYECTO
+                selectedTodayCustomActivityId = ""
+                viewModel.selectAttendanceProject(proj.id)
+              }
+            },
+            onSelectFixedWorkType = { wt ->
+              selectedTodayWorkType = wt
+              selectedTodayCustomActivityId = ""
+              selectedTodayModality = AttendanceModality.NORMAL
+            },
+            onSelectCustomActivity = { custom ->
+              selectedTodayWorkType = AttendanceWorkType.CUSTOM
+              selectedTodayCustomActivityId = custom.id
+              selectedTodayModality = AttendanceModality.NORMAL
+            },
+            onSelectModality = { mod ->
+              selectedTodayModality = if (!isSoloRestricted && selectedTodayWorkType == AttendanceWorkType.PROYECTO) {
+                mod
+              } else {
+                AttendanceModality.NORMAL
+              }
+            },
+            onTapEntry = {
+              if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                Toast.makeText(
+                  context,
+                  "Tu ficha de personal debe tener correo y código asignado para registrar asistencia",
+                  Toast.LENGTH_LONG,
+                ).show()
+              } else {
+                requestOrRefreshLocation()
+                val nowStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
+                crewConfirmRequest = CrewConfirmRequest(isEntry = true, initialTimeHhMm = nowStr)
+              }
+            },
+            onLongPressEntry = {
+              if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                Toast.makeText(
+                  context,
+                  "Tu ficha de personal debe tener correo y código asignado para registrar asistencia",
+                  Toast.LENGTH_LONG,
+                ).show()
+              } else {
+                requestOrRefreshLocation()
+                todayManualTarget = TodayClockTarget.ENTRY
+              }
+            },
+            onTapLunch = {
+              if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                Toast.makeText(
+                  context,
+                  "Tu ficha de personal debe tener correo y código asignado para registrar almuerzo",
+                  Toast.LENGTH_LONG,
+                ).show()
+              } else {
+                showTodayLunchDialog = true
+              }
+            },
+            onTapExit = {
+              if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                Toast.makeText(
+                  context,
+                  "Tu ficha de personal debe tener correo y código asignado para marcar salida",
+                  Toast.LENGTH_LONG,
+                ).show()
+                return@TodayClockCard
+              }
+              viewModel.prepareCrewSelectionForExit(
+                project = effectiveClockProject,
+                dateKey = todayKey,
+                workType = selectedTodayWorkType,
+                customActivityId = selectedTodayCustomActivityId,
+              )
+              requestOrRefreshLocation()
+              val nowStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
+              crewConfirmRequest = CrewConfirmRequest(isEntry = false, initialTimeHhMm = nowStr)
+            },
+            onLongPressExit = {
+              if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                Toast.makeText(
+                  context,
+                  "Tu ficha de personal debe tener correo y código asignado para marcar salida",
+                  Toast.LENGTH_LONG,
+                ).show()
+                return@TodayClockCard
+              }
+              viewModel.prepareCrewSelectionForExit(
+                project = effectiveClockProject,
+                dateKey = todayKey,
+                workType = selectedTodayWorkType,
+                customActivityId = selectedTodayCustomActivityId,
+              )
+              requestOrRefreshLocation()
+              todayManualTarget = TodayClockTarget.EXIT
+            },
+            onOpenPastDialog = {
+              if (!viewModel.isValidAttendanceActor(workerProfiles)) {
+                Toast.makeText(
+                  context,
+                  "Tu ficha de personal debe tener correo y código asignado para registrar fechas",
+                  Toast.LENGTH_LONG,
+                ).show()
+              } else {
+                pastDialogInitialDateKey = null
+                pastDialogInitialMembers = null
+                pastDialogTargetProject = null
+                pastDialogWorkTypeOverride = null
+                pastDialogCustomActivityIdOverride = null
+                pastDialogModalityOverride = null
+                pastDialogExistingRecord = null
+                pastDialogIsModifyMode = false
+                requestOrRefreshLocation()
+                showPastAttendanceDialog = true
+              }
+            },
+          )
+        }
+      }
+
+      if (isAttendanceAdvancedMode && capabilities.isPlatinumEffective) {
+        AttendanceBitacoraView(
+          activeProjects = activeProjects,
+          selectedProject = effectiveClockProject,
+          workerProfiles = workerProfiles,
+          allRecords = allRecords,
+          bitacoras = attendanceBitacoras,
+          selfMember = viewModel.defaultSelfCrewMember(),
+          currentCoords = currentCoords,
+          onSelectDateKey = { bitacoraSelectedDateKey = it },
+          selectedDateKey = bitacoraSelectedDateKey,
+          onSaveSegments = { member, dateKey, displayDate, monthKey, segments, fallbackProj, feedbackLabel ->
+            viewModel.saveBitacoraSegmentsAndSyncClassic(
+              member = member,
+              dateKey = dateKey,
+              displayDate = displayDate,
+              monthKey = monthKey,
+              segments = segments,
+              fallbackProject = fallbackProj,
+              latitude = currentCoords?.latitude,
+              longitude = currentCoords?.longitude,
+              feedbackLabel = feedbackLabel,
+            )
+          },
+          onExportBitacoraExcel = { exportMonthKey ->
+            runCatching {
+              BitacoraExcelExporter.writeWorkbookToCache(
+                context = context,
+                bitacoras = attendanceBitacoras,
+                monthKey = exportMonthKey,
+              )
+            }.onSuccess { file ->
+              exportedExcelFile = file
+            }.onFailure { err ->
+              Toast.makeText(
+                context,
+                err.localizedMessage ?: "Error al generar Excel Hoja Ingreso",
+                Toast.LENGTH_SHORT,
+              ).show()
+            }
+          },
+          onExitAdvancedMode = { viewModel.setAttendanceAdvancedMode(false) },
+          todayClockCardContent = todayClockSlot,
+        )
+      } else {
+        LazyColumn(
+          state = lazyListState,
+          modifier = Modifier
+            .widthIn(max = 760.dp)
+            .fillMaxSize(),
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
         if (unreadApprovalConfirmations.isNotEmpty()) {
           item {
             AttendanceResolutionBanner(
@@ -622,160 +875,7 @@ fun AttendanceScreen(
 
         // 1. Marcar asistencia de hoy (estático, siempre visible arriba)
         item {
-          if (effectiveClockProject == null) {
-            Card(
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("today_clock_card"),
-              shape = RoundedCornerShape(18.dp),
-              colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            ) {
-              Text(
-                text = "Sin proyectos asignados.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(18.dp),
-              )
-            }
-          } else {
-            TodayClockCard(
-              projects = if (isSoloRestricted) emptyList() else activeProjects,
-              selectedProject = effectiveClockProject,
-              selectedWorkType = selectedTodayWorkType,
-              selectedCustomActivityId = selectedTodayCustomActivityId,
-              selectedModality = if (isSoloRestricted) AttendanceModality.NORMAL else selectedTodayModality,
-              todayRecordsForProject = todayRecordsForSelected,
-              todayPendingRequestsForSelected = todayPendingForSelected,
-              isMutating = isMutating,
-              pendingUploadCountToday = pendingUploadCountToday,
-              isCorporateSolo = isCorporateSolo,
-              isBodegueroSolo = isBodegueroSolo,
-              includeOficina = isAdminPlatinumOrGold,
-              isAttendanceExempt = !isSoloRestricted && effectiveClockProject.isAttendanceExempt(currentUserEmail),
-              isApproverForSelected = viewModel.effectiveIsApproverAdmin(effectiveClockProject, capabilities.activePreview),
-              currentUserEmail = currentUserEmail,
-              markingSettings = attendanceMarkingSettings,
-              codeCatalog = workspaceCodeCatalog,
-              onSelectProject = { proj ->
-                if (!isSoloRestricted) {
-                  selectedTodayWorkType = AttendanceWorkType.PROYECTO
-                  selectedTodayCustomActivityId = ""
-                  viewModel.selectAttendanceProject(proj.id)
-                }
-              },
-              onSelectFixedWorkType = { wt ->
-                selectedTodayWorkType = wt
-                selectedTodayCustomActivityId = ""
-                selectedTodayModality = AttendanceModality.NORMAL
-              },
-              onSelectCustomActivity = { custom ->
-                selectedTodayWorkType = AttendanceWorkType.CUSTOM
-                selectedTodayCustomActivityId = custom.id
-                selectedTodayModality = AttendanceModality.NORMAL
-              },
-              onSelectModality = { mod ->
-                selectedTodayModality = if (!isSoloRestricted && selectedTodayWorkType == AttendanceWorkType.PROYECTO) {
-                  mod
-                } else {
-                  AttendanceModality.NORMAL
-                }
-              },
-              onTapEntry = {
-                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
-                  Toast.makeText(
-                    context,
-                    "Tu ficha de personal debe tener correo y código asignado para registrar asistencia",
-                    Toast.LENGTH_LONG,
-                  ).show()
-                } else {
-                  requestOrRefreshLocation()
-                  val nowStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
-                  crewConfirmRequest = CrewConfirmRequest(isEntry = true, initialTimeHhMm = nowStr)
-                }
-              },
-              onLongPressEntry = {
-                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
-                  Toast.makeText(
-                    context,
-                    "Tu ficha de personal debe tener correo y código asignado para registrar asistencia",
-                    Toast.LENGTH_LONG,
-                  ).show()
-                } else {
-                  requestOrRefreshLocation()
-                  todayManualTarget = TodayClockTarget.ENTRY
-                }
-              },
-              onTapLunch = {
-                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
-                  Toast.makeText(
-                    context,
-                    "Tu ficha de personal debe tener correo y código asignado para registrar almuerzo",
-                    Toast.LENGTH_LONG,
-                  ).show()
-                } else {
-                  showTodayLunchDialog = true
-                }
-              },
-              onTapExit = {
-                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
-                  Toast.makeText(
-                    context,
-                    "Tu ficha de personal debe tener correo y código asignado para marcar salida",
-                    Toast.LENGTH_LONG,
-                  ).show()
-                  return@TodayClockCard
-                }
-                viewModel.prepareCrewSelectionForExit(
-                  project = effectiveClockProject,
-                  dateKey = todayKey,
-                  workType = selectedTodayWorkType,
-                  customActivityId = selectedTodayCustomActivityId,
-                )
-                requestOrRefreshLocation()
-                val nowStr = SimpleDateFormat("HH:mm", Locale.US).format(Date())
-                crewConfirmRequest = CrewConfirmRequest(isEntry = false, initialTimeHhMm = nowStr)
-              },
-              onLongPressExit = {
-                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
-                  Toast.makeText(
-                    context,
-                    "Tu ficha de personal debe tener correo y código asignado para marcar salida",
-                    Toast.LENGTH_LONG,
-                  ).show()
-                  return@TodayClockCard
-                }
-                viewModel.prepareCrewSelectionForExit(
-                  project = effectiveClockProject,
-                  dateKey = todayKey,
-                  workType = selectedTodayWorkType,
-                  customActivityId = selectedTodayCustomActivityId,
-                )
-                requestOrRefreshLocation()
-                todayManualTarget = TodayClockTarget.EXIT
-              },
-              onOpenPastDialog = {
-                if (!viewModel.isValidAttendanceActor(workerProfiles)) {
-                  Toast.makeText(
-                    context,
-                    "Tu ficha de personal debe tener correo y código asignado para registrar fechas",
-                    Toast.LENGTH_LONG,
-                  ).show()
-                } else {
-                  pastDialogInitialDateKey = null
-                  pastDialogInitialMembers = null
-                  pastDialogTargetProject = null
-                  pastDialogWorkTypeOverride = null
-                  pastDialogCustomActivityIdOverride = null
-                  pastDialogModalityOverride = null
-                  pastDialogExistingRecord = null
-                  pastDialogIsModifyMode = false
-                  requestOrRefreshLocation()
-                  showPastAttendanceDialog = true
-                }
-              },
-            )
-          }
+          todayClockSlot()
         }
 
         if (myPendingApprovalRequests.isNotEmpty()) {
@@ -1471,6 +1571,7 @@ fun AttendanceScreen(
           }
         }
       }
+      }
     }
   }
 
@@ -1700,6 +1801,15 @@ fun AttendanceScreen(
               customActivityId = customActivityId,
               note = comment,
             )
+            if (isAttendanceAdvancedMode && capabilities.isPlatinumEffective) {
+              viewModel.seedBitacoraOnClassicEntry(
+                project = proj,
+                members = activeCrew,
+                entryTimeHhMm = finalTime,
+                workType = workType,
+                modality = modality,
+              )
+            }
           } else {
             viewModel.markTodayExit(
               project = proj,
@@ -1867,6 +1977,13 @@ fun AttendanceScreen(
       initialExistingRecord = pastDialogExistingRecord,
       isModifyMode = pastDialogIsModifyMode,
       codeCatalog = workspaceCodeCatalog,
+      availableProjects = activeProjects,
+      markingSettings = attendanceMarkingSettings,
+      currentUserEmail = currentUserEmail,
+      isCorporateSolo = isCorporateSolo,
+      isBodegueroSolo = isBodegueroSolo,
+      isNonCorporateAdmin = capabilities.isNonCorporateAdmin,
+      isPlatinumAdmin = capabilities.isPlatinumEffective,
       approvalNoticeForProject = { chosenProj, _ ->
         val isProjApproverAdmin = viewModel.effectiveIsApproverAdmin(chosenProj, capabilities.activePreview)
         if (isProjApproverAdmin) null else "Requiere autorización Gold/Platinum"
@@ -1879,6 +1996,9 @@ fun AttendanceScreen(
       onRequestOrRefreshLocation = requestOrRefreshLocation,
       isMutating = isMutating,
       onAddFichaMember = { proj, prof -> viewModel.addFichaCrewMember(proj, prof) },
+      onDeleteRecord = if (capabilities.isPlatinumEffective) {
+        { rec -> viewModel.deleteAttendanceRecord(rec) }
+      } else null,
       onDismiss = {
         showPastAttendanceDialog = false
         pastDialogInitialDateKey = null
@@ -1905,6 +2025,7 @@ fun AttendanceScreen(
           latitude = lat,
           longitude = lon,
           customActivityId = customActivityId,
+          previousRecordToReplace = pastDialogExistingRecord,
         )
         showPastAttendanceDialog = false
         pastDialogInitialDateKey = null

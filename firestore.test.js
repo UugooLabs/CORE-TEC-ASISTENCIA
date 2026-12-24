@@ -5558,6 +5558,589 @@ test("workspaceConfig/expenseSettings visibility controls & workspaceConfig/appR
   );
 });
 
+test("attendanceBitacoras (Modo Avanzado CT-MAN-002): only Platinum Admin can create/update/delete; self can read own bitacora", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  const members = [ALICE_EMAIL, BOB_EMAIL, CAROL_EMAIL];
+  const admins = [ALICE_EMAIL, BOB_EMAIL];
+  const adminTiers = { [ALICE_EMAIL]: "PLATINUM", [BOB_EMAIL]: "NORMAL" };
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_bitacora").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, members, members, admins, ts, [], adminTiers)
+    )
+  );
+
+  const validBitacora = (targetOwnerUid, targetEmail, targetName) => ({
+    ownerId: targetOwnerUid,
+    sourceProjectId: "proj_bitacora",
+    userId: BOB_UID,
+    userEmail: targetEmail,
+    userName: targetName,
+    userCode: "TEC-05",
+    dateKey: "2026-12-15",
+    displayDate: "15/12/2026",
+    monthKey: "2026-12",
+    primaryProjectId: "proj_bitacora",
+    primaryProjectName: "Cururos Polipasto",
+    primaryCostCenter: "103",
+    entryTime: "08:00",
+    lunchTime: "13:00",
+    exitTime: "17:00",
+    totalEffectiveMinutes: 480,
+    deviationMinutes: 0,
+    standbyMinutes: 0,
+    overtime50Minutes: 0,
+    overtime100Minutes: 0,
+    isFullDayAbsence: false,
+    absenceCode: "",
+    syncedWorkType: "PROYECTO",
+    syncedModality: "NORMAL",
+    markedByEmail: ALICE_EMAIL,
+    markedByName: "Alice Platinum",
+    approvedByEmail: "",
+    approvedByName: "",
+    updatedAtMillis: Date.now(),
+    entries: [
+      {
+        id: "seg_1000",
+        activityCode: "1000",
+        deviationCode: "",
+        hourType: "Normal",
+        projectId: "proj_bitacora",
+        projectName: "Cururos Polipasto",
+        costCenter: "103",
+        wtg: "WTG 23",
+        ot: "5166",
+        startTime: "08:00",
+        endTime: "08:30",
+        isActive: false,
+        description: "Charla y AST",
+      },
+    ],
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  // Gold Admin (Bob) and Technician (Carol) CANNOT create a Bitacora
+  await assertFails(
+    bobDb.collection("attendanceBitacoras").doc("2026-12-15_bob_bit").set(
+      validBitacora(BOB_UID, BOB_EMAIL, "Bob Gold")
+    )
+  );
+  await assertFails(
+    carolDb.collection("attendanceBitacoras").doc("2026-12-15_carol_bit").set(
+      validBitacora(CAROL_UID, CAROL_EMAIL, "Carol Tec")
+    )
+  );
+
+  // Dot-containing docId (legacy email format) MUST fail isValidId; sanitized underscore ID MUST succeed
+  await assertFails(
+    aliceDb.collection("attendanceBitacoras").doc("2026-12-15_bob_example.com").set(
+      validBitacora(ALICE_UID, BOB_EMAIL, "Bob Gold")
+    )
+  );
+
+  // Platinum Admin (Alice) CAN create & update Bob's Bitacora using sanitized docId (no dots)
+  const bitRef = aliceDb.collection("attendanceBitacoras").doc("2026-12-15_bob_example_com");
+  await assertSucceeds(bitRef.set(validBitacora(ALICE_UID, BOB_EMAIL, "Bob Gold")));
+  await assertSucceeds(
+    bitRef.update({
+      exitTime: "18:00",
+      totalEffectiveMinutes: 540,
+      overtime50Minutes: 60,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Owner Platinum & subject user can read; unrelated Carol CANNOT read Bob's bitacora
+  await assertSucceeds(aliceDb.collection("attendanceBitacoras").where("ownerId", "==", ALICE_UID).get());
+  await assertSucceeds(bobDb.collection("attendanceBitacoras").where("userEmail", "==", BOB_EMAIL).get());
+  await assertSucceeds(bobDb.collection("attendanceBitacoras").doc("2026-12-15_bob_example_com").get());
+  await assertFails(carolDb.collection("attendanceBitacoras").doc("2026-12-15_bob_example_com").get());
+  await assertFails(carolDb.collection("attendanceBitacoras").get());
+
+  // Workspace Platinum admin can run unscoped list query on attendanceBitacoras
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("workspaceConfig").doc("admins").set({
+      platinumEmails: [ALICE_EMAIL],
+      approverEmails: [ALICE_EMAIL],
+      bodegueroEmails: [],
+      sourceProjectId: "proj_bitacora",
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  });
+  await assertSucceeds(aliceDb.collection("attendanceBitacoras").get());
+
+  // Non-Platinum cannot delete; Platinum CAN delete
+  await assertFails(bobDb.collection("attendanceBitacoras").doc("2026-12-15_bob_example_com").delete());
+  await assertSucceeds(bitRef.delete());
+});
+
+test("Expense Wallet & 4-stage Advance Request flow enforces role gates, chain rejection, and atomic ledger balances", async () => {
+  const ts = new Date(Date.now() - 1000);
+  const DUMMY_SIG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const supDb = testEnv.authenticatedContext(SUP_UID, { email: SUP_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: CAROL_EMAIL, email_verified: true }).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID, { email: DAVE_EMAIL, email_verified: true }).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("projects").doc("proj_adv").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, [ALICE_EMAIL, SUP_EMAIL, BOB_EMAIL, CAROL_EMAIL, DAVE_EMAIL], [ALICE_EMAIL, BOB_EMAIL], [ALICE_EMAIL], ts, [SUP_EMAIL], { [ALICE_EMAIL]: "PLATINUM" })
+    );
+    await db.collection("workspaceConfig").doc("admins").set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_adv",
+      platinumEmails: [ALICE_EMAIL],
+      approverEmails: [ALICE_EMAIL],
+      bodegueroEmails: [],
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  });
+
+  // 1. Platinum designates Carol = Jefa de Finanzas, Dave = Jefa de Contabilidad
+  const settingsRef = aliceDb.collection("workspaceConfig").doc("expenseSettings");
+  await assertSucceeds(
+    settingsRef.set({
+      ownerId: ALICE_UID,
+      sourceProjectId: "proj_adv",
+      defaultRecipientEmail: DAVE_EMAIL,
+      defaultCcEmails: CAROL_EMAIL,
+      defaultSubjectPrefix: "Rendición de Gastos",
+      showDocNumberInForm: true,
+      expenseSectionEnabled: true,
+      expenseEnabledByUser: {},
+      financeHeadEmail: CAROL_EMAIL,
+      accountingHeadEmail: DAVE_EMAIL,
+      updatedByEmail: ALICE_EMAIL,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  // Non-platinum cannot reassign corporate finance/accounting roles
+  await assertFails(
+    bobDb.collection("workspaceConfig").doc("expenseSettings").update({
+      financeHeadEmail: BOB_EMAIL,
+      updatedAt: ts,
+    })
+  );
+
+  // 2. Worker (Bob) initializes $0 wallet, cannot self-credit > $0
+  const bobWalletRef = bobDb.collection("expenseWallets").doc(BOB_UID);
+  await assertFails(
+    bobWalletRef.set({
+      userId: BOB_UID,
+      userEmail: BOB_EMAIL,
+      balanceClp: 500000,
+      totalCreditedClp: 500000,
+      totalDebitedClp: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    bobWalletRef.set({
+      userId: BOB_UID,
+      userEmail: BOB_EMAIL,
+      balanceClp: 0,
+      totalCreditedClp: 0,
+      totalDebitedClp: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // 3. Bob submits an advance request (cannot pick himself)
+  const baseAdvance = {
+    requesterUid: BOB_UID,
+    requesterEmail: BOB_EMAIL,
+    requesterName: "Bob Técnico",
+    requesterRut: "18.123.456-7",
+    requesterRole: "Técnico",
+    projectId: "proj_adv",
+    projectName: "San Pedro II - Reparación",
+    amount: 200000,
+    reason: "Viáticos y combustible semanal",
+    status: "PENDIENTE_SUPERVISOR",
+    requesterSignatureDataUrl: DUMMY_SIG,
+    approverEmail: SUP_EMAIL,
+    approverName: "Sup Jefe",
+    approverSignatureDataUrl: "",
+    supervisorResolvedDateIso: "",
+    supervisorComment: "",
+    supervisorApprovedAtMillis: 0,
+    sentToFinanceAtMillis: 0,
+    sentToFinanceByEmail: "",
+    financeHeadEmail: CAROL_EMAIL,
+    financeHeadName: "Carol Finanzas",
+    financeSignatureDataUrl: "",
+    financeResolvedDateIso: "",
+    financeComment: "",
+    financeApprovedAtMillis: 0,
+    sentToAccountingAtMillis: 0,
+    sentToAccountingByEmail: "",
+    accountingHeadEmail: DAVE_EMAIL,
+    accountingHeadName: "Dave Contabilidad",
+    accountingResolvedDateIso: "",
+    accountingComment: "",
+    accountingApprovedAtMillis: 0,
+    rejectedByRole: "",
+    rejectedByName: "",
+    rejectionComment: "",
+    chainEmails: [BOB_EMAIL, SUP_EMAIL, CAROL_EMAIL, DAVE_EMAIL],
+    unreadRejectionForEmails: [],
+    walletCredited: false,
+    walletTransactionId: "",
+    requestedAtMillis: Date.now() - 1000,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  await assertFails(
+    bobDb.collection("expenseAdvances").doc("adv_self").set({
+      ...baseAdvance,
+      approverEmail: BOB_EMAIL,
+    })
+  );
+  await assertSucceeds(bobDb.collection("expenseAdvances").doc("adv_01").set(baseAdvance));
+
+  // Unrelated Carol cannot approve stage 1 before supervisor signs
+  await assertFails(
+    carolDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "APROBADA_FINANZAS_POR_ENVIAR",
+      financeSignatureDataUrl: DUMMY_SIG,
+      financeResolvedDateIso: "2026-12-20",
+      updatedAt: ts,
+    })
+  );
+
+  // Stage 2: Supervisor approves & signs (#2), then confirms email sent to Finanzas
+  await assertSucceeds(
+    supDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "APROBADA_SUPERVISOR_POR_ENVIAR",
+      approverUid: SUP_UID,
+      approverSignatureDataUrl: DUMMY_SIG,
+      supervisorResolvedDateIso: "2026-12-20",
+      supervisorApprovedAtMillis: Date.now(),
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    supDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "ENVIADA_A_FINANZAS",
+      sentToFinanceAtMillis: Date.now(),
+      sentToFinanceByEmail: SUP_EMAIL,
+      updatedAt: ts,
+    })
+  );
+
+  // Stage 3: Finanzas (Carol) rejects once (notifies entire chain), then Bob resubmits and approves through chain
+  await assertSucceeds(
+    carolDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "RECHAZADA_FINANZAS",
+      financeComment: "Falta detalle de días en terreno",
+      rejectedByRole: "FINANZAS",
+      rejectedByName: "Carol Finanzas",
+      rejectionComment: "Falta detalle de días en terreno",
+      unreadRejectionForEmails: [BOB_EMAIL, SUP_EMAIL, CAROL_EMAIL, DAVE_EMAIL],
+      updatedAt: ts,
+    })
+  );
+  // Supervisor (chain participant) acknowledges rejection alert for himself only
+  await assertSucceeds(
+    supDb.collection("expenseAdvances").doc("adv_01").update({
+      unreadRejectionForEmails: [BOB_EMAIL, CAROL_EMAIL, DAVE_EMAIL],
+      updatedAt: ts,
+    })
+  );
+
+  // Bob resubmits with clearer reason back to PENDIENTE_SUPERVISOR
+  await assertSucceeds(
+    bobDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "PENDIENTE_SUPERVISOR",
+      reason: "Viáticos y combustible semanal (5 días parque)",
+      approverSignatureDataUrl: "",
+      supervisorResolvedDateIso: "",
+      supervisorComment: "",
+      supervisorApprovedAtMillis: 0,
+      sentToFinanceAtMillis: 0,
+      sentToFinanceByEmail: "",
+      financeSignatureDataUrl: "",
+      financeResolvedDateIso: "",
+      financeComment: "",
+      financeApprovedAtMillis: 0,
+      rejectedByRole: "",
+      rejectedByName: "",
+      rejectionComment: "",
+      unreadRejectionForEmails: [],
+      updatedAt: ts,
+    })
+  );
+
+  // Fast-forward approval through Supervisor -> Finanzas (Sig #3) -> Sent to Contabilidad
+  await assertSucceeds(
+    supDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "APROBADA_SUPERVISOR_POR_ENVIAR",
+      approverSignatureDataUrl: DUMMY_SIG,
+      supervisorResolvedDateIso: "2026-12-20",
+      supervisorApprovedAtMillis: Date.now(),
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    supDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "ENVIADA_A_FINANZAS",
+      sentToFinanceAtMillis: Date.now(),
+      sentToFinanceByEmail: SUP_EMAIL,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    carolDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "APROBADA_FINANZAS_POR_ENVIAR",
+      financeSignatureDataUrl: DUMMY_SIG,
+      financeResolvedDateIso: "2026-12-20",
+      financeApprovedAtMillis: Date.now(),
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    carolDb.collection("expenseAdvances").doc("adv_01").update({
+      status: "ENVIADA_A_CONTABILIDAD",
+      sentToAccountingAtMillis: Date.now(),
+      sentToAccountingByEmail: CAROL_EMAIL,
+      updatedAt: ts,
+    })
+  );
+
+  // Stage 4: Dave (Jefa de Contabilidad) credits Bob's wallet atomically via transaction
+  await assertSucceeds(
+    daveDb.runTransaction(async (tx) => {
+      const advRef = daveDb.collection("expenseAdvances").doc("adv_01");
+      const wRef = daveDb.collection("expenseWallets").doc(BOB_UID);
+      const ledgerRef = wRef.collection("transactions").doc("cred_adv_01");
+      const wSnap = await tx.get(wRef);
+      const curBal = wSnap.exists ? (wSnap.data().balanceClp || 0) : 0;
+      tx.update(advRef, {
+        status: "CONTABILIZADA_APROBADA",
+        accountingResolvedDateIso: "2026-12-20",
+        accountingApprovedAtMillis: Date.now(),
+        walletCredited: true,
+        walletTransactionId: "cred_adv_01",
+        updatedAt: ts,
+      });
+      tx.update(wRef, {
+        balanceClp: curBal + 200000,
+        totalCreditedClp: 200000,
+        lastAdvanceId: "adv_01",
+        lastTxId: "cred_adv_01",
+        lastMovementAtMillis: Date.now(),
+        updatedAt: ts,
+      });
+      tx.set(ledgerRef, {
+        id: "cred_adv_01",
+        walletUid: BOB_UID,
+        type: "ANTICIPO_APROBADO",
+        amountClp: 200000,
+        balanceAfterClp: curBal + 200000,
+        referenceId: "adv_01",
+        projectName: "San Pedro II - Reparación",
+        note: "Viáticos y combustible semanal (5 días parque)",
+        actorEmail: DAVE_EMAIL,
+        createdAtMillis: Date.now(),
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    })
+  );
+
+  // Ledger must be immutable
+  await assertFails(
+    daveDb.collection("expenseWallets").doc(BOB_UID).collection("transactions").doc("cred_adv_01").delete()
+  );
+
+  // 4. Bob sends Expense Report auth ($140,000) -> Sup approves & debits wallet atomically leaving $60,000
+  await assertSucceeds(
+    bobDb.collection("expenseAuthorizations").doc("auth_01").set({
+      reportId: "rep_01",
+      requesterUid: BOB_UID,
+      requesterEmail: BOB_EMAIL,
+      requesterName: "Bob Técnico",
+      projectId: "proj_adv",
+      projectName: "San Pedro II - Reparación",
+      totalAmount: 140000,
+      itemCount: 2,
+      items: [],
+      approverEmail: SUP_EMAIL,
+      status: "PENDIENTE",
+      approverSignatureDataUrl: "",
+      resolvedDateIso: "",
+      resolutionComment: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      walletDebited: false,
+      debitedAmount: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  await assertSucceeds(
+    supDb.runTransaction(async (tx) => {
+      const aRef = supDb.collection("expenseAuthorizations").doc("auth_01");
+      const wRef = supDb.collection("expenseWallets").doc(BOB_UID);
+      const ledgerRef = wRef.collection("transactions").doc("deb_auth_01");
+      const wSnap = await tx.get(wRef);
+      const curBal = wSnap.data().balanceClp;
+      const debit = Math.min(curBal, 140000);
+      tx.update(aRef, {
+        status: "APROBADA",
+        approverSignatureDataUrl: DUMMY_SIG,
+        resolvedDateIso: "2026-12-20",
+        resolvedAtMillis: Date.now(),
+        walletDebited: true,
+        debitedAmount: debit,
+        updatedAt: ts,
+      });
+      tx.update(wRef, {
+        balanceClp: curBal - debit,
+        totalDebitedClp: (wSnap.data().totalDebitedClp || 0) + debit,
+        lastAuthId: "auth_01",
+        lastTxId: "deb_auth_01",
+        lastMovementAtMillis: Date.now(),
+        updatedAt: ts,
+      });
+      tx.set(ledgerRef, {
+        id: "deb_auth_01",
+        walletUid: BOB_UID,
+        type: "RENDICION_APROBADA",
+        amountClp: debit,
+        balanceAfterClp: curBal - debit,
+        referenceId: "auth_01",
+        projectName: "San Pedro II - Reparación",
+        note: "Descuento por rendición aprobada",
+        actorEmail: SUP_EMAIL,
+        createdAtMillis: Date.now(),
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    })
+  );
+});
+
+test("Group Standby propagation: project member can upgrade pending PROYECTO approvalRequest from NORMAL to STANDBY but cannot downgrade or set STANDBY on non-PROYECTO", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: ALICE_EMAIL, email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: BOB_EMAIL, email_verified: true }).firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("projects").doc("proj_sb_grp").set(
+      validSharedProjectPayload(ALICE_UID, ALICE_EMAIL, [ALICE_EMAIL, BOB_EMAIL], [ALICE_EMAIL, BOB_EMAIL], [ALICE_EMAIL], ts)
+    )
+  );
+
+  const reqRef = bobDb.collection("projects").doc("proj_sb_grp").collection("approvalRequests").doc("req_sb_1");
+  await assertSucceeds(
+    reqRef.set({
+      ownerId: ALICE_UID,
+      projectId: "proj_sb_grp",
+      projectName: "Parque Standby",
+      memberEmails: [ALICE_EMAIL, BOB_EMAIL],
+      editorEmails: [ALICE_EMAIL, BOB_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: BOB_EMAIL,
+      requesterName: "Bob",
+      requesterRole: "EDITOR",
+      targetRecordId: "",
+      targetUserEmail: BOB_EMAIL,
+      targetUserName: "Bob",
+      workType: "PROYECTO",
+      modality: "NORMAL",
+      dateKey: "2026-12-12",
+      displayDate: "12/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Project member Bob CAN upgrade existing pending PROYECTO request to STANDBY
+  await assertSucceeds(
+    reqRef.update({
+      modality: "STANDBY",
+      updatedAt: new Date(Date.now() - 2000),
+    })
+  );
+
+  // Non-admin member Bob CANNOT downgrade STANDBY back to NORMAL on pending request
+  await assertFails(
+    reqRef.update({
+      modality: "NORMAL",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Non-PROYECTO pending request (e.g., BODEGA) CANNOT be upgraded to STANDBY
+  const bodReqRef = bobDb.collection("projects").doc("proj_sb_grp").collection("approvalRequests").doc("req_sb_bod");
+  await assertSucceeds(
+    bodReqRef.set({
+      ownerId: ALICE_UID,
+      projectId: "proj_sb_grp",
+      projectName: "Parque Standby",
+      memberEmails: [ALICE_EMAIL, BOB_EMAIL],
+      editorEmails: [ALICE_EMAIL, BOB_EMAIL],
+      adminEmails: [ALICE_EMAIL],
+      requestType: "ENTRY",
+      status: "PENDING",
+      requesterEmail: BOB_EMAIL,
+      requesterName: "Bob",
+      requesterRole: "EDITOR",
+      targetRecordId: "",
+      targetUserEmail: BOB_EMAIL,
+      targetUserName: "Bob",
+      workType: "BODEGA",
+      modality: "NORMAL",
+      dateKey: "2026-12-13",
+      displayDate: "13/12/2026",
+      monthKey: "2026-12",
+      entryTime: "08:00",
+      lunchTime: "",
+      exitTime: "",
+      holiday: false,
+      note: "",
+      requestedAtMillis: Date.now(),
+      resolvedAtMillis: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    bodReqRef.update({
+      modality: "STANDBY",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+});
+
+
+
 
 
 

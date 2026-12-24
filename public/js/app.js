@@ -6,6 +6,7 @@ import {
   onAuthStateChanged,
   signInWithGoogle,
   signOut,
+  uploadDispatchBlobToStorage,
 } from './firebase-config.js';
 import {
   ADMIN_TIERS,
@@ -15,7 +16,9 @@ import {
   STANDALONE_OFICINA_PROJECT_ID,
   adminTierForEmail,
   approvalNotificationKey,
+  canAccessExpenseModuleForUser,
   computeEffectiveCapabilities,
+  countPendingExpenseTabBadges,
   countPendingSyncWrites,
   createStandaloneAttendanceProject,
   currentTodayDateKey,
@@ -25,12 +28,16 @@ import {
   effectiveIsApproverAdmin,
   evaluateAttendanceRemindersForDay,
   getPendingApprovalQueue,
+  isAccountingHeadUser,
+  isAdvanceRejectedStatus,
   isExpenseSectionVisibleForUser,
+  isFinanceHeadUser,
   isProjectAdmin,
   isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
   normalizeAttendanceMarkingSettings,
   normalizeEmail,
+  normalizeExpenseWallet,
   normalizeReminderConfig,
   normalizeWorkspaceExpenseSettings,
   pendingApprovalQueueKeySet,
@@ -42,11 +49,16 @@ import {
 } from './models.js';
 import {
   approveAttendanceRequest,
+  ensureZeroExpenseWalletInitialized,
   isDeviceOnline,
   isTransientOfflineError,
+  observeAttendanceBitacoras,
   observeBackups,
   observeConsumableTemplates,
+  observeExpenseAdvancesForActor,
   observeExpenseAuthorizations,
+  observeExpenseWallet,
+  observeExpenseWalletTransactions,
   observeInventoryBackups,
   observeInventoryBrands,
   observeInventoryItems,
@@ -57,6 +69,7 @@ import {
   observeStandaloneApprovalRequests,
   observeStandaloneAttendance,
   observeTaskVoiceNotes,
+  observeUserEmailDispatches,
   observeUserExpenseProfile,
   observeUserExpenseReports,
   observeWorkerProfiles,
@@ -73,6 +86,10 @@ import {
   syncCurrentUserProfileInProjects,
 } from './repository.js';
 import {
+  idbGetAllOutboxItems,
+  procesarColaPendiente,
+} from './outbox-dispatch.js';
+import {
   parsePortableBackupJson,
   summarizeBackupBundle,
 } from './backup.js';
@@ -85,6 +102,7 @@ import { bindProjectEvents, renderProjectsTab } from './views-projects.js';
 
 const ACK_KEY = 'avance_wtg_ack_approvals';
 const NOTIFIED_KEY = 'avance_wtg_notified_approvals';
+const ADVANCE_REJECT_NOTIFIED_KEY = 'avance_wtg_notified_adv_rejects';
 const THEME_KEY = 'avance_wtg_theme';
 const REMINDER_CFG_KEY = 'avance_wtg_reminder_config';
 const REMINDER_FIRED_KEY = 'avance_wtg_reminder_fired';
@@ -193,6 +211,14 @@ const state = {
   attSelectedMonth: currentTodayDateKey().slice(0, 7),
   attGeneralMonthKey: currentTodayDateKey().slice(0, 7),
   attGeneralSelectedDateKey: currentTodayDateKey(),
+  attAdvancedMode: false,
+  attAdvancedDateKey: currentTodayDateKey(),
+  attAdvancedSelectedEmail: '',
+  attAdvancedInspectedSegmentId: '',
+  attAdvancedProjectId: '',
+  attAdvancedWtg: '',
+  attAdvancedOt: '',
+  attendanceBitacoras: [],
   inboxHistoryFilter: 'ALL',
   attSelectedMembers: [],
   attExtraMembersByProject: {},
@@ -228,10 +254,17 @@ const state = {
   },
   expenseReports: [],
   expenseAuthorizations: [],
+  expenseWallet: normalizeExpenseWallet(null),
+  expenseWalletTransactions: [],
+  expenseAdvances: [],
+  outboxDispatches: [],
+  serverEmailDispatches: [],
+  expenseSubTab: 'wallet',
   expenseReceiptPhotosByReport: {},
   expenseDraftPhotoSessionId: '',
   showExpenseReportsView: false,
   editingExpenseReport: null,
+  notifiedAdvanceRejectionKeys: readStoredList(ADVANCE_REJECT_NOTIFIED_KEY),
   inventoryItems: [],
   inventoryMovements: [],
   inventoryRequests: [],
@@ -293,6 +326,10 @@ let unsubExpenseSettings = () => {};
 let unsubUserExpenseProfile = () => {};
 let unsubUserExpenseReports = () => {};
 let unsubExpenseAuthorizations = () => {};
+let unsubExpenseWallet = () => {};
+let unsubExpenseWalletTransactions = () => {};
+let unsubExpenseAdvances = () => {};
+let unsubEmailDispatches = () => {};
 let unsubInventory = () => {};
 let unsubInventoryMovements = () => {};
 let unsubInventoryRequests = () => {};
@@ -301,6 +338,9 @@ let unsubInventoryBackups = () => {};
 let unsubConsumableTemplates = () => {};
 let unsubStandaloneAtt = () => {};
 let unsubStandaloneApp = () => {};
+let unsubAttendanceBitacoras = () => {};
+let lastBitacoraSubKey = null;
+let lastExpenseAdvanceSubKey = null;
 let lastStandaloneAdminFlag = null;
 let lastProjectApprovalSubKey = null;
 let lastWarehouseRequestFlag = null;
@@ -340,6 +380,18 @@ function recomputeCapabilities() {
   if (!state.capabilities.hasBodegaNavTab && state.activeTab === 'inventory') {
     state.activeTab = 'attendance';
   }
+  if (
+    !canAccessExpenseModuleForUser(state.workspaceExpenseSettings, state.userEmail) &&
+    state.activeTab === 'expenses'
+  ) {
+    state.activeTab = 'attendance';
+    state.showExpenseReportsView = false;
+  }
+  if (!state.capabilities.isPlatinumEffective && state.attAdvancedMode) {
+    state.attAdvancedMode = false;
+  }
+  refreshBitacoraSubscriptions();
+  refreshExpenseAdvanceSubscriptions();
 }
 
 function setState(patch) {
@@ -895,7 +947,99 @@ function refreshStandaloneSubscriptions() {
   if (lastProjectApprovalSubKey !== projectApprovalSubKey && state.projectsLoaded) {
     syncProjectListeners(state.projects);
   }
+  refreshBitacoraSubscriptions();
   refreshWarehouseSubscriptions();
+}
+
+function refreshBitacoraSubscriptions() {
+  const email = state.userEmail;
+  const uid = state.userUid;
+  if (!email || !uid) return;
+  const isPlatEffective = !!state.capabilities?.isPlatinumEffective;
+  const isWsPlat = (state.workspaceAdmins?.platinumEmails || []).includes(email);
+  const subKey = isPlatEffective ? `${uid}_${email}_${isWsPlat ? '1' : '0'}` : 'disabled';
+  if (lastBitacoraSubKey === subKey) return;
+  lastBitacoraSubKey = subKey;
+  unsubAttendanceBitacoras();
+  if (!isPlatEffective) {
+    unsubAttendanceBitacoras = () => {};
+    state.attendanceBitacoras = [];
+    return;
+  }
+  unsubAttendanceBitacoras = observeAttendanceBitacoras(
+    email,
+    uid,
+    isWsPlat,
+    (list) => {
+      state.attendanceBitacoras = list || [];
+      render();
+    },
+    (err) => {
+      console.warn('Firestore attendanceBitacoras listener error:', err);
+    }
+  );
+}
+
+function dispatchAdvanceRejectionNotifications(advances = []) {
+  const email = state.userEmail;
+  if (!email) return;
+  const unread = (advances || []).filter(
+    (a) =>
+      isAdvanceRejectedStatus(a.status) &&
+      (a.unreadRejectionForEmails || []).some((e) => normalizeEmail(e) === email)
+  );
+  if (unread.length === 0) return;
+  const nextKeys = [...(state.notifiedAdvanceRejectionKeys || [])];
+  let changed = false;
+  for (const adv of unread) {
+    const key = `${adv.id}|${adv.status}|${adv.updatedAtMillis || adv.requestedAtMillis || 0}`;
+    if (nextKeys.includes(key)) continue;
+    nextKeys.push(key);
+    changed = true;
+    const title = `Anticipo rechazado por ${adv.rejectedByRole || 'Aprobador'}`;
+    const body = `${adv.requesterName || adv.requesterEmail}${adv.rejectionComment ? ` · ${adv.rejectionComment}` : ''}`;
+    showToast(`${title}: ${body}`);
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      try {
+        new Notification(title, { body, icon: '/icons/icon-192.png' });
+      } catch {}
+    }
+  }
+  if (changed) {
+    state.notifiedAdvanceRejectionKeys = nextKeys.slice(-250);
+    writeStoredList(ADVANCE_REJECT_NOTIFIED_KEY, state.notifiedAdvanceRejectionKeys);
+  }
+}
+
+function refreshExpenseAdvanceSubscriptions() {
+  const email = state.userEmail;
+  const uid = state.userUid;
+  if (!email || !uid) return;
+  const settings = normalizeWorkspaceExpenseSettings(state.workspaceExpenseSettings);
+  const isFin = isFinanceHeadUser(settings, email);
+  const isAcc = isAccountingHeadUser(settings, email);
+  const isPlat = !!state.capabilities?.isPlatinumEffective;
+  const subKey = `${uid}|${email}|${isFin ? 1 : 0}|${isAcc ? 1 : 0}|${isPlat ? 1 : 0}`;
+  if (lastExpenseAdvanceSubKey === subKey) return;
+  lastExpenseAdvanceSubKey = subKey;
+  unsubExpenseAdvances();
+  unsubExpenseAdvances = observeExpenseAdvancesForActor(
+    {
+      uid,
+      email,
+      isFinanceHead: isFin,
+      isAccountingHead: isAcc,
+      isPlatinum: isPlat,
+    },
+    (list) => {
+      state.expenseAdvances = list || [];
+      dispatchAdvanceRejectionNotifications(state.expenseAdvances);
+      render();
+    },
+    (err) => {
+      console.warn('Firestore expenseAdvances listener error:', err);
+    }
+  );
 }
 
 function clearSubscriptions() {
@@ -911,6 +1055,10 @@ function clearSubscriptions() {
   unsubUserExpenseProfile();
   unsubUserExpenseReports();
   unsubExpenseAuthorizations();
+  unsubExpenseWallet();
+  unsubExpenseWalletTransactions();
+  unsubExpenseAdvances();
+  unsubEmailDispatches();
   unsubInventory();
   unsubInventoryMovements();
   unsubInventoryRequests();
@@ -919,6 +1067,7 @@ function clearSubscriptions() {
   unsubConsumableTemplates();
   unsubStandaloneAtt();
   unsubStandaloneApp();
+  unsubAttendanceBitacoras();
   for (const unsub of projectSubUnsubs.values()) unsub();
   projectSubUnsubs.clear();
   for (const unsub of projectApprovalUnsubs.values()) unsub();
@@ -930,6 +1079,8 @@ function clearSubscriptions() {
   for (const unsub of taskVoiceNoteUnsubs.values()) unsub();
   taskVoiceNoteUnsubs.clear();
   lastStandaloneAdminFlag = null;
+  lastBitacoraSubKey = null;
+  lastExpenseAdvanceSubKey = null;
   lastProjectApprovalSubKey = null;
   lastWarehouseRequestFlag = null;
   lastWarehouseBackupFlag = null;
@@ -985,8 +1136,20 @@ function render() {
   const profileBadgeCount =
     unreadConfirmCount + (caps.canApproveSupervisorInbox ? actionablePendingCount : 0);
 
-  const expenseSectionVisible = isExpenseSectionVisibleForUser(state.workspaceExpenseSettings, state.userEmail);
-  const tabHtml = state.showExpenseReportsView && expenseSectionVisible
+  const expenseModuleEnabled = canAccessExpenseModuleForUser(state.workspaceExpenseSettings, state.userEmail);
+  const expenseBadgeCount = expenseModuleEnabled
+    ? countPendingExpenseTabBadges({
+        userEmail: state.userEmail,
+        settings: state.workspaceExpenseSettings,
+        authorizations: state.expenseAuthorizations,
+        advances: state.expenseAdvances,
+      })
+    : 0;
+  const isSpecialTrayUser =
+    isFinanceHeadUser(state.workspaceExpenseSettings, state.userEmail) ||
+    isAccountingHeadUser(state.workspaceExpenseSettings, state.userEmail);
+  const showingExpenses = (state.activeTab === 'expenses' || state.showExpenseReportsView) && expenseModuleEnabled;
+  const tabHtml = showingExpenses
     ? renderExpenseReportsView(state)
     : state.activeTab === 'projects' && caps.canSeeProjectsTab
       ? renderProjectsTab(state, { setState })
@@ -1076,7 +1239,15 @@ function render() {
                 </button>`
               : ''
           }
-          <button class="nav-item ${state.activeTab === 'profiles' ? 'active' : ''}" data-nav="profiles">
+          ${
+            expenseModuleEnabled
+              ? `<button class="nav-item ${state.activeTab === 'expenses' || state.showExpenseReportsView ? 'active' : ''}" data-nav="expenses">
+                  <span class="nav-pill"><svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="14" x="2" y="5" rx="2"/><path d="M16 12h4"/><path d="M2 10h20"/></svg></span><span>${isSpecialTrayUser ? 'Bandeja' : 'Gastos'}</span>
+                  ${expenseBadgeCount > 0 ? `<span class="nav-badge">${expenseBadgeCount}</span>` : ''}
+                </button>`
+              : ''
+          }
+          <button class="nav-item ${state.activeTab === 'profiles' && !state.showExpenseReportsView ? 'active' : ''}" data-nav="profiles">
             <span class="nav-pill"><svg class="shell-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span><span>Perfiles</span>
             ${profileBadgeCount > 0 ? `<span class="nav-badge">${profileBadgeCount}</span>` : ''}
           </button>
@@ -1087,7 +1258,7 @@ function render() {
 
   const mainRoot = root.querySelector('#main-tab-root');
   if (mainRoot) {
-    if (state.showExpenseReportsView && expenseSectionVisible) {
+    if (showingExpenses) {
       bindExpenseReportsEvents(mainRoot, state, setState);
     } else if (state.activeTab === 'projects' && caps.canSeeProjectsTab) {
       bindProjectEvents(mainRoot, state, { setState });
@@ -1249,11 +1420,12 @@ function bindPendingAssignmentEvents(root) {
 document.getElementById('app')?.addEventListener('click', async (e) => {
   const navBtn = e.target.closest('[data-nav]');
   if (navBtn) {
+    const nextNav = navBtn.dataset.nav;
     setState({
-      activeTab: navBtn.dataset.nav,
+      activeTab: nextNav,
       showInventoryView: false,
       showConsumableListsView: false,
-      showExpenseReportsView: false,
+      showExpenseReportsView: nextNav === 'expenses',
       editingExpenseReport: null,
     });
     return;
@@ -1366,6 +1538,9 @@ if (typeof window !== 'undefined') {
     }
     render();
   });
+  window.addEventListener('avance:process-email-outbox', () => {
+    runOutboxQueue().catch(() => {});
+  });
   window.addEventListener('online', () => {
     const pendingCount = countPendingSyncWrites(state);
     const cleanedErr =
@@ -1383,6 +1558,7 @@ if (typeof window !== 'undefined') {
       syncAdminFichasAccess(active, state.workerProfiles).catch(() => {});
       flushPendingApprovalQueue().catch(() => {});
     }
+    runOutboxQueue().catch(() => {});
     swRegistration?.update?.().catch(() => {});
   });
   window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener?.('change', () => {
@@ -1415,6 +1591,7 @@ if (typeof window !== 'undefined') {
       if (onlineNow) {
         swRegistration?.update?.().catch(() => {});
         flushPendingApprovalQueue().catch(() => {});
+        runOutboxQueue().catch(() => {});
       }
       dispatchShiftReminderNotifications();
     }
@@ -1454,6 +1631,21 @@ getRedirectResult(auth).catch((err) => {
   }
   if (err?.message) state.errorMsg = err.message;
 });
+
+function runOutboxQueue() {
+  if (!auth?.currentUser) return Promise.resolve({ offline: true, sentCount: 0, errorCount: 0 });
+  return procesarColaPendiente({
+    auth,
+    uploadBlob: uploadDispatchBlobToStorage,
+    onStateChange: (items) => {
+      state.outboxDispatches = items || [];
+      render();
+    },
+    notify: (msg) => {
+      if (msg) showToast(msg);
+    },
+  });
+}
 
 function startUserSubscriptions(user, email) {
   unsubWorkers = observeWorkerProfiles(email, true, (profiles) => {
@@ -1535,10 +1727,15 @@ function startUserSubscriptions(user, email) {
     (cfg) => {
       const nextSettings = normalizeWorkspaceExpenseSettings(cfg);
       state.workspaceExpenseSettings = nextSettings;
-      if (state.showExpenseReportsView && !isExpenseSectionVisibleForUser(nextSettings, state.userEmail)) {
+      if (
+        (state.showExpenseReportsView || state.activeTab === 'expenses') &&
+        !canAccessExpenseModuleForUser(nextSettings, state.userEmail)
+      ) {
         state.showExpenseReportsView = false;
         state.editingExpenseReport = null;
+        if (state.activeTab === 'expenses') state.activeTab = 'attendance';
       }
+      refreshExpenseAdvanceSubscriptions();
       render();
     },
     () => {}
@@ -1578,6 +1775,46 @@ function startUserSubscriptions(user, email) {
     },
     () => {}
   );
+
+  unsubExpenseWallet = observeExpenseWallet(
+    user.uid,
+    (wallet) => {
+      state.expenseWallet = wallet || normalizeExpenseWallet(null, user.uid);
+      render();
+    },
+    () => {}
+  );
+  ensureZeroExpenseWalletInitialized(user.uid, email).catch(() => {});
+
+  unsubExpenseWalletTransactions = observeExpenseWalletTransactions(
+    user.uid,
+    (txs) => {
+      state.expenseWalletTransactions = txs || [];
+      render();
+    },
+    () => {}
+  );
+
+  refreshExpenseAdvanceSubscriptions();
+
+  unsubEmailDispatches = observeUserEmailDispatches(
+    user.uid,
+    (list) => {
+      state.serverEmailDispatches = list || [];
+      render();
+    },
+    () => {}
+  );
+
+  idbGetAllOutboxItems()
+    .then((items) => {
+      state.outboxDispatches = items || [];
+      render();
+      if (items.length > 0 && isDeviceOnline()) {
+        runOutboxQueue().catch(() => {});
+      }
+    })
+    .catch(() => {});
 
   unsubInventory = observeInventoryItems(
     (items) => {
@@ -1666,13 +1903,7 @@ onAuthStateChanged(auth, (user) => {
         disabledAttendanceApproverEmails: [],
       },
       appRelease: null,
-      workspaceExpenseSettings: {
-        defaultRecipientEmail: '',
-        defaultCcEmails: '',
-        defaultSubjectPrefix: 'Rendición de Gastos',
-        showDocNumberInForm: true,
-        updatedByEmail: '',
-      },
+      workspaceExpenseSettings: normalizeWorkspaceExpenseSettings(null),
       userExpenseProfile: {
         userId: '',
         workerName: '',
@@ -1683,6 +1914,12 @@ onAuthStateChanged(auth, (user) => {
       },
       expenseReports: [],
       expenseAuthorizations: [],
+      expenseWallet: normalizeExpenseWallet(null),
+      expenseWalletTransactions: [],
+      expenseAdvances: [],
+      outboxDispatches: [],
+      serverEmailDispatches: [],
+      expenseSubTab: 'wallet',
       expenseReceiptPhotosByReport: {},
       expenseDraftPhotoSessionId: '',
       showExpenseReportsView: false,
@@ -1711,6 +1948,9 @@ onAuthStateChanged(auth, (user) => {
       activePreviewId: null,
       inboxExpanded: false,
       expandedCleaningTaskIds: [],
+      attAdvancedMode: false,
+      attAdvancedInspectedSegmentId: '',
+      attendanceBitacoras: [],
     });
     return;
   }
@@ -1737,13 +1977,7 @@ onAuthStateChanged(auth, (user) => {
       disabledAttendanceApproverEmails: [],
     },
     appRelease: null,
-    workspaceExpenseSettings: {
-      defaultRecipientEmail: '',
-      defaultCcEmails: '',
-      defaultSubjectPrefix: 'Rendición de Gastos',
-      showDocNumberInForm: true,
-      updatedByEmail: '',
-    },
+    workspaceExpenseSettings: normalizeWorkspaceExpenseSettings(null),
     userExpenseProfile: {
       userId: user.uid,
       workerName: '',
@@ -1754,10 +1988,19 @@ onAuthStateChanged(auth, (user) => {
     },
     expenseReports: [],
     expenseAuthorizations: [],
+    expenseWallet: normalizeExpenseWallet(null, user.uid),
+    expenseWalletTransactions: [],
+    expenseAdvances: [],
+    outboxDispatches: [],
+    serverEmailDispatches: [],
+    expenseSubTab: 'wallet',
     expenseReceiptPhotosByReport: {},
     expenseDraftPhotoSessionId: '',
     showExpenseReportsView: false,
     editingExpenseReport: null,
+    attAdvancedMode: false,
+    attAdvancedInspectedSegmentId: '',
+    attendanceBitacoras: [],
     inventoryItems: [],
     inventoryMovements: [],
     inventoryRequests: [],

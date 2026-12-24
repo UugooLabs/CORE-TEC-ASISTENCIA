@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avance-wtg-pwa-v57';
+const CACHE_NAME = 'avance-wtg-pwa-v63';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -11,20 +11,28 @@ const APP_SHELL = [
   '/assets/aistudio/Screenshot_20261215_225822_App_Tester_1_eb2ccd9e.jpg',
   '/js/firebase-config.js',
   '/js/models.js',
+  '/js/bitacora-models.js',
   '/js/hoist-report.js',
   '/js/backup.js',
   '/js/xlsx-exporter.js',
+  '/js/bitacora-excel.js',
   '/js/repair-excel.js',
   '/js/inventory-excel.js',
   '/js/inventory-excel-export.js',
   '/js/expense-report-excel.js',
+  '/js/expense-advance-excel.js',
+  '/js/expense-demo.js',
+  '/js/outbox-dispatch.js',
   '/js/repository.js',
   '/js/ui-helpers.js',
   '/js/views-consumables.js',
+  '/js/views-expense-advances.js',
+  '/js/views-expense-demo.js',
   '/js/views-expenses.js',
   '/js/views-inventory-modals.js',
   '/js/views-inventory.js',
   '/js/views-projects.js',
+  '/js/views-bitacora.js',
   '/js/views-attendance.js',
   '/js/views-profiles.js',
   '/js/app.js',
@@ -34,6 +42,7 @@ const CDN_SHELL = [
   'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js',
   'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js',
   'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js',
+  'https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js',
 ];
 
 function isImmutableFirebaseCdn(url) {
@@ -126,6 +135,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
 
   // 3. Same-origin app shell: network-first with 2.5s timeout fallback to cache (prevents lie-fi hangs)
   event.respondWith(

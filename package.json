@@ -1,0 +1,19 @@
+{
+  "name": "avance-wtg",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Avance WTG PWA + Vercel Serverless Resend dispatcher",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test pwa.test.mjs api/send-rendicion.test.js",
+    "test:pwa": "node --test pwa.test.mjs",
+    "test:api": "node --test api/send-rendicion.test.js",
+    "test:rules": "FIRESTORE_EMULATOR_HOST=127.0.0.1:8085 node --test firestore.test.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "resend": "^4.0.0"
+  }
+}

@@ -4,20 +4,28 @@ import {
   buildExpenseReportEmailBody,
   buildExpenseReportEmailSubject,
   computeExpenseReportTotals,
+  computeWalletApplication,
   currentTodayDateKey,
   deduplicateExpenseAuthorizations,
   formatClpCurrency,
   formatIsoDateToDashDdMmYyyy,
+  isAccountingHeadUser,
+  isExpenseSectionVisibleForUser,
+  isFinanceHeadUser,
   normalizeEmail,
   normalizeExpenseReport,
   normalizeExpenseReportItem,
+  normalizeWorkspaceExpenseSettings,
   resolveEffectiveAuthorizationForReport,
   resolveExpenseSuperiorCandidates,
   resolveWorkerProfileForIdentity,
 } from './models.js';
 import {
+  acknowledgeAdvanceRejection,
   deleteExpenseReceiptPhotoFromCloud,
   deleteExpenseReport,
+  ensureZeroExpenseWalletInitialized,
+  isDeviceOnline,
   loadExpenseReceiptPhotosForReport,
   resolveExpenseAuthorization,
   saveExpenseReceiptPhotoToCloud,
@@ -30,8 +38,35 @@ import {
   buildExpenseReportExcelFile,
   defaultExpenseReportFileName,
 } from './expense-report-excel.js';
+import { buildExpenseAdvanceExcelFile } from './expense-advance-excel.js';
+import {
+  openAdvanceRequestModal,
+  openAdvanceReviewModal,
+  openDirectSendAdvanceModal,
+  openWalletLedgerModal,
+  renderAccountingTrayHtml,
+  renderChainRejectionBannersHtml,
+  renderFinanceTrayHtml,
+  renderMyAdvancesListHtml,
+  renderSupervisorAdvanceTrayHtml,
+  renderWalletHeroCardHtml,
+} from './views-expense-advances.js';
+import {
+  OFFLINE_SAVED_NOTICE,
+  enqueueDispatchItem,
+  generateUniqueDispatchId,
+  idbGetAllOutboxItems,
+  renderDispatchStatusHtml,
+  resolveEffectiveDispatchDisplay,
+} from './outbox-dispatch.js';
+import {
+  renderExpenseDemoSandboxHtml,
+  bindExpenseDemoEvents,
+} from './views-expense-demo.js';
 import { isIosSafari, isIosStandalone } from './firebase-config.js';
 import { esc, openModal, openOverlayAlert, showToast } from './ui-helpers.js';
+
+let initializedWalletUid = '';
 
 const EXPENSE_PHOTO_IDB_NAME = 'avance_wtg_expense_photos_v1';
 const EXPENSE_PHOTO_IDB_STORE = 'reportPhotos';
@@ -46,11 +81,6 @@ function isIosDevice() {
   return /iPad|iPhone|iPod/i.test(ua) || (ua.includes('Macintosh') && (navigator.maxTouchPoints || 0) > 1);
 }
 
-function isAndroidDevice() {
-  if (typeof navigator === 'undefined') return false;
-  return /Android/i.test(navigator.userAgent || '');
-}
-
 function canShareFilesWithNavigator(files) {
   if (typeof navigator === 'undefined') return false;
   if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') return false;
@@ -61,39 +91,6 @@ function canShareFilesWithNavigator(files) {
   } catch {
     return false;
   }
-}
-
-function prepareShareableExpenseFiles(prebuiltExcel, photoFiles) {
-  const validPhotos = (Array.isArray(photoFiles) ? photoFiles : []).filter(Boolean);
-  const primaryExcel = prebuiltExcel?.file || null;
-  const candidates = [];
-  if (primaryExcel) {
-    candidates.push([primaryExcel, ...validPhotos]);
-  }
-  if (prebuiltExcel?.blob && typeof File !== 'undefined') {
-    const octetExcel = new File([prebuiltExcel.blob], prebuiltExcel.fileName, {
-      type: 'application/octet-stream',
-    });
-    candidates.push([octetExcel, ...validPhotos]);
-    candidates.push([octetExcel]);
-  }
-  if (primaryExcel) {
-    candidates.push([primaryExcel]);
-  }
-  if (validPhotos.length > 0) {
-    candidates.push(validPhotos);
-  }
-
-  for (const list of candidates) {
-    if (canShareFilesWithNavigator(list)) {
-      return { files: list, canShare: true };
-    }
-  }
-  // Fallback check if browser implements navigator.share without canShare
-  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (primaryExcel || validPhotos.length > 0)) {
-    return { files: [primaryExcel, ...validPhotos].filter(Boolean), canShare: isIosDevice() || isAndroidDevice() };
-  }
-  return { files: [], canShare: false };
 }
 
 function openExpensePhotoDb() {
@@ -405,8 +402,11 @@ async function stampReceiptPhotoCornerBadge(file, itemNumber, reportSlug = '') {
   let previewUrl = '';
   let imageBase64 = '';
   try {
-    const maxDim = 1600;
-    const scale = Math.min(1, maxDim / Math.max(1, decoded.width, decoded.height));
+    const scale = Math.min(
+      1,
+      1200 / Math.max(1, decoded.width),
+      1600 / Math.max(1, decoded.height)
+    );
     const w = Math.max(240, Math.round(decoded.width * scale));
     const h = Math.max(240, Math.round(decoded.height * scale));
 
@@ -463,11 +463,11 @@ async function stampReceiptPhotoCornerBadge(file, itemNumber, reportSlug = '') {
     ctx.textBaseline = 'middle';
     ctx.fillText(label, left + padX, top + badgeH / 2 + fontPx * 0.04);
 
-    blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
+    blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.72));
     if (!blob) throw new Error('No se pudo generar el comprobante etiquetado.');
 
     // Produce bounded base64 <= 650k chars so permanent Firestore backup + IndexedDB never fail
-    for (const q of [0.80, 0.66, 0.52]) {
+    for (const q of [0.72, 0.60, 0.50]) {
       const candidateDataUrl = canvas.toDataURL('image/jpeg', q);
       const b64 = candidateDataUrl.replace(/^data:image\/jpeg;base64,/, '');
       if (b64.length <= 650000) {
@@ -477,7 +477,7 @@ async function stampReceiptPhotoCornerBadge(file, itemNumber, reportSlug = '') {
     }
     if (!imageBase64) {
       const midCanvas = document.createElement('canvas');
-      const midScale = Math.min(1, 1080 / Math.max(w, h));
+      const midScale = Math.min(1, 1000 / Math.max(w, h));
       midCanvas.width = Math.max(200, Math.round(w * midScale));
       midCanvas.height = Math.max(200, Math.round(h * midScale));
       midCanvas.getContext('2d').drawImage(canvas, 0, 0, midCanvas.width, midCanvas.height);
@@ -552,58 +552,13 @@ function makeFreshDraft(state) {
     periodFrom: today,
     periodTo: today,
     submissionDate: today,
-    advanceAmount: 0,
+    advanceAmount: Math.max(0, Number(state.expenseWallet?.balanceClp) || 0),
     items: [],
     includeSignature: !!profile.signatureDataUrl,
     status: 'BORRADOR',
   });
 }
 
-function buildMailComposerUrls({ to, cc, subject, body }) {
-  const cleanTo = String(to || '').trim();
-  const cleanCc = String(cc || '').trim();
-  const cleanSubj = String(subject || '').trim();
-  const cleanBody = String(body || '').trim().slice(0, 1500);
-  const enc = (v) => encodeURIComponent(v);
-
-  const mailtoParams = [];
-  if (cleanCc) mailtoParams.push(`cc=${enc(cleanCc)}`);
-  if (cleanSubj) mailtoParams.push(`subject=${enc(cleanSubj)}`);
-  if (cleanBody) mailtoParams.push(`body=${enc(cleanBody.replace(/\r?\n/g, '\r\n'))}`);
-  const mailtoUrl = `mailto:${enc(cleanTo)}${mailtoParams.length ? `?${mailtoParams.join('&')}` : ''}`;
-
-  const gmailWebUrl =
-    `https://mail.google.com/mail/u/0/?fs=1&tf=cm&source=mailto` +
-    `&to=${enc(cleanTo)}` +
-    (cleanCc ? `&cc=${enc(cleanCc)}` : '') +
-    `&su=${enc(cleanSubj)}` +
-    `&body=${enc(cleanBody)}`;
-
-  const outlookWebUrl =
-    `https://outlook.office.com/mail/deeplink/compose` +
-    `?to=${enc(cleanTo)}` +
-    (cleanCc ? `&cc=${enc(cleanCc)}` : '') +
-    `&subject=${enc(cleanSubj)}` +
-    `&body=${enc(cleanBody)}`;
-
-  const ios = isIosDevice();
-  const mailtoSsp = `${enc(cleanTo)}${mailtoParams.length ? `?${mailtoParams.join('&')}` : ''}`;
-  const gmailAppUrl = ios
-    ? `googlegmail:///co?to=${enc(cleanTo)}${cleanCc ? `&cc=${enc(cleanCc)}` : ''}&subject=${enc(cleanSubj)}&body=${enc(cleanBody)}`
-    : `intent:${mailtoSsp}#Intent;scheme=mailto;action=android.intent.action.SENDTO;package=com.google.android.gm;S.browser_fallback_url=${encodeURIComponent(gmailWebUrl)};end`;
-
-  const outlookAppUrl = ios
-    ? `ms-outlook://compose?to=${enc(cleanTo)}${cleanCc ? `&cc=${enc(cleanCc)}` : ''}&subject=${enc(cleanSubj)}&body=${enc(cleanBody)}`
-    : `intent:${mailtoSsp}#Intent;scheme=mailto;action=android.intent.action.SENDTO;package=com.microsoft.office.outlook;S.browser_fallback_url=${encodeURIComponent(outlookWebUrl)};end`;
-
-  return {
-    gmailUrl: gmailWebUrl,
-    outlookUrl: outlookWebUrl,
-    gmailAppUrl,
-    outlookAppUrl,
-    mailtoUrl,
-  };
-}
 
 function attachSignatureCanvasHandlers(canvas, { onStrokeStart, onStrokesChange }) {
   const ctx = canvas.getContext('2d');
@@ -705,14 +660,22 @@ function attachSignatureCanvasHandlers(canvas, { onStrokeStart, onStrokesChange 
 
 export function renderExpenseReportsView(state) {
   const isPlatinum = !!state.capabilities?.isPlatinumEffective;
-  const settings = state.workspaceExpenseSettings || {};
+  const settings = normalizeWorkspaceExpenseSettings(state.workspaceExpenseSettings);
   const profile = state.userExpenseProfile || {};
   const hasSig = !!profile.signatureDataUrl;
   const editing = state.editingExpenseReport || null;
   const savedReports = state.expenseReports || [];
   const authorizations = deduplicateExpenseAuthorizations(state.expenseAuthorizations || []);
+  const advances = state.expenseAdvances || [];
+  const wallet = state.expenseWallet || { balanceClp: 0, totalCreditedClp: 0, totalDebitedClp: 0 };
   const selfEmail = normalizeEmail(state.userEmail);
+  const selfUid = String(state.userUid || '');
   const ios = isIosDevice();
+  const isFinanceHead = isFinanceHeadUser(settings, selfEmail);
+  const isAccountingHead = isAccountingHeadUser(settings, selfEmail);
+  const isSectionVisibleForSelf = isExpenseSectionVisibleForUser(settings, selfEmail);
+  const isRootNavTab = state.activeTab === 'expenses';
+
   const incomingAuthorizations = authorizations
     .filter((a) => normalizeEmail(a.approverEmail) === selfEmail)
     .sort((a, b) => {
@@ -723,15 +686,90 @@ export function renderExpenseReportsView(state) {
         Math.max(a.resolvedAtMillis || 0, a.requestedAtMillis || 0);
     });
 
+  const mySubmittedAdvances = advances.filter(
+    (a) => a.requesterUid === selfUid || normalizeEmail(a.requesterEmail) === selfEmail
+  );
+  const incomingSupervisorAdvances = advances.filter(
+    (a) => normalizeEmail(a.approverEmail) === selfEmail
+  );
+  const financeTrayAdvances =
+    isFinanceHead || isPlatinum
+      ? advances.filter((a) =>
+          [
+            'ENVIADA_A_FINANZAS',
+            'APROBADA_FINANZAS_POR_ENVIAR',
+            'ENVIADA_A_CONTABILIDAD',
+            'CONTABILIZADA_APROBADA',
+            'RECHAZADA_FINANZAS',
+            'RECHAZADA_CONTABILIDAD',
+          ].includes(a.status)
+        )
+      : [];
+  const accountingTrayAdvances =
+    isAccountingHead || isPlatinum
+      ? advances.filter((a) =>
+          [
+            'ENVIADA_A_CONTABILIDAD',
+            'CONTABILIZADA_APROBADA',
+            'RECHAZADA_CONTABILIDAD',
+          ].includes(a.status)
+        )
+      : [];
+
   if (!editing) {
-    const pendingIncomingCount = incomingAuthorizations.filter((a) => a.status === 'PENDIENTE').length;
+    const supPendCount =
+      incomingAuthorizations.filter((a) => a.status === 'PENDIENTE').length +
+      incomingSupervisorAdvances.filter(
+        (a) => a.status === 'PENDIENTE_SUPERVISOR' || a.status === 'APROBADA_SUPERVISOR_POR_ENVIAR'
+      ).length;
+    const finPendCount = financeTrayAdvances.filter(
+      (a) => a.status === 'ENVIADA_A_FINANZAS' || a.status === 'APROBADA_FINANZAS_POR_ENVIAR'
+    ).length;
+    const accPendCount = accountingTrayAdvances.filter((a) => a.status === 'ENVIADA_A_CONTABILIDAD').length;
+    const inTransitCount = mySubmittedAdvances.filter(
+      (a) => a.status !== 'CONTABILIZADA_APROBADA'
+    ).length;
+
+    const tabs = [];
+    if (isSectionVisibleForSelf || isPlatinum) {
+      tabs.push({ id: 'wallet', label: 'Billetera y Gastos', badge: 0 });
+    }
+    if (incomingSupervisorAdvances.length > 0 || incomingAuthorizations.length > 0 || isPlatinum) {
+      tabs.push({ id: 'supervisor', label: 'Por Revisar', badge: supPendCount });
+    }
+    if (isFinanceHead || isPlatinum) {
+      tabs.push({ id: 'finance', label: 'Finanzas', badge: finPendCount });
+    }
+    if (isAccountingHead || isPlatinum) {
+      tabs.push({ id: 'accounting', label: 'Contabilidad', badge: accPendCount });
+    }
+    if (isPlatinum) {
+      tabs.push({ id: 'demo', label: '🧪 Modo Test', badge: 0 });
+    }
+    if (tabs.length === 0) {
+      tabs.push({ id: 'wallet', label: 'Billetera y Gastos', badge: 0 });
+    }
+
+    const defaultTabId = isAccountingHead
+      ? 'accounting'
+      : isFinanceHead
+        ? 'finance'
+        : tabs[0].id;
+    const activeSubTab = tabs.some((t) => t.id === state.expenseSubTab)
+      ? state.expenseSubTab
+      : defaultTabId;
+
     return `
       <div class="exp-page">
         <div class="exp-topbar">
-          <button type="button" class="btn btn-secondary btn-sm" data-exp-action="close-view">← Volver</button>
+          ${
+            isRootNavTab
+              ? `<span class="exp-topbar-spacer"></span>`
+              : `<button type="button" class="btn btn-secondary btn-sm" data-exp-action="close-view">← Volver</button>`
+          }
           <div class="exp-topbar-title">
-            <h2>Rendición de Gastos</h2>
-            <div class="exp-topbar-sub">${savedReports.length} rendición(es) guardada(s)</div>
+            <h2>${isFinanceHead || isAccountingHead ? 'Bandeja y Gastos' : 'Billetera y Gastos'}</h2>
+            <div class="exp-topbar-sub">Saldo ${esc(formatClpCurrency(wallet.balanceClp || 0))} · ${savedReports.length} rendición(es)</div>
           </div>
           ${
             isPlatinum
@@ -740,154 +778,154 @@ export function renderExpenseReportsView(state) {
           }
         </div>
 
-        <div class="card exp-section-card">
-          <div class="exp-section-head">
-            <div class="exp-section-title-group">
-              <span class="exp-step-icon">✍️</span>
-              <div>
-                <div class="section-title">${hasSig ? 'Firma guardada' : 'Sin firma guardada'}</div>
-                <div class="muted" style="font-size:12px;">${
-                  hasSig
-                    ? 'Se incrustará automáticamente sobre "Firma del trabajador" en el Excel.'
-                    : 'Dibuja y guarda tu firma una vez para usarla en tus rendiciones.'
-                }</div>
-              </div>
-            </div>
-            <button type="button" class="btn btn-tonal btn-sm" data-exp-action="open-signature">${
-              hasSig ? 'Cambiar' : 'Firmar'
-            }</button>
-          </div>
-          ${
-            hasSig
-              ? `<div class="exp-sig-preview-box">
-                  <img src="${esc(profile.signatureDataUrl)}" alt="Firma del trabajador" />
-                </div>`
-              : ''
-          }
-          ${
-            settings.defaultRecipientEmail || isPlatinum
-              ? `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--outline-variant);" class="row-between">
-                  <div style="min-width:0;flex:1;">
-                    <div class="muted" style="font-size:11px;">Correo destino por defecto</div>
-                    <div style="font-weight:700;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(
-                      settings.defaultRecipientEmail || 'Sin configurar (toca Configurar)'
-                    )}</div>
-                  </div>
-                  ${
-                    isPlatinum
-                      ? `<button type="button" class="btn btn-secondary btn-sm" data-exp-action="open-platinum-settings">Configurar</button>`
-                      : ''
-                  }
-                </div>`
-              : ''
-          }
-        </div>
+        ${renderChainRejectionBannersHtml(advances, selfEmail)}
 
         ${
-          incomingAuthorizations.length > 0
-            ? `<div class="card exp-inbox-card ${pendingIncomingCount > 0 ? 'has-pending' : ''}">
-                <div class="exp-section-head" style="margin-bottom:10px;">
-                  <div class="exp-section-title-group">
-                    <span class="exp-step-icon">🛡️</span>
-                    <div>
-                      <div class="section-title">Autorizaciones por firmar</div>
-                      <div class="muted" style="font-size:11.5px;">Solicitudes de V°B° asignadas a ti</div>
-                    </div>
-                  </div>
-                  <span class="badge ${pendingIncomingCount > 0 ? 'badge-amber' : 'badge-green'}">${pendingIncomingCount} pend.</span>
-                </div>
-                <div class="list-stack">
-                  ${incomingAuthorizations
-                    .slice(0, 10)
-                    .map((auth) => {
-                      const isPend = auth.status === 'PENDIENTE';
-                      const sub = [
-                        auth.projectName,
-                        `${auth.itemCount} doc(s)`,
-                        formatClpCurrency(auth.totalAmount),
-                      ]
-                        .filter(Boolean)
-                        .join(' · ');
-                      return `
-                        <div class="exp-auth-row-card">
-                          <div style="min-width:0;flex:1;">
-                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                              <strong style="font-size:13.5px;">${esc(auth.requesterName || auth.requesterEmail)}</strong>
-                              ${authBadgeHtml(auth.status)}
-                            </div>
-                            <div class="muted" style="font-size:12px;margin-top:2px;">${esc(sub)}</div>
-                            ${
-                              !isPend && auth.resolvedDateIso
-                                ? `<div style="font-size:11px;color:var(--primary);font-weight:700;margin-top:2px;">Resuelta: ${esc(
-                                    formatIsoDateToDashDdMmYyyy(auth.resolvedDateIso)
-                                  )}</div>`
-                                : ''
-                            }
-                          </div>
-                          <button type="button" class="btn ${isPend ? 'btn-primary' : 'btn-secondary'} btn-sm" data-exp-action="review-auth" data-auth-id="${esc(
-                            auth.id
-                          )}">${isPend ? 'Revisar' : 'Ver'}</button>
-                        </div>`;
-                    })
-                    .join('')}
-                </div>
+          tabs.length > 1
+            ? `<div class="exp-subtabs-bar" role="tablist">
+                ${tabs
+                  .map(
+                    (t) => `
+                    <button type="button" role="tab" aria-selected="${activeSubTab === t.id ? 'true' : 'false'}" class="exp-subtab-pill ${activeSubTab === t.id ? 'is-active' : ''}" data-exp-subtab="${t.id}">
+                      <span>${esc(t.label)}</span>
+                      ${t.badge > 0 ? `<span class="exp-subtab-badge">${t.badge}</span>` : ''}
+                    </button>`
+                  )
+                  .join('')}
               </div>`
             : ''
         }
 
-        <button type="button" class="btn btn-primary btn-block" data-exp-action="new-report">+ Nueva rendición de gastos</button>
-
         ${
-          savedReports.length === 0
-            ? `<div class="card exp-section-card" style="padding:26px 18px;text-align:center;">
-                <div style="font-size:36px;margin-bottom:8px;">🧾</div>
-                <div style="font-weight:800;font-size:16px;">Aún no tienes rendiciones</div>
-                <div class="muted" style="font-size:13px;margin-top:6px;">Crea una nueva rendición para registrar boletas y facturas, solicitar el V°B° de tu superior, generar el Excel exacto con firmas y enviarlo con tus fotos numeradas.</div>
-              </div>`
-            : `<div class="section-header" style="margin:4px 2px 0;">
-                 <div class="section-title">Mis rendiciones</div>
-                 <span class="badge badge-green">${savedReports.length}</span>
-               </div>
-               <div class="list-stack">
-                 ${savedReports
-                   .map((rep) => {
-                     const totals = computeExpenseReportTotals(rep);
-                     const isSent = rep.status === 'ENVIADA';
-                     const linkedAuth = resolveEffectiveAuthorizationForReport(rep, authorizations);
-                     const photos = getReportPhotos(state, rep);
-                     const title = rep.projectName || rep.workerName || 'Rendición sin proyecto';
-                     const metaParts = [
-                       formatIsoDateToDashDdMmYyyy(rep.submissionDate),
-                       `${totals.itemCount} doc(s)`,
-                       photos.length > 0 ? `${photos.length} foto(s)` : '',
-                       rep.sentToEmail ? `Enviada a ${rep.sentToEmail}` : '',
-                     ].filter(Boolean);
-                     return `
-                       <div class="card exp-report-card">
-                         <div class="row-between" style="gap:10px;align-items:center;">
-                           <div class="exp-report-body" data-exp-action="open-report" data-report-id="${esc(rep.id)}">
-                             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                               <span style="font-weight:800;font-size:15px;">${esc(title)}</span>
-                               <span class="badge ${isSent ? 'badge-green' : 'badge-amber'}">${isSent ? 'Enviada' : 'Borrador'}</span>
-                               ${linkedAuth ? authBadgeHtml(linkedAuth.status) : ''}
-                             </div>
-                             <div class="muted" style="font-size:12px;margin-top:3px;">${esc(metaParts.join(' · '))}</div>
-                             <div class="exp-report-amount">${esc(formatClpCurrency(totals.totalAmount))}</div>
-                           </div>
-                           <button type="button" class="btn btn-danger exp-icon-btn-44" data-exp-action="delete-report" data-report-id="${esc(
-                             rep.id
-                           )}" aria-label="Eliminar rendición" title="Eliminar rendición">🗑️</button>
+          activeSubTab === 'demo' && isPlatinum
+            ? renderExpenseDemoSandboxHtml(state)
+            : activeSubTab === 'supervisor'
+              ? renderSupervisorAdvanceTrayHtml(incomingSupervisorAdvances, incomingAuthorizations, state)
+              : activeSubTab === 'finance'
+                ? renderFinanceTrayHtml(financeTrayAdvances, state)
+                : activeSubTab === 'accounting'
+                  ? renderAccountingTrayHtml(accountingTrayAdvances)
+                  : `
+                  ${renderWalletHeroCardHtml(wallet, inTransitCount)}
+
+                  <div class="card exp-section-card">
+                    <div class="exp-section-head">
+                      <div class="exp-section-title-group">
+                        <span class="exp-step-icon">✍️</span>
+                        <div>
+                          <div class="section-title">${hasSig ? 'Firma guardada' : 'Sin firma guardada'}</div>
+                          <div class="muted" style="font-size:12px;">${
+                            hasSig
+                              ? 'Se usará en anticipos y sobre "Firma del trabajador" en tus rendiciones.'
+                              : 'Dibuja y guarda tu firma una vez para tus solicitudes y planillas.'
+                          }</div>
+                        </div>
+                      </div>
+                      <button type="button" class="btn btn-tonal btn-sm" data-exp-action="open-signature">${
+                        hasSig ? 'Cambiar' : 'Firmar'
+                      }</button>
+                    </div>
+                    ${
+                      hasSig
+                        ? `<div class="exp-sig-preview-box">
+                            <img src="${esc(profile.signatureDataUrl)}" alt="Firma del trabajador" />
+                          </div>`
+                        : ''
+                    }
+                    ${
+                      settings.defaultRecipientEmail || isPlatinum
+                        ? `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--outline-variant);" class="row-between">
+                            <div style="min-width:0;flex:1;">
+                              <div class="muted" style="font-size:11px;">Correo destino por defecto</div>
+                              <div style="font-weight:700;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(
+                                settings.defaultRecipientEmail || 'Sin configurar (toca Configurar)'
+                              )}</div>
+                            </div>
+                            ${
+                              isPlatinum
+                                ? `<button type="button" class="btn btn-secondary btn-sm" data-exp-action="open-platinum-settings">Configurar</button>`
+                                : ''
+                            }
+                          </div>`
+                        : ''
+                    }
+                  </div>
+
+                  ${renderMyAdvancesListHtml(mySubmittedAdvances)}
+
+                  <button type="button" class="btn btn-primary btn-block" data-exp-action="new-report">+ Nueva rendición de gastos</button>
+
+                  ${
+                    savedReports.length === 0
+                      ? `<div class="card exp-section-card" style="padding:26px 18px;text-align:center;">
+                          <div style="font-size:36px;margin-bottom:8px;">🧾</div>
+                          <div style="font-weight:800;font-size:16px;">Aún no tienes rendiciones</div>
+                          <div class="muted" style="font-size:13px;margin-top:6px;">Crea una nueva rendición para descontar gastos contra tu billetera, solicitar V°B°, generar el Excel con firmas y adjuntar tus fotos numeradas.</div>
+                        </div>`
+                      : `<div class="section-header" style="margin:4px 2px 0;">
+                           <div class="section-title">Mis rendiciones</div>
+                           <span class="badge badge-green">${savedReports.length}</span>
                          </div>
-                       </div>`;
-                   })
-                   .join('')}
-               </div>`
+                         <div class="list-stack">
+                           ${savedReports
+                             .map((rep) => {
+                               const totals = computeExpenseReportTotals(rep);
+                               const linkedAuth = resolveEffectiveAuthorizationForReport(rep, authorizations);
+                               const photos = getReportPhotos(state, rep);
+                               const disp = resolveEffectiveDispatchDisplay({
+                                 sourceRecordId: rep.id,
+                                 docType: 'RENDICION',
+                                 outboxItems: state.outboxDispatches || [],
+                                 serverDispatches: state.serverEmailDispatches || [],
+                                 legacySentAtMillis: rep.sentAtMillis,
+                                 legacyStatus: rep.status,
+                               });
+                               const title = rep.projectName || rep.workerName || 'Rendición sin proyecto';
+                               const metaParts = [
+                                 formatIsoDateToDashDdMmYyyy(rep.submissionDate),
+                                 `${totals.itemCount} doc(s)`,
+                                 photos.length > 0 ? `${photos.length} foto(s)` : '',
+                                 rep.sentToEmail ? `Para ${rep.sentToEmail}` : '',
+                               ].filter(Boolean);
+                               return `
+                                 <div class="card exp-report-card">
+                                   <div class="row-between" style="gap:10px;align-items:center;">
+                                     <div class="exp-report-body" data-exp-action="open-report" data-report-id="${esc(rep.id)}">
+                                       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                         <span style="font-weight:800;font-size:15px;">${esc(title)}</span>
+                                         ${disp.status === 'NONE' ? `<span class="badge badge-amber">Borrador</span>` : ''}
+                                         ${linkedAuth ? authBadgeHtml(linkedAuth.status) : ''}
+                                       </div>
+                                       <div class="muted" style="font-size:12px;margin-top:3px;">${esc(metaParts.join(' · '))}</div>
+                                       <div class="exp-report-amount">${esc(formatClpCurrency(totals.totalAmount))}</div>
+                                     </div>
+                                     <button type="button" class="btn btn-danger exp-icon-btn-44" data-exp-action="delete-report" data-report-id="${esc(
+                                       rep.id
+                                     )}" aria-label="Eliminar rendición" title="Eliminar rendición">🗑️</button>
+                                   </div>
+                                   ${renderDispatchStatusHtml(disp)}
+                                 </div>`;
+                             })
+                             .join('')}
+                         </div>`
+                  }
+                `
         }
       </div>
     `;
   }
 
+  const effectiveAuth = resolveEffectiveAuthorizationForReport(editing, authorizations);
+  const isApprovedAndDebited = effectiveAuth?.status === 'APROBADA' && !!effectiveAuth?.walletDebited;
+  const walletBalanceNow = Math.max(0, Number(wallet.balanceClp) || 0);
+  const autoAdvanceAmount = isApprovedAndDebited
+    ? Math.max(0, Number(editing.advanceAmount) || 0)
+    : walletBalanceNow;
+  if (!isApprovedAndDebited && editing.advanceAmount !== autoAdvanceAmount) {
+    editing.advanceAmount = autoAdvanceAmount;
+  }
   const totals = computeExpenseReportTotals(editing);
+  const walletApp = computeWalletApplication(autoAdvanceAmount, totals.totalAmount);
   const activeProjects = activeProjectsOf(state);
   const selectedProj =
     activeProjects.find((p) => p.id === editing.projectId) ||
@@ -908,7 +946,6 @@ export function renderExpenseReportsView(state) {
     normalizeEmail(state.expenseSelectedSuperiorEmail || editing.approverEmail || '') ||
     superiorResolution.candidates[0]?.email ||
     '';
-  const effectiveAuth = resolveEffectiveAuthorizationForReport(editing, authorizations);
   const reportPhotos = getReportPhotos(state, editing);
   const maxCorrelative = Math.max(editing.items.length, 1) + 1;
   const selectedCorrelative = Math.max(
@@ -1005,16 +1042,28 @@ export function renderExpenseReportsView(state) {
               <input id="exp-f-periodTo" type="date" class="input" data-exp-field="periodTo" value="${esc(editing.periodTo)}" />
             </div>
           </div>
-          <div class="exp-grid-2">
-            <div class="field">
-              <label for="exp-f-submissionDate">Fecha de rendición</label>
-              <input id="exp-f-submissionDate" type="date" class="input" data-exp-field="submissionDate" value="${esc(editing.submissionDate)}" />
+          <div class="field">
+            <label for="exp-f-submissionDate">Fecha de rendición</label>
+            <input id="exp-f-submissionDate" type="date" class="input" data-exp-field="submissionDate" value="${esc(editing.submissionDate)}" />
+          </div>
+          <div class="wallet-auto-apply-card">
+            <div class="row-between" style="gap:8px;">
+              <div>
+                <div style="font-weight:800;font-size:13px;">💼 Aplicación automática de Billetera</div>
+                <div class="muted" style="font-size:11.5px;">${
+                  isApprovedAndDebited
+                    ? 'Rendición aprobada: saldo descontado de tu billetera.'
+                    : 'Se carga automáticamente desde tu saldo disponible y se descuenta solo al aprobar.'
+                }</div>
+              </div>
+              <strong style="font-size:14.5px;color:var(--primary);">${esc(formatClpCurrency(walletApp.walletBalanceBefore))}</strong>
             </div>
-            <div class="field">
-              <label for="exp-f-advanceAmount">Anticipo recibido ($)</label>
-              <input id="exp-f-advanceAmount" type="number" inputmode="numeric" min="0" step="1" class="input" data-exp-field="advanceAmount" value="${
-                editing.advanceAmount > 0 ? Math.round(editing.advanceAmount) : ''
-              }" placeholder="0" />
+            <div class="wallet-auto-apply-rows">
+              <div><span>Descuento proyectado:</span><strong>${esc(formatClpCurrency(walletApp.appliedFromWallet))}</strong></div>
+              <div>
+                <span>${walletApp.reimbursableDifference > 0 ? 'A reembolsar al trabajador:' : 'Saldo restante en billetera:'}</span>
+                <strong>${esc(formatClpCurrency(walletApp.reimbursableDifference > 0 ? walletApp.reimbursableDifference : walletApp.remainingWalletBalance))}</strong>
+              </div>
             </div>
           </div>
         </div>
@@ -1298,15 +1347,39 @@ export function renderExpenseReportsView(state) {
               )}</strong></div>`
             : ''
         }
-        <div class="exp-grid-2" style="margin-bottom:8px;">
-          <button type="button" class="btn btn-secondary" data-exp-action="save-draft">💾 Guardar</button>
-          <button type="button" class="btn btn-tonal" data-exp-action="export-excel">📊 ${
-            ios ? 'Excel / Compartir' : 'Generar Excel'
-          }</button>
-        </div>
-        <button type="button" class="btn btn-primary btn-block" data-exp-action="send-email">✉️ Enviar por correo${
-          reportPhotos.length > 0 ? ` (Excel + ${reportPhotos.length} foto${reportPhotos.length === 1 ? '' : 's'})` : ''
-        }</button>
+        ${(() => {
+          const disp = editing.id
+            ? resolveEffectiveDispatchDisplay({
+                sourceRecordId: editing.id,
+                docType: 'RENDICION',
+                outboxItems: state.outboxDispatches || [],
+                serverDispatches: state.serverEmailDispatches || [],
+                legacySentAtMillis: editing.sentAtMillis,
+                legacyStatus: editing.status,
+              })
+            : { status: 'NONE' };
+          const locked = disp.status === 'ENVIANDO' || disp.status === 'EN_COLA';
+          return `
+            ${renderDispatchStatusHtml(disp)}
+            <div class="exp-grid-2" style="margin-top:${disp.status !== 'NONE' ? '10px' : '0'};margin-bottom:8px;">
+              <button type="button" class="btn btn-secondary" data-exp-action="save-draft">💾 Guardar</button>
+              <button type="button" class="btn btn-tonal" data-exp-action="export-excel">📊 ${
+                ios ? 'Excel / Compartir' : 'Generar Excel'
+              }</button>
+            </div>
+            <button type="button" class="btn btn-primary btn-block" data-exp-action="send-email" ${
+              locked ? 'disabled' : ''
+            }>${
+              disp.status === 'ENVIANDO'
+                ? 'Enviando rendición...'
+                : disp.status === 'EN_COLA'
+                  ? 'En cola (sin señal)'
+                  : `✉️ Enviar rendición${
+                      reportPhotos.length > 0 ? ` (Excel + ${reportPhotos.length} foto${reportPhotos.length === 1 ? '' : 's'})` : ''
+                    }`
+            }</button>
+          `;
+        })()}
       </div>
     </div>
   `;
@@ -1634,14 +1707,60 @@ function openExpenseItemModal(state, setState, existingItem = null) {
 }
 
 function openPlatinumSettingsModal(state) {
-  const cur = state.workspaceExpenseSettings || {};
+  const cur = normalizeWorkspaceExpenseSettings(state.workspaceExpenseSettings);
   const showDocChecked = cur.showDocNumberInForm !== false;
+  const adminSuggestions = (state.workerProfiles || [])
+    .filter((wp) => {
+      const em = normalizeEmail(wp?.email);
+      const role = String(wp?.role || '').toUpperCase();
+      return em && em.includes('@') && (role === 'ADMIN' || role === 'OWNER');
+    })
+    .sort((a, b) => String(a.displayName || a.email).localeCompare(String(b.displayName || b.email)));
+
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
-      <div class="muted" style="font-size:12.5px;">Exclusivo Administrativo Platinum. El correo destino y la visibilidad de campos aplican a todos los usuarios.</div>
+      <div class="muted" style="font-size:12.5px;">Exclusivo Administrativo Platinum. Configura destinatarios, campos del formulario y correos corporativos del flujo de anticipos.</div>
       <div class="field" style="margin-bottom:0;">
-        <label for="exp-cfg-to">Correo destino por defecto</label>
+        <label for="exp-cfg-to">Correo destino por defecto (Rendiciones)</label>
         <input type="email" class="input" id="exp-cfg-to" value="${esc(cur.defaultRecipientEmail || '')}" maxlength="160" placeholder="rendiciones@empresa.cl" />
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <label for="exp-cfg-fin">Correo Jefa de Finanzas (Bandeja Especial)</label>
+        <input type="email" class="input" id="exp-cfg-fin" value="${esc(cur.financeHeadEmail || '')}" maxlength="120" placeholder="eyubith.solano@core-tec.cl" />
+        ${
+          adminSuggestions.length > 0
+            ? `<div class="chips-scroll" style="margin-top:6px;">
+                ${adminSuggestions
+                  .slice(0, 8)
+                  .map(
+                    (wp) =>
+                      `<button type="button" class="chip" data-cfg-pick-fin="${esc(normalizeEmail(wp.email))}">${esc(
+                        wp.displayName || wp.email
+                      )}</button>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <label for="exp-cfg-acc">Correo Jefa de Contabilidad (Bandeja Especial)</label>
+        <input type="email" class="input" id="exp-cfg-acc" value="${esc(cur.accountingHeadEmail || '')}" maxlength="120" placeholder="jocelyn.nunez@core-tec.cl" />
+        ${
+          adminSuggestions.length > 0
+            ? `<div class="chips-scroll" style="margin-top:6px;">
+                ${adminSuggestions
+                  .slice(0, 8)
+                  .map(
+                    (wp) =>
+                      `<button type="button" class="chip" data-cfg-pick-acc="${esc(normalizeEmail(wp.email))}">${esc(
+                        wp.displayName || wp.email
+                      )}</button>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
       </div>
       <label class="exp-toggle-card">
         <input type="checkbox" id="exp-cfg-show-docnum" ${showDocChecked ? 'checked' : ''} />
@@ -1666,6 +1785,18 @@ function openPlatinumSettingsModal(state) {
   `;
 
   openModal('⚙️ Configuración de rendiciones', bodyHtml, (body, close) => {
+    const finInput = body.querySelector('#exp-cfg-fin');
+    const accInput = body.querySelector('#exp-cfg-acc');
+    body.querySelectorAll('[data-cfg-pick-fin]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (finInput) finInput.value = btn.dataset.cfgPickFin || '';
+      });
+    });
+    body.querySelectorAll('[data-cfg-pick-acc]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (accInput) accInput.value = btn.dataset.cfgPickAcc || '';
+      });
+    });
     body.querySelector('#exp-cfg-cancel')?.addEventListener('click', close);
     const saveBtn = body.querySelector('#exp-cfg-save');
     saveBtn?.addEventListener('click', async () => {
@@ -1678,10 +1809,12 @@ function openPlatinumSettingsModal(state) {
             defaultCcEmails: body.querySelector('#exp-cfg-cc').value.trim(),
             defaultSubjectPrefix: body.querySelector('#exp-cfg-prefix').value.trim(),
             showDocNumberInForm: !!body.querySelector('#exp-cfg-show-docnum').checked,
+            financeHeadEmail: normalizeEmail(finInput?.value || ''),
+            accountingHeadEmail: normalizeEmail(accInput?.value || ''),
           },
           activeProjectsOf(state)
         );
-        showToast('Configuración de rendiciones guardada');
+        showToast('Configuración de rendiciones y bandejas guardada');
         close();
       } catch (err) {
         saveBtn.disabled = false;
@@ -1745,63 +1878,51 @@ async function persistDraftWithProfile(state, setState, report, { silent = false
   return updated;
 }
 
-function openSendEmailModal(state, setState, report) {
+function openDirectSendRendicionModal(state, setState, report) {
   const settings = state.workspaceExpenseSettings || {};
   const sigUrl = report.includeSignature ? state.userExpenseProfile?.signatureDataUrl || '' : '';
   const effectiveAuth = resolveEffectiveAuthorizationForReport(report, state.expenseAuthorizations || []);
   const photos = getReportPhotos(state, report).map(materializeStoredPhoto).filter(Boolean);
-  const photoFiles = photos.map((p) => p.file).filter(Boolean);
-  const fileName = defaultExpenseReportFileName(report);
+  const photoBlobs = photos
+    .map((p, idx) => ({
+      fileName: p.fileName || `Comprobante_${idx + 1}.jpg`,
+      blob: p.file,
+    }))
+    .filter((p) => p.blob);
+  const prebuiltExcel = buildExpenseReportExcelFile(report, sigUrl, effectiveAuth);
+  const fileName = prebuiltExcel.fileName || defaultExpenseReportFileName(report);
   const totals = computeExpenseReportTotals(report);
+  const totalBytes =
+    (Number(prebuiltExcel.blob?.size) || 0) +
+    photoBlobs.reduce((acc, p) => acc + (Number(p.blob?.size) || 0), 0);
+  const totalMbLabel = `${(totalBytes / (1024 * 1024)).toFixed(2)} MB`;
+
   const initTo = settings.defaultRecipientEmail || report.sentToEmail || '';
   const initCc = settings.defaultCcEmails || '';
   const initSubj = buildExpenseReportEmailSubject(report, settings.defaultSubjectPrefix);
   const initBody = buildExpenseReportEmailBody(report);
-  const ios = isIosDevice();
-
-  // Pre-build Excel File synchronously before user tap so iOS Safari transient activation is never consumed before navigator.share()
-  const prebuiltExcel = buildExpenseReportExcelFile(report, sigUrl, effectiveAuth);
-  const sharePrep = prepareShareableExpenseFiles(prebuiltExcel, photoFiles);
-  const canWebShareFiles = sharePrep.canShare;
+  const workerEmail = normalizeEmail(state.userEmail);
 
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
       <div class="exp-ios-share-banner">
         <div style="font-weight:800;font-size:13px;">📎 ${esc(fileName)}${
-          photoFiles.length > 0 ? ` + ${photoFiles.length} foto(s)` : ''
-        }</div>
+          photoBlobs.length > 0 ? ` + ${photoBlobs.length} foto(s)` : ''
+        } (${esc(totalMbLabel)})</div>
         <div style="font-size:12px;margin-top:2px;">${totals.itemCount} doc(s) · ${esc(formatClpCurrency(totals.totalAmount))} · ${
           sigUrl ? 'Con firma' : 'Sin firma'
         }</div>
-        <div style="font-size:11.5px;opacity:0.9;margin-top:4px;">${
-          canWebShareFiles
-            ? 'Usa "Enviar con App + adjuntos" para adjuntar el Excel' +
-              (photoFiles.length > 0 ? ' y tus fotos' : '') +
-              ' directo en Gmail, Outlook o Mail (el texto y destino se copian al portapapeles si hace falta).'
-            : 'Al abrir una App o versión Web se descargará el Excel' +
-              (photoFiles.length > 0 ? ' y tus fotos numeradas' : '') +
-              ' para adjuntarlos en el correo.'
-        }</div>
+        <div style="font-size:11.5px;opacity:0.92;margin-top:4px;">
+          Envío directo sin salir de la app · Copia automática CC a <strong>${esc(workerEmail)}</strong>. Si estás sin señal, se guardará en tu equipo y saldrá apenas vuelva internet.
+        </div>
       </div>
 
-      ${
-        initTo
-          ? `<div class="exp-recipient-row">
-              <div style="min-width:0;flex:1;">
-                <div class="muted" style="font-size:11px;">Correo destino configurado</div>
-                <div style="font-size:12.5px;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(initTo)}</div>
-              </div>
-              <button type="button" class="btn btn-secondary btn-sm" id="exp-mail-copy-to">📋 Copiar</button>
-            </div>`
-          : ''
-      }
-
       <div class="field" style="margin-bottom:0;">
-        <label for="exp-mail-to">Para (correo destino)</label>
-        <input type="email" class="input" id="exp-mail-to" value="${esc(initTo)}" placeholder="contabilidad@empresa.cl" />
+        <label for="exp-mail-to">Para (Finanzas / Destino)</label>
+        <input type="email" class="input" id="exp-mail-to" value="${esc(initTo)}" placeholder="finanzas@empresa.cl" />
       </div>
       <div class="field" style="margin-bottom:0;">
-        <label for="exp-mail-cc">CC (opcional)</label>
+        <label for="exp-mail-cc">CC adicional (opcional)</label>
         <input type="text" class="input" id="exp-mail-cc" value="${esc(initCc)}" placeholder="supervisor@empresa.cl" />
       </div>
       <div class="field" style="margin-bottom:0;">
@@ -1809,155 +1930,92 @@ function openSendEmailModal(state, setState, report) {
         <input type="text" class="input" id="exp-mail-subject" value="${esc(initSubj)}" />
       </div>
       <div class="field" style="margin-bottom:0;">
-        <label for="exp-mail-body">Mensaje</label>
-        <textarea class="textarea" id="exp-mail-body" rows="4">${esc(initBody)}</textarea>
-      </div>
-
-      ${
-        canWebShareFiles
-          ? `<button type="button" class="btn btn-primary btn-block" id="exp-mail-share">📤 Enviar con App + adjuntos${
-              photoFiles.length > 0 ? ` (${sharePrep.files.length} archivos)` : ' (Excel)'
-            }</button>`
-          : ''
-      }
-      <button type="button" class="btn ${canWebShareFiles ? 'btn-tonal' : 'btn-primary'} btn-block" id="exp-mail-gmail-app">📧 App Gmail (iPhone / Android)</button>
-      <button type="button" class="btn btn-tonal btn-block" id="exp-mail-outlook-app">📨 App Outlook (iPhone / Android)</button>
-      <button type="button" class="btn btn-secondary btn-block" id="exp-mail-default">✉️ App de correo predeterminada</button>
-
-      <div class="muted" style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;margin-top:4px;text-align:center;">Versiones Web (navegador)</div>
-      <div class="exp-grid-2">
-        <button type="button" class="btn btn-secondary btn-sm" id="exp-mail-gmail">🌐 Gmail Web</button>
-        <button type="button" class="btn btn-secondary btn-sm" id="exp-mail-outlook">🌐 Outlook Web</button>
+        <label for="exp-mail-body">Observación / Detalle</label>
+        <textarea class="textarea" id="exp-mail-body" rows="3">${esc(initBody)}</textarea>
       </div>
 
       <div class="modal-sticky-actions">
-        <button type="button" class="btn btn-secondary btn-block" id="exp-mail-close">Cerrar</button>
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="exp-mail-close">Cancelar</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="exp-mail-send-direct">✉️ Enviar rendición</button>
       </div>
     </div>
   `;
 
-  openModal('✉️ Enviar rendición por correo', bodyHtml, (body, close) => {
+  openModal('✉️ Enviar rendición de cuentas', bodyHtml, (body, close) => {
     body.querySelector('#exp-mail-close')?.addEventListener('click', close);
-
-    body.querySelector('#exp-mail-copy-to')?.addEventListener('click', () => {
-      const email = body.querySelector('#exp-mail-to')?.value.trim() || initTo;
-      if (!email) return;
-      try {
-        navigator.clipboard?.writeText(email).then(
-          () => showToast(`Correo copiado: ${email}`),
-          () => showToast('Copia el correo manualmente desde el campo "Para"')
-        );
-      } catch {
-        showToast('Copia el correo manualmente desde el campo "Para"');
-      }
-    });
-
-    async function handleSend(targetMode) {
+    const sendBtn = body.querySelector('#exp-mail-send-direct');
+    sendBtn?.addEventListener('click', async () => {
       const to = body.querySelector('#exp-mail-to').value.trim();
       const cc = body.querySelector('#exp-mail-cc').value.trim();
       const subject = body.querySelector('#exp-mail-subject').value.trim();
       const msgBody = body.querySelector('#exp-mail-body').value.trim();
-
-      if (targetMode === 'share') {
-        const shareHeader = [
-          to ? `Para: ${to}` : '',
-          cc ? `CC: ${cc}` : '',
-        ].filter(Boolean).join('\n');
-        const fullText = shareHeader ? `${shareHeader}\n\n${msgBody}` : msgBody;
-        // Best-effort clipboard copy so if Android strips text alongside files, user can paste Para/Mensaje immediately
-        try { navigator.clipboard?.writeText(fullText || to).catch(() => {}); } catch {}
-
-        // CRITICAL: On Android, omit `text` when sharing `files` so Gmail/Outlook App receives EXTRA_STREAM attachments instead of text-only!
-        let shared = false;
-        let cancelled = false;
-        const sharePayloads = ios
-          ? [
-              { files: sharePrep.files, title: subject || prebuiltExcel.fileName, text: fullText },
-              { files: sharePrep.files, title: subject || prebuiltExcel.fileName },
-              { files: sharePrep.files },
-            ]
-          : [
-              { files: sharePrep.files, title: subject || prebuiltExcel.fileName },
-              { files: sharePrep.files },
-            ];
-
-        for (const payload of sharePayloads) {
-          try {
-            await navigator.share(payload);
-            shared = true;
-            break;
-          } catch (err) {
-            if (err?.name === 'AbortError') {
-              cancelled = true;
-              break;
-            }
-          }
-        }
-        if (cancelled) return;
-        if (!shared) {
-          triggerFileDownload(prebuiltExcel.blob, prebuiltExcel.fileName);
-          for (const pf of photoFiles) triggerFileDownload(pf, pf.name);
-          showToast('Archivos descargados para adjuntar en tu correo');
-        }
-      } else {
-        // Trigger file downloads on non-iOS (or web composers) before launching composer URL
-        if (!ios || targetMode === 'gmail' || targetMode === 'outlook') {
-          triggerFileDownload(prebuiltExcel.blob, prebuiltExcel.fileName);
-          if (!ios) {
-            for (const pf of photoFiles) {
-              triggerFileDownload(pf, pf.name);
-            }
-          }
-        }
-        const urls = buildMailComposerUrls({ to, cc, subject, body: msgBody });
-        if (targetMode === 'gmail-app') {
-          window.location.href = urls.gmailAppUrl;
-        } else if (targetMode === 'outlook-app') {
-          window.location.href = urls.outlookAppUrl;
-        } else if (targetMode === 'gmail') {
-          window.open(urls.gmailUrl, '_blank', 'noopener');
-        } else if (targetMode === 'outlook') {
-          window.open(urls.outlookUrl, '_blank', 'noopener');
-        } else {
-          window.location.href = urls.mailtoUrl;
-        }
+      if (!to || !to.includes('@')) {
+        return showToast('Ingresa un correo destino válido');
       }
-
+      sendBtn.disabled = true;
       try {
-        await persistDraftWithProfile(
+        const savedReport = await persistDraftWithProfile(
           state,
           setState,
-          {
-            ...report,
-            status: 'ENVIADA',
-            sentToEmail: to,
-            sentAtMillis: Date.now(),
-          },
+          { ...report, sentToEmail: to },
           { silent: true }
         );
-        showToast(
-          targetMode === 'share'
-            ? 'Rendición compartida (detalle copiado por si necesitas pegarlo)'
-            : 'Correo abierto y planilla descargada'
-        );
+        const dispatchId = generateUniqueDispatchId('RENDICION');
+        await enqueueDispatchItem({
+          idRendicion: dispatchId,
+          docType: 'RENDICION',
+          sourceRecordId: savedReport.id,
+          requesterUid: state.userUid || '',
+          nombreTrabajador: savedReport.workerName || state.userDisplayName || workerEmail,
+          correoTrabajador: workerEmail,
+          proyecto: savedReport.projectName || 'General',
+          correoDestino: to,
+          ccEmails: cc,
+          asunto: subject,
+          resumen: {
+            workerRut: savedReport.workerRut || '',
+            workerRole: savedReport.workerRole || '',
+            periodFrom: savedReport.periodFrom || '',
+            periodTo: savedReport.periodTo || '',
+            submissionDate: savedReport.submissionDate || '',
+            advanceAmount: totals.advanceAmount,
+            totalAmount: totals.totalAmount,
+            differenceAmount: totals.differenceAmount,
+            differenceLabel: totals.differenceLabel,
+            itemCount: totals.itemCount,
+            items: (savedReport.items || []).slice(0, 60),
+            message: msgBody,
+          },
+          excelFileName: fileName,
+          excelBlob: prebuiltExcel.blob,
+          fotos: photoBlobs,
+        });
+        const items = await idbGetAllOutboxItems();
+        setState({ outboxDispatches: items });
         close();
-      } catch {
-        close();
+        if (!isDeviceOnline()) {
+          showToast(OFFLINE_SAVED_NOTICE);
+        } else {
+          showToast(`Enviando rendición ${dispatchId} en segundo plano…`);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('avance:process-email-outbox'));
+          }
+        }
+      } catch (err) {
+        sendBtn.disabled = false;
+        showToast(err?.message || 'No se pudo preparar el envío de la rendición');
       }
-    }
-
-    body.querySelector('#exp-mail-share')?.addEventListener('click', () => handleSend('share'));
-    body.querySelector('#exp-mail-gmail-app')?.addEventListener('click', () => handleSend('gmail-app'));
-    body.querySelector('#exp-mail-outlook-app')?.addEventListener('click', () => handleSend('outlook-app'));
-    body.querySelector('#exp-mail-default')?.addEventListener('click', () => handleSend('mailto'));
-    body.querySelector('#exp-mail-gmail')?.addEventListener('click', () => handleSend('gmail'));
-    body.querySelector('#exp-mail-outlook')?.addEventListener('click', () => handleSend('outlook'));
+    });
   });
 }
 
 export function bindExpenseReportsEvents(root, state, setState) {
-  // Hydrate persistent photos from IndexedDB + Firestore without blocking render or stealing focus
+  // Hydrate persistent photos & initialize $0 wallet safely without blocking render
   queueMicrotask(() => {
+    if (state.userUid && state.userEmail && initializedWalletUid !== state.userUid) {
+      initializedWalletUid = state.userUid;
+      ensureZeroExpenseWalletInitialized(state.userUid, state.userEmail).catch(() => {});
+    }
     const activeRep = state.editingExpenseReport;
     if (activeRep?.id) {
       if (!(activeRep.id in (state.expenseReceiptPhotosByReport || {}))) {
@@ -1970,6 +2028,74 @@ export function bindExpenseReportsEvents(root, state, setState) {
         }
       }
     }
+  });
+
+  root.querySelectorAll('[data-exp-subtab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sub = btn.dataset.expSubtab || 'wallet';
+      setState({ expenseSubTab: sub });
+    });
+  });
+
+  if (state.capabilities?.isPlatinumEffective) {
+    bindExpenseDemoEvents(root, state, setState);
+  }
+
+  root.querySelectorAll('[data-dispatch-retry]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!isDeviceOnline()) {
+        showToast(OFFLINE_SAVED_NOTICE);
+        return;
+      }
+      showToast('Reintentando envío en segundo plano…');
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('avance:process-email-outbox'));
+      }
+    });
+  });
+
+  root.querySelectorAll('[data-adv-action]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const act = btn.dataset.advAction;
+      const advId = btn.dataset.advId || '';
+      const adv = (state.expenseAdvances || []).find((a) => a.id === advId) || null;
+      if (act === 'open-new-advance') {
+        openAdvanceRequestModal(state, setState, null);
+      } else if (act === 'resubmit-advance' && adv) {
+        openAdvanceRequestModal(state, setState, adv);
+      } else if (act === 'open-wallet-ledger') {
+        openWalletLedgerModal(state.expenseWallet, state.expenseWalletTransactions || []);
+      } else if (act === 'ack-rejection' && advId) {
+        try {
+          await acknowledgeAdvanceRejection(advId);
+          showToast('Notificación marcada como leída');
+        } catch (err) {
+          showToast(err?.message || 'No se pudo marcar como leída');
+        }
+      } else if (act === 'review-sup-advance' && adv) {
+        openAdvanceReviewModal('supervisor', state, adv, setState);
+      } else if (act === 'send-to-finance' && adv) {
+        openDirectSendAdvanceModal('finance', state, setState, adv);
+      } else if (act === 'review-fin-advance' && adv) {
+        openAdvanceReviewModal('finance', state, adv, setState);
+      } else if (act === 'send-to-accounting' && adv) {
+        openDirectSendAdvanceModal('accounting', state, setState, adv);
+      } else if (act === 'review-acc-advance' && adv) {
+        openAdvanceReviewModal('accounting', state, adv, setState);
+      } else if (act === 'export-advance-excel' && adv) {
+        const bundle = buildExpenseAdvanceExcelFile(adv);
+        if (isIosDevice() && canShareFilesWithNavigator([bundle.file])) {
+          try {
+            await navigator.share({ files: [bundle.file], title: bundle.fileName });
+            return;
+          } catch (err) {
+            if (err?.name === 'AbortError') return;
+          }
+        }
+        triggerFileDownload(bundle.blob, bundle.fileName);
+        showToast('Excel de solicitud de anticipo descargado');
+      }
+    });
   });
 
   root.querySelectorAll('[data-exp-field]').forEach((el) => {
@@ -2268,10 +2394,8 @@ export function bindExpenseReportsEvents(root, state, setState) {
       } else if (action === 'send-email') {
         const cur = state.editingExpenseReport;
         if (!cur) return;
-        // Open modal immediately using normalized draft, and persist in background so iPhone tap feels instant
         const snapshot = normalizeExpenseReport(cur, cur.id);
-        openSendEmailModal(state, setState, snapshot);
-        persistDraftWithProfile(state, setState, snapshot, { silent: true }).catch(() => {});
+        openDirectSendRendicionModal(state, setState, snapshot);
       }
     });
   });

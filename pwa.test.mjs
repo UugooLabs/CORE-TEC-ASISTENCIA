@@ -43,6 +43,15 @@ import {
   sortHoistTasksBySecondDateDesc,
 } from './public/js/models.js';
 import {
+  CLIENT_STORAGE_THRESHOLD_BYTES,
+  OFFLINE_SAVED_NOTICE,
+  formatDispatchDateTimeExact,
+  generateUniqueDispatchId,
+  renderDispatchStatusHtml,
+  resolveEffectiveDispatchDisplay,
+  shouldUseStorageFallback,
+} from './public/js/outbox-dispatch.js';
+import {
   buildExpenseReportWorkbookUint8Array,
   decodePngDataUrlToBytes,
 } from './public/js/expense-report-excel.js';
@@ -4663,7 +4672,7 @@ test('Expense Report enhancements: Platinum docNumber toggle, superior resolutio
   assert.ok(webExpenses.includes('stampReceiptPhotoCornerBadge'));
   assert.ok(webExpenses.includes('openAuthorizationReviewModal'));
   assert.ok(webExpenses.includes('showDocNumberInForm'));
-  assert.ok(androidDialogs.includes('ACTION_SEND_MULTIPLE'));
+  assert.ok(androidDialogs.includes('DirectSendExpenseEmailDialog'));
   assert.ok(androidDialogs.includes('showDocNumberInForm'));
   assert.ok(androidDialogs.includes('ExpenseAuthorizationReviewDialog'));
   assert.ok(androidPhotoHelper.includes('stampCorrelativeCornerBadge'));
@@ -4680,7 +4689,7 @@ test('Expense Report enhancements: Platinum docNumber toggle, superior resolutio
   assert.ok(webExpenses.includes("imageOrientation: 'from-image'"));
   assert.ok(webExpenses.includes('buildExpenseReportExcelFile'));
   assert.ok(webExpenses.includes('data-exp-action="save-photo"'));
-  assert.ok(webExpenses.includes('exp-mail-copy-to'));
+  assert.ok(webExpenses.includes('exp-mail-send-direct'));
 
   const cssSrc = read('public', 'styles.css');
   assert.ok(cssSrc.includes('.exp-hero'));
@@ -4785,24 +4794,13 @@ test('Expense Report stability & fixes: resend deduplication, persistent photos,
   // Anticipo recibido updates Hero KPI DOM in-place without setState re-render
   assert.ok(webExpenses.includes('data-exp-hero-advance'));
   assert.ok(webExpenses.includes('data-exp-hero-diff-val'));
-  assert.ok(androidScreen.includes('expense_advance_input'));
+  assert.ok(androidScreen.includes('WalletAutoApplyCard') || androidScreen.includes('expense_advance_input'));
 
-  // App-first email ordering, navigator.share file attachment safety (omit text on Android), valid Gmail/Outlook Web URLs
-  assert.ok(webExpenses.includes('prepareShareableExpenseFiles'));
-  assert.ok(webExpenses.includes('mail.google.com/mail/u/0/?fs=1&tf=cm&source=mailto'));
-  assert.ok(webExpenses.includes('outlook.office.com/mail/deeplink/compose'));
-  assert.ok(webExpenses.includes('intent:${mailtoSsp}#Intent;scheme=mailto'));
-  assert.ok(
-    webExpenses.indexOf('id="exp-mail-gmail-app"') < webExpenses.indexOf('id="exp-mail-gmail"'),
-    'Native Gmail App must appear before Gmail Web'
-  );
-  assert.ok(
-    webExpenses.indexOf('id="exp-mail-outlook-app"') < webExpenses.indexOf('id="exp-mail-outlook"'),
-    'Native Outlook App must appear before Outlook Web'
-  );
-
-  // SW v57 bumped & v56 assertion updated
-  assert.ok(swSrc.includes('avance-wtg-pwa-v57'));
+  // Integrated background Resend outbox replaces manual Gmail/Outlook mailto launchers
+  assert.ok(webExpenses.includes('openDirectSendRendicionModal'));
+  assert.ok(webExpenses.includes('enqueueDispatchItem'));
+  assert.ok(!webExpenses.includes('mailto:'));
+  assert.ok(swSrc.includes('avance-wtg-pwa-v63'));
 });
 
 test('Platinum expense section global/per-user visibility & APK update notification disable toggle', async () => {
@@ -4868,8 +4866,8 @@ test('Platinum expense section global/per-user visibility & APK update notificat
   assert.ok(profJs.includes('renderExpenseVisibilitySettingsCard'));
   assert.ok(profJs.includes('openExpenseVisibilitySettingsModal'));
   assert.ok(profJs.includes('toggle-app-release-notifications'));
-  assert.ok(profJs.includes('isExpenseSectionVisibleForUser(state.workspaceExpenseSettings, state.userEmail)'));
-  assert.ok(appJs.includes('state.showExpenseReportsView && expenseSectionVisible'));
+  assert.ok(profJs.includes('canAccessExpenseModuleForUser(state.workspaceExpenseSettings, state.userEmail)'));
+  assert.ok(appJs.includes("(state.activeTab === 'expenses' || state.showExpenseReportsView) && expenseModuleEnabled"));
   assert.ok(repoJs.includes('setWorkspaceAppReleaseNotificationsEnabled'));
   assert.ok(profKt.includes('ExpenseVisibilitySettingsCard'));
   assert.ok(profKt.includes('toggle_app_release_notifications_button'));
@@ -4879,6 +4877,624 @@ test('Platinum expense section global/per-user visibility & APK update notificat
   assert.ok(vmKt.includes('saveWorkspaceExpenseVisibilitySettings'));
   assert.ok(rules.includes('expenseSectionEnabled') && rules.includes('expenseEnabledByUser') && rules.includes('notificationsEnabled'));
 });
+
+test('Modo Avanzado Bitacora CT-MAN-002: 26 codes, 0.25h snapping, Sec 11.1 OT rules, Classic sync, Hoja Ingreso Excel & Platinum-only gate', async () => {
+  const {
+    BITACORA_CODES,
+    applySection11TransferOtRules,
+    buildBitacoraTemplateSegments,
+    computeBitacoraDayTotals,
+    computeClassicAttendanceSyncSummary,
+    nextContextualActionsFor,
+    snapHhMmToQuarterHour,
+    stepQuarterHour,
+  } = await import('./public/js/bitacora-models.js');
+  const { buildBitacoraWorkbookUint8Array } = await import('./public/js/bitacora-excel.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  assert.equal(BITACORA_CODES.length, 26);
+  assert.equal(snapHhMmToQuarterHour('08:34'), '08:30');
+  assert.equal(snapHhMmToQuarterHour('08:39'), '08:45');
+  assert.equal(stepQuarterHour('08:45', 1), '09:00');
+  assert.equal(stepQuarterHour('08:45', -1), '08:30');
+
+  // Section 11.1 OT assignment across 2 turbines
+  const resolved = applySection11TransferOtRules([
+    { id: '1', activityCode: '1000', startTime: '08:00', endTime: '08:30' },
+    { id: '2', activityCode: '1010', startTime: '08:30', endTime: '09:00' },
+    { id: '3', activityCode: '1100', wtg: 'WTG 05', ot: 'OT-A', startTime: '09:00', endTime: '12:00' },
+    { id: '4', activityCode: '1010', startTime: '12:00', endTime: '12:30' },
+    { id: '5', activityCode: '1100', wtg: 'WTG 09', ot: 'OT-B', startTime: '12:30', endTime: '16:30' },
+    { id: '6', activityCode: '1900', startTime: '16:30', endTime: '17:00' },
+  ]);
+  assert.equal(resolved[0].ot, 'OT-A');
+  assert.equal(resolved[1].ot, 'OT-A');
+  assert.equal(resolved[3].ot, 'OT-B');
+  assert.equal(resolved[5].wtg, 'WTG 09');
+  assert.equal(resolved[5].ot, 'OT-B');
+
+  // Templates & 4100 lunch exclusion + Classic Sync
+  const stdSegs = buildBitacoraTemplateSegments({
+    templateId: 'STANDARD_1_WTG',
+    projectId: 'p_cur',
+    projectName: 'Cururos Polipasto',
+    wtg1: 'WTG 23',
+    ot1: '51662196',
+  });
+  const totals = computeBitacoraDayTotals(stdSegs);
+  assert.equal(totals.effectiveMinutes, 8 * 60);
+  assert.equal(totals.lunchMinutes, 60);
+  assert.equal(totals.isOverStandard8h, false);
+
+  const classicSync = computeClassicAttendanceSyncSummary(stdSegs, 'p_cur');
+  assert.equal(classicSync.entryTime, '08:00');
+  assert.equal(classicSync.lunchTime, '13:00');
+  assert.equal(classicSync.exitTime, '17:00');
+  assert.equal(classicSync.isOpenShift, false);
+  assert.equal(classicSync.workType, 'PROYECTO');
+
+  const bodegaSegs = buildBitacoraTemplateSegments({
+    templateId: 'BODEGA_BAD_WEATHER',
+    projectId: 'p_cur',
+    projectName: 'Bodega Central',
+  });
+  const bodegaTotals = computeBitacoraDayTotals(bodegaSegs);
+  assert.equal(bodegaTotals.isBodegaNoHeLocked, true);
+  assert.equal(computeClassicAttendanceSyncSummary(bodegaSegs, 'p_cur').workType, 'BODEGA');
+
+  // Deviation 1h45 / 2h00 alerts and state machine
+  const devTotals = computeBitacoraDayTotals([
+    { id: 'd1', activityCode: '1100', deviationCode: '0030', startTime: '09:00', endTime: '11:00' },
+  ]);
+  assert.equal(devTotals.deviationWarning1h45, true);
+  assert.equal(devTotals.deviationReached2hCap, true);
+  assert.equal(nextContextualActionsFor([{ id: 'x', activityCode: '1100', startTime: '09:00', isActive: true }]).length, 4);
+  assert.equal(nextContextualActionsFor([{ id: 'abs', activityCode: '3010', startTime: '08:00', endTime: '17:00' }]).length, 0);
+
+  // Second Excel Hoja Ingreso ZIP output
+  const xlsxBytes = buildBitacoraWorkbookUint8Array({
+    bitacoras: [
+      {
+        id: '2026-12-15_juan_acme_cl',
+        userEmail: 'juan@acme.cl',
+        userName: 'Juan Pérez',
+        dateKey: '2026-12-15',
+        displayDate: '15/12/2026',
+        monthKey: '2026-12',
+        primaryProjectName: 'Talinay Oriente',
+        primaryCostCenter: 'Talinay Oriente',
+        totalEffectiveMinutes: 480,
+        entries: stdSegs,
+      },
+    ],
+    monthKey: '2026-12',
+  });
+  assert.equal(xlsxBytes[0], 0x50);
+  assert.equal(xlsxBytes[1], 0x4b);
+  const xlsxText = Buffer.from(xlsxBytes).toString('utf8');
+  assert.ok(xlsxText.includes('Hoja Ingreso CT-MAN-002'));
+  assert.ok(xlsxText.includes('Resumen Mensual'));
+  assert.ok(xlsxText.includes('51662196'));
+
+  // Cross-platform Platinum-only gating & sync wiring checks
+  const webAtt = read('public', 'js', 'views-attendance.js');
+  const webRepo = read('public', 'js', 'repository.js');
+  const webBit = read('public', 'js', 'views-bitacora.js');
+  const androidAtt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceScreen.kt');
+  const androidVm = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectsViewModel.kt');
+  const rulesSrc = read('firestore.rules');
+
+  assert.ok(webAtt.includes('state.capabilities?.isPlatinumEffective'));
+  assert.ok(webAtt.includes('toggle-att-advanced-mode'));
+  assert.ok(webBit.includes('renderBitacoraAdvancedView') && webBit.includes('downloadBitacoraExcelWorkbook'));
+  assert.ok(webRepo.includes('saveDailyBitacoraAndSyncAttendance'));
+  assert.ok(androidAtt.includes('capabilities.isPlatinumEffective') && androidAtt.includes('attendance_advanced_mode_button'));
+  assert.ok(androidAtt.includes('BitacoraExcelExporter.writeWorkbookToCache'));
+  assert.ok(androidVm.includes('saveBitacoraSegmentsAndSyncClassic'));
+  assert.ok(rulesSrc.includes('match /attendanceBitacoras/{bitacoraId}'));
+});
+
+test('Modo Avanzado fix & UX: dot-free bitacoraDocId, pre-Ingreso classic card, post-Ingreso transformation & long red Salida button', async () => {
+  const {
+    bitacoraDocId,
+    initialActivityCodeForWorkType,
+  } = await import('./public/js/bitacora-models.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  // 1. Firestore rule isValidId forbids dots (.) — bitacoraDocId must strip dots & invalid chars
+  const docId = bitacoraDocId('2026-12-20', 'VictorHugo.Cayola@gmail.com');
+  assert.equal(docId.includes('.'), false);
+  assert.equal(docId.includes('@'), false);
+  assert.match(docId, /^[a-zA-Z0-9_-]+$/);
+  assert.equal(docId, '2026-12-20_victorhugo_cayola_gmail_com');
+
+  // 2. Initial activity code helper per workType & modality
+  assert.equal(initialActivityCodeForWorkType('PROYECTO', 'NORMAL'), '1000');
+  assert.equal(initialActivityCodeForWorkType('PROYECTO', 'STANDBY'), '4200');
+  assert.equal(initialActivityCodeForWorkType('BODEGA', 'NORMAL'), '2020');
+  assert.equal(initialActivityCodeForWorkType('VIAJE', 'NORMAL'), '2050');
+  assert.equal(initialActivityCodeForWorkType('CURSO', 'NORMAL'), '2040');
+  assert.equal(initialActivityCodeForWorkType('OFICINA', 'NORMAL'), '2010');
+
+  // 3. Cross-platform UI contracts for pre-Ingreso classic card -> transformation -> long red Salida button
+  const webAtt = read('public', 'js', 'views-attendance.js');
+  const webBit = read('public', 'js', 'views-bitacora.js');
+  const webRepo = read('public', 'js', 'repository.js');
+  const webCss = read('public', 'styles.css');
+  const ktModels = read('app', 'src', 'main', 'java', 'com', 'example', 'model', 'AttendanceBitacoraModels.kt');
+  const ktBit = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceBitacoraView.kt');
+  const ktAtt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceScreen.kt');
+  const ktVm = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectsViewModel.kt');
+
+  assert.ok(webAtt.includes('renderBitacoraAdvancedView(state, { todayClockHtml })'));
+  assert.ok(webAtt.includes('seedBitacoraOnClassicEntry'));
+  assert.ok(webRepo.includes('export async function seedBitacoraOnClassicEntry'));
+  assert.ok(webBit.includes('!hasStartedShift'));
+  assert.ok(webBit.includes('bitacora-exit-red-btn'));
+  assert.ok(webBit.includes('openBitacoraExitModal'));
+  assert.ok(webCss.includes('.bitacora-exit-red-btn'));
+
+  assert.ok(ktModels.includes('fun initialActivityCodeForWorkType'));
+  assert.ok(ktModels.includes('Regex("[^a-z0-9_-]")'));
+  assert.ok(ktBit.includes('todayClockCardContent'));
+  assert.ok(ktBit.includes('bitacora_long_red_exit_button'));
+  assert.ok(ktAtt.includes('seedBitacoraOnClassicEntry'));
+  assert.ok(ktVm.includes('fun seedBitacoraOnClassicEntry'));
+});
+
+test('Billetera Operacional & Solicitud de Anticipos 4 etapas: roles Finanzas/Contabilidad, matematica billetera, Excel anticipo, notificaciones cadena y barra inferior', async () => {
+  const {
+    normalizeWorkspaceExpenseSettings,
+    isFinanceHeadUser,
+    isAccountingHeadUser,
+    isSpecialExpenseTrayUser,
+    canAccessExpenseModuleForUser,
+    isAdvanceRejectedStatus,
+    normalizeExpenseAdvance,
+    normalizeExpenseWallet,
+    normalizeExpenseWalletTransaction,
+    computeWalletApplication,
+    buildAdvanceChainEmails,
+    buildAdvanceToFinanceEmailSubject,
+    buildAdvanceToFinanceEmailBody,
+    buildAdvanceToAccountingEmailSubject,
+    buildAdvanceToAccountingEmailBody,
+    countPendingExpenseTabBadges,
+  } = await import('./public/js/models.js');
+  const {
+    buildExpenseAdvanceWorkbookUint8Array,
+    defaultExpenseAdvanceFileName,
+  } = await import('./public/js/expense-advance-excel.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  // 1. Settings & role overrides for Finanzas / Contabilidad
+  const settings = normalizeWorkspaceExpenseSettings({
+    expenseSectionEnabled: false,
+    financeHeadEmail: 'Eyubith.Solano@Core-Tec.cl',
+    accountingHeadEmail: 'Jocelyn.Nunez@Core-Tec.cl',
+  });
+  assert.equal(settings.financeHeadEmail, 'eyubith.solano@core-tec.cl');
+  assert.equal(settings.accountingHeadEmail, 'jocelyn.nunez@core-tec.cl');
+  assert.equal(isFinanceHeadUser(settings, 'EYUBITH.SOLANO@CORE-TEC.CL'), true);
+  assert.equal(isAccountingHeadUser(settings, 'jocelyn.nunez@core-tec.cl'), true);
+  assert.equal(isSpecialExpenseTrayUser(settings, 'eyubith.solano@core-tec.cl'), true);
+  // Special tray roles keep access even when expenseSectionEnabled is false for general workers
+  assert.equal(canAccessExpenseModuleForUser(settings, 'tecnico@core-tec.cl'), false);
+  assert.equal(canAccessExpenseModuleForUser(settings, 'eyubith.solano@core-tec.cl'), true);
+  assert.equal(canAccessExpenseModuleForUser(settings, 'jocelyn.nunez@core-tec.cl'), true);
+
+  // 2. Wallet initialization ($0 default) and automatic application math
+  const zeroWallet = normalizeExpenseWallet(null, 'uid_tech_1');
+  assert.equal(zeroWallet.balanceClp, 0);
+  const appSurplus = computeWalletApplication(100000, 65000);
+  assert.equal(appSurplus.appliedFromWallet, 65000);
+  assert.equal(appSurplus.remainingWalletBalance, 35000);
+  assert.equal(appSurplus.reimbursableDifference, 0);
+
+  const appReimburse = computeWalletApplication(40000, 75000);
+  assert.equal(appReimburse.appliedFromWallet, 40000);
+  assert.equal(appReimburse.remainingWalletBalance, 0);
+  assert.equal(appReimburse.reimbursableDifference, 35000);
+
+  const normTx = normalizeExpenseWalletTransaction({
+    type: 'RENDICION_APROBADA',
+    amountClp: 65000,
+    balanceAfterClp: 35000,
+    referenceId: 'auth_99',
+    projectName: 'Talinay Oriente',
+  }, 'deb_auth_99');
+  assert.equal(normTx.type, 'RENDICION_APROBADA');
+  assert.equal(normTx.amountClp, 65000);
+  assert.equal(normTx.balanceAfterClp, 35000);
+
+  // 3. Advance normalization, chain emails & rejection status helpers
+  assert.equal(isAdvanceRejectedStatus('RECHAZADA_SUPERVISOR'), true);
+  assert.equal(isAdvanceRejectedStatus('RECHAZADA_FINANZAS'), true);
+  assert.equal(isAdvanceRejectedStatus('RECHAZADA_CONTABILIDAD'), true);
+  assert.equal(isAdvanceRejectedStatus('CONTABILIZADA_APROBADA'), false);
+
+  const chain = buildAdvanceChainEmails(
+    'Tech@Core-Tec.cl',
+    'sup@core-tec.cl',
+    'EYUBITH.SOLANO@CORE-TEC.CL',
+    'jocelyn.nunez@core-tec.cl',
+    'sup@core-tec.cl',
+  );
+  assert.deepEqual(chain, [
+    'tech@core-tec.cl',
+    'sup@core-tec.cl',
+    'eyubith.solano@core-tec.cl',
+    'jocelyn.nunez@core-tec.cl',
+  ]);
+
+  const fakeSig = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const adv = normalizeExpenseAdvance({
+    requesterUid: 'u1',
+    requesterEmail: 'tech@core-tec.cl',
+    requesterName: 'Juan Pérez',
+    requesterRut: '12.345.678-9',
+    requesterRole: 'Técnico Especialista',
+    projectId: 'p1',
+    projectName: 'Cururos Polipasto',
+    amount: 120000,
+    reason: 'Peajes, combustible y alimentación en terreno',
+    status: 'APROBADA_FINANZAS_POR_ENVIAR',
+    requesterSignatureDataUrl: fakeSig,
+    approverEmail: 'sup@core-tec.cl',
+    approverName: 'Carlos Supervisor',
+    approverSignatureDataUrl: fakeSig,
+    supervisorResolvedDateIso: '2026-12-20',
+    financeHeadEmail: 'eyubith.solano@core-tec.cl',
+    financeHeadName: 'Eyubith Solano',
+    financeSignatureDataUrl: fakeSig,
+    financeResolvedDateIso: '2026-12-20',
+    accountingHeadEmail: 'jocelyn.nunez@core-tec.cl',
+    chainEmails: chain,
+    unreadRejectionForEmails: ['tech@core-tec.cl', 'sup@core-tec.cl'],
+    requestedAtMillis: 1766200000000,
+  }, 'adv_test_01');
+
+  assert.equal(adv.amount, 120000);
+  assert.equal(adv.status, 'APROBADA_FINANZAS_POR_ENVIAR');
+  assert.equal(adv.unreadRejectionForEmails.length, 2);
+
+  // Badge counts for Supervisor, Finanzas, Contabilidad & unread rejections
+  assert.equal(countPendingExpenseTabBadges({
+    userEmail: 'eyubith.solano@core-tec.cl',
+    settings,
+    authorizations: [],
+    advances: [adv],
+  }), 1);
+  assert.equal(countPendingExpenseTabBadges({
+    userEmail: 'jocelyn.nunez@core-tec.cl',
+    settings,
+    authorizations: [],
+    advances: [{ ...adv, status: 'ENVIADA_A_CONTABILIDAD', unreadRejectionForEmails: [] }],
+  }), 1);
+  assert.equal(countPendingExpenseTabBadges({
+    userEmail: 'tech@core-tec.cl',
+    settings,
+    authorizations: [],
+    advances: [adv],
+  }), 1); // unreadRejectionForEmails
+
+  // Email builders
+  assert.ok(buildAdvanceToFinanceEmailSubject(adv).includes('Solicitud de Anticipo'));
+  assert.ok(buildAdvanceToFinanceEmailBody(adv).includes('Juan Pérez'));
+  assert.ok(buildAdvanceToAccountingEmailSubject(adv).includes('Anticipo Autorizado Finanzas'));
+  assert.ok(buildAdvanceToAccountingEmailBody(adv).includes('3 firmas aprobatorias'));
+
+  // 4. Advance Excel workbook ZIP generation with embedded signatures
+  assert.equal(defaultExpenseAdvanceFileName(adv), 'Solicitud_Anticipo_Juan_P_rez_adv_test_0.xlsx');
+  const xlsx = buildExpenseAdvanceWorkbookUint8Array(adv);
+  assert.equal(xlsx[0], 0x50); // 'P'
+  assert.equal(xlsx[1], 0x4b); // 'K'
+  const xlsxText = Buffer.from(xlsx).toString('utf8');
+  assert.ok(xlsxText.includes('SOLICITUD DE ANTICIPO DE GASTOS'));
+  assert.ok(xlsxText.includes('Cururos Polipasto'));
+  assert.ok(xlsxText.includes('Peajes, combustible'));
+  assert.ok(xlsxText.includes('xl/media/image1.png'));
+  assert.ok(xlsxText.includes('xl/media/image2.png'));
+  assert.ok(xlsxText.includes('xl/media/image3.png'));
+
+  // 5. Cross-platform contracts (PWA + Android + Firestore Rules + Service Worker)
+  const appJs = read('public', 'js', 'app.js');
+  const viewsExp = read('public', 'js', 'views-expenses.js');
+  const viewsAdv = read('public', 'js', 'views-expense-advances.js');
+  const repoJs = read('public', 'js', 'repository.js');
+  const swJs = read('public', 'sw.js');
+  const mainKt = read('app', 'src', 'main', 'java', 'com', 'example', 'MainActivity.kt');
+  const vmKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectsViewModel.kt');
+  const expKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseReportsScreen.kt');
+  const traysKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseAdvanceTrays.kt');
+  const walletKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseWalletAndAdvanceComponents.kt');
+  const rulesSrc = read('firestore.rules');
+
+  assert.ok(appJs.includes('data-nav="expenses"'));
+  assert.ok(appJs.includes('dispatchAdvanceRejectionNotifications'));
+  assert.ok(viewsExp.includes('wallet-auto-apply-card'));
+  assert.ok(viewsAdv.includes('openDirectSendAdvanceModal'));
+  assert.ok(repoJs.includes('resolveExpenseAuthorization') && repoJs.includes('RENDICION_APROBADA'));
+  assert.ok(repoJs.includes('finalizeAdvanceAsAccounting') && repoJs.includes('ANTICIPO_APROBADO'));
+  assert.ok(swJs.includes('/js/expense-advance-excel.js') && swJs.includes('/js/views-expense-advances.js'));
+
+  assert.ok(mainKt.includes('nav_expenses'));
+  assert.ok(vmKt.includes('resolveExpenseAuthorization') && vmKt.includes('finalizeAdvanceAsAccounting'));
+  assert.ok(vmKt.includes('expenseWalletState') && vmKt.includes('expenseAdvancesState'));
+  assert.ok(expKt.includes('ExpenseWalletAndAdvanceSection') || expKt.includes('WalletHeroCard'));
+  assert.ok(traysKt.includes('SupervisorAdvanceTrayCard') && traysKt.includes('FinanceTrayAdvanceCard') && traysKt.includes('AccountingTrayAdvanceCard'));
+  assert.ok(walletKt.includes('WalletHeroCard'));
+  assert.ok(rulesSrc.includes('match /expenseWallets/{walletUid}') && rulesSrc.includes('match /expenseAdvances/{advanceId}'));
+});
+
+test('Offline-first background email outbox contracts across PWA, Vercel API, Firestore rules, and Android', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
+  // 1. Idempotent dispatch IDs
+  const fixedDate = new Date(2026, 11, 20, 14, 5, 0);
+  const rendId = generateUniqueDispatchId('RENDICION', fixedDate);
+  const antId = generateUniqueDispatchId('ANTICIPO', fixedDate);
+  assert.match(rendId, /^REND-20261220-[0-9A-Z]{4}$/);
+  assert.match(antId, /^ANT-20261220-[0-9A-Z]{4}$/);
+
+  // 2. Hybrid 2.3 MB Storage threshold
+  assert.equal(CLIENT_STORAGE_THRESHOLD_BYTES, 2_300_000);
+  assert.equal(shouldUseStorageFallback(2_300_000), false);
+  assert.equal(shouldUseStorageFallback(2_300_001), true);
+
+  // 3. Exact date-time formatting
+  const dtText = formatDispatchDateTimeExact(fixedDate.getTime());
+  assert.equal(dtText, '20/12/2026 14:05');
+
+  // 4. Four status resolutions + legacy fallback
+  const queued = resolveEffectiveDispatchDisplay({
+    sourceRecordId: 'rep_1',
+    docType: 'RENDICION',
+    outboxItems: [{ idRendicion: 'REND-20261220-AA11', docType: 'RENDICION', sourceRecordId: 'rep_1', estado: 'EN_COLA', updatedAtMillis: 100 }],
+  });
+  assert.equal(queued.status, 'EN_COLA');
+  assert.equal(queued.badgeClass, 'badge-amber');
+  assert.ok(renderDispatchStatusHtml(queued).includes('En cola (sin señal)'));
+
+  const sending = resolveEffectiveDispatchDisplay({
+    sourceRecordId: 'rep_1',
+    docType: 'RENDICION',
+    outboxItems: [{ idRendicion: 'REND-20261220-AA11', docType: 'RENDICION', sourceRecordId: 'rep_1', estado: 'ENVIANDO', updatedAtMillis: 200 }],
+  });
+  assert.equal(sending.status, 'ENVIANDO');
+  assert.equal(sending.badgeClass, 'badge-blue');
+  assert.ok(renderDispatchStatusHtml(sending).includes('Enviando...'));
+
+  const errored = resolveEffectiveDispatchDisplay({
+    sourceRecordId: 'rep_1',
+    docType: 'RENDICION',
+    outboxItems: [{ idRendicion: 'REND-20261220-AA11', docType: 'RENDICION', sourceRecordId: 'rep_1', estado: 'ERROR', errorMessage: 'Fallo SMTP', updatedAtMillis: 300 }],
+  });
+  assert.equal(errored.status, 'ERROR');
+  assert.equal(errored.badgeClass, 'badge-red');
+  const errHtml = renderDispatchStatusHtml(errored);
+  assert.ok(errHtml.includes('Error de envío'));
+  assert.ok(errHtml.includes('Reintentar envío'));
+  assert.ok(errHtml.includes('Fallo SMTP'));
+
+  const sent = resolveEffectiveDispatchDisplay({
+    sourceRecordId: 'rep_1',
+    docType: 'RENDICION',
+    outboxItems: [],
+    serverDispatches: [{ idRendicion: 'REND-20261220-AA11', docType: 'RENDICION', sourceRecordId: 'rep_1', estado: 'ENVIADO', fechaEnvioMillis: fixedDate.getTime() }],
+  });
+  assert.equal(sent.status, 'ENVIADO');
+  assert.equal(sent.badgeClass, 'badge-green');
+  assert.ok(renderDispatchStatusHtml(sent).includes('Enviado · 20/12/2026 14:05'));
+
+  assert.ok(OFFLINE_SAVED_NOTICE.includes('Guardado en tu equipo'));
+
+  // 5. Cross-platform removal of mailto & manual confirmation flows in expenses/advances
+  const viewsExp = read('public', 'js', 'views-expenses.js');
+  const viewsAdv = read('public', 'js', 'views-expense-advances.js');
+  const appJs = read('public', 'js', 'app.js');
+  const swJs = read('public', 'sw.js');
+  const rulesSrc = read('firestore.rules');
+  const storageRules = read('storage.rules');
+  const expKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseReportsScreen.kt');
+  const dlgKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'components', 'ExpenseReportDialogs.kt');
+  const traysKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseAdvanceTrays.kt');
+  const vmKt = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectsViewModel.kt');
+  const outboxKt = read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'ExpenseDispatchOutbox.kt');
+
+  assert.ok(!viewsExp.includes('mailto:'));
+  assert.ok(!viewsAdv.includes('mailto:'));
+  assert.ok(!viewsAdv.includes('openAdvanceEmailConfirmFlow'));
+  assert.ok(!dlgKt.includes('ACTION_SEND_MULTIPLE'));
+  assert.ok(!traysKt.includes('AdvanceEmailSentConfirmDialog'));
+  assert.ok(!expKt.includes('AdvanceEmailSentConfirmDialog'));
+  assert.ok(appJs.includes('procesarColaPendiente'));
+  assert.ok(swJs.includes('/js/outbox-dispatch.js'));
+  assert.ok(rulesSrc.includes('match /rendiciones_envios/{dispatchId}'));
+  assert.ok(storageRules.includes('match /expenseDispatches/{userId}/{dispatchId}/{fileName}'));
+  assert.ok(vmKt.includes('enqueueExpenseReportEmail') && vmKt.includes('enqueueAdvanceEmail'));
+  assert.ok(outboxKt.includes('procesarColaPendiente') && outboxKt.includes('deleteRecursively'));
+});
+
+test('Attendance Excel sorting (Hora de Marcado -> Nombre alfabetico + resumen alfabetico), Modificar Fecha Platinum controls & Group Standby parity', async () => {
+  const { buildWorkbookUint8Array } = await import('./public/js/xlsx-exporter.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  // 1. Excel sorting: Primary = Hora de Marcado, Secondary = Alphabetical Name, Casa at end of day, Summary = Alphabetical
+  const projects = [
+    { id: 'p1', name: 'Parque Norte', code: '101', memberEmails: ['zulema@acme.cl', 'carlos@acme.cl', 'ana@acme.cl', 'diego@acme.cl', 'bruno@acme.cl'] },
+  ];
+  const workerProfiles = [
+    { id: 'w1', email: 'zulema@acme.cl', displayName: 'Zulema Vera', userCode: 'U01' },
+    { id: 'w2', email: 'carlos@acme.cl', displayName: 'Carlos Rojas', userCode: 'U02' },
+    { id: 'w3', email: 'ana@acme.cl', displayName: 'Ana Muñoz', userCode: 'U03' },
+    { id: 'w4', email: 'diego@acme.cl', displayName: 'Diego Tapia', userCode: 'U04' },
+    { id: 'w5', email: 'bruno@acme.cl', displayName: 'Bruno Castro', userCode: 'U05' },
+  ];
+  const records = [
+    // Deliberately unsorted: Diego 09:15, Zulema 08:00, Bruno CASA, Carlos 08:00, Ana 08:00, Diego early 07:30 on another row
+    { id: 'r1', projectId: 'p1', projectName: 'Parque Norte', projectCode: '101', userEmail: 'zulema@acme.cl', userName: 'Zulema Vera', workType: 'PROYECTO', modality: 'STANDBY', dateKey: '2026-12-10', displayDate: '10/12/2026', monthKey: '2026-12', entryTime: '08:00', exitTime: '17:00', markedAtMillis: 100 },
+    { id: 'r2', projectId: 'p1', projectName: 'Parque Norte', projectCode: '101', userEmail: 'bruno@acme.cl', userName: 'Bruno Castro', workType: 'CASA', modality: 'NORMAL', dateKey: '2026-12-10', displayDate: '10/12/2026', monthKey: '2026-12', entryTime: '', exitTime: '', markedAtMillis: 101 },
+    { id: 'r3', projectId: 'p1', projectName: 'Parque Norte', projectCode: '101', userEmail: 'carlos@acme.cl', userName: 'Carlos Rojas', workType: 'PROYECTO', modality: 'STANDBY', dateKey: '2026-12-10', displayDate: '10/12/2026', monthKey: '2026-12', entryTime: '08:00', exitTime: '17:00', markedAtMillis: 102 },
+    { id: 'r4', projectId: 'p1', projectName: 'Parque Norte', projectCode: '101', userEmail: 'ana@acme.cl', userName: 'Ana Muñoz', workType: 'PROYECTO', modality: 'STANDBY', dateKey: '2026-12-10', displayDate: '10/12/2026', monthKey: '2026-12', entryTime: '08:00', exitTime: '17:00', markedAtMillis: 103 },
+    { id: 'r5', projectId: 'p1', projectName: 'Parque Norte', projectCode: '101', userEmail: 'diego@acme.cl', userName: 'Diego Tapia', workType: 'PROYECTO', modality: 'NORMAL', dateKey: '2026-12-10', displayDate: '10/12/2026', monthKey: '2026-12', entryTime: '07:30', exitTime: '16:30', markedAtMillis: 104 },
+    // Second day for Diego so Diego has more worked days than Ana/Bruno — summary MUST still be alphabetical!
+    { id: 'r6', projectId: 'p1', projectName: 'Parque Norte', projectCode: '101', userEmail: 'diego@acme.cl', userName: 'Diego Tapia', workType: 'PROYECTO', modality: 'NORMAL', dateKey: '2026-12-11', displayDate: '11/12/2026', monthKey: '2026-12', entryTime: '08:00', exitTime: '17:00', markedAtMillis: 105 },
+  ];
+
+  const xlsxBytes = buildWorkbookUint8Array({
+    records,
+    projects,
+    workerProfiles,
+    asOfDateKey: '2026-12-11',
+  });
+  const xml = Buffer.from(xlsxBytes).toString('utf8');
+  // Extract sheet1 portion (before Resumen section and within Resumen section)
+  const summaryMarker = 'Resumen de asistencia por integrante (días)';
+  const summaryIdx = xml.indexOf(summaryMarker);
+  assert.ok(summaryIdx > 0);
+  const detailXml = xml.slice(0, summaryIdx);
+  const summaryXml = xml.slice(summaryIdx, xml.indexOf('TOTAL EQUIPO', summaryIdx));
+
+  // On 10-12-2026: Diego (07:30) -> Ana (08:00) -> Carlos (08:00) -> Zulema (08:00) -> Bruno (Casa)
+  const day10Rows = detailXml.split('</row>').filter((r) => r.includes('10-12-2026'));
+  const day10Order = day10Rows.map((r) => {
+    for (const name of ['Diego Tapia', 'Ana Muñoz', 'Carlos Rojas', 'Zulema Vera', 'Bruno Castro']) {
+      if (r.includes(name)) return name;
+    }
+    return '';
+  }).filter(Boolean);
+  assert.deepEqual(day10Order, ['Diego Tapia', 'Ana Muñoz', 'Carlos Rojas', 'Zulema Vera', 'Bruno Castro']);
+
+  // Summary table must be strictly alphabetical regardless of workedDaysCount
+  const summaryNames = summaryXml.split('</row>').map((r) => {
+    for (const name of ['Ana Muñoz', 'Bruno Castro', 'Carlos Rojas', 'Diego Tapia', 'Zulema Vera']) {
+      if (r.includes(name)) return name;
+    }
+    return '';
+  }).filter(Boolean);
+  assert.deepEqual(summaryNames, ['Ana Muñoz', 'Bruno Castro', 'Carlos Rojas', 'Diego Tapia', 'Zulema Vera']);
+
+  // 2. Cross-platform contracts for Modificar fecha, Platinum delete, and Group Standby propagation
+  const webAtt = read('public', 'js', 'views-attendance.js');
+  const webRepo = read('public', 'js', 'repository.js');
+  const ktRepo = read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'TurbineWorkRepository.kt');
+  const ktComp = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'AttendanceComponents.kt');
+  const ktVm = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ProjectsViewModel.kt');
+  const rulesSrc = read('firestore.rules');
+
+  assert.ok(webAtt.includes('pd-delete-btn') && webAtt.includes('pd-wt') && webAtt.includes('pd-project'));
+  assert.ok(webAtt.includes('Standby se aplicará a '));
+  assert.ok(webRepo.includes("existingModality === 'STANDBY'") && webRepo.includes("updates.modality = 'STANDBY'"));
+  assert.ok(ktRepo.includes('attachModality') && ktRepo.includes('AttendanceModality.STANDBY'));
+  assert.ok(ktComp.includes('past_project_selector') && ktComp.includes('past_worktype_selector') && ktComp.includes('past_delete_attendance_button'));
+  assert.ok(ktComp.includes('crew_dialog_modality_standby') && ktComp.includes('crew_dialog_standby_group_notice'));
+  assert.ok(ktVm.includes('previousRecordToReplace'));
+  assert.ok(rulesSrc.includes("'modality'") && rulesSrc.includes("req.modality == 'STANDBY'"));
+});
+
+test('Platinum Expense Demo Sandbox (Modo Test): full 8-step lifecycle, Demo Wallet isolation, chain rejection & cross-platform parity', async () => {
+  const {
+    createEmptyDemoState,
+    computeCurrentDemoStep,
+    generateDemoDispatchId,
+    createDemoAdvance,
+    supervisorApproveDemoAdvance,
+    markDemoAdvanceSentToFinance,
+    financeApproveDemoAdvance,
+    markDemoAdvanceSentToAccounting,
+    accountingApproveAndCreditDemoAdvance,
+    rejectDemoAdvanceAtStage,
+    buildDefaultDemoExpenseItems,
+    upsertDemoReport,
+    submitDemoReportForApproval,
+    supervisorApproveAndDebitDemoReport,
+  } = await import('./public/js/expense-demo.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
+
+  // 1. Dispatch IDs start with TEST-ANT- and TEST-REND-
+  assert.match(generateDemoDispatchId('ANTICIPO'), /^TEST-ANT-\d{8}-[A-Z0-9]{4}$/);
+  assert.match(generateDemoDispatchId('RENDICION'), /^TEST-REND-\d{8}-[A-Z0-9]{4}$/);
+
+  // 2. Full 8-step lifecycle from $0 Demo Wallet
+  let d = createEmptyDemoState({
+    userEmail: 'platinum@core-tec.cl',
+    userName: 'Victor Platinum',
+    defaultProjectName: 'Cururos',
+  });
+  assert.equal(d.wallet.balanceClp, 0);
+  assert.equal(computeCurrentDemoStep(d), 1);
+
+  d = createDemoAdvance(d, { amount: 150000, reason: 'Peajes demo', projectName: 'Cururos' });
+  assert.equal(computeCurrentDemoStep(d), 2);
+
+  // Test rejection notice to full chain, then recreate
+  const rejected = rejectDemoAdvanceAtStage(d, 'SUPERVISOR', 'Falta detalle');
+  assert.equal(rejected.advance.status, 'RECHAZADA_SUPERVISOR');
+  assert.equal(rejected.rejectionNotices.length, 1);
+
+  d = supervisorApproveDemoAdvance(d, {});
+  assert.equal(computeCurrentDemoStep(d), 3);
+
+  d = markDemoAdvanceSentToFinance(d, { dispatchId: 'TEST-ANT-20261223-AAA1' });
+  assert.equal(computeCurrentDemoStep(d), 4);
+
+  d = financeApproveDemoAdvance(d, {});
+  d = markDemoAdvanceSentToAccounting(d, { dispatchId: 'TEST-ANT-20261223-BBB2' });
+  assert.equal(computeCurrentDemoStep(d), 5);
+
+  d = accountingApproveAndCreditDemoAdvance(d, {});
+  assert.equal(d.wallet.balanceClp, 150000);
+  assert.equal(d.wallet.totalCreditedClp, 150000);
+  assert.equal(computeCurrentDemoStep(d), 6);
+
+  // Block B: 2 default receipts totaling 110,000 CLP -> leaves 40,000 CLP remainder in Demo Wallet
+  const items = buildDefaultDemoExpenseItems('2026-12-23');
+  assert.equal(items.length, 2);
+  d = upsertDemoReport(d, { items });
+  d = submitDemoReportForApproval(d);
+  assert.equal(computeCurrentDemoStep(d), 7);
+
+  d = supervisorApproveAndDebitDemoReport(d, {});
+  assert.equal(d.wallet.balanceClp, 40000);
+  assert.equal(d.wallet.totalDebitedClp, 110000);
+  assert.equal(d.report.appliedFromWallet, 110000);
+  assert.equal(d.report.remainingWalletBalance, 40000);
+  assert.equal(computeCurrentDemoStep(d), 8);
+
+  // 3. Cross-platform parity contracts (PWA + Android + Backend + .env.example)
+  const envExample = read('.env.example');
+  const apiSend = read('api', 'send-rendicion.js');
+  const swJs = read('public', 'sw.js');
+  const webExpenses = read('public', 'js', 'views-expenses.js');
+  const webOutbox = read('public', 'js', 'outbox-dispatch.js');
+  const ktScreen = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseReportsScreen.kt');
+  const ktDemo = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseDemoScreen.kt');
+  const ktOutbox = read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'ExpenseDispatchOutbox.kt');
+
+  assert.ok(envExample.includes('API_BASE_URL=https://core-tec-avances.vercel.app'));
+  assert.ok(apiSend.includes('[PRUEBA DEMO]') && apiSend.includes('if (!isDemo && docType'));
+  assert.ok(swJs.includes('/js/expense-demo.js') && swJs.includes('/js/views-expense-demo.js'));
+  assert.ok(webExpenses.includes("id: 'demo'") && webExpenses.includes('renderExpenseDemoSandboxHtml'));
+  assert.ok(webOutbox.includes('setSimulatedOfflineMode') && webOutbox.includes('compressImageFileToJpeg'));
+  assert.ok(ktScreen.includes('DEMO_SANDBOX') && ktScreen.includes('ExpenseDemoSandboxTab'));
+  assert.ok(ktDemo.includes('demo_offline_switch') && ktDemo.includes('PickVisualMedia'));
+  assert.ok(ktOutbox.includes('DispatchServerTelemetry') && ktOutbox.includes('setSimulatedOfflineMode'));
+});
+
+
+
 
 
 

@@ -36,7 +36,9 @@ data class StampedReceiptPhotoResult(
 
 object ExpensePhotoHelper {
 
-  private const val MAX_DIM_PX = 1600
+  private const val MAX_WIDTH_PX = 1200
+  private const val MAX_HEIGHT_PX = 2200
+  private const val JPEG_QUALITY = 72
   private const val GALLERY_SUBDIR = "AvanceWTG_Rendiciones"
   private const val PERMANENT_PHOTOS_DIR = "expense_photos"
 
@@ -91,7 +93,7 @@ object ExpensePhotoHelper {
     }
     val storedFile = File(photosDir, fileName)
     FileOutputStream(storedFile).use { out ->
-      stamped.compress(Bitmap.CompressFormat.JPEG, 90, out)
+      stamped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
     }
 
     val savedToGallery = saveImageFileToGallery(context, storedFile, fileName)
@@ -123,22 +125,25 @@ object ExpensePhotoHelper {
     val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return@runCatching null
     try {
       var targetBmp = bmp
-      val maxDim = max(bmp.width, bmp.height)
-      if (maxDim > 1280) {
-        val ratio = 1280f / maxDim.toFloat()
+      if (bmp.width > MAX_WIDTH_PX) {
+        val ratio = MAX_WIDTH_PX.toFloat() / bmp.width.toFloat()
         targetBmp = Bitmap.createScaledBitmap(
           bmp,
-          max(1, (bmp.width * ratio).roundToInt()),
+          MAX_WIDTH_PX,
           max(1, (bmp.height * ratio).roundToInt()),
           true,
         )
       }
-      for (quality in listOf(80, 68, 54, 42)) {
+      for (quality in listOf(JPEG_QUALITY, 64, 52, 42)) {
         val baos = ByteArrayOutputStream()
         targetBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
         val encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-        if (encoded.length <= maxBase64Chars) return@runCatching encoded
+        if (encoded.length <= maxBase64Chars) {
+          if (targetBmp !== bmp) targetBmp.recycle()
+          return@runCatching encoded
+        }
       }
+      if (targetBmp !== bmp) targetBmp.recycle()
       null
     } finally {
       bmp.recycle()
@@ -254,16 +259,26 @@ object ExpensePhotoHelper {
         ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
           decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
           decoder.isMutableRequired = true
-          val maxSide = max(info.size.width, info.size.height)
-          if (maxSide > MAX_DIM_PX && maxSide > 0) {
-            val scale = MAX_DIM_PX.toFloat() / maxSide.toFloat()
-            val tw = max(1, (info.size.width * scale).roundToInt())
-            val th = max(1, (info.size.height * scale).roundToInt())
-            decoder.setTargetSize(tw, th)
+          val srcW = info.size.width
+          val srcH = info.size.height
+          if (srcW > 0 && srcH > 0) {
+            val widthScale = if (srcW > MAX_WIDTH_PX) MAX_WIDTH_PX.toFloat() / srcW.toFloat() else 1f
+            val heightScale = if ((srcH * widthScale) > MAX_HEIGHT_PX) {
+              MAX_HEIGHT_PX.toFloat() / srcH.toFloat()
+            } else {
+              widthScale
+            }
+            val scale = min(widthScale, heightScale)
+            if (scale < 1f) {
+              decoder.setTargetSize(
+                max(1, (srcW * scale).roundToInt()),
+                max(1, (srcH * scale).roundToInt()),
+              )
+            }
           }
         }
       }.getOrNull()
-      if (decodedP != null) return decodedP
+      if (decodedP != null) return scaleBitmapToMaxBounds(decodedP)
     }
 
     // Fallback path: copy stream ONCE to a temp file so single-use Photo Picker / FileProvider URIs never fail
@@ -288,8 +303,8 @@ object ExpensePhotoHelper {
 
       var sampleSize = 1
       while (
-        (bounds.outWidth / sampleSize) > MAX_DIM_PX ||
-        (bounds.outHeight / sampleSize) > MAX_DIM_PX
+        (bounds.outWidth / sampleSize) > MAX_WIDTH_PX * 2 ||
+        (bounds.outHeight / sampleSize) > MAX_HEIGHT_PX * 2
       ) {
         sampleSize *= 2
       }
@@ -308,33 +323,61 @@ object ExpensePhotoHelper {
       }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
 
       val matrix = Matrix()
-      when (orientation) {
-        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
-        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
-        else -> return rawBitmap
+      val needsTransform = when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> {
+          matrix.postRotate(90f); true
+        }
+        ExifInterface.ORIENTATION_ROTATE_180 -> {
+          matrix.postRotate(180f); true
+        }
+        ExifInterface.ORIENTATION_ROTATE_270 -> {
+          matrix.postRotate(270f); true
+        }
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> {
+          matrix.preScale(-1f, 1f); true
+        }
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+          matrix.preScale(1f, -1f); true
+        }
+        else -> false
       }
 
-      val rotated = Bitmap.createBitmap(
-        rawBitmap,
-        0,
-        0,
-        rawBitmap.width,
-        rawBitmap.height,
-        matrix,
-        true,
-      )
-      if (rotated !== rawBitmap) {
-        rawBitmap.recycle()
+      val oriented = if (needsTransform) {
+        Bitmap.createBitmap(
+          rawBitmap,
+          0,
+          0,
+          rawBitmap.width,
+          rawBitmap.height,
+          matrix,
+          true,
+        ).also {
+          if (it !== rawBitmap) rawBitmap.recycle()
+        }
+      } else {
+        rawBitmap
       }
-      rotated
+      scaleBitmapToMaxBounds(oriented)
     } finally {
       if (tempCopy.exists()) {
         runCatching { tempCopy.delete() }
       }
     }
+  }
+
+  private fun scaleBitmapToMaxBounds(bitmap: Bitmap): Bitmap {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return bitmap
+    val widthScale = if (w > MAX_WIDTH_PX) MAX_WIDTH_PX.toFloat() / w.toFloat() else 1f
+    val heightScale = if ((h * widthScale) > MAX_HEIGHT_PX) MAX_HEIGHT_PX.toFloat() / h.toFloat() else widthScale
+    val scale = min(widthScale, heightScale)
+    if (scale >= 1f) return bitmap
+    val targetW = max(1, (w * scale).roundToInt())
+    val targetH = max(1, (h * scale).roundToInt())
+    val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+    if (scaled !== bitmap) bitmap.recycle()
+    return scaled
   }
 
   private fun saveImageFileToGallery(

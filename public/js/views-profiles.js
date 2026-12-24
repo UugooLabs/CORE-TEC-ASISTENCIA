@@ -13,8 +13,10 @@ import {
   WORK_TYPES,
   approvalNotificationKey,
   buildAppReleaseShareText,
+  canAccessExpenseModuleForUser,
   codeForWorkType,
   computeUserMonthlyProfileStats,
+  countPendingExpenseTabBadges,
   createStandaloneAttendanceProject,
   currentTodayDateKey,
   deduplicateExpenseAuthorizations,
@@ -22,6 +24,7 @@ import {
   defaultReminderConfig,
   disableExpenseSectionForAll,
   effectiveIsApproverAdmin,
+  formatClpCurrency,
   formatIsoDateShortDisplay,
   formatLunchWindow,
   formatMonthTitleEs,
@@ -396,33 +399,33 @@ export function renderProfilesTab(state) {
       </div>
 
       ${
-        isExpenseSectionVisibleForUser(state.workspaceExpenseSettings, state.userEmail)
+        canAccessExpenseModuleForUser(state.workspaceExpenseSettings, state.userEmail)
           ? `<div class="card" style="padding:14px;">
               <div class="row-between" style="gap:10px;align-items:center;">
                 <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-                  <span style="font-size:24px;">🧾</span>
+                  <span style="font-size:24px;">💼</span>
                   <div style="min-width:0;flex:1;">
                     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                      <span style="font-weight:800;font-size:15px;">Rendición de Gastos</span>
+                      <span style="font-weight:800;font-size:15px;">Billetera y Gastos</span>
                       ${
                         (() => {
-                          const selfEm = normalizeEmail(state.userEmail);
-                          const pendingAuths = deduplicateExpenseAuthorizations(state.expenseAuthorizations || []).filter(
-                            (a) => normalizeEmail(a.approverEmail) === selfEm && a.status === 'PENDIENTE'
-                          ).length;
-                          return pendingAuths > 0
-                            ? `<span class="badge badge-amber">${pendingAuths} por firmar</span>`
+                          const totalBadges = countPendingExpenseTabBadges({
+                            userEmail: state.userEmail,
+                            settings: state.workspaceExpenseSettings,
+                            authorizations: state.expenseAuthorizations,
+                            advances: state.expenseAdvances,
+                          });
+                          return totalBadges > 0
+                            ? `<span class="badge badge-amber">${totalBadges} pendiente${totalBadges === 1 ? '' : 's'}</span>`
                             : '';
                         })()
                       }
                     </div>
                     <div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(
                       [
-                        `${(state.expenseReports || []).length} guardada(s)`,
+                        `Saldo ${formatClpCurrency(state.expenseWallet?.balanceClp || 0)}`,
+                        `${(state.expenseReports || []).length} rendición(es)`,
                         state.userExpenseProfile?.signatureDataUrl ? 'Firma guardada' : 'Sin firma',
-                        state.workspaceExpenseSettings?.defaultRecipientEmail
-                          ? `Destino: ${state.workspaceExpenseSettings.defaultRecipientEmail}`
-                          : '',
                       ]
                         .filter(Boolean)
                         .join(' · ')
@@ -1667,10 +1670,10 @@ export function bindProfilesEvents(root, getState, { ackAllConfirmations, setSta
     } else if (action === 'toggle-inbox') {
       setState?.({ inboxExpanded: !state.inboxExpanded });
     } else if (action === 'open-expense-reports') {
-      if (!isExpenseSectionVisibleForUser(state.workspaceExpenseSettings, state.userEmail)) {
+      if (!canAccessExpenseModuleForUser(state.workspaceExpenseSettings, state.userEmail)) {
         return showToast('Rendición de Gastos está oculta por configuración de Platinum');
       }
-      setState?.({ showExpenseReportsView: true, editingExpenseReport: null });
+      setState?.({ activeTab: 'expenses', showExpenseReportsView: true, editingExpenseReport: null });
     } else if (action === 'set-inbox-filter') {
       const nextFilter = btn.dataset.filter || 'ALL';
       setState?.({ inboxHistoryFilter: nextFilter });

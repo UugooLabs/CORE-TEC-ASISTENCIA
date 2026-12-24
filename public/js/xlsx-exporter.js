@@ -13,6 +13,7 @@ import {
   formatRecordLocationSummary,
   normalizeEmail,
   normalizeUserCode,
+  parseTimeToMinutes,
   recordBelongsToUser,
   resolveAttendanceApproverDisplay,
   resolveCanonicalPersonKey,
@@ -101,6 +102,14 @@ function formatSpanishMonthTitle(monthKey) {
   const [y, m] = String(monthKey || '').split('-').map(Number);
   if (!y || !m || m < 1 || m > 12) return monthKey;
   return `${SPANISH_MONTHS[m - 1]} ${y}`;
+}
+
+function markingTimeMinutesForSort(rec) {
+  const entry = parseTimeToMinutes(rec?.entryTime);
+  if (entry != null) return entry;
+  const exit = parseTimeToMinutes(rec?.exitTime);
+  if (exit != null) return exit;
+  return 9999;
 }
 
 export function uniqueSheetName(raw, usedLower) {
@@ -300,7 +309,7 @@ function buildMonthlyWorksheetXml(
   rowIndex++;
 
   const sortedRollups = [...rollups.values()].sort(
-    (a, b) => b.workedDates.size - a.workedDates.size || a.displayName.localeCompare(b.displayName)
+    (a, b) => a.displayName.localeCompare(b.displayName, 'es', { sensitivity: 'base' })
   );
   const sumStart = rowIndex;
   for (const p of sortedRollups) {
@@ -537,7 +546,7 @@ function buildSupervisorApprovalsWorksheetXml(approvalRequests, projects, worker
   return parts.join('');
 }
 
-function buildStylesXml() {
+export function buildStylesXml() {
   return (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
@@ -871,21 +880,30 @@ export function buildWorkbookUint8Array({
         const wpMatch = (workerProfiles || []).find((w) => normalizeEmail(w.email) === m.email) || null;
         filled.push(...buildMonthRecordsWithAutoCasa(mKey, mRecs, m.email, m.displayName, asOfDateKey, displacedProject, wpMatch, projects, mAllRecs));
       }
-      filled.sort(
-        (a, b) =>
-          String(a.dateKey).localeCompare(String(b.dateKey)) ||
-          String(a.userName).localeCompare(String(b.userName)) ||
-          Number(a.workType === 'CASA') - Number(b.workType === 'CASA') ||
-          String(a.projectName || '').localeCompare(String(b.projectName || '')) ||
-          String(a.entryTime).localeCompare(String(b.entryTime))
-      );
+      filled.sort((a, b) => {
+        const byDate = String(a.dateKey || '').localeCompare(String(b.dateKey || ''));
+        if (byDate !== 0) return byDate;
+        const byCasa = Number((a.workType || 'PROYECTO') === 'CASA') - Number((b.workType || 'PROYECTO') === 'CASA');
+        if (byCasa !== 0) return byCasa;
+        const byTime = markingTimeMinutesForSort(a) - markingTimeMinutesForSort(b);
+        if (byTime !== 0) return byTime;
+        const nameA = resolveProfileDisplayName(normalizeEmail(a.userEmail) || a.userId, a.userName, workerProfiles, projects) || '';
+        const nameB = resolveProfileDisplayName(normalizeEmail(b.userEmail) || b.userId, b.userName, workerProfiles, projects) || '';
+        const byName = nameA.localeCompare(nameB, 'es', { sensitivity: 'base' });
+        if (byName !== 0) return byName;
+        const byMarkedAt = (Number(a.markedAtMillis) || 0) - (Number(b.markedAtMillis) || 0);
+        if (byMarkedAt !== 0) return byMarkedAt;
+        return String(a.projectName || '').localeCompare(String(b.projectName || ''), 'es', { sensitivity: 'base' });
+      });
       sheets.push({
         sheetName: uniqueSheetName(titleMonth, usedNames),
         xml: buildMonthlyWorksheetXml(`Reporte de Asistencia · ${titleMonth}`, filled, workerProfiles, projects, codeCatalog, seededRoleMembers, approvalRequests),
       });
     }
 
-    const orderedMembers = [...activeMembersWithMarks.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
+    const orderedMembers = [...activeMembersWithMarks.values()].sort((a, b) =>
+      a.displayName.localeCompare(b.displayName, 'es', { sensitivity: 'base' })
+    );
     for (const m of orderedMembers) {
       let statsPerMonth = monthKeysDesc
         .filter((mKey) => activeRecords.some((r) => r.monthKey === mKey && recordBelongsToUser(r, m.userId, m.email, m.userCode, workerProfiles)))

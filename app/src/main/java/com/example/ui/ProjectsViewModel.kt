@@ -9,6 +9,7 @@ import com.example.data.BackupBundle
 import com.example.data.BackupCodec
 import com.example.data.BackupRestoreMode
 import com.example.data.BackupRestoreSummary
+import com.example.data.ExpenseDispatchOutbox
 import com.example.data.PendingApprovalAction
 import com.example.data.TurbineWorkRepository
 import com.example.export.ExpensePhotoHelper
@@ -26,6 +27,17 @@ import com.example.model.AttendanceReminderConfig
 import com.example.model.AttendanceWorkType
 import com.example.model.BUILT_IN_CORE_TEC_CONSUMABLES_TEMPLATE
 import com.example.model.BackupRecord
+import com.example.model.BitacoraCatalog
+import com.example.model.BitacoraHourType
+import com.example.model.BitacoraSegment
+import com.example.model.DailyBitacora
+import com.example.model.applySection11TransferOtRules
+import com.example.model.bitacoraDocId
+import com.example.model.computeBitacoraDayTotals
+import com.example.model.computeClassicAttendanceSyncSummary
+import com.example.model.initialActivityCodeForWorkType
+import com.example.model.snapHhMmToQuarterHour
+import com.example.model.sortBitacoraSegments
 import com.example.model.CollaboratorDirectoryEntry
 import com.example.model.CollaboratorRole
 import com.example.model.ConsumableDailyDraftInput
@@ -36,6 +48,8 @@ import com.example.model.CrewMember
 import com.example.model.CustomAttendanceActivity
 import com.example.model.DeletedTaskEntry
 import com.example.model.EffectiveUserCapabilities
+import com.example.model.EmailDispatchServerRecord
+import com.example.model.EmailDispatchStatus
 import com.example.model.InventoryBackupRecord
 import com.example.model.InventoryBrand
 import com.example.model.InventoryCategory
@@ -59,11 +73,17 @@ import com.example.model.ProjectType
 import com.example.model.RolePreviewOption
 import com.example.model.STANDALONE_BODEGA_PROJECT_ID
 import com.example.model.STANDALONE_OFICINA_PROJECT_ID
+import com.example.model.ExpenseAdvanceRequest
 import com.example.model.ExpenseAuthorizationRequest
 import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseReceiptPhoto
 import com.example.model.ExpenseReport
+import com.example.model.ExpenseWallet
+import com.example.model.ExpenseWalletTransaction
+import com.example.model.OFFLINE_DISPATCH_SAVED_NOTICE
+import com.example.model.OutboxDispatchItem
 import com.example.model.UserExpenseProfile
+import com.example.model.generateUniqueDispatchId
 import com.example.model.WorkerProfile
 import com.example.model.WorkspaceAdminsConfig
 import com.example.model.WorkspaceCodeCatalog
@@ -122,6 +142,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import org.json.JSONArray
+import org.json.JSONObject
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ProjectsViewModel(
@@ -531,6 +553,30 @@ class ProjectsViewModel(
         initialValue = emptyMap(),
       )
 
+  val expenseWalletState: StateFlow<ExpenseWallet> =
+    repository.observeExpenseWallet(currentUserId)
+      .catch { error ->
+        Log.w(TAG, "Error observing expense wallet", error)
+        emit(ExpenseWallet(id = currentUserId, userId = currentUserId))
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = ExpenseWallet(id = currentUserId, userId = currentUserId),
+      )
+
+  val expenseWalletTransactionsState: StateFlow<List<ExpenseWalletTransaction>> =
+    repository.observeExpenseWalletTransactions(currentUserId)
+      .catch { error ->
+        Log.w(TAG, "Error observing expense wallet transactions", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
   private val _rolePreviewOption = MutableStateFlow<RolePreviewOption?>(null)
   val rolePreviewOption: StateFlow<RolePreviewOption?> = _rolePreviewOption.asStateFlow()
 
@@ -613,6 +659,51 @@ class ProjectsViewModel(
       started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
       initialValue = EffectiveUserCapabilities(isWorkspaceLoading = true, hasWorkspaceAccess = false),
     )
+
+  val expenseAdvancesState: StateFlow<List<ExpenseAdvanceRequest>> =
+    combine(workspaceExpenseSettings, effectiveCapabilities) { settings, caps ->
+      Triple(
+        settings.isFinanceHead(currentUserEmail),
+        settings.isAccountingHead(currentUserEmail),
+        caps.isPlatinumEffective,
+      )
+    }
+      .distinctUntilChanged()
+      .flatMapLatest { (isFin, isAcc, isPlat) ->
+        repository.observeExpenseAdvancesForActor(
+          uid = currentUserId,
+          email = currentUserEmail,
+          isFinanceHead = isFin,
+          isAccountingHead = isAcc,
+          isPlatinum = isPlat,
+        )
+      }
+      .catch { error ->
+        Log.w(TAG, "Error observing expense advances", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val outboxDispatchesState: StateFlow<List<OutboxDispatchItem>> = ExpenseDispatchOutbox.items
+
+  val serverEmailDispatchesState: StateFlow<List<EmailDispatchServerRecord>> =
+    projectsReloadTrigger
+      .flatMapLatest {
+        repository.observeEmailDispatches(currentUserId)
+      }
+      .catch { error ->
+        Log.w(TAG, "Error observing rendiciones_envios", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
 
   val inventoryRequestsState: StateFlow<List<InventoryRequest>> =
     effectiveCapabilities
@@ -750,6 +841,45 @@ class ProjectsViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = null,
+      )
+
+  private val _isAttendanceAdvancedMode = MutableStateFlow(false)
+  val isAttendanceAdvancedMode: StateFlow<Boolean> =
+    combine(_isAttendanceAdvancedMode, effectiveCapabilities) { requested, caps ->
+      requested && caps.isPlatinumEffective
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = false,
+    )
+
+  fun setAttendanceAdvancedMode(enabled: Boolean) {
+    if (enabled && !effectiveCapabilities.value.isPlatinumEffective) {
+      _isAttendanceAdvancedMode.value = false
+      _feedbackMessage.value = "El Modo Avanzado está habilitado únicamente para Administrativo Platinum."
+      return
+    }
+    _isAttendanceAdvancedMode.value = enabled
+  }
+
+  val attendanceBitacorasState: StateFlow<List<DailyBitacora>> =
+    combine(effectiveCapabilities, workspaceAdminsConfig) { caps, adminsCfg ->
+      val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+      caps.isPlatinumEffective to (cleanEmail.isNotBlank() && cleanEmail in adminsCfg.platinumEmails)
+    }
+      .distinctUntilChanged()
+      .flatMapLatest { (isPlatEffective, isWsPlat) ->
+        if (!isPlatEffective) flowOf(emptyList())
+        else repository.observeAttendanceBitacoras(currentUserEmail, isWorkspacePlatinum = isWsPlat)
+      }
+      .catch { error ->
+        Log.w(TAG, "Error observing attendance bitacoras", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
       )
 
   val overtimePolicy: StateFlow<OvertimePolicy> =
@@ -3432,7 +3562,11 @@ class ProjectsViewModel(
             requestType = ApprovalRequestType.EDIT_ATTENDANCE,
             members = listOf(member),
             workType = workType,
-            modality = resolvedModality,
+            modality = if (workType == AttendanceWorkType.PROYECTO && (ex.resolvedModality == AttendanceModality.STANDBY || resolvedModality == AttendanceModality.STANDBY)) {
+              AttendanceModality.STANDBY
+            } else {
+              resolvedModality
+            },
             dateKey = dateKey,
             displayDate = displayDate,
             monthKey = monthKey,
@@ -3466,6 +3600,7 @@ class ProjectsViewModel(
               request = req,
               exitTime = time,
               lunchTime = lunchTime.orEmpty(),
+              modality = resolvedModality,
               holiday = effectiveHoliday,
               manualTime = isManualClock,
               latitude = latitude,
@@ -3501,7 +3636,11 @@ class ProjectsViewModel(
               requestType = ApprovalRequestType.MANUAL_ENTRY,
               members = listOf(member),
               workType = workType,
-              modality = resolvedModality,
+              modality = if (workType == AttendanceWorkType.PROYECTO && (ex.resolvedModality == AttendanceModality.STANDBY || resolvedModality == AttendanceModality.STANDBY)) {
+                AttendanceModality.STANDBY
+              } else {
+                resolvedModality
+              },
               dateKey = dateKey,
               displayDate = displayDate,
               monthKey = monthKey,
@@ -3628,6 +3767,7 @@ class ProjectsViewModel(
             request = pendingReq,
             exitTime = time,
             lunchTime = lunchTime.orEmpty(),
+            modality = resolvedModality,
             holiday = effectiveHoliday,
             manualTime = isManualClock,
             latitude = latitude,
@@ -3644,6 +3784,14 @@ class ProjectsViewModel(
             }
         }
       } else {
+        val mergedPendingModality = if (
+          workType == AttendanceWorkType.PROYECTO &&
+          (pendingReq?.resolvedModality == AttendanceModality.STANDBY || resolvedModality == AttendanceModality.STANDBY)
+        ) {
+          AttendanceModality.STANDBY
+        } else {
+          resolvedModality
+        }
         saveAttendanceBatchEntryExit(
           project = project,
           members = listOf(member),
@@ -3654,7 +3802,7 @@ class ProjectsViewModel(
           exitTime = time,
           lunchTime = lunchTime ?: pendingReq?.lunchTime?.takeIf { it.isNotBlank() },
           workType = workType,
-          modality = resolvedModality,
+          modality = mergedPendingModality,
           latitude = latitude,
           longitude = longitude,
           holiday = effectiveHoliday,
@@ -3784,6 +3932,7 @@ class ProjectsViewModel(
               request = req,
               exitTime = "",
               lunchTime = lunchTimeHhMm.trim(),
+              modality = resolvedModality,
             )
           }
           _isMutating.value = false
@@ -4248,12 +4397,16 @@ class ProjectsViewModel(
     latitude: Double? = null,
     longitude: Double? = null,
     customActivityId: String = "",
+    previousRecordToReplace: AttendanceRecord? = null,
   ) {
     if (!isValidAttendanceActor()) {
       _feedbackMessage.value = "Tu ficha de personal debe tener correo y código asignado para registrar fechas"
       return
     }
-    val rawMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+    val rawMembers = if (
+      (!allowsCrewSelection(workType) && !effectiveCapabilities.value.isPlatinumEffective) ||
+      (effectiveCapabilities.value.isSoloRestrictedAttendance && !effectiveCapabilities.value.isPlatinumEffective)
+    ) {
       listOf(defaultSelfCrewMember())
     } else {
       members
@@ -4275,18 +4428,29 @@ class ProjectsViewModel(
     val cleanEntry = if (workType == AttendanceWorkType.CASA) "" else entryTime.trim()
     val cleanExit = if (workType == AttendanceWorkType.CASA) "" else exitTime.trim()
     val cleanLunch = if (workType == AttendanceWorkType.CASA) "" else lunchTime.trim()
-    val resolvedModality = clampModalityForWorkType(workType, modality)
+    val resolvedModality = if (isStandaloneAttendanceProjectId(project.id)) {
+      AttendanceModality.NORMAL
+    } else {
+      clampModalityForWorkType(workType, modality)
+    }
     val resolvedHoliday = false
 
-    val isAdmin = effectiveIsApproverAdmin(project)
+    val isAdmin = effectiveIsApproverAdmin(project) || effectiveCapabilities.value.isPlatinumEffective
+    val movedProject = previousRecordToReplace != null &&
+      previousRecordToReplace.id.isNotBlank() &&
+      !previousRecordToReplace.id.startsWith("auto_") &&
+      previousRecordToReplace.projectId.isNotBlank() &&
+      previousRecordToReplace.projectId != project.id
 
     if (!isAdmin) {
-      val alreadyMarkedMembers = effectiveMembers.filter { m ->
-        isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
+      val alreadyMarkedMembers = if (movedProject) {
+        emptyList()
+      } else {
+        effectiveMembers.filter { m ->
+          isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
+        }
       }
-      val unmarkedMembers = effectiveMembers.filterNot { m ->
-        isRecordAlreadyMarked(findExistingRecordForMember(project.id, dateKey, m))
-      }
+      val unmarkedMembers = effectiveMembers.filterNot { m -> alreadyMarkedMembers.contains(m) }
 
       if (alreadyMarkedMembers.isNotEmpty()) {
         alreadyMarkedMembers.forEach { member ->
@@ -4319,6 +4483,11 @@ class ProjectsViewModel(
         }
       }
 
+      val moveSummary = if (movedProject && previousRecordToReplace != null) {
+        "Cambio desde ${previousRecordToReplace.resolvedPlaceName()} · ${previousRecordToReplace.entryTime.ifBlank { "--:--" }} - ${previousRecordToReplace.exitTime.ifBlank { "--:--" }}"
+      } else {
+        ""
+      }
       submitApprovalRequestsBatch(
         project = project,
         requestType = ApprovalRequestType.PAST_DATE,
@@ -4335,7 +4504,12 @@ class ProjectsViewModel(
         latitude = latitude,
         longitude = longitude,
         note = note.trim(),
-        successMessage = "Solicitud de fecha anterior ($displayDate) enviada para aprobación de Administrativo Gold o Platinum",
+        originalSummary = moveSummary,
+        successMessage = if (movedProject) {
+          "Solicitud de modificación ($displayDate) enviada para aprobación de Administrativo Gold o Platinum"
+        } else {
+          "Solicitud de fecha anterior ($displayDate) enviada para aprobación de Administrativo Gold o Platinum"
+        },
         customActivityId = customActivityId,
       )
       _selectedAttendanceMonth.value = monthKey
@@ -4359,7 +4533,17 @@ class ProjectsViewModel(
       note = note.trim(),
       customActivityId = customActivityId,
       notifyTelegram = true,
+      existingOverride = if (!movedProject && previousRecordToReplace != null && previousRecordToReplace.dateKey == dateKey) {
+        listOf(previousRecordToReplace)
+      } else {
+        null
+      },
     )
+    if (movedProject && previousRecordToReplace != null) {
+      viewModelScope.launch {
+        repository.deleteAttendance(previousRecordToReplace.projectId, previousRecordToReplace.id)
+      }
+    }
     _selectedAttendanceMonth.value = monthKey
   }
 
@@ -5659,6 +5843,8 @@ class ProjectsViewModel(
     defaultCcEmails: String,
     defaultSubjectPrefix: String,
     showDocNumberInForm: Boolean,
+    financeHeadEmail: String = workspaceExpenseSettings.value.financeHeadEmail,
+    accountingHeadEmail: String = workspaceExpenseSettings.value.accountingHeadEmail,
     onSuccess: () -> Unit = {},
   ) {
     if (!effectiveCapabilities.value.isPlatinumEffective) {
@@ -5675,6 +5861,8 @@ class ProjectsViewModel(
           defaultCcEmails = defaultCcEmails,
           defaultSubjectPrefix = defaultSubjectPrefix,
           showDocNumberInForm = showDocNumberInForm,
+          financeHeadEmail = financeHeadEmail,
+          accountingHeadEmail = accountingHeadEmail,
         ),
         adminProjects = allProjects,
       )
@@ -5971,6 +6159,700 @@ class ProjectsViewModel(
         val merged = byId.values
           .sortedWith(compareBy<ExpenseReceiptPhoto> { it.itemNumber }.thenBy { it.capturedAtMillis })
         preferencesStore.saveExpenseReceiptPhotosForReport(cleanId, merged)
+      }
+    }
+  }
+
+  fun ensureZeroExpenseWalletInitialized() {
+    if (currentUserId.isBlank() || currentUserEmail.isBlank()) return
+    viewModelScope.launch {
+      repository.ensureZeroExpenseWalletInitialized(currentUserId, currentUserEmail)
+    }
+  }
+
+  fun submitOrResubmitExpenseAdvance(
+    existingAdvanceId: String = "",
+    requesterName: String,
+    requesterRut: String,
+    requesterRole: String,
+    projectId: String,
+    projectName: String,
+    amount: Double,
+    reason: String,
+    requesterSignatureDataUrl: String,
+    approverEmail: String,
+    approverName: String,
+    approverRole: String,
+    onSuccess: (ExpenseAdvanceRequest) -> Unit = {},
+  ) {
+    val settings = workspaceExpenseSettings.value
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.submitOrResubmitExpenseAdvance(
+        existingAdvanceId = existingAdvanceId,
+        requesterName = requesterName,
+        requesterRut = requesterRut,
+        requesterRole = requesterRole,
+        projectId = projectId,
+        projectName = projectName,
+        amount = amount,
+        reason = reason,
+        requesterSignatureDataUrl = requesterSignatureDataUrl,
+        approverEmail = approverEmail,
+        approverName = approverName,
+        approverRole = approverRole,
+        financeHeadEmail = settings.financeHeadEmail,
+        accountingHeadEmail = settings.accountingHeadEmail,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess { created ->
+          _feedbackMessage.value = "Solicitud de anticipo enviada a ${created.approverName.ifBlank { created.approverEmail }}"
+          onSuccess(created)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo enviar la solicitud de anticipo"
+        }
+    }
+  }
+
+  fun resolveAdvanceAsSupervisor(
+    advanceId: String,
+    approve: Boolean,
+    signatureDataUrl: String,
+    comment: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val profile = userExpenseProfileState.value
+    val resolvedName = profile.workerName.ifBlank { currentUserDisplayName }
+    val resolvedRole = profile.workerRole.ifBlank { effectiveCapabilities.value.statusLabel.ifBlank { "Supervisor" } }
+    val settings = workspaceExpenseSettings.value
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.resolveAdvanceAsSupervisor(
+        advanceId = advanceId,
+        approve = approve,
+        signatureDataUrl = signatureDataUrl,
+        comment = comment,
+        approverName = resolvedName,
+        approverRole = resolvedRole,
+        financeHeadEmail = settings.financeHeadEmail,
+        accountingHeadEmail = settings.accountingHeadEmail,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (approve) {
+            "Anticipo firmado. Ahora puedes enviarlo por correo a Finanzas."
+          } else {
+            "Anticipo rechazado y devuelto al trabajador"
+          }
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo resolver el anticipo"
+        }
+    }
+  }
+
+  fun confirmAdvanceSentToFinance(
+    advanceId: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val finEmail = workspaceExpenseSettings.value.financeHeadEmail
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.confirmAdvanceSentToFinance(advanceId, finEmail)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Anticipo enviado a la bandeja de Finanzas"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo mover a la bandeja de Finanzas"
+        }
+    }
+  }
+
+  fun resolveAdvanceAsFinance(
+    advanceId: String,
+    approve: Boolean,
+    signatureDataUrl: String,
+    comment: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val profile = userExpenseProfileState.value
+    val resolvedName = profile.workerName.ifBlank { currentUserDisplayName }
+    val accEmail = workspaceExpenseSettings.value.accountingHeadEmail
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.resolveAdvanceAsFinance(
+        advanceId = advanceId,
+        approve = approve,
+        signatureDataUrl = signatureDataUrl,
+        comment = comment,
+        financeHeadName = resolvedName,
+        accountingHeadEmail = accEmail,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (approve) {
+            "Anticipo firmado por Finanzas. Ahora puedes enviarlo a Contabilidad."
+          } else {
+            "Anticipo rechazado y notificado a toda la cadena"
+          }
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo resolver el anticipo en Finanzas"
+        }
+    }
+  }
+
+  fun confirmAdvanceSentToAccounting(
+    advanceId: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val accEmail = workspaceExpenseSettings.value.accountingHeadEmail
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.confirmAdvanceSentToAccounting(advanceId, accEmail)
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Anticipo enviado a la bandeja de Contabilidad"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo mover a la bandeja de Contabilidad"
+        }
+    }
+  }
+
+  fun finalizeAdvanceAsAccounting(
+    advanceId: String,
+    approve: Boolean,
+    comment: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val profile = userExpenseProfileState.value
+    val resolvedName = profile.workerName.ifBlank { currentUserDisplayName }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.finalizeAdvanceAsAccounting(
+        advanceId = advanceId,
+        approve = approve,
+        comment = comment,
+        accountingHeadName = resolvedName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = if (approve) {
+            "Anticipo contabilizado y acreditado en la Billetera del trabajador"
+          } else {
+            "Anticipo rechazado por Contabilidad y notificado a toda la cadena"
+          }
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo finalizar el anticipo"
+        }
+    }
+  }
+
+  fun acknowledgeAdvanceRejection(advanceId: String) {
+    viewModelScope.launch {
+      repository.acknowledgeAdvanceRejection(advanceId)
+    }
+  }
+
+  fun saveBitacoraSegmentsAndSyncClassic(
+    member: CrewMember,
+    dateKey: String,
+    displayDate: String,
+    monthKey: String,
+    segments: List<BitacoraSegment>,
+    fallbackProject: Project?,
+    latitude: Double? = null,
+    longitude: Double? = null,
+    feedbackLabel: String? = null,
+  ) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) {
+      _feedbackMessage.value = "Solo Administrativo Platinum puede operar el Modo Avanzado."
+      return
+    }
+    val activeProjects = (projectsState.value as? UiState.Success)?.data.orEmpty()
+    val cleanEmail = member.normalizedEmail.ifBlank { currentUserEmail.trim().lowercase(Locale.ROOT) }
+    val cleanName = member.bestLabel().ifBlank { currentUserDisplayName.ifBlank { cleanEmail.substringBefore("@") } }
+    val normalizedEntries = applySection11TransferOtRules(segments)
+    val totals = computeBitacoraDayTotals(normalizedEntries)
+
+    val fallbackProjId = fallbackProject?.id?.trim().orEmpty()
+    val syncSummary = computeClassicAttendanceSyncSummary(
+      segments = normalizedEntries,
+      fallbackProjectId = fallbackProjId,
+    )
+
+    val matchedProject = activeProjects.firstOrNull { it.id == syncSummary.projectId }
+      ?: fallbackProject?.takeIf { !isStandaloneAttendanceProjectId(it.id) }
+      ?: activeProjects.firstOrNull {
+        it.adminTierForEmail(currentUserEmail) == AdminTier.PLATINUM || it.isAdmin(currentUserEmail, currentUserId)
+      }
+
+    val targetClassicProject = when (syncSummary.workType) {
+      AttendanceWorkType.PROYECTO,
+      AttendanceWorkType.CASA -> matchedProject ?: standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+      AttendanceWorkType.BODEGA -> matchedProject ?: standaloneScheduleTarget(STANDALONE_BODEGA_PROJECT_ID)
+      else -> matchedProject ?: standaloneScheduleTarget(STANDALONE_OFICINA_PROJECT_ID)
+    }
+
+    val platinumSourceProjectId = activeProjects.firstOrNull {
+      !isStandaloneAttendanceProjectId(it.id) && (
+        it.adminTierForEmail(currentUserEmail) == AdminTier.PLATINUM ||
+          it.ownerId == currentUserId ||
+          it.ownerEmail.equals(currentUserEmail, ignoreCase = true)
+      )
+    }?.id
+      ?: matchedProject?.id
+      ?: targetClassicProject.id.ifBlank { STANDALONE_OFICINA_PROJECT_ID }
+
+    val primaryFieldSeg = normalizedEntries.firstOrNull { it.activityCode == "1100" }
+      ?: normalizedEntries.firstOrNull { it.projectId.isNotBlank() || it.projectName.isNotBlank() }
+    val primaryProj = activeProjects.firstOrNull { it.id == primaryFieldSeg?.projectId } ?: matchedProject
+    val primaryProjectName = primaryFieldSeg?.projectName?.takeIf { it.isNotBlank() }
+      ?: primaryProj?.name
+      ?: targetClassicProject.name
+    val primaryCostCenter = primaryFieldSeg?.costCenter?.takeIf { it.isNotBlank() }
+      ?: primaryProj?.code
+      ?: primaryProjectName
+
+    val existingRecordsForMemberDay = allAttendanceState.value.filter {
+      it.dateKey == dateKey &&
+        (it.normalizedEmail == cleanEmail ||
+          (member.userCode.isNotBlank() && it.userCode.equals(member.userCode, ignoreCase = true)))
+    }
+    val existingClassicRecord = existingRecordsForMemberDay.firstOrNull()
+    val effectiveClassicProject = existingClassicRecord?.let { rec ->
+      activeProjects.firstOrNull { it.id == rec.projectId }
+        ?: if (isStandaloneAttendanceProjectId(rec.projectId)) standaloneScheduleTarget(rec.projectId) else null
+    } ?: targetClassicProject
+
+    val bitacora = DailyBitacora(
+      id = bitacoraDocId(dateKey, cleanEmail),
+      sourceProjectId = platinumSourceProjectId,
+      userId = if (cleanEmail == currentUserEmail.trim().lowercase(Locale.ROOT)) currentUserId else "",
+      userEmail = cleanEmail,
+      userName = cleanName,
+      userCode = member.userCode.trim(),
+      dateKey = dateKey,
+      displayDate = displayDate,
+      monthKey = monthKey,
+      primaryProjectId = primaryProj?.id ?: primaryFieldSeg?.projectId.orEmpty(),
+      primaryProjectName = primaryProjectName,
+      primaryCostCenter = primaryCostCenter,
+      entryTime = syncSummary.entryTime,
+      lunchTime = syncSummary.lunchTime,
+      exitTime = syncSummary.exitTime,
+      totalEffectiveMinutes = totals.effectiveMinutes,
+      deviationMinutes = totals.deviationMinutes,
+      standbyMinutes = totals.standbyMinutes,
+      overtime50Minutes = totals.overtime50Minutes,
+      overtime100Minutes = totals.overtime100Minutes,
+      isFullDayAbsence = totals.isFullDayAbsence,
+      absenceCode = totals.absenceCode,
+      syncedWorkType = syncSummary.workType.name,
+      syncedModality = syncSummary.modality.name,
+      markedByEmail = currentUserEmail.trim().lowercase(Locale.ROOT),
+      markedByName = currentUserDisplayName.ifBlank { currentUserEmail.substringBefore("@") },
+      entries = normalizedEntries,
+    )
+
+    viewModelScope.launch {
+      _isMutating.value = true
+      val bitacoraResult = repository.saveDailyBitacora(
+        bitacora = bitacora,
+        fallbackSourceProjectId = platinumSourceProjectId,
+      )
+      var syncOk = false
+      var syncErrorMsg: String? = null
+      if (bitacoraResult.isSuccess && (normalizedEntries.isNotEmpty() || existingClassicRecord != null)) {
+        val isStandaloneClassic = isStandaloneAttendanceProjectId(effectiveClassicProject.id)
+        val safeClassicWorkType = if (isStandaloneClassic && syncSummary.workType == AttendanceWorkType.PROYECTO) {
+          AttendanceWorkType.OFICINA
+        } else {
+          syncSummary.workType
+        }
+        val safeClassicModality = if (isStandaloneClassic) AttendanceModality.NORMAL else syncSummary.modality
+        val syncResult = repository.upsertAttendanceBatch(
+          project = effectiveClassicProject,
+          members = listOf(CrewMember(email = cleanEmail, displayName = cleanName, userCode = member.userCode)),
+          dateKey = dateKey,
+          displayDate = displayDate,
+          monthKey = monthKey,
+          entryTime = syncSummary.entryTime,
+          exitTime = syncSummary.exitTime,
+          lunchTime = syncSummary.lunchTime,
+          workType = safeClassicWorkType,
+          modality = safeClassicModality,
+          latitude = latitude,
+          longitude = longitude,
+          note = syncSummary.absenceNote.ifBlank { null },
+          existingRecordsForDate = allAttendanceState.value,
+          knownWorkerProfiles = workerProfilesState.value,
+          codeCatalog = workspaceCodeCatalog.value,
+          manualTime = true,
+        )
+        syncOk = syncResult.isSuccess
+        syncErrorMsg = syncResult.exceptionOrNull()?.localizedMessage
+      }
+      _isMutating.value = false
+
+      bitacoraResult
+        .onSuccess {
+          val suffix = when {
+            normalizedEntries.isEmpty() -> "Bitácora actualizada"
+            syncOk -> "Sincronizado con Asistencia Clásica (${syncSummary.entryTime.ifBlank { "--:--" }} → ${syncSummary.exitTime.ifBlank { "En curso" }})"
+            syncErrorMsg != null -> "Bitácora guardada (aviso sync clásico: $syncErrorMsg)"
+            else -> "Bitácora guardada"
+          }
+          _feedbackMessage.value = if (!feedbackLabel.isNullOrBlank()) "$feedbackLabel · $suffix" else suffix
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo guardar la bitácora"
+        }
+    }
+  }
+
+  fun seedBitacoraOnClassicEntry(
+    project: Project,
+    members: List<CrewMember>,
+    entryTimeHhMm: String,
+    workType: AttendanceWorkType,
+    modality: AttendanceModality,
+    wtg: String = "WTG 01",
+    ot: String = "OT-001",
+  ) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) return
+    val activeProjects = (projectsState.value as? UiState.Success)?.data.orEmpty()
+    val rawMembers = if (!allowsCrewSelection(workType) || effectiveCapabilities.value.isSoloRestrictedAttendance) {
+      listOf(defaultSelfCrewMember())
+    } else {
+      members
+    }
+    val effectiveMembers = filterEligibleCrewMembers(rawMembers)
+    if (effectiveMembers.isEmpty()) return
+
+    val now = Date()
+    val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+    val displayDate = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(now)
+    val monthKey = SimpleDateFormat("yyyy-MM", Locale.US).format(now)
+    val snappedStart = snapHhMmToQuarterHour(entryTimeHhMm)
+    val code = initialActivityCodeForWorkType(workType, modality)
+    val spec = BitacoraCatalog.findCode(code) ?: BitacoraCatalog.allCodes.first()
+    val isBodegaLock = code == "2020"
+    val platinumSourceProjectId = activeProjects.firstOrNull {
+      !isStandaloneAttendanceProjectId(it.id) && (
+        it.adminTierForEmail(currentUserEmail) == AdminTier.PLATINUM ||
+          it.ownerId == currentUserId ||
+          it.ownerEmail.equals(currentUserEmail, ignoreCase = true)
+      )
+    }?.id ?: project.id.ifBlank { STANDALONE_OFICINA_PROJECT_ID }
+    val actorEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    val actorName = currentUserDisplayName.ifBlank { actorEmail.substringBefore("@") }
+
+    viewModelScope.launch {
+      effectiveMembers.forEach { member ->
+        val cleanEmail = member.normalizedEmail.ifBlank { actorEmail }
+        val existingBit = attendanceBitacorasState.value.firstOrNull {
+          it.dateKey == dateKey && it.normalizedEmail == cleanEmail
+        }
+        if (existingBit == null || existingBit.entries.isEmpty()) {
+          val seedSeg = BitacoraSegment(
+            id = "seg_${System.currentTimeMillis()}_$code",
+            activityCode = code,
+            hourType = when (code) {
+              "4200" -> BitacoraHourType.STANDBY.id
+              else -> BitacoraHourType.NORMAL.id
+            },
+            projectId = project.id,
+            projectName = project.name,
+            costCenter = project.code.ifBlank { project.name },
+            wtg = if (code.startsWith("2")) "" else wtg,
+            ot = if (code.startsWith("2")) "" else ot,
+            startTime = snappedStart,
+            endTime = "",
+            isActive = true,
+            description = "${spec.label} (inicio jornada)",
+            templateLockedNoHe = isBodegaLock,
+          )
+          val totals = computeBitacoraDayTotals(listOf(seedSeg))
+          val bitacora = DailyBitacora(
+            id = bitacoraDocId(dateKey, cleanEmail),
+            sourceProjectId = platinumSourceProjectId,
+            userId = if (cleanEmail == actorEmail) currentUserId else "",
+            userEmail = cleanEmail,
+            userName = member.bestLabel().ifBlank { cleanEmail.substringBefore("@") },
+            userCode = member.userCode.trim(),
+            dateKey = dateKey,
+            displayDate = displayDate,
+            monthKey = monthKey,
+            primaryProjectId = project.id,
+            primaryProjectName = project.name,
+            primaryCostCenter = project.code.ifBlank { project.name },
+            entryTime = snappedStart,
+            lunchTime = "",
+            exitTime = "",
+            totalEffectiveMinutes = totals.effectiveMinutes,
+            deviationMinutes = totals.deviationMinutes,
+            standbyMinutes = totals.standbyMinutes,
+            overtime50Minutes = totals.overtime50Minutes,
+            overtime100Minutes = totals.overtime100Minutes,
+            isFullDayAbsence = false,
+            absenceCode = "",
+            syncedWorkType = workType.name,
+            syncedModality = modality.name,
+            markedByEmail = actorEmail,
+            markedByName = actorName,
+            entries = listOf(seedSeg),
+          )
+          repository.saveDailyBitacora(
+            bitacora = bitacora,
+            fallbackSourceProjectId = platinumSourceProjectId,
+          )
+        }
+      }
+    }
+  }
+
+  fun deleteDailyBitacora(bitacoraId: String) {
+    if (!effectiveCapabilities.value.isPlatinumEffective) return
+    viewModelScope.launch {
+      _isMutating.value = true
+      val res = repository.deleteDailyBitacora(bitacoraId)
+      _isMutating.value = false
+      res
+        .onSuccess { _feedbackMessage.value = "Bitácora del día eliminada" }
+        .onFailure { e -> _feedbackMessage.value = e.localizedMessage ?: "No se pudo eliminar la bitácora" }
+    }
+  }
+
+  fun ensureEmailOutboxInitialized(context: Context) {
+    val appCtx = context.applicationContext
+    ExpenseDispatchOutbox.initialize(appCtx)
+    val pendingCount = ExpenseDispatchOutbox.items.value.count {
+      (it.requesterUid.isBlank() || it.requesterUid == currentUserId) &&
+        (it.estado == EmailDispatchStatus.EN_COLA || it.estado == EmailDispatchStatus.ERROR)
+    }
+    if (pendingCount > 0 && ExpenseDispatchOutbox.isNetworkOnline(appCtx)) {
+      viewModelScope.launch {
+        val sent = ExpenseDispatchOutbox.procesarColaPendiente(appCtx, currentUserId)
+        if (sent > 0) {
+          _feedbackMessage.value =
+            if (sent == 1) "Envío pendiente completado con copia a tu correo"
+            else "$sent envíos pendientes completados con copia a tu correo"
+        }
+      }
+    }
+  }
+
+  fun retryEmailOutboxDispatch(context: Context) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      ExpenseDispatchOutbox.markItemsRetryable(appCtx, currentUserId)
+      if (!ExpenseDispatchOutbox.isNetworkOnline(appCtx)) {
+        _feedbackMessage.value = OFFLINE_DISPATCH_SAVED_NOTICE
+        return@launch
+      }
+      _feedbackMessage.value = "Reintentando envío en segundo plano..."
+      val sent = ExpenseDispatchOutbox.procesarColaPendiente(appCtx, currentUserId)
+      if (sent > 0) {
+        _feedbackMessage.value =
+          if (sent == 1) "Correo enviado con copia al trabajador"
+          else "$sent correos enviados correctamente"
+      } else {
+        val latestErr = ExpenseDispatchOutbox.items.value
+          .firstOrNull { it.requesterUid == currentUserId && it.estado == EmailDispatchStatus.ERROR }
+          ?.errorMessage
+        if (!latestErr.isNullOrBlank()) {
+          _feedbackMessage.value = latestErr
+        }
+      }
+    }
+  }
+
+  fun enqueueExpenseReportEmail(
+    context: Context,
+    report: ExpenseReport,
+    excelFile: File,
+    photoFiles: List<File>,
+    toEmail: String,
+    ccEmails: String,
+    subject: String,
+    customMessage: String,
+    workerCopyEmail: String,
+    onEnqueued: (idRendicion: String, savedReportId: String) -> Unit = { _, _ -> },
+  ) {
+    val appCtx = context.applicationContext
+    val cleanTo = toEmail.trim().lowercase(Locale.ROOT)
+    val cleanWorkerCopy = workerCopyEmail.trim().ifBlank { currentUserEmail }.lowercase(Locale.ROOT)
+    if (!cleanTo.contains("@")) {
+      _feedbackMessage.value = "Ingresa un correo de destino válido."
+      return
+    }
+    if (!excelFile.exists() || excelFile.length() <= 0L) {
+      _feedbackMessage.value = "No se encontró el archivo Excel generado."
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val savedId = if (report.id.isNotBlank()) {
+        repository.saveExpenseReport(report).getOrNull() ?: report.id
+      } else {
+        val saveRes = repository.saveExpenseReport(report)
+        saveRes.getOrNull() ?: java.util.UUID.randomUUID().toString()
+      }
+      val idRendicion = generateUniqueDispatchId("RENDICION")
+      val itemsJson = JSONArray().apply {
+        report.items.take(60).forEach { item ->
+          put(
+            JSONObject().apply {
+              put("date", item.date)
+              put("vendor", item.vendor)
+              put("docType", item.resolvedDocType.label)
+              put("category", item.resolvedCategory.label)
+              put("description", item.description)
+              put("amount", item.amount)
+            },
+          )
+        }
+      }
+      val resumenJson = JSONObject().apply {
+        put("totalAmount", report.computedTotal)
+        put("itemCount", report.items.size)
+        put("periodFrom", report.periodFrom)
+        put("periodTo", report.periodTo)
+        put("submissionDate", report.submissionDate)
+        put("workerRut", report.workerRut)
+        put("workerRole", report.workerRole)
+        put("customMessage", customMessage.trim())
+        put("items", itemsJson)
+      }.toString()
+
+      ExpenseDispatchOutbox.enqueue(
+        context = appCtx,
+        idRendicion = idRendicion,
+        docType = "RENDICION",
+        advanceStage = "",
+        sourceRecordId = savedId,
+        requesterUid = currentUserId,
+        nombreTrabajador = report.workerName.ifBlank { currentUserDisplayName },
+        correoTrabajador = cleanWorkerCopy,
+        proyecto = report.projectName,
+        correoDestino = cleanTo,
+        ccEmails = ccEmails.trim(),
+        asunto = subject.trim().ifBlank { "[$idRendicion] Rendición de cuentas" },
+        resumenJson = resumenJson,
+        excelSourceFile = excelFile,
+        photoSourceFiles = photoFiles,
+      )
+      _isMutating.value = false
+      onEnqueued(idRendicion, savedId)
+
+      if (!ExpenseDispatchOutbox.isNetworkOnline(appCtx)) {
+        _feedbackMessage.value = OFFLINE_DISPATCH_SAVED_NOTICE
+        return@launch
+      }
+
+      _feedbackMessage.value = "Enviando rendición ($idRendicion) con copia a $cleanWorkerCopy..."
+      val sent = ExpenseDispatchOutbox.procesarColaPendiente(appCtx, currentUserId)
+      if (sent > 0) {
+        _feedbackMessage.value = "Rendición enviada correctamente con copia a $cleanWorkerCopy"
+      } else {
+        val errMsg = ExpenseDispatchOutbox.items.value
+          .firstOrNull { it.idRendicion == idRendicion && it.estado == EmailDispatchStatus.ERROR }
+          ?.errorMessage
+        if (!errMsg.isNullOrBlank()) {
+          _feedbackMessage.value = errMsg
+        }
+      }
+    }
+  }
+
+  fun enqueueAdvanceEmail(
+    context: Context,
+    advance: ExpenseAdvanceRequest,
+    stage: String,
+    excelFile: File,
+    toEmail: String,
+    ccEmails: String,
+    subject: String,
+    customMessage: String,
+    workerCopyEmail: String,
+    onEnqueued: (idRendicion: String) -> Unit = {},
+  ) {
+    val appCtx = context.applicationContext
+    val cleanTo = toEmail.trim().lowercase(Locale.ROOT)
+    val cleanWorkerCopy = workerCopyEmail.trim().ifBlank { currentUserEmail }.lowercase(Locale.ROOT)
+    if (!cleanTo.contains("@")) {
+      _feedbackMessage.value = "Ingresa un correo de destino válido."
+      return
+    }
+    if (!excelFile.exists() || excelFile.length() <= 0L) {
+      _feedbackMessage.value = "No se encontró el archivo Excel del anticipo."
+      return
+    }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val idRendicion = generateUniqueDispatchId("ANTICIPO")
+      val resumenJson = JSONObject().apply {
+        put("amount", advance.amount)
+        put("totalAmount", advance.amount)
+        put("reason", advance.reason)
+        put("workerRut", advance.requesterRut)
+        put("workerRole", advance.requesterRole)
+        put("customMessage", customMessage.trim())
+      }.toString()
+
+      ExpenseDispatchOutbox.enqueue(
+        context = appCtx,
+        idRendicion = idRendicion,
+        docType = "ANTICIPO",
+        advanceStage = stage.trim().lowercase(Locale.ROOT),
+        sourceRecordId = advance.id,
+        requesterUid = currentUserId,
+        nombreTrabajador = advance.requesterName.ifBlank { currentUserDisplayName },
+        correoTrabajador = cleanWorkerCopy,
+        proyecto = advance.projectName.ifBlank { "General / Operacional" },
+        correoDestino = cleanTo,
+        ccEmails = ccEmails.trim(),
+        asunto = subject.trim().ifBlank { "[$idRendicion] Solicitud de Anticipo" },
+        resumenJson = resumenJson,
+        excelSourceFile = excelFile,
+        photoSourceFiles = emptyList(),
+      )
+      _isMutating.value = false
+      onEnqueued(idRendicion)
+
+      if (!ExpenseDispatchOutbox.isNetworkOnline(appCtx)) {
+        _feedbackMessage.value = OFFLINE_DISPATCH_SAVED_NOTICE
+        return@launch
+      }
+
+      val destLabel = if (stage.equals("accounting", ignoreCase = true)) "Contabilidad" else "Finanzas"
+      _feedbackMessage.value = "Enviando anticipo a $destLabel ($idRendicion) con copia a $cleanWorkerCopy..."
+      val sent = ExpenseDispatchOutbox.procesarColaPendiente(appCtx, currentUserId)
+      if (sent > 0) {
+        _feedbackMessage.value = "Anticipo enviado a $destLabel con copia a $cleanWorkerCopy"
+      } else {
+        val errMsg = ExpenseDispatchOutbox.items.value
+          .firstOrNull { it.idRendicion == idRendicion && it.estado == EmailDispatchStatus.ERROR }
+          ?.errorMessage
+        if (!errMsg.isNullOrBlank()) {
+          _feedbackMessage.value = errMsg
+        }
       }
     }
   }

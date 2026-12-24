@@ -65,10 +65,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -87,15 +89,20 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.example.export.ExpenseAdvanceExcelExporter
 import com.example.export.ExpensePhotoHelper
 import com.example.export.ExpenseReportExcelExporter
+import com.example.model.EmailDispatchDisplay
+import com.example.model.EmailDispatchServerRecord
+import com.example.model.EmailDispatchStatus
+import com.example.model.ExpenseAdvanceRequest
+import com.example.model.ExpenseAdvanceStatus
 import com.example.model.ExpenseAuthorizationRequest
 import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseCategory
@@ -105,32 +112,40 @@ import com.example.model.ExpenseReportItem
 import com.example.model.ExpenseReportStatus
 import com.example.model.ExpenseSuperiorCandidate
 import com.example.model.ExpenseSuperiorResolution
+import com.example.model.ExpenseWallet
+import com.example.model.OutboxDispatchItem
 import com.example.model.Project
 import com.example.model.UserExpenseProfile
 import com.example.model.WorkspaceExpenseSettings
+import com.example.model.buildAdvanceToAccountingEmailBody
+import com.example.model.buildAdvanceToAccountingEmailSubject
+import com.example.model.buildAdvanceToFinanceEmailBody
+import com.example.model.buildAdvanceToFinanceEmailSubject
+import com.example.model.computeWalletApplication
 import com.example.model.currentTodayDateKey
 import com.example.model.deduplicateExpenseAuthorizations
 import com.example.model.formatClpCurrency
 import com.example.model.formatIsoDateToDashDdMmYyyy
 import com.example.model.resolveEffectiveAuthorizationForReport
+import com.example.model.resolveEffectiveDispatchDisplay
 import com.example.model.resolveExpenseSuperiorCandidates
 import com.example.model.resolveWorkerProfileForIdentity
+import com.example.ui.components.DirectSendAdvanceEmailDialog
+import com.example.ui.components.DirectSendExpenseEmailDialog
+import com.example.ui.components.EmailDispatchStatusBar
 import com.example.ui.components.ExpenseAuthorizationReviewDialog
 import com.example.ui.components.ExpenseExcelReadyDialog
 import com.example.ui.components.ExpenseItemEditorDialog
-import com.example.ui.components.ExpenseSendEmailDialog
 import com.example.ui.components.ManualDateMillisPickerDialog
 import com.example.ui.components.PlatinumExpenseSettingsDialog
 import com.example.ui.components.SignaturePadDialog
 import com.example.ui.components.decodeSignatureDataUrlToImageBitmap
 import com.example.ui.components.formatUtcMillisToIsoDateKey
 import com.example.ui.components.isoDateKeyToUtcMillis
-import com.example.ui.components.parseClpInputAmount
 import java.io.File
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
-import kotlin.math.roundToLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -141,6 +156,25 @@ private enum class ExpenseDateTarget {
   SUBMISSION_DATE,
 }
 
+private enum class ExpenseWorkspaceTab(val label: String) {
+  WALLET_AND_REPORTS("Billetera y Gastos"),
+  SUPERVISOR_TRAY("Por Revisar"),
+  FINANCE_TRAY("Finanzas"),
+  ACCOUNTING_TRAY("Contabilidad"),
+  DEMO_SANDBOX("🧪 Modo Test"),
+}
+
+private enum class AdvanceEmailStage {
+  TO_FINANCE,
+  TO_ACCOUNTING,
+}
+
+private data class AdvanceEmailLaunchTarget(
+  val stage: AdvanceEmailStage,
+  val advance: ExpenseAdvanceRequest,
+  val excelFile: File,
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ExpenseReportsScreen(
@@ -148,6 +182,7 @@ fun ExpenseReportsScreen(
   userDisplayName: String,
   userEmail: String,
   userId: String,
+  isRootTab: Boolean = false,
   onNavigateBack: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -166,9 +201,22 @@ fun ExpenseReportsScreen(
   val savedReports by viewModel.expenseReportsState.collectAsStateWithLifecycle()
   val authorizations by viewModel.expenseAuthorizationsState.collectAsStateWithLifecycle()
   val receiptPhotosMap by viewModel.expenseReceiptPhotosState.collectAsStateWithLifecycle()
+  val expenseWallet by viewModel.expenseWalletState.collectAsStateWithLifecycle()
+  val walletTransactions by viewModel.expenseWalletTransactionsState.collectAsStateWithLifecycle()
+  val expenseAdvances by viewModel.expenseAdvancesState.collectAsStateWithLifecycle()
+  val outboxDispatches by viewModel.outboxDispatchesState.collectAsStateWithLifecycle()
+  val serverEmailDispatches by viewModel.serverEmailDispatchesState.collectAsStateWithLifecycle()
   val isMutating by viewModel.isMutating.collectAsStateWithLifecycle()
   val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
   val coroutineScope = rememberCoroutineScope()
+
+  val cleanUserEmail = remember(userEmail) { userEmail.trim().lowercase(Locale.ROOT) }
+  val isFinanceHead = remember(expenseSettings, cleanUserEmail) {
+    expenseSettings.isFinanceHead(cleanUserEmail)
+  }
+  val isAccountingHead = remember(expenseSettings, cleanUserEmail) {
+    expenseSettings.isAccountingHead(cleanUserEmail)
+  }
 
   val myWorkerProfile = remember(workerProfiles, userEmail) {
     resolveWorkerProfileForIdentity(workerProfiles, userEmail, userDisplayName)
@@ -186,11 +234,68 @@ fun ExpenseReportsScreen(
       )
   }
 
+  val mySubmittedAdvances = remember(expenseAdvances, cleanUserEmail, userId) {
+    expenseAdvances.filter {
+      it.requesterUid == userId || it.requesterEmail.equals(cleanUserEmail, ignoreCase = true)
+    }
+  }
+  val incomingSupervisorAdvances = remember(expenseAdvances, cleanUserEmail) {
+    expenseAdvances.filter { it.approverEmail.equals(cleanUserEmail, ignoreCase = true) }
+  }
+  val financeTrayAdvances = remember(expenseAdvances, isFinanceHead, capabilities.isPlatinumEffective) {
+    if (!isFinanceHead && !capabilities.isPlatinumEffective) emptyList()
+    else expenseAdvances.filter { adv ->
+      adv.resolvedStatus == ExpenseAdvanceStatus.ENVIADA_A_FINANZAS ||
+        adv.resolvedStatus == ExpenseAdvanceStatus.APROBADA_FINANZAS_POR_ENVIAR ||
+        adv.resolvedStatus == ExpenseAdvanceStatus.ENVIADA_A_CONTABILIDAD ||
+        adv.resolvedStatus == ExpenseAdvanceStatus.CONTABILIZADA_APROBADA ||
+        adv.resolvedStatus == ExpenseAdvanceStatus.RECHAZADA_FINANZAS ||
+        adv.resolvedStatus == ExpenseAdvanceStatus.RECHAZADA_CONTABILIDAD
+    }
+  }
+  val accountingTrayAdvances = remember(expenseAdvances, isAccountingHead, capabilities.isPlatinumEffective) {
+    if (!isAccountingHead && !capabilities.isPlatinumEffective) emptyList()
+    else expenseAdvances.filter { adv ->
+      adv.resolvedStatus == ExpenseAdvanceStatus.ENVIADA_A_CONTABILIDAD ||
+        adv.resolvedStatus == ExpenseAdvanceStatus.CONTABILIZADA_APROBADA ||
+        adv.resolvedStatus == ExpenseAdvanceStatus.RECHAZADA_CONTABILIDAD
+    }
+  }
+
+  var activeTab by remember { mutableStateOf(ExpenseWorkspaceTab.WALLET_AND_REPORTS) }
+  var autoTabInitialized by remember { mutableStateOf(false) }
+
+  LaunchedEffect(isFinanceHead, isAccountingHead) {
+    if (!autoTabInitialized) {
+      when {
+        isFinanceHead -> {
+          activeTab = ExpenseWorkspaceTab.FINANCE_TRAY
+          autoTabInitialized = true
+        }
+        isAccountingHead -> {
+          activeTab = ExpenseWorkspaceTab.ACCOUNTING_TRAY
+          autoTabInitialized = true
+        }
+      }
+    }
+  }
+
+  LaunchedEffect(userId, cleanUserEmail) {
+    viewModel.ensureZeroExpenseWalletInitialized()
+    viewModel.ensureEmailOutboxInitialized(context.applicationContext)
+  }
+
   var editingReport by remember { mutableStateOf<ExpenseReport?>(null) }
   var localDraftPhotoSessionId by remember { mutableStateOf(UUID.randomUUID().toString().take(8)) }
-  var advanceInputText by remember { mutableStateOf("") }
   var showSignatureDialog by remember { mutableStateOf(false) }
   var showPlatinumSettingsDialog by remember { mutableStateOf(false) }
+  var showWalletLedgerDialog by remember { mutableStateOf(false) }
+  var showAdvanceFormDialog by remember { mutableStateOf(false) }
+  var editingAdvanceTarget by remember { mutableStateOf<ExpenseAdvanceRequest?>(null) }
+  var reviewingSupervisorAdvance by remember { mutableStateOf<ExpenseAdvanceRequest?>(null) }
+  var reviewingFinanceAdvance by remember { mutableStateOf<ExpenseAdvanceRequest?>(null) }
+  var reviewingAccountingAdvance by remember { mutableStateOf<ExpenseAdvanceRequest?>(null) }
+  var advanceEmailLaunchTarget by remember { mutableStateOf<AdvanceEmailLaunchTarget?>(null) }
   var deleteTarget by remember { mutableStateOf<ExpenseReport?>(null) }
   var datePickerTarget by remember { mutableStateOf<ExpenseDateTarget?>(null) }
   var showItemEditor by remember { mutableStateOf(false) }
@@ -211,6 +316,15 @@ fun ExpenseReportsScreen(
   val activeReportPhotos = remember(receiptPhotosMap, activePhotoKey) {
     (receiptPhotosMap[activePhotoKey] ?: emptyList())
       .sortedWith(compareBy<ExpenseReceiptPhoto> { it.itemNumber }.thenBy { it.capturedAtMillis })
+  }
+
+  LaunchedEffect(expenseWallet.balanceClp, editingReport?.id, authorizations) {
+    val active = editingReport ?: return@LaunchedEffect
+    val auth = resolveEffectiveAuthorizationForReport(active, authorizations)
+    val isFrozenApproved = auth?.resolvedStatus == ExpenseAuthorizationStatus.APROBADA && auth.walletDebited
+    if (!isFrozenApproved && active.advanceAmount != expenseWallet.balanceClp) {
+      editingReport = active.copy(advanceAmount = expenseWallet.balanceClp)
+    }
   }
 
   fun processSelectedPhotoUri(sourceUri: Uri, itemNumber: Int, tempCameraFile: File?) {
@@ -348,6 +462,30 @@ fun ExpenseReportsScreen(
     editingReport = null
   }
 
+  fun exportAndShareAdvanceExcel(advance: ExpenseAdvanceRequest, launchEmailStage: AdvanceEmailStage? = null) {
+    runCatching {
+      val file = ExpenseAdvanceExcelExporter.writeWorkbookToCache(context, advance)
+      if (launchEmailStage != null) {
+        advanceEmailLaunchTarget = AdvanceEmailLaunchTarget(launchEmailStage, advance, file)
+      } else {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+          type = ExpenseAdvanceExcelExporter.XLSX_MIME_TYPE
+          putExtra(Intent.EXTRA_STREAM, uri)
+          clipData = ClipData.newUri(context.contentResolver, file.name, uri)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Compartir Excel de Anticipo"))
+      }
+    }.onFailure { err ->
+      Toast.makeText(
+        context,
+        "No se pudo generar el Excel de anticipo: ${err.localizedMessage ?: "error"}",
+        Toast.LENGTH_LONG,
+      ).show()
+    }
+  }
+
   fun startNewReport() {
     val today = currentTodayDateKey()
     val defaultName = userExpenseProfile.workerName
@@ -369,7 +507,7 @@ fun ExpenseReportsScreen(
       periodFrom = today,
       periodTo = today,
       submissionDate = today,
-      advanceAmount = 0.0,
+      advanceAmount = expenseWallet.balanceClp,
       items = emptyList(),
       includeSignature = userExpenseProfile.hasSignature,
       status = ExpenseReportStatus.BORRADOR.name,
@@ -377,21 +515,21 @@ fun ExpenseReportsScreen(
     localDraftPhotoSessionId = UUID.randomUUID().toString().take(8)
     selectedSuperiorEmail = ""
     selectedPhotoItemNumber = 1
-    advanceInputText = ""
     editingReport = fresh
   }
 
   fun openExistingReport(report: ExpenseReport) {
-    advanceInputText = if (report.advanceAmount > 0.0) {
-      report.advanceAmount.roundToLong().toString()
-    } else {
-      ""
-    }
     selectedSuperiorEmail = report.approverEmail
     val existingPhotos = receiptPhotosMap[report.id] ?: emptyList()
     selectedPhotoItemNumber = ((existingPhotos.maxOfOrNull { it.itemNumber } ?: 0) + 1)
       .coerceIn(1, maxOf(1, report.items.size + 1))
-    editingReport = report
+    val auth = resolveEffectiveAuthorizationForReport(report, authorizations)
+    val isFrozenApproved = auth?.resolvedStatus == ExpenseAuthorizationStatus.APROBADA && auth.walletDebited
+    editingReport = if (!isFrozenApproved) {
+      report.copy(advanceAmount = expenseWallet.balanceClp)
+    } else {
+      report
+    }
     if (report.id.isNotBlank()) {
       viewModel.syncExpenseReceiptPhotosForReport(context, report.id)
     }
@@ -470,26 +608,34 @@ fun ExpenseReportsScreen(
       TopAppBar(
         title = {
           Text(
-            text = if (editingReport == null) "Rendición de Gastos" else "Planilla de Rendición",
+            text = when {
+              editingReport != null -> "Planilla de Rendición"
+              activeTab == ExpenseWorkspaceTab.FINANCE_TRAY -> "Bandeja de Finanzas"
+              activeTab == ExpenseWorkspaceTab.ACCOUNTING_TRAY -> "Bandeja de Contabilidad"
+              activeTab == ExpenseWorkspaceTab.DEMO_SANDBOX -> "Modo Test (Demo)"
+              else -> "Billetera y Gastos"
+            },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
         },
         navigationIcon = {
-          IconButton(
-            onClick = {
-              if (editingReport != null) {
-                editingReport = null
-              } else {
-                onNavigateBack()
-              }
-            },
-            modifier = Modifier.testTag("expense_back_button"),
-          ) {
-            Icon(
-              imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-              contentDescription = "Volver",
-            )
+          if (!isRootTab || editingReport != null) {
+            IconButton(
+              onClick = {
+                if (editingReport != null) {
+                  editingReport = null
+                } else {
+                  onNavigateBack()
+                }
+              },
+              modifier = Modifier.testTag("expense_back_button"),
+            ) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = "Volver",
+              )
+            }
           }
         },
         actions = {
@@ -500,7 +646,7 @@ fun ExpenseReportsScreen(
             ) {
               Icon(
                 imageVector = Icons.Rounded.Settings,
-                contentDescription = "Configurar correo destino por defecto",
+                contentDescription = "Configurar correo destino y roles de anticipo",
               )
             }
           }
@@ -508,7 +654,7 @@ fun ExpenseReportsScreen(
       )
     },
     floatingActionButton = {
-      if (editingReport == null) {
+      if (editingReport == null && activeTab == ExpenseWorkspaceTab.WALLET_AND_REPORTS) {
         ExtendedFloatingActionButton(
           onClick = { startNewReport() },
           icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
@@ -520,25 +666,330 @@ fun ExpenseReportsScreen(
   ) { innerPadding ->
     val currentReport = editingReport
     if (currentReport == null) {
-      ExpenseReportsListContent(
-        savedReports = savedReports,
-        authorizations = authorizations,
-        incomingAuthorizations = incomingAuthorizations,
-        receiptPhotosMap = receiptPhotosMap,
-        userExpenseProfile = userExpenseProfile,
-        signatureBitmap = signatureBitmap,
-        expenseSettings = expenseSettings,
-        isPlatinum = capabilities.isPlatinumEffective,
-        onOpenSignatureDialog = { showSignatureDialog = true },
-        onOpenPlatinumSettings = { showPlatinumSettingsDialog = true },
-        onOpenReviewAuthorization = { reviewingAuthorization = it },
-        onNewReport = { startNewReport() },
-        onSelectReport = { openExistingReport(it) },
-        onDeleteReport = { deleteTarget = it },
+      val visibleTabs = remember(
+        incomingAuthorizations,
+        incomingSupervisorAdvances,
+        isFinanceHead,
+        isAccountingHead,
+        capabilities.isPlatinumEffective,
+      ) {
+        buildList {
+          add(ExpenseWorkspaceTab.WALLET_AND_REPORTS)
+          if (incomingAuthorizations.isNotEmpty() || incomingSupervisorAdvances.isNotEmpty() || capabilities.isNonCorporateAdmin) {
+            add(ExpenseWorkspaceTab.SUPERVISOR_TRAY)
+          }
+          if (isFinanceHead || capabilities.isPlatinumEffective) {
+            add(ExpenseWorkspaceTab.FINANCE_TRAY)
+          }
+          if (isAccountingHead || capabilities.isPlatinumEffective) {
+            add(ExpenseWorkspaceTab.ACCOUNTING_TRAY)
+          }
+          if (capabilities.isPlatinumEffective) {
+            add(ExpenseWorkspaceTab.DEMO_SANDBOX)
+          }
+        }
+      }
+      val safeTab = if (activeTab in visibleTabs) activeTab else ExpenseWorkspaceTab.WALLET_AND_REPORTS
+      Column(
         modifier = Modifier
           .fillMaxSize()
           .padding(innerPadding),
-      )
+      ) {
+        if (visibleTabs.size > 1) {
+          ScrollableTabRow(
+            selectedTabIndex = visibleTabs.indexOf(safeTab).coerceAtLeast(0),
+            edgePadding = 12.dp,
+          ) {
+            visibleTabs.forEach { tab ->
+              val count = when (tab) {
+                ExpenseWorkspaceTab.WALLET_AND_REPORTS -> mySubmittedAdvances.count { it.resolvedStatus.isRejected }
+                ExpenseWorkspaceTab.SUPERVISOR_TRAY -> {
+                  incomingAuthorizations.count { it.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE } +
+                    incomingSupervisorAdvances.count {
+                      it.resolvedStatus == ExpenseAdvanceStatus.PENDIENTE_SUPERVISOR ||
+                        it.resolvedStatus == ExpenseAdvanceStatus.APROBADA_SUPERVISOR_POR_ENVIAR
+                    }
+                }
+                ExpenseWorkspaceTab.FINANCE_TRAY -> {
+                  financeTrayAdvances.count {
+                    it.resolvedStatus == ExpenseAdvanceStatus.ENVIADA_A_FINANZAS ||
+                      it.resolvedStatus == ExpenseAdvanceStatus.APROBADA_FINANZAS_POR_ENVIAR
+                  }
+                }
+                ExpenseWorkspaceTab.ACCOUNTING_TRAY -> {
+                  accountingTrayAdvances.count {
+                    it.resolvedStatus == ExpenseAdvanceStatus.ENVIADA_A_CONTABILIDAD
+                  }
+                }
+                ExpenseWorkspaceTab.DEMO_SANDBOX -> 0
+              }
+              val tabTitle = if (count > 0) "${tab.label} ($count)" else tab.label
+              Tab(
+                selected = safeTab == tab,
+                onClick = { activeTab = tab },
+                text = { Text(tabTitle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                modifier = Modifier.testTag("expense_tab_${tab.name.lowercase()}"),
+              )
+            }
+          }
+        }
+
+        when (safeTab) {
+          ExpenseWorkspaceTab.WALLET_AND_REPORTS -> {
+            ExpenseReportsListContent(
+              wallet = expenseWallet,
+              myAdvances = mySubmittedAdvances,
+              allVisibleAdvances = expenseAdvances,
+              currentUserEmail = cleanUserEmail,
+              savedReports = savedReports,
+              authorizations = authorizations,
+              incomingAuthorizations = emptyList(),
+              outboxDispatches = outboxDispatches,
+              serverEmailDispatches = serverEmailDispatches,
+              receiptPhotosMap = receiptPhotosMap,
+              userExpenseProfile = userExpenseProfile,
+              signatureBitmap = signatureBitmap,
+              expenseSettings = expenseSettings,
+              isPlatinum = capabilities.isPlatinumEffective,
+              onRequestAdvance = {
+                editingAdvanceTarget = null
+                showAdvanceFormDialog = true
+              },
+              onOpenWalletLedger = { showWalletLedgerDialog = true },
+              onAcknowledgeRejection = { viewModel.acknowledgeAdvanceRejection(it) },
+              onEditResubmitAdvance = { adv ->
+                editingAdvanceTarget = adv
+                showAdvanceFormDialog = true
+              },
+              onExportAdvanceExcel = { adv -> exportAndShareAdvanceExcel(adv) },
+              onRetryDispatch = { viewModel.retryEmailOutboxDispatch(context.applicationContext) },
+              onOpenSignatureDialog = { showSignatureDialog = true },
+              onOpenPlatinumSettings = { showPlatinumSettingsDialog = true },
+              onOpenReviewAuthorization = { reviewingAuthorization = it },
+              onNewReport = { startNewReport() },
+              onSelectReport = { openExistingReport(it) },
+              onDeleteReport = { deleteTarget = it },
+              modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            )
+          }
+          ExpenseWorkspaceTab.SUPERVISOR_TRAY -> {
+            LazyColumn(
+              modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+              contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              item {
+                ChainRejectionAlertsBanner(
+                  advances = expenseAdvances,
+                  currentUserEmail = cleanUserEmail,
+                  onAcknowledge = { viewModel.acknowledgeAdvanceRejection(it) },
+                )
+              }
+              if (incomingSupervisorAdvances.isNotEmpty()) {
+                item {
+                  Text(
+                    text = "Solicitudes de anticipo por revisar (${incomingSupervisorAdvances.size})",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                  )
+                }
+                items(incomingSupervisorAdvances, key = { "sup_adv_${it.id}" }) { adv ->
+                  val advDispatch = resolveEffectiveDispatchDisplay(
+                    sourceRecordId = adv.id,
+                    docType = "ANTICIPO",
+                    advanceStage = "finance",
+                    outboxItems = outboxDispatches,
+                    serverDispatches = serverEmailDispatches,
+                    legacySentAtMillis = adv.sentToFinanceAtMillis,
+                    legacySentToEmail = adv.financeHeadEmail,
+                  )
+                  SupervisorAdvanceTrayCard(
+                    advance = adv,
+                    dispatchDisplay = advDispatch,
+                    isMutating = isMutating,
+                    onReviewClick = { reviewingSupervisorAdvance = it },
+                    onSendEmailToFinance = { target ->
+                      exportAndShareAdvanceExcel(target, AdvanceEmailStage.TO_FINANCE)
+                    },
+                    onRetryDispatch = { viewModel.retryEmailOutboxDispatch(context.applicationContext) },
+                    onExportExcel = { exportAndShareAdvanceExcel(it) },
+                  )
+                }
+              }
+              if (incomingAuthorizations.isNotEmpty()) {
+                item {
+                  Text(
+                    text = "Rendiciones de gastos por autorizar (${incomingAuthorizations.size})",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                  )
+                }
+                items(incomingAuthorizations, key = { "sup_auth_${it.id}" }) { auth ->
+                  val isPend = auth.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE
+                  Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .clickable { reviewingAuthorization = auth }
+                      .testTag("expense_auth_inbox_card_${auth.id}"),
+                  ) {
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                          Text(
+                            text = auth.requesterName.ifBlank { auth.requesterEmail },
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            modifier = Modifier.weight(1f, fill = false),
+                          )
+                          ExpenseAuthStatusPill(auth.resolvedStatus)
+                        }
+                        Text(
+                          text = listOfNotNull(
+                            auth.projectName.takeIf { it.isNotBlank() },
+                            "${auth.itemCount} doc(s)",
+                            formatClpCurrency(auth.totalAmount),
+                          ).joinToString(" · "),
+                          style = MaterialTheme.typography.bodySmall,
+                          color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                      }
+                      FilledTonalButton(
+                        onClick = { reviewingAuthorization = auth },
+                        modifier = Modifier
+                          .height(48.dp)
+                          .testTag("expense_auth_review_button_${auth.id}"),
+                      ) {
+                        Text(if (isPend) "Revisar" else "Ver")
+                      }
+                    }
+                  }
+                }
+              }
+              if (incomingSupervisorAdvances.isEmpty() && incomingAuthorizations.isEmpty()) {
+                item {
+                  Text(
+                    text = "No tienes solicitudes de anticipo ni rendiciones asignadas para revisar.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              }
+            }
+          }
+          ExpenseWorkspaceTab.FINANCE_TRAY -> {
+            LazyColumn(
+              modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+              contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              item {
+                ChainRejectionAlertsBanner(
+                  advances = expenseAdvances,
+                  currentUserEmail = cleanUserEmail,
+                  onAcknowledge = { viewModel.acknowledgeAdvanceRejection(it) },
+                )
+              }
+              if (financeTrayAdvances.isEmpty()) {
+                item {
+                  Text(
+                    text = "Bandeja de Finanzas vacía. Aquí aparecerán los anticipos firmados por Supervisor y enviados a Finanzas.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              } else {
+                items(financeTrayAdvances, key = { "fin_${it.id}" }) { adv ->
+                  val advDispatch = resolveEffectiveDispatchDisplay(
+                    sourceRecordId = adv.id,
+                    docType = "ANTICIPO",
+                    advanceStage = "accounting",
+                    outboxItems = outboxDispatches,
+                    serverDispatches = serverEmailDispatches,
+                    legacySentAtMillis = adv.sentToAccountingAtMillis,
+                    legacySentToEmail = adv.accountingHeadEmail,
+                  )
+                  FinanceTrayAdvanceCard(
+                    advance = adv,
+                    dispatchDisplay = advDispatch,
+                    isMutating = isMutating,
+                    onReviewClick = { reviewingFinanceAdvance = it },
+                    onSendEmailToAccounting = { target ->
+                      exportAndShareAdvanceExcel(target, AdvanceEmailStage.TO_ACCOUNTING)
+                    },
+                    onRetryDispatch = { viewModel.retryEmailOutboxDispatch(context.applicationContext) },
+                    onExportExcel = { exportAndShareAdvanceExcel(it) },
+                  )
+                }
+              }
+            }
+          }
+          ExpenseWorkspaceTab.ACCOUNTING_TRAY -> {
+            LazyColumn(
+              modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+              contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              item {
+                ChainRejectionAlertsBanner(
+                  advances = expenseAdvances,
+                  currentUserEmail = cleanUserEmail,
+                  onAcknowledge = { viewModel.acknowledgeAdvanceRejection(it) },
+                )
+              }
+              if (accountingTrayAdvances.isEmpty()) {
+                item {
+                  Text(
+                    text = "Bandeja de Contabilidad vacía. Aquí aparecerán los anticipos con 3 firmas enviados por Finanzas para abonar en billetera.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              } else {
+                items(accountingTrayAdvances, key = { "acc_${it.id}" }) { adv ->
+                  AccountingTrayAdvanceCard(
+                    advance = adv,
+                    isMutating = isMutating,
+                    onReviewClick = { reviewingAccountingAdvance = it },
+                    onExportExcel = { exportAndShareAdvanceExcel(it) },
+                  )
+                }
+              }
+            }
+          }
+          ExpenseWorkspaceTab.DEMO_SANDBOX -> {
+            if (capabilities.isPlatinumEffective) {
+              ExpenseDemoSandboxTab(
+                userId = userId,
+                userDisplayName = userExpenseProfile.workerName.ifBlank { userDisplayName },
+                userEmail = cleanUserEmail,
+                workerRut = userExpenseProfile.workerRut,
+                workerRole = userExpenseProfile.workerRole.ifBlank { "Administrador Platinum" },
+                defaultProjectName = activeProjects.firstOrNull()?.name ?: "Parque Cururos (Demo)",
+                modifier = Modifier
+                  .weight(1f)
+                  .fillMaxWidth(),
+              )
+            }
+          }
+        }
+      }
     } else {
       val selectedProjForReport = remember(activeProjects, currentReport.projectId, currentReport.projectName) {
         activeProjects.firstOrNull { it.id == currentReport.projectId }
@@ -570,9 +1021,20 @@ fun ExpenseReportsScreen(
       val effectiveAuth = remember(currentReport, authorizations) {
         resolveEffectiveAuthorizationForReport(currentReport, authorizations)
       }
+      val reportDispatchDisplay = remember(currentReport, outboxDispatches, serverEmailDispatches) {
+        resolveEffectiveDispatchDisplay(
+          sourceRecordId = currentReport.id,
+          docType = "RENDICION",
+          advanceStage = "",
+          outboxItems = outboxDispatches,
+          serverDispatches = serverEmailDispatches,
+          legacySentAtMillis = currentReport.sentAtMillis,
+          legacySentToEmail = currentReport.sentToEmail,
+        )
+      }
       ExpenseReportEditorContent(
         report = currentReport,
-        advanceInputText = advanceInputText,
+        walletBalance = expenseWallet.balanceClp,
         activeProjects = activeProjects,
         userExpenseProfile = userExpenseProfile,
         signatureBitmap = signatureBitmap,
@@ -584,16 +1046,13 @@ fun ExpenseReportsScreen(
           }
         },
         effectiveAuthorization = effectiveAuth,
+        dispatchDisplay = reportDispatchDisplay,
         reportPhotos = activeReportPhotos,
         selectedPhotoItemNumber = selectedPhotoItemNumber,
         isProcessingPhoto = isProcessingPhoto,
         isMutating = isMutating,
+        onRetryDispatch = { viewModel.retryEmailOutboxDispatch(context.applicationContext) },
         onUpdateReport = { editingReport = it },
-        onAdvanceInputChange = { raw ->
-          val clean = raw.filter { ch -> ch.isDigit() || ch == '.' || ch == ',' }.take(14)
-          advanceInputText = clean
-          editingReport = currentReport.copy(advanceAmount = parseClpInputAmount(clean))
-        },
         onPickDate = { target -> datePickerTarget = target },
         onAddItem = {
           editingItem = null
@@ -716,15 +1175,180 @@ fun ExpenseReportsScreen(
   if (showPlatinumSettingsDialog && capabilities.isPlatinumEffective) {
     PlatinumExpenseSettingsDialog(
       currentSettings = expenseSettings,
+      workerProfiles = workerProfiles,
       isSaving = isMutating,
       onDismiss = { showPlatinumSettingsDialog = false },
-      onSave = { recipient, cc, prefix, showDocNumber ->
+      onSave = { recipient, cc, prefix, showDocNumber, financeHeadEmail, accountingHeadEmail ->
         viewModel.saveWorkspaceExpenseSettings(
           defaultRecipientEmail = recipient,
           defaultCcEmails = cc,
           defaultSubjectPrefix = prefix,
           showDocNumberInForm = showDocNumber,
+          financeHeadEmail = financeHeadEmail,
+          accountingHeadEmail = accountingHeadEmail,
           onSuccess = { showPlatinumSettingsDialog = false },
+        )
+      },
+    )
+  }
+
+  if (showWalletLedgerDialog) {
+    WalletTransactionsLedgerDialog(
+      wallet = expenseWallet,
+      transactions = walletTransactions,
+      onDismiss = { showWalletLedgerDialog = false },
+    )
+  }
+
+  if (showAdvanceFormDialog) {
+    AdvanceRequestFormDialog(
+      initialAdvance = editingAdvanceTarget,
+      activeProjects = activeProjects,
+      workerProfiles = workerProfiles,
+      workspaceAdminsConfig = workspaceAdminsConfig,
+      userExpenseProfile = userExpenseProfile,
+      userEmail = cleanUserEmail,
+      userUid = userId,
+      userDisplayName = userDisplayName,
+      effectiveRole = capabilities.activePreview?.simulatedRole,
+      effectiveAdminTier = capabilities.effectiveAdminTier,
+      isBodegueroEffective = capabilities.isBodegueroEffective,
+      isSaving = isMutating,
+      onDismiss = {
+        showAdvanceFormDialog = false
+        editingAdvanceTarget = null
+      },
+      onSubmit = { existingId, reqName, reqRut, reqRole, projId, projName, amt, reasonTxt, sigUrl, approver ->
+        viewModel.submitOrResubmitExpenseAdvance(
+          existingAdvanceId = existingId,
+          requesterName = reqName,
+          requesterRut = reqRut,
+          requesterRole = reqRole,
+          projectId = projId,
+          projectName = projName,
+          amount = amt,
+          reason = reasonTxt,
+          requesterSignatureDataUrl = sigUrl,
+          approverEmail = approver.email,
+          approverName = approver.displayName,
+          approverRole = approver.roleLabel,
+          onSuccess = {
+            showAdvanceFormDialog = false
+            editingAdvanceTarget = null
+          },
+        )
+      },
+    )
+  }
+
+  val supAdvToReview = reviewingSupervisorAdvance
+  if (supAdvToReview != null) {
+    AdvanceReviewSignatureDialog(
+      titleText = "Revisar solicitud de anticipo",
+      approveActionLabel = "Aprobar y firmar",
+      requireSignature = true,
+      savedSignatureDataUrl = userExpenseProfile.signatureDataUrl,
+      advance = supAdvToReview,
+      isSaving = isMutating,
+      onDismiss = { reviewingSupervisorAdvance = null },
+      onSubmit = { approve, sigUrl, comment ->
+        viewModel.resolveAdvanceAsSupervisor(
+          advanceId = supAdvToReview.id,
+          approve = approve,
+          signatureDataUrl = sigUrl,
+          comment = comment,
+          onSuccess = { reviewingSupervisorAdvance = null },
+        )
+      },
+    )
+  }
+
+  val finAdvToReview = reviewingFinanceAdvance
+  if (finAdvToReview != null) {
+    AdvanceReviewSignatureDialog(
+      titleText = "Bandeja de Finanzas · Autorizar",
+      approveActionLabel = "Firmar como Finanzas",
+      requireSignature = true,
+      savedSignatureDataUrl = userExpenseProfile.signatureDataUrl,
+      advance = finAdvToReview,
+      isSaving = isMutating,
+      onDismiss = { reviewingFinanceAdvance = null },
+      onSubmit = { approve, sigUrl, comment ->
+        viewModel.resolveAdvanceAsFinance(
+          advanceId = finAdvToReview.id,
+          approve = approve,
+          signatureDataUrl = sigUrl,
+          comment = comment,
+          onSuccess = { reviewingFinanceAdvance = null },
+        )
+      },
+    )
+  }
+
+  val accAdvToReview = reviewingAccountingAdvance
+  if (accAdvToReview != null) {
+    AdvanceReviewSignatureDialog(
+      titleText = "Contabilidad · Aprobar y acreditar",
+      approveActionLabel = "Aprobar y abonar saldo",
+      requireSignature = false,
+      savedSignatureDataUrl = "",
+      advance = accAdvToReview,
+      isSaving = isMutating,
+      onDismiss = { reviewingAccountingAdvance = null },
+      onSubmit = { approve, _, comment ->
+        viewModel.finalizeAdvanceAsAccounting(
+          advanceId = accAdvToReview.id,
+          approve = approve,
+          comment = comment,
+          onSuccess = { reviewingAccountingAdvance = null },
+        )
+      },
+    )
+  }
+
+  val emailLaunch = advanceEmailLaunchTarget
+  if (emailLaunch != null) {
+    val isToFinance = emailLaunch.stage == AdvanceEmailStage.TO_FINANCE
+    val advStageStr = if (isToFinance) "finance" else "accounting"
+    val workerCopyEmail = cleanUserEmail.ifBlank {
+      if (isToFinance) emailLaunch.advance.approverEmail else emailLaunch.advance.financeHeadEmail
+    }
+    DirectSendAdvanceEmailDialog(
+      titleText = if (isToFinance) "Enviar anticipo a Finanzas" else "Enviar anticipo a Contabilidad",
+      recipientRoleLabel = if (isToFinance) "Jefa de Finanzas" else "Jefa de Contabilidad",
+      defaultToEmail = if (isToFinance) {
+        expenseSettings.financeHeadEmail.ifBlank { emailLaunch.advance.financeHeadEmail }
+      } else {
+        expenseSettings.accountingHeadEmail.ifBlank { emailLaunch.advance.accountingHeadEmail }
+      },
+      defaultCcEmails = expenseSettings.defaultCcEmails,
+      workerCopyEmail = workerCopyEmail,
+      defaultSubject = if (isToFinance) {
+        buildAdvanceToFinanceEmailSubject(emailLaunch.advance)
+      } else {
+        buildAdvanceToAccountingEmailSubject(emailLaunch.advance)
+      },
+      defaultBody = if (isToFinance) {
+        buildAdvanceToFinanceEmailBody(emailLaunch.advance)
+      } else {
+        buildAdvanceToAccountingEmailBody(emailLaunch.advance)
+      },
+      excelFile = emailLaunch.excelFile,
+      advance = emailLaunch.advance,
+      isBusy = isMutating,
+      onDismiss = { advanceEmailLaunchTarget = null },
+      onConfirmSend = { toEmail, ccEmails, subject, customMessage ->
+        viewModel.enqueueAdvanceEmail(
+          context = context.applicationContext,
+          advance = emailLaunch.advance,
+          stage = advStageStr,
+          excelFile = emailLaunch.excelFile,
+          toEmail = toEmail,
+          ccEmails = ccEmails,
+          subject = subject,
+          customMessage = customMessage,
+          workerCopyEmail = workerCopyEmail,
+          onEnqueued = { advanceEmailLaunchTarget = null },
         )
       },
     )
@@ -872,21 +1496,36 @@ fun ExpenseReportsScreen(
     val attachedPhotoFiles = remember(activeReportPhotos) {
       ExpensePhotoHelper.existingPhotoFiles(activeReportPhotos)
     }
-    ExpenseSendEmailDialog(
+    val workerCopyEmail = remember(cleanUserEmail, activeForEmail.userEmail) {
+      cleanUserEmail.ifBlank { activeForEmail.userEmail }
+    }
+    DirectSendExpenseEmailDialog(
       report = activeForEmail,
       settings = expenseSettings,
+      workerCopyEmail = workerCopyEmail,
       excelFile = emailFile,
       photoFiles = attachedPhotoFiles,
       hasEmbeddedSignature = activeForEmail.includeSignature && userExpenseProfile.hasSignature,
+      isBusy = isMutating,
       onDismiss = { generatedExcelForEmail = null },
-      onEmailLaunched = { sentTo ->
-        val markedSent = activeForEmail.copy(
-          status = ExpenseReportStatus.ENVIADA.name,
-          sentToEmail = sentTo,
-          sentAtMillis = System.currentTimeMillis(),
+      onConfirmSend = { toEmail, ccEmails, subject, customMessage ->
+        viewModel.enqueueExpenseReportEmail(
+          context = context.applicationContext,
+          report = activeForEmail,
+          excelFile = emailFile,
+          photoFiles = attachedPhotoFiles,
+          toEmail = toEmail,
+          ccEmails = ccEmails,
+          subject = subject,
+          customMessage = customMessage,
+          workerCopyEmail = workerCopyEmail,
+          onEnqueued = { _, savedId ->
+            if (activeForEmail.id != savedId) {
+              editingReport = activeForEmail.copy(id = savedId)
+            }
+            generatedExcelForEmail = null
+          },
         )
-        persistCurrentReport(markedSent, showFeedback = false)
-        generatedExcelForEmail = null
       },
     )
   }
@@ -894,14 +1533,26 @@ fun ExpenseReportsScreen(
 
 @Composable
 private fun ExpenseReportsListContent(
+  wallet: ExpenseWallet,
+  myAdvances: List<ExpenseAdvanceRequest>,
+  allVisibleAdvances: List<ExpenseAdvanceRequest>,
+  currentUserEmail: String,
   savedReports: List<ExpenseReport>,
   authorizations: List<ExpenseAuthorizationRequest>,
   incomingAuthorizations: List<ExpenseAuthorizationRequest>,
+  outboxDispatches: List<OutboxDispatchItem>,
+  serverEmailDispatches: List<EmailDispatchServerRecord>,
   receiptPhotosMap: Map<String, List<ExpenseReceiptPhoto>>,
   userExpenseProfile: UserExpenseProfile,
   signatureBitmap: androidx.compose.ui.graphics.ImageBitmap?,
   expenseSettings: WorkspaceExpenseSettings,
   isPlatinum: Boolean,
+  onRequestAdvance: () -> Unit,
+  onOpenWalletLedger: () -> Unit,
+  onAcknowledgeRejection: (String) -> Unit,
+  onEditResubmitAdvance: (ExpenseAdvanceRequest) -> Unit,
+  onExportAdvanceExcel: (ExpenseAdvanceRequest) -> Unit,
+  onRetryDispatch: () -> Unit,
   onOpenSignatureDialog: () -> Unit,
   onOpenPlatinumSettings: () -> Unit,
   onOpenReviewAuthorization: (ExpenseAuthorizationRequest) -> Unit,
@@ -910,11 +1561,48 @@ private fun ExpenseReportsListContent(
   onDeleteReport: (ExpenseReport) -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val inTransitCount = remember(myAdvances) {
+    myAdvances.count { it.resolvedStatus.isInTransit }
+  }
   LazyColumn(
     modifier = modifier,
     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
+    item {
+      ChainRejectionAlertsBanner(
+        advances = allVisibleAdvances,
+        currentUserEmail = currentUserEmail,
+        onAcknowledge = onAcknowledgeRejection,
+      )
+    }
+
+    item {
+      ExpenseWalletHeroCard(
+        wallet = wallet,
+        inTransitCount = inTransitCount,
+        onRequestAdvance = onRequestAdvance,
+        onOpenLedger = onOpenWalletLedger,
+      )
+    }
+
+    if (myAdvances.isNotEmpty()) {
+      item {
+        Text(
+          text = "Mis solicitudes de anticipo (${myAdvances.size})",
+          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      items(myAdvances, key = { "my_adv_${it.id}" }) { adv ->
+        WorkerAdvanceCard(
+          advance = adv,
+          onEditResubmit = onEditResubmitAdvance,
+          onExportExcel = onExportAdvanceExcel,
+        )
+      }
+    }
+
     // Quick signature & default recipient overview card
     item {
       Card(
@@ -1176,7 +1864,7 @@ private fun ExpenseReportsListContent(
               style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
             )
             Text(
-              text = "Crea una nueva rendición de boletas y documentos, genera el Excel corporativo exacto con tu firma y envíalo por Gmail u Outlook.",
+              text = "Crea una nueva rendición de boletas y documentos, genera el Excel corporativo exacto con tu firma y envíalo directo desde la app (con copia automática a tu correo, incluso sin señal).",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1205,6 +1893,15 @@ private fun ExpenseReportsListContent(
         val isSent = report.resolvedStatus == ExpenseReportStatus.ENVIADA
         val linkedAuth = resolveEffectiveAuthorizationForReport(report, authorizations)
         val localPhotoCount = receiptPhotosMap[report.id]?.size ?: 0
+        val reportDispatch = resolveEffectiveDispatchDisplay(
+          sourceRecordId = report.id,
+          docType = "RENDICION",
+          advanceStage = "",
+          outboxItems = outboxDispatches,
+          serverDispatches = serverEmailDispatches,
+          legacySentAtMillis = report.sentAtMillis,
+          legacySentToEmail = report.sentToEmail,
+        )
         Card(
           shape = RoundedCornerShape(16.dp),
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1214,80 +1911,90 @@ private fun ExpenseReportsListContent(
             .clickable { onSelectReport(report) }
             .testTag("expense_report_card_${report.id}"),
         ) {
-          Row(
+          Column(
             modifier = Modifier
               .fillMaxWidth()
               .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            Column(
-              modifier = Modifier.weight(1f),
-              verticalArrangement = Arrangement.spacedBy(4.dp),
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
               ) {
-                Text(
-                  text = report.projectName.ifBlank { report.workerName.ifBlank { "Rendición sin proyecto" } },
-                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                  modifier = Modifier.weight(1f, fill = false),
-                )
-                Surface(
-                  shape = RoundedCornerShape(999.dp),
-                  color = if (isSent) {
-                    MaterialTheme.colorScheme.primaryContainer
-                  } else {
-                    MaterialTheme.colorScheme.secondaryContainer
-                  },
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                   Text(
-                    text = report.resolvedStatus.label,
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (isSent) {
-                      MaterialTheme.colorScheme.onPrimaryContainer
-                    } else {
-                      MaterialTheme.colorScheme.onSecondaryContainer
-                    },
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    text = report.projectName.ifBlank { report.workerName.ifBlank { "Rendición sin proyecto" } },
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                   )
+                  Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (isSent) {
+                      MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                      MaterialTheme.colorScheme.secondaryContainer
+                    },
+                  ) {
+                    Text(
+                      text = report.resolvedStatus.label,
+                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                      color = if (isSent) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                      } else {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                      },
+                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                  }
+                  if (linkedAuth != null) {
+                    ExpenseAuthStatusPill(linkedAuth.resolvedStatus)
+                  }
                 }
-                if (linkedAuth != null) {
-                  ExpenseAuthStatusPill(linkedAuth.resolvedStatus)
-                }
+                val dateSubtitle = listOfNotNull(
+                  formatIsoDateToDashDdMmYyyy(report.submissionDate).takeIf { it.isNotBlank() },
+                  "${report.items.size} doc(s)",
+                  localPhotoCount.takeIf { it > 0 }?.let { "$it foto(s)" },
+                  report.sentToEmail.takeIf { it.isNotBlank() }?.let { "Enviada a $it" },
+                ).joinToString(" · ")
+                Text(
+                  text = dateSubtitle,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = "Total rendido: ${formatClpCurrency(report.computedTotal)}",
+                  style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                  color = MaterialTheme.colorScheme.primary,
+                )
               }
-              val dateSubtitle = listOfNotNull(
-                formatIsoDateToDashDdMmYyyy(report.submissionDate).takeIf { it.isNotBlank() },
-                "${report.items.size} doc(s)",
-                localPhotoCount.takeIf { it > 0 }?.let { "$it foto(s)" },
-                report.sentToEmail.takeIf { it.isNotBlank() }?.let { "Enviada a $it" },
-              ).joinToString(" · ")
-              Text(
-                text = dateSubtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-              Text(
-                text = "Total rendido: ${formatClpCurrency(report.computedTotal)}",
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.primary,
-              )
+              IconButton(
+                onClick = { onDeleteReport(report) },
+                modifier = Modifier.testTag("expense_delete_report_${report.id}"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.DeleteOutline,
+                  contentDescription = "Eliminar rendición",
+                  tint = MaterialTheme.colorScheme.error,
+                )
+              }
             }
-            IconButton(
-              onClick = { onDeleteReport(report) },
-              modifier = Modifier.testTag("expense_delete_report_${report.id}"),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.DeleteOutline,
-                contentDescription = "Eliminar rendición",
-                tint = MaterialTheme.colorScheme.error,
-              )
-            }
+            EmailDispatchStatusBar(
+              display = reportDispatch,
+              onRetry = onRetryDispatch,
+              testTagPrefix = "expense_report_${report.id}",
+            )
           }
         }
       }
@@ -1320,7 +2027,7 @@ private fun ExpenseAuthStatusPill(status: ExpenseAuthorizationStatus) {
 @Composable
 private fun ExpenseReportEditorContent(
   report: ExpenseReport,
-  advanceInputText: String,
+  walletBalance: Double,
   activeProjects: List<Project>,
   userExpenseProfile: UserExpenseProfile,
   signatureBitmap: androidx.compose.ui.graphics.ImageBitmap?,
@@ -1328,12 +2035,13 @@ private fun ExpenseReportEditorContent(
   superiorResolution: ExpenseSuperiorResolution,
   selectedSuperiorEmail: String,
   effectiveAuthorization: ExpenseAuthorizationRequest?,
+  dispatchDisplay: EmailDispatchDisplay = EmailDispatchDisplay(),
   reportPhotos: List<ExpenseReceiptPhoto>,
   selectedPhotoItemNumber: Int,
   isProcessingPhoto: Boolean,
   isMutating: Boolean,
+  onRetryDispatch: () -> Unit = {},
   onUpdateReport: (ExpenseReport) -> Unit,
-  onAdvanceInputChange: (String) -> Unit,
   onPickDate: (ExpenseDateTarget) -> Unit,
   onAddItem: () -> Unit,
   onEditItem: (ExpenseReportItem) -> Unit,
@@ -1550,25 +2258,21 @@ private fun ExpenseReportEditorContent(
             Text("Fecha de rendición: ${formatIsoDateToDashDdMmYyyy(report.submissionDate).ifBlank { "—" }}")
           }
 
-          OutlinedTextField(
-            value = advanceInputText,
-            onValueChange = onAdvanceInputChange,
-            label = { Text("Anticipo / fondo recibido ($)") },
-            placeholder = { Text("0") },
-            supportingText = {
-              Text(
-                if (report.advanceAmount > 0.0) {
-                  "Monto anticipo: ${formatClpCurrency(report.advanceAmount)}"
-                } else {
-                  "Opcional · ingresa 0 si no recibiste anticipo"
-                },
-              )
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            singleLine = true,
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("expense_advance_input"),
+          val isFrozenApproved = effectiveAuthorization?.resolvedStatus == ExpenseAuthorizationStatus.APROBADA &&
+            effectiveAuthorization.walletDebited
+          val effectiveAdvance = if (isFrozenApproved) {
+            report.advanceAmount
+          } else {
+            walletBalance
+          }
+          val walletApplication = computeWalletApplication(effectiveAdvance, report.computedTotal)
+          WalletAutoApplyCard(
+            walletBalance = walletBalance,
+            reportTotal = report.computedTotal,
+            appliedAdvance = effectiveAdvance,
+            remainingWalletAfter = walletApplication.remainingWalletBalance,
+            reimbursableAmount = walletApplication.reimbursableDifference,
+            isFrozenApproved = isFrozenApproved,
           )
         }
       }
@@ -2262,6 +2966,8 @@ private fun ExpenseReportEditorContent(
 
     // Export & Send Actions Card
     item(key = "expense_editor_actions") {
+      val isDispatchPending = dispatchDisplay.status == EmailDispatchStatus.ENVIANDO ||
+        dispatchDisplay.status == EmailDispatchStatus.EN_COLA
       Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -2273,6 +2979,11 @@ private fun ExpenseReportEditorContent(
             .padding(14.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+          EmailDispatchStatusBar(
+            display = dispatchDisplay,
+            onRetry = onRetryDispatch,
+            testTagPrefix = "expense_editor_${report.id.ifBlank { "draft" }}",
+          )
           if (expenseSettings.defaultRecipientEmail.isNotBlank()) {
             Text(
               text = "Destino por defecto: ${expenseSettings.defaultRecipientEmail}",
@@ -2311,7 +3022,7 @@ private fun ExpenseReportEditorContent(
           }
           Button(
             onClick = onSendEmail,
-            enabled = !isMutating,
+            enabled = !isMutating && !isDispatchPending,
             modifier = Modifier
               .fillMaxWidth()
               .height(48.dp)
@@ -2319,7 +3030,13 @@ private fun ExpenseReportEditorContent(
           ) {
             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Enviar por correo (Gmail / Outlook)")
+            Text(
+              when (dispatchDisplay.status) {
+                EmailDispatchStatus.ENVIANDO -> "Enviando..."
+                EmailDispatchStatus.EN_COLA -> "En cola (sin señal)"
+                else -> "Enviar rendición"
+              },
+            )
           }
         }
       }

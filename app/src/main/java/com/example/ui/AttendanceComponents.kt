@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.EventAvailable
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -65,6 +66,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -997,7 +1000,15 @@ fun CrewConfirmAndShareDialog(
   var isManualTimeSelected by remember(initialIsManualTime) { mutableStateOf(initialIsManualTime) }
   val workType = initialWorkType
   val customActivityId = initialCustomActivityId
-  val modality = initialModality
+  var modality by remember(initialModality, workType, isSoloRestricted) {
+    mutableStateOf(
+      if (isSoloRestricted || workType != AttendanceWorkType.PROYECTO) {
+        AttendanceModality.NORMAL
+      } else {
+        initialModality
+      }
+    )
+  }
   var lateComment by remember { mutableStateOf("") }
   var showTimePicker by remember { mutableStateOf(false) }
 
@@ -1105,12 +1116,16 @@ fun CrewConfirmAndShareDialog(
         Text(
           text = if (workType == AttendanceWorkType.PROYECTO) {
             val codePrefix = project.code.trim().takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
-            "$codePrefix${project.name}"
+            "$codePrefix${project.name} · ${modality.label}"
           } else {
             codeCatalog.pillLabelFor(workType, customActivityId)
           },
           style = MaterialTheme.typography.labelMedium,
-          color = MaterialTheme.colorScheme.primary,
+          color = if (workType == AttendanceWorkType.PROYECTO && modality == AttendanceModality.STANDBY) {
+            MaterialTheme.colorScheme.tertiary
+          } else {
+            MaterialTheme.colorScheme.primary
+          },
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
@@ -1123,6 +1138,70 @@ fun CrewConfirmAndShareDialog(
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
+        val effectiveSoloForModality = isSoloRestricted || !workType.allowsCrewSelection
+        if (workType == AttendanceWorkType.PROYECTO && !effectiveSoloForModality) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            FilterChip(
+              selected = modality == AttendanceModality.NORMAL,
+              onClick = { modality = AttendanceModality.NORMAL },
+              leadingIcon = if (modality == AttendanceModality.NORMAL) {
+                { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+              } else null,
+              label = { Text("Normal") },
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("crew_dialog_modality_normal"),
+            )
+            FilterChip(
+              selected = modality == AttendanceModality.STANDBY,
+              onClick = { modality = AttendanceModality.STANDBY },
+              leadingIcon = if (modality == AttendanceModality.STANDBY) {
+                { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+              } else null,
+              label = { Text("Standby") },
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("crew_dialog_modality_standby"),
+            )
+          }
+          if (modality == AttendanceModality.STANDBY && activeCrew.isNotEmpty()) {
+            Surface(
+              color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+              shape = RoundedCornerShape(10.dp),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("crew_dialog_standby_group_notice"),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Info,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.tertiary,
+                  modifier = Modifier.size(15.dp),
+                )
+                Text(
+                  text = if (activeCrew.size == 1) {
+                    "Standby se aplicará a 1 integrante seleccionado"
+                  } else {
+                    "Standby se aplicará a los ${activeCrew.size} integrantes seleccionados"
+                  },
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                  color = MaterialTheme.colorScheme.onTertiaryContainer,
+                )
+              }
+            }
+          }
+        }
         if (membersWithoutEntry.isNotEmpty()) {
           Surface(
             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.68f),
@@ -1817,6 +1896,13 @@ fun AddPastAttendanceDialog(
   initialExistingRecord: AttendanceRecord? = null,
   isModifyMode: Boolean = false,
   codeCatalog: WorkspaceCodeCatalog = WorkspaceCodeCatalog(),
+  availableProjects: List<Project> = listOf(project),
+  markingSettings: AttendanceMarkingSettings = AttendanceMarkingSettings(),
+  currentUserEmail: String = "",
+  isCorporateSolo: Boolean = false,
+  isBodegueroSolo: Boolean = false,
+  isNonCorporateAdmin: Boolean = false,
+  isPlatinumAdmin: Boolean = false,
   approvalNoticeForProject: (Project, Boolean) -> String? = { _, _ -> null },
   hasLocationPermission: Boolean = true,
   isLocatingLocation: Boolean = false,
@@ -1826,6 +1912,7 @@ fun AddPastAttendanceDialog(
   onRequestOrRefreshLocation: () -> Unit = {},
   isMutating: Boolean,
   onAddFichaMember: (Project, WorkerProfile) -> CrewMember?,
+  onDeleteRecord: ((AttendanceRecord) -> Unit)? = null,
   onDismiss: () -> Unit,
   onSave: (
     project: Project,
@@ -1849,15 +1936,107 @@ fun AddPastAttendanceDialog(
     }
   }
   val utc = remember { TimeZone.getTimeZone("UTC") }
-  val workType = inheritedWorkType
-  val customActivityId = if (workType == AttendanceWorkType.CUSTOM) inheritedCustomActivityId else ""
-  val modality = if (isSoloRestricted || workType != AttendanceWorkType.PROYECTO) {
-    AttendanceModality.NORMAL
-  } else {
-    inheritedModality
+  val activeRealProjects = remember(availableProjects, project, isPlatinumAdmin, currentUserEmail) {
+    val base = availableProjects.filter {
+      !it.deleted &&
+        !isStandaloneAttendanceProjectId(it.id) &&
+        (isPlatinumAdmin || !it.isAttendanceExempt(currentUserEmail))
+    }
+    if (!isStandaloneAttendanceProjectId(project.id) && base.none { it.id == project.id }) {
+      listOf(project) + base
+    } else {
+      base
+    }
+  }
+  val hasRealProjects = activeRealProjects.isNotEmpty()
+  val allowedWorkTypes = remember(
+    isPlatinumAdmin,
+    isCorporateSolo,
+    isBodegueroSolo,
+    hasRealProjects,
+    markingSettings,
+    currentUserEmail,
+    isNonCorporateAdmin,
+    inheritedWorkType,
+  ) {
+    val base = if (isPlatinumAdmin) {
+      listOf(
+        AttendanceWorkType.PROYECTO,
+        AttendanceWorkType.BODEGA,
+        AttendanceWorkType.OFICINA,
+        AttendanceWorkType.VIAJE,
+        AttendanceWorkType.CURSO,
+        AttendanceWorkType.CONGRESO,
+        AttendanceWorkType.CASA,
+      ).filter { it != AttendanceWorkType.PROYECTO || hasRealProjects }
+    } else {
+      AttendanceWorkType.selectableTypesFor(
+        isCorporateSolo = isCorporateSolo,
+        isBodegueroSolo = isBodegueroSolo,
+        includeProyecto = hasRealProjects && !isCorporateSolo && !isBodegueroSolo,
+        markingSettings = markingSettings,
+        userEmail = currentUserEmail,
+        includeOficina = isNonCorporateAdmin,
+      )
+    }
+    val merged = linkedSetOf<AttendanceWorkType>()
+    merged.addAll(base)
+    if (inheritedWorkType != AttendanceWorkType.CUSTOM &&
+      (inheritedWorkType != AttendanceWorkType.PROYECTO || hasRealProjects)
+    ) {
+      merged.add(inheritedWorkType)
+    }
+    merged.toList().ifEmpty { listOf(AttendanceWorkType.OFICINA) }
+  }
+  val customActivities = codeCatalog.customActivities
+
+  var selectedRealProject by remember(project.id, activeRealProjects) {
+    mutableStateOf(
+      if (!isStandaloneAttendanceProjectId(project.id)) {
+        activeRealProjects.firstOrNull { it.id == project.id } ?: project
+      } else {
+        activeRealProjects.firstOrNull()
+      }
+    )
+  }
+  var workType by remember(inheritedWorkType, allowedWorkTypes) {
+    mutableStateOf(
+      if (inheritedWorkType == AttendanceWorkType.CUSTOM &&
+        customActivities.any { it.id == inheritedCustomActivityId }
+      ) {
+        AttendanceWorkType.CUSTOM
+      } else if (inheritedWorkType in allowedWorkTypes) {
+        inheritedWorkType
+      } else {
+        allowedWorkTypes.first()
+      }
+    )
+  }
+  var customActivityId by remember(inheritedCustomActivityId, workType) {
+    mutableStateOf(if (workType == AttendanceWorkType.CUSTOM) inheritedCustomActivityId else "")
+  }
+  var modality by remember(inheritedModality, workType, isSoloRestricted, isPlatinumAdmin) {
+    mutableStateOf(
+      if ((isSoloRestricted && !isPlatinumAdmin) || workType != AttendanceWorkType.PROYECTO) {
+        AttendanceModality.NORMAL
+      } else {
+        inheritedModality
+      }
+    )
+  }
+  val effectiveProject = remember(workType, selectedRealProject, project) {
+    if (workType == AttendanceWorkType.PROYECTO) {
+      selectedRealProject ?: project
+    } else if (selectedRealProject != null && !isStandaloneAttendanceProjectId(project.id)) {
+      selectedRealProject!!
+    } else {
+      project
+    }
   }
 
-  val effectivePastSolo = isSoloRestricted || !workType.allowsCrewSelection
+  val effectivePastSolo = (isSoloRestricted && !isPlatinumAdmin) ||
+    (!isPlatinumAdmin && !workType.allowsCrewSelection) ||
+    (isModifyMode && initialSelectedMembers?.size == 1)
   val lockedSoloMember = remember(initialSelectedMembers, defaultSelf) {
     initialSelectedMembers?.firstOrNull() ?: defaultSelf
   }
@@ -1884,9 +2063,9 @@ fun AddPastAttendanceDialog(
   }
   var selectedUtcMillis by remember(resolvedInitialUtcMillis) { mutableLongStateOf(resolvedInitialUtcMillis) }
   var appliedInitialMembers by remember(initialDateKey, initialSelectedMembers) { mutableStateOf(false) }
-  var entryTime by remember { mutableStateOf("08:00") }
-  var exitTime by remember { mutableStateOf("18:00") }
-  var preservedLunchTime by remember { mutableStateOf("") }
+  var entryTime by remember { mutableStateOf(initialExistingRecord?.entryTime?.takeIf { it.isNotBlank() } ?: "08:00") }
+  var exitTime by remember { mutableStateOf(initialExistingRecord?.exitTime ?: "18:00") }
+  var preservedLunchTime by remember { mutableStateOf(initialExistingRecord?.lunchTime.orEmpty()) }
   var localExtraMembers by remember { mutableStateOf<List<CrewMember>>(emptyList()) }
   var selectedMembers by remember {
     mutableStateOf(
@@ -1898,33 +2077,34 @@ fun AddPastAttendanceDialog(
     )
   }
   var showAddMemberDialog by remember { mutableStateOf(false) }
+  var showWorkTypeMenu by remember { mutableStateOf(false) }
+  var showProjectMenu by remember { mutableStateOf(false) }
+  var showDeleteConfirmDialog by remember { mutableStateOf(false) }
 
   val selectedDateKey = remember(selectedUtcMillis) {
     SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = utc }.format(Date(selectedUtcMillis))
   }
 
-  val registeredDateKeys = remember(allRecords, project.id) {
+  val registeredDateKeys = remember(allRecords, effectiveProject.id) {
     allRecords
-      .filter { it.projectId == project.id && (it.entryTime.isNotBlank() || it.exitTime.isNotBlank()) }
+      .filter { it.projectId == effectiveProject.id && (it.entryTime.isNotBlank() || it.exitTime.isNotBlank()) }
       .map { it.dateKey }
       .toSet()
   }
 
-  val existingForDate = remember(allRecords, project.id, selectedDateKey, initialExistingRecord) {
+  val existingForDate = remember(allRecords, project.id, effectiveProject.id, selectedDateKey, initialExistingRecord) {
     val matches = allRecords.filter {
-      it.projectId == project.id &&
+      (it.projectId == effectiveProject.id || it.projectId == project.id) &&
         it.dateKey == selectedDateKey &&
         !it.id.startsWith("auto_")
     }
-    if (matches.isNotEmpty()) {
-      matches
-    } else if (initialExistingRecord != null &&
+    if (initialExistingRecord != null &&
       initialExistingRecord.dateKey == selectedDateKey &&
       !initialExistingRecord.id.startsWith("auto_")
     ) {
-      listOf(initialExistingRecord)
+      if (matches.any { it.id == initialExistingRecord.id }) matches else listOf(initialExistingRecord) + matches
     } else {
-      emptyList()
+      matches
     }
   }
 
@@ -1939,6 +2119,7 @@ fun AddPastAttendanceDialog(
     }
     if (existingForDate.isNotEmpty()) {
       val preferred = existingForDate.firstOrNull { initialExistingRecord != null && it.id == initialExistingRecord.id }
+        ?: existingForDate.firstOrNull()
       entryTime = preferred?.entryTime?.takeIf { it.isNotBlank() }
         ?: existingForDate.firstOrNull { it.entryTime.isNotBlank() }?.entryTime
         ?: "08:00"
@@ -1976,6 +2157,7 @@ fun AddPastAttendanceDialog(
     ?: existingForDate.firstOrNull { it.entryTime.isNotBlank() }?.entryTime.orEmpty()
   val existingExitSnapshot = preferredExisting?.exitTime?.takeIf { it.isNotBlank() }
     ?: existingForDate.firstOrNull { it.exitTime.isNotBlank() }?.exitTime.orEmpty()
+  val existingProjectIdSnapshot = preferredExisting?.projectId.orEmpty()
   val existingWorkTypeSnapshot = preferredExisting?.resolvedWorkType ?: AttendanceWorkType.PROYECTO
   val existingCustomIdSnapshot = preferredExisting?.customActivityId.orEmpty()
   val existingModalitySnapshot = preferredExisting?.resolvedModality ?: AttendanceModality.NORMAL
@@ -1983,12 +2165,18 @@ fun AddPastAttendanceDialog(
   val selectedMemberEmails = selectedMembers.map { it.normalizedEmail }.toSet()
   val isAlreadyRegistered = existingForDate.isNotEmpty()
   val isExactDuplicate = isAlreadyRegistered &&
+    (existingProjectIdSnapshot.isBlank() || effectiveProject.id == existingProjectIdSnapshot) &&
     workType == existingWorkTypeSnapshot &&
     (workType != AttendanceWorkType.CUSTOM || customActivityId == existingCustomIdSnapshot) &&
     modality == existingModalitySnapshot &&
     (workType == AttendanceWorkType.CASA ||
       (entryTime.trim() == existingEntrySnapshot && exitTime.trim() == existingExitSnapshot)) &&
     selectedMemberEmails == existingMemberEmails
+  val canPlatinumDelete = isPlatinumAdmin &&
+    onDeleteRecord != null &&
+    preferredExisting != null &&
+    preferredExisting.id.isNotBlank() &&
+    !preferredExisting.id.startsWith("auto_")
 
   val chipMembers = remember(predefinedMembers, localExtraMembers, selectedMembers, defaultSelf) {
     val byEmail = linkedMapOf<String, CrewMember>()
@@ -2005,10 +2193,10 @@ fun AddPastAttendanceDialog(
   }
 
   val displayDate = remember(selectedUtcMillis) { formatUtcMillisToDdMmYyyy(selectedUtcMillis) }
-  val inheritedPlaceLabel = remember(project, workType, customActivityId, modality, codeCatalog) {
+  val inheritedPlaceLabel = remember(effectiveProject, workType, customActivityId, modality, codeCatalog) {
     val base = if (workType == AttendanceWorkType.PROYECTO) {
-      val codePrefix = project.code.trim().takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
-      "$codePrefix${project.name}"
+      val codePrefix = effectiveProject.code.trim().takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
+      "$codePrefix${effectiveProject.name}"
     } else {
       codeCatalog.pillLabelFor(workType, customActivityId)
     }
@@ -2050,7 +2238,7 @@ fun AddPastAttendanceDialog(
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        val pastNotice = approvalNoticeForProject(project, isAlreadyRegistered)
+        val pastNotice = if (isPlatinumAdmin) null else approvalNoticeForProject(effectiveProject, isAlreadyRegistered)
         if (!pastNotice.isNullOrBlank()) {
           Surface(
             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
@@ -2094,12 +2282,167 @@ fun AddPastAttendanceDialog(
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
               )
-              if (workType != AttendanceWorkType.CASA) {
+              if (existingWorkTypeSnapshot != AttendanceWorkType.CASA) {
                 HighlightedEntryExitRow(
                   entryTime = existingEntrySnapshot,
                   exitTime = existingExitSnapshot,
                 )
               }
+            }
+          }
+        }
+
+        // Categoría / Actividad selector
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text(
+            text = "Categoría / Actividad",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Box(modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+              onClick = { showWorkTypeMenu = true },
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("past_worktype_selector"),
+            ) {
+              Text(
+                text = codeCatalog.pillLabelFor(workType, customActivityId),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+              )
+              Icon(
+                imageVector = if (showWorkTypeMenu) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = "Elegir categoría",
+                modifier = Modifier.size(18.dp),
+              )
+            }
+            DropdownMenu(
+              expanded = showWorkTypeMenu,
+              onDismissRequest = { showWorkTypeMenu = false },
+            ) {
+              allowedWorkTypes.forEach { wt ->
+                DropdownMenuItem(
+                  text = { Text(codeCatalog.pillLabelFor(wt)) },
+                  onClick = {
+                    workType = wt
+                    customActivityId = ""
+                    if (wt != AttendanceWorkType.PROYECTO) {
+                      modality = AttendanceModality.NORMAL
+                    } else if (selectedRealProject == null && activeRealProjects.isNotEmpty()) {
+                      selectedRealProject = activeRealProjects.first()
+                    }
+                    showWorkTypeMenu = false
+                  },
+                )
+              }
+              customActivities.forEach { act ->
+                val actLabel = if (act.code.isNotBlank()) "${act.code} · ${act.label}" else act.label
+                DropdownMenuItem(
+                  text = { Text(actLabel) },
+                  onClick = {
+                    workType = AttendanceWorkType.CUSTOM
+                    customActivityId = act.id
+                    modality = AttendanceModality.NORMAL
+                    showWorkTypeMenu = false
+                  },
+                )
+              }
+            }
+          }
+        }
+
+        // Proyecto selector (when workType == PROYECTO and real projects exist)
+        if (workType == AttendanceWorkType.PROYECTO && hasRealProjects) {
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = "Proyecto",
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Box(modifier = Modifier.fillMaxWidth()) {
+              val currentProjLabel = effectiveProject.let { p ->
+                val cp = p.code.trim().takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
+                "$cp${p.name}"
+              }
+              OutlinedButton(
+                onClick = { showProjectMenu = true },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .testTag("past_project_selector"),
+              ) {
+                Text(
+                  text = currentProjLabel,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f),
+                )
+                Icon(
+                  imageVector = if (showProjectMenu) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                  contentDescription = "Elegir proyecto",
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+              DropdownMenu(
+                expanded = showProjectMenu,
+                onDismissRequest = { showProjectMenu = false },
+              ) {
+                activeRealProjects.forEach { p ->
+                  val pLabel = p.code.trim().takeIf { it.isNotBlank() }?.let { "$it · ${p.name}" } ?: p.name
+                  DropdownMenuItem(
+                    text = { Text(pLabel) },
+                    onClick = {
+                      selectedRealProject = p
+                      showProjectMenu = false
+                    },
+                  )
+                }
+              }
+            }
+          }
+        }
+
+        // Modalidad selector (Normal / Standby) when PROYECTO
+        if (workType == AttendanceWorkType.PROYECTO && (!isSoloRestricted || isPlatinumAdmin)) {
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = "Modalidad",
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              FilterChip(
+                selected = modality == AttendanceModality.NORMAL,
+                onClick = { modality = AttendanceModality.NORMAL },
+                leadingIcon = if (modality == AttendanceModality.NORMAL) {
+                  { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else null,
+                label = { Text("Normal") },
+                modifier = Modifier
+                  .weight(1f)
+                  .heightIn(min = 48.dp)
+                  .testTag("past_modality_normal"),
+              )
+              FilterChip(
+                selected = modality == AttendanceModality.STANDBY,
+                onClick = { modality = AttendanceModality.STANDBY },
+                leadingIcon = if (modality == AttendanceModality.STANDBY) {
+                  { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else null,
+                label = { Text("Standby") },
+                modifier = Modifier
+                  .weight(1f)
+                  .heightIn(min = 48.dp)
+                  .testTag("past_modality_standby"),
+              )
             }
           }
         }
@@ -2152,8 +2495,8 @@ fun AddPastAttendanceDialog(
             chipMembers.forEach { member ->
               val isSelected = selectedMembers.any { it.normalizedEmail == member.normalizedEmail }
               val isBodMember = workType == AttendanceWorkType.PROYECTO &&
-                !isStandaloneAttendanceProjectId(project.id) &&
-                isOfficialBodegueroMember(project, member.normalizedEmail, workerProfiles)
+                !isStandaloneAttendanceProjectId(effectiveProject.id) &&
+                isOfficialBodegueroMember(effectiveProject, member.normalizedEmail, workerProfiles)
               val chipLabel = if (isBodMember) "${member.bestLabel()} · Bodega" else member.bestLabel()
               FilterChip(
                 selected = isSelected,
@@ -2227,13 +2570,36 @@ fun AddPastAttendanceDialog(
           )
         }
 
+        // 4. Botón destructivo exclusivo Admin Platinum: Borrar marcación
+        if (canPlatinumDelete) {
+          OutlinedButton(
+            onClick = { showDeleteConfirmDialog = true },
+            enabled = !isMutating,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+            colors = ButtonDefaults.outlinedButtonColors(
+              contentColor = MaterialTheme.colorScheme.error,
+            ),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("past_delete_attendance_button"),
+          ) {
+            Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = "Borrar marcación",
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+            )
+          }
+        }
       }
     },
     confirmButton = {
       Button(
         onClick = {
           onSave(
-            project,
+            effectiveProject,
             selectedUtcMillis,
             selectedMembers,
             entryTime,
@@ -2242,8 +2608,12 @@ fun AddPastAttendanceDialog(
             false,
             "",
             workType,
-            customActivityId,
-            modality,
+            if (workType == AttendanceWorkType.CUSTOM) customActivityId else "",
+            if (workType == AttendanceWorkType.PROYECTO && !isStandaloneAttendanceProjectId(effectiveProject.id)) {
+              modality
+            } else {
+              AttendanceModality.NORMAL
+            },
             currentCoords?.latitude,
             currentCoords?.longitude,
           )
@@ -2270,13 +2640,46 @@ fun AddPastAttendanceDialog(
     },
   )
 
+  if (showDeleteConfirmDialog && preferredExisting != null && onDeleteRecord != null) {
+    AlertDialog(
+      onDismissRequest = { showDeleteConfirmDialog = false },
+      title = { Text("Borrar marcación") },
+      text = {
+        Text(
+          "¿Eliminar la marcación de ${preferredExisting.userName.ifBlank { preferredExisting.userEmail }} del ${preferredExisting.displayDate.ifBlank { displayDate }}? Esta acción no se puede deshacer."
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showDeleteConfirmDialog = false
+            onDeleteRecord(preferredExisting)
+            onDismiss()
+          },
+          colors = ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.error,
+            contentColor = MaterialTheme.colorScheme.onError,
+          ),
+          modifier = Modifier.testTag("confirm_delete_past_attendance_button"),
+        ) {
+          Text("Borrar")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showDeleteConfirmDialog = false }) {
+          Text("Cancelar")
+        }
+      },
+    )
+  }
+
   if (showAddMemberDialog) {
     SelectWorkerFichaDialog(
       workerProfiles = workerProfiles,
       alreadySelectedEmails = selectedMembers.map { it.normalizedEmail }.toSet(),
       onDismiss = { showAddMemberDialog = false },
       onSelectFicha = { profile ->
-        val created = onAddFichaMember(project, profile)
+        val created = onAddFichaMember(effectiveProject, profile)
         if (created != null) {
           if (localExtraMembers.none { it.normalizedEmail == created.normalizedEmail }) {
             localExtraMembers = localExtraMembers + created

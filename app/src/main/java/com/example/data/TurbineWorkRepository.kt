@@ -16,7 +16,14 @@ import com.example.model.AttendanceModality
 import com.example.model.AttendanceRecord
 import com.example.model.AttendanceWorkType
 import com.example.model.BackupRecord
+import com.example.model.BitacoraSegment
 import com.example.model.CollaboratorRole
+import com.example.model.DailyBitacora
+import com.example.model.EmailDispatchServerRecord
+import com.example.model.applySection11TransferOtRules
+import com.example.model.bitacoraDocId
+import com.example.model.computeBitacoraDayTotals
+import com.example.model.sortBitacoraSegments
 import com.example.model.ConsumableDailyDraftInput
 import com.example.model.ConsumableList
 import com.example.model.ConsumableListLineItem
@@ -62,6 +69,8 @@ import com.example.model.UserAttendanceMarkingSetting
 import com.example.model.WorkerProfile
 import com.example.model.WorkerProjectAssignment
 import com.example.model.CloudExpenseReceiptPhoto
+import com.example.model.ExpenseAdvanceRequest
+import com.example.model.ExpenseAdvanceStatus
 import com.example.model.ExpenseAuthorizationRequest
 import com.example.model.ExpenseAuthorizationStatus
 import com.example.model.ExpenseCategory
@@ -70,10 +79,14 @@ import com.example.model.ExpenseReceiptPhoto
 import com.example.model.ExpenseReport
 import com.example.model.ExpenseReportItem
 import com.example.model.ExpenseReportStatus
+import com.example.model.ExpenseWallet
+import com.example.model.ExpenseWalletTransaction
+import com.example.model.ExpenseWalletTransactionType
 import com.example.model.UserExpenseProfile
 import com.example.model.WorkspaceAdminsConfig
 import com.example.model.WorkspaceCodeCatalog
 import com.example.model.WorkspaceExpenseSettings
+import com.example.model.buildAdvanceChainEmails
 import com.example.model.currentTodayDateKey
 import com.example.model.deduplicateExpenseAuthorizations
 import com.example.model.attendanceDocId
@@ -8847,12 +8860,29 @@ class TurbineWorkRepository(
             } else {
               snap?.getString("workType") ?: existingRec?.workType ?: memberWorkType.name
             }
+            val existingModality = runCatching {
+              AttendanceModality.valueOf(
+                (snap?.getString("modality") ?: existingRec?.modality ?: AttendanceModality.NORMAL.name)
+                  .trim()
+                  .uppercase(Locale.ROOT)
+              )
+            }.getOrDefault(AttendanceModality.NORMAL)
             if (activeModalityWorkType != AttendanceWorkType.PROYECTO.name) {
               resModality = AttendanceModality.NORMAL
               updates["modality"] = AttendanceModality.NORMAL.name
             } else if (modality != null) {
-              resModality = modality
-              updates["modality"] = modality.name
+              // Exit-only / lunch-only updates (entryTime == null) must never downgrade an existing STANDBY shift back to NORMAL
+              val effectiveMod = if (
+                entryTime == null &&
+                existingModality == AttendanceModality.STANDBY &&
+                modality == AttendanceModality.NORMAL
+              ) {
+                AttendanceModality.STANDBY
+              } else {
+                modality
+              }
+              resModality = effectiveMod
+              updates["modality"] = effectiveMod.name
             }
             if (holiday != null) {
               resHoliday = holiday
@@ -9718,14 +9748,27 @@ class TurbineWorkRepository(
           if (matchingReqs.isEmpty()) {
             false
           } else {
+            val isOfficialBodOverride = !isStandalone &&
+              workType == AttendanceWorkType.PROYECTO &&
+              isOfficialBodegueroMember(project, targetEmail, knownWorkerProfiles)
+            val memberEffectiveModality = if (isOfficialBodOverride || isStandalone || workType != AttendanceWorkType.PROYECTO) {
+              AttendanceModality.NORMAL
+            } else {
+              modality
+            }
             val openForAttach = matchingReqs.firstOrNull { req ->
               (normalizedExit.isNotBlank() && req.exitTime.isBlank()) ||
-                (normalizedEntry.isBlank() && normalizedLunch.isNotBlank() && req.lunchTime.isBlank())
+                (normalizedEntry.isBlank() && normalizedLunch.isNotBlank() && req.lunchTime.isBlank()) ||
+                (!isStandalone &&
+                  req.resolvedWorkType == AttendanceWorkType.PROYECTO &&
+                  memberEffectiveModality == AttendanceModality.STANDBY &&
+                  req.resolvedModality != AttendanceModality.STANDBY)
             }
             val exactDuplicate = matchingReqs.any { req ->
               req.entryTime.trim() == normalizedEntry &&
                 req.exitTime.trim() == normalizedExit &&
-                req.lunchTime.trim() == normalizedLunch
+                req.lunchTime.trim() == normalizedLunch &&
+                req.resolvedModality == memberEffectiveModality
             }
             when {
               openForAttach != null && openForAttach.id.isNotBlank() -> {
@@ -9736,8 +9779,8 @@ class TurbineWorkRepository(
                 alreadyExactMatchCount++
                 true
               }
-              // Incoming submission carries different exit/manual override -> allow submitting rather than dropping
-              normalizedExit.isNotBlank() -> false
+              // Incoming submission carries different exit/manual override or Standby upgrade -> allow submitting rather than dropping
+              normalizedExit.isNotBlank() || memberEffectiveModality == AttendanceModality.STANDBY -> false
               else -> true
             }
           }
@@ -9747,11 +9790,20 @@ class TurbineWorkRepository(
       var attachedCount = 0
       if (pendingRequestsToAttach.isNotEmpty()) {
         for (req in pendingRequestsToAttach) {
+          val isOfficialBodOverride = !isStandalone &&
+            workType == AttendanceWorkType.PROYECTO &&
+            isOfficialBodegueroMember(project, req.targetUserEmail, knownWorkerProfiles)
+          val attachModality = if (isOfficialBodOverride || isStandalone || workType != AttendanceWorkType.PROYECTO) {
+            AttendanceModality.NORMAL
+          } else {
+            modality
+          }
           val attachRes = attachExitToPendingApprovalRequest(
             project = project,
             request = req,
             exitTime = normalizedExit,
             lunchTime = normalizedLunch,
+            modality = attachModality,
             holiday = holiday,
             manualTime = manualTime,
             latitude = validLat,
@@ -9899,6 +9951,7 @@ class TurbineWorkRepository(
     request: AttendanceApprovalRequest,
     exitTime: String = "",
     lunchTime: String = "",
+    modality: AttendanceModality? = null,
     holiday: Boolean? = null,
     manualTime: Boolean = false,
     latitude: Double? = null,
@@ -9913,7 +9966,13 @@ class TurbineWorkRepository(
       require(request.id.isNotBlank()) { "Solicitud pendiente inválida." }
       val cleanExit = normalizeTimeHhMm(exitTime)
       val cleanLunchInput = normalizeTimeHhMm(lunchTime)
-      require(cleanExit.isNotBlank() || cleanLunchInput.isNotBlank()) { "Hora de salida o almuerzo inválida." }
+      val shouldUpgradeStandby = !isStandalone &&
+        request.resolvedWorkType == AttendanceWorkType.PROYECTO &&
+        modality == AttendanceModality.STANDBY &&
+        request.resolvedModality != AttendanceModality.STANDBY
+      require(cleanExit.isNotBlank() || cleanLunchInput.isNotBlank() || shouldUpgradeStandby) {
+        "Hora de salida o almuerzo inválida."
+      }
       val reqRef = approvalsCollection(project.id).document(request.id)
       val cleanLunch = cleanLunchInput.ifBlank { normalizeTimeHhMm(request.lunchTime) }
       val effectiveHoliday = holiday ?: request.holiday
@@ -9925,7 +9984,12 @@ class TurbineWorkRepository(
         if (cleanExit.isNotBlank()) {
           put("exitTime", cleanExit)
         }
-        put("lunchTime", cleanLunch)
+        if (cleanLunch.isNotBlank() || cleanLunchInput.isNotBlank()) {
+          put("lunchTime", cleanLunch)
+        }
+        if (shouldUpgradeStandby) {
+          put("modality", AttendanceModality.STANDBY.name)
+        }
         put("holiday", effectiveHoliday)
         put("manualTime", effectiveManual)
         if (validLat != null && validLon != null) {
@@ -10437,6 +10501,18 @@ class TurbineWorkRepository(
   private fun expenseAuthorizationsCollection() =
     db.collection("expenseAuthorizations")
 
+  private fun expenseAdvancesCollection() =
+    db.collection("expenseAdvances")
+
+  private fun expenseWalletsCollection() =
+    db.collection("expenseWallets")
+
+  private fun expenseWalletDoc(uid: String) =
+    expenseWalletsCollection().document(uid)
+
+  private fun expenseWalletTransactionsCollection(uid: String) =
+    expenseWalletDoc(uid).collection("transactions")
+
   fun observeWorkspaceExpenseSettings(): Flow<WorkspaceExpenseSettings> = flow {
     val uid = auth.currentUser?.uid
     if (uid.isNullOrBlank()) {
@@ -10470,6 +10546,8 @@ class TurbineWorkRepository(
               showDocNumberInForm = snapshot.getBoolean("showDocNumberInForm") ?: true,
               expenseSectionEnabled = snapshot.getBoolean("expenseSectionEnabled") ?: true,
               expenseEnabledByUser = parsedByUser,
+              financeHeadEmail = snapshot.getString("financeHeadEmail").orEmpty().trim().lowercase(Locale.ROOT),
+              accountingHeadEmail = snapshot.getString("accountingHeadEmail").orEmpty().trim().lowercase(Locale.ROOT),
               updatedByEmail = snapshot.getString("updatedByEmail").orEmpty().trim(),
             )
           }
@@ -10504,6 +10582,14 @@ class TurbineWorkRepository(
       if (cleanRecipient.isNotEmpty() && (!cleanRecipient.contains("@") || cleanRecipient.any(Char::isWhitespace))) {
         return Result.failure(IllegalArgumentException("Ingresa un correo destinatario válido."))
       }
+      val cleanFinanceHead = settings.financeHeadEmail.trim().lowercase(Locale.ROOT).take(120)
+      if (cleanFinanceHead.isNotEmpty() && (!cleanFinanceHead.contains("@") || cleanFinanceHead.any(Char::isWhitespace))) {
+        return Result.failure(IllegalArgumentException("Ingresa un correo válido para Jefa de Finanzas."))
+      }
+      val cleanAccountingHead = settings.accountingHeadEmail.trim().lowercase(Locale.ROOT).take(120)
+      if (cleanAccountingHead.isNotEmpty() && (!cleanAccountingHead.contains("@") || cleanAccountingHead.any(Char::isWhitespace))) {
+        return Result.failure(IllegalArgumentException("Ingresa un correo válido para Jefa de Contabilidad."))
+      }
       val cleanCc = settings.defaultCcEmails.trim().take(300)
       val cleanPrefix = settings.defaultSubjectPrefix.trim().take(80).ifBlank { "Rendición de Gastos" }
       val cleanByUser = settings.expenseEnabledByUser.entries
@@ -10525,6 +10611,8 @@ class TurbineWorkRepository(
           "showDocNumberInForm" to settings.showDocNumberInForm,
           "expenseSectionEnabled" to settings.expenseSectionEnabled,
           "expenseEnabledByUser" to cleanByUser,
+          "financeHeadEmail" to cleanFinanceHead,
+          "accountingHeadEmail" to cleanAccountingHead,
           "updatedByEmail" to actorEmail.take(120),
           "createdAt" to FieldValue.serverTimestamp(),
           "updatedAt" to FieldValue.serverTimestamp(),
@@ -10539,6 +10627,8 @@ class TurbineWorkRepository(
           "showDocNumberInForm" to settings.showDocNumberInForm,
           "expenseSectionEnabled" to settings.expenseSectionEnabled,
           "expenseEnabledByUser" to cleanByUser,
+          "financeHeadEmail" to cleanFinanceHead,
+          "accountingHeadEmail" to cleanAccountingHead,
           "updatedByEmail" to actorEmail.take(120),
           "updatedAt" to FieldValue.serverTimestamp(),
         )
@@ -10552,6 +10642,8 @@ class TurbineWorkRepository(
           showDocNumberInForm = settings.showDocNumberInForm,
           expenseSectionEnabled = settings.expenseSectionEnabled,
           expenseEnabledByUser = cleanByUser,
+          financeHeadEmail = cleanFinanceHead,
+          accountingHeadEmail = cleanAccountingHead,
           updatedByEmail = actorEmail.take(120),
         )
       )
@@ -10938,6 +11030,8 @@ class TurbineWorkRepository(
         resolutionComment = doc.getString("resolutionComment").orEmpty(),
         requestedAtMillis = (doc.get("requestedAtMillis") as? Number)?.toLong() ?: 0L,
         resolvedAtMillis = (doc.get("resolvedAtMillis") as? Number)?.toLong() ?: 0L,
+        walletDebited = doc.getBoolean("walletDebited") ?: false,
+        debitedAmount = (doc.get("debitedAmount") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
         createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
         updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
         hasPendingWrites = doc.metadata.hasPendingWrites(),
@@ -11055,6 +11149,8 @@ class TurbineWorkRepository(
         "resolutionComment" to "",
         "requestedAtMillis" to nowMs,
         "resolvedAtMillis" to 0L,
+        "walletDebited" to false,
+        "debitedAmount" to 0.0,
         "updatedAt" to FieldValue.serverTimestamp(),
       )
       if (existingMainSnap?.exists() == true) {
@@ -11135,25 +11231,122 @@ class TurbineWorkRepository(
     val path = "expenseAuthorizations/$cleanId"
     return try {
       val docRef = expenseAuthorizationsCollection().document(cleanId)
-      val snap = getDocumentCacheFirstOrNull(docRef)
-      val existingApprover = snap?.getString("approverEmail")?.trim()?.lowercase(Locale.ROOT).orEmpty()
-      if (snap != null && snap.exists() && existingApprover != actorEmail) {
-        return Result.failure(IllegalStateException("Solo el superior asignado puede firmar esta autorización."))
-      }
       val todayIso = currentTodayDateKey()
       val nowMs = System.currentTimeMillis()
-      val updates = mapOf(
-        "approverUid" to uid,
-        "approverName" to approverName.trim().take(100),
-        "approverRole" to approverRole.trim().take(80),
-        "status" to status.name,
-        "approverSignatureDataUrl" to cleanSig,
-        "resolvedDateIso" to todayIso,
-        "resolutionComment" to cleanComment,
-        "resolvedAtMillis" to nowMs,
-        "updatedAt" to FieldValue.serverTimestamp(),
-      )
-      docRef.update(updates).awaitQueued()
+      val cleanApproverName = approverName.trim().take(100)
+      val cleanApproverRole = approverRole.trim().take(80)
+
+      if (status != ExpenseAuthorizationStatus.APROBADA) {
+        val snap = getDocumentCacheFirstOrNull(docRef)
+        val existingApprover = snap?.getString("approverEmail")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (snap != null && snap.exists() && existingApprover != actorEmail) {
+          return Result.failure(IllegalStateException("Solo el superior asignado puede firmar esta autorización."))
+        }
+        val updates = mapOf(
+          "approverUid" to uid,
+          "approverName" to cleanApproverName,
+          "approverRole" to cleanApproverRole,
+          "status" to status.name,
+          "approverSignatureDataUrl" to cleanSig,
+          "resolvedDateIso" to todayIso,
+          "resolutionComment" to cleanComment,
+          "resolvedAtMillis" to nowMs,
+          "walletDebited" to false,
+          "debitedAmount" to 0.0,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        docRef.update(updates).awaitQueued()
+        return Result.success(Unit)
+      }
+
+      db.runTransaction { tx ->
+        val authSnap = tx.get(docRef)
+        if (!authSnap.exists()) {
+          throw IllegalStateException("La solicitud de rendición ya no existe.")
+        }
+        val existingApprover = authSnap.getString("approverEmail").orEmpty().trim().lowercase(Locale.ROOT)
+        if (existingApprover != actorEmail) {
+          throw IllegalStateException("Solo el superior asignado puede aprobar esta rendición.")
+        }
+        val curStatus = ExpenseAuthorizationStatus.fromRaw(authSnap.getString("status").orEmpty())
+        val alreadyDebited = authSnap.getBoolean("walletDebited") == true
+        if (curStatus == ExpenseAuthorizationStatus.APROBADA && alreadyDebited) {
+          return@runTransaction
+        }
+        val requesterUid = authSnap.getString("requesterUid").orEmpty().trim()
+        val reportTotal = (authSnap.get("totalAmount") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        val projectName = authSnap.getString("projectName").orEmpty().trim().take(120)
+
+        var debitAmount = 0.0
+        var walletRefToUpdate: DocumentReference? = null
+        var nextWalletBalance = 0.0
+        var nextTotalDebited = 0.0
+
+        if (requesterUid.isNotBlank()) {
+          val wRef = expenseWalletDoc(requesterUid)
+          val walletSnap = tx.get(wRef)
+          if (walletSnap.exists()) {
+            val curBalance = (walletSnap.get("balanceClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+            val curDebited = (walletSnap.get("totalDebitedClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+            debitAmount = minOf(curBalance, reportTotal)
+            if (debitAmount > 0.0) {
+              nextWalletBalance = (curBalance - debitAmount).coerceAtLeast(0.0)
+              nextTotalDebited = curDebited + debitAmount
+              walletRefToUpdate = wRef
+            }
+          }
+        }
+
+        val txId = "deb_$cleanId"
+        tx.update(
+          docRef,
+          mapOf(
+            "approverUid" to uid,
+            "approverName" to cleanApproverName,
+            "approverRole" to cleanApproverRole,
+            "status" to ExpenseAuthorizationStatus.APROBADA.name,
+            "approverSignatureDataUrl" to cleanSig,
+            "resolvedDateIso" to todayIso,
+            "resolutionComment" to cleanComment,
+            "resolvedAtMillis" to nowMs,
+            "walletDebited" to true,
+            "debitedAmount" to debitAmount,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+
+        if (walletRefToUpdate != null && debitAmount > 0.0) {
+          tx.update(
+            walletRefToUpdate,
+            mapOf(
+              "balanceClp" to nextWalletBalance,
+              "totalDebitedClp" to nextTotalDebited,
+              "lastAuthId" to cleanId,
+              "lastTxId" to txId,
+              "lastMovementAtMillis" to nowMs,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+          val txRef = expenseWalletTransactionsCollection(requesterUid).document(txId)
+          tx.set(
+            txRef,
+            mapOf(
+              "id" to txId,
+              "walletUid" to requesterUid,
+              "type" to ExpenseWalletTransactionType.RENDICION_APROBADA.name,
+              "amountClp" to debitAmount,
+              "balanceAfterClp" to nextWalletBalance,
+              "referenceId" to cleanId,
+              "projectName" to projectName,
+              "note" to "Descuento automático al aprobar rendición",
+              "actorEmail" to actorEmail.take(120),
+              "createdAtMillis" to nowMs,
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+        }
+      }.await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -11177,6 +11370,1088 @@ class TurbineWorkRepository(
       handleFirestoreError(e, OperationType.DELETE, path)
       Result.failure(e)
     }
+  }
+
+  private fun parseExpenseWalletSnapshot(doc: DocumentSnapshot, fallbackUid: String): ExpenseWallet {
+    if (!doc.exists()) {
+      return ExpenseWallet(id = fallbackUid, userId = fallbackUid)
+    }
+    return ExpenseWallet(
+      id = doc.id,
+      userId = doc.getString("userId").orEmpty().ifBlank { fallbackUid },
+      userEmail = doc.getString("userEmail").orEmpty().trim().lowercase(Locale.ROOT),
+      balanceClp = (doc.get("balanceClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+      totalCreditedClp = (doc.get("totalCreditedClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+      totalDebitedClp = (doc.get("totalDebitedClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+      lastAdvanceId = doc.getString("lastAdvanceId").orEmpty(),
+      lastAuthId = doc.getString("lastAuthId").orEmpty(),
+      lastTxId = doc.getString("lastTxId").orEmpty(),
+      lastMovementAtMillis = (doc.get("lastMovementAtMillis") as? Number)?.toLong() ?: 0L,
+      createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+      updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+    )
+  }
+
+  fun observeExpenseWallet(uid: String): Flow<ExpenseWallet> = flow {
+    val cleanUid = uid.trim()
+    if (cleanUid.isBlank() || auth.currentUser?.uid != cleanUid) {
+      emit(ExpenseWallet())
+      return@flow
+    }
+    val path = "expenseWallets/$cleanUid"
+    emitAll(
+      expenseWalletDoc(cleanUid)
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { doc -> parseExpenseWalletSnapshot(doc, cleanUid) }
+        .catch { error ->
+          logFlowError(error, OperationType.GET, path, cleanUid)
+          emit(ExpenseWallet(id = cleanUid, userId = cleanUid))
+        }
+    )
+  }
+
+  suspend fun ensureZeroExpenseWalletInitialized(uid: String, email: String): Result<Unit> {
+    val authUid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val cleanUid = uid.trim()
+    val cleanEmail = email.trim().lowercase(Locale.ROOT).take(120)
+    if (cleanUid.isBlank() || cleanUid != authUid || !cleanEmail.contains("@")) {
+      return Result.success(Unit)
+    }
+    val path = "expenseWallets/$cleanUid"
+    return try {
+      val docRef = expenseWalletDoc(cleanUid)
+      val snap = getDocumentCacheFirstOrNull(docRef)
+      if (snap?.exists() != true) {
+        docRef.set(
+          mapOf(
+            "userId" to cleanUid,
+            "userEmail" to cleanEmail,
+            "balanceClp" to 0.0,
+            "totalCreditedClp" to 0.0,
+            "totalDebitedClp" to 0.0,
+            "lastAdvanceId" to "",
+            "lastAuthId" to "",
+            "lastTxId" to "",
+            "lastMovementAtMillis" to 0L,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, path)
+      Result.failure(e)
+    }
+  }
+
+  fun observeExpenseWalletTransactions(uid: String): Flow<List<ExpenseWalletTransaction>> = flow {
+    val cleanUid = uid.trim()
+    if (cleanUid.isBlank() || auth.currentUser?.uid != cleanUid) {
+      emit(emptyList())
+      return@flow
+    }
+    val path = "expenseWallets/$cleanUid/transactions"
+    emitAll(
+      expenseWalletTransactionsCollection(cleanUid)
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snap ->
+          snap.documents.mapNotNull { doc ->
+            runCatching {
+              ExpenseWalletTransaction(
+                docId = doc.id,
+                id = doc.getString("id").orEmpty().ifBlank { doc.id },
+                walletUid = doc.getString("walletUid").orEmpty().ifBlank { cleanUid },
+                type = ExpenseWalletTransactionType.fromRaw(doc.getString("type").orEmpty()).name,
+                amountClp = (doc.get("amountClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+                balanceAfterClp = (doc.get("balanceAfterClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+                referenceId = doc.getString("referenceId").orEmpty(),
+                projectName = doc.getString("projectName").orEmpty(),
+                note = doc.getString("note").orEmpty(),
+                actorEmail = doc.getString("actorEmail").orEmpty(),
+                createdAtMillis = (doc.get("createdAtMillis") as? Number)?.toLong() ?: 0L,
+                createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+                updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+              )
+            }.getOrNull()
+          }.sortedByDescending { it.createdAtMillis }
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.LIST, path, cleanUid)
+          emit(emptyList())
+        }
+    )
+  }
+
+  private fun parseExpenseAdvanceSnapshot(doc: DocumentSnapshot): ExpenseAdvanceRequest? =
+    runCatching {
+      @Suppress("UNCHECKED_CAST")
+      val rawChain = (doc.get("chainEmails") as? List<*>)
+        ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) }
+        .orEmpty()
+      @Suppress("UNCHECKED_CAST")
+      val rawUnread = (doc.get("unreadRejectionForEmails") as? List<*>)
+        ?.mapNotNull { (it as? String)?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) }
+        .orEmpty()
+      ExpenseAdvanceRequest(
+        id = doc.id,
+        requesterUid = doc.getString("requesterUid").orEmpty(),
+        requesterEmail = doc.getString("requesterEmail").orEmpty().trim().lowercase(Locale.ROOT),
+        requesterName = doc.getString("requesterName").orEmpty(),
+        requesterRut = doc.getString("requesterRut").orEmpty(),
+        requesterRole = doc.getString("requesterRole").orEmpty(),
+        projectId = doc.getString("projectId").orEmpty(),
+        projectName = doc.getString("projectName").orEmpty(),
+        amount = (doc.get("amount") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0,
+        reason = doc.getString("reason").orEmpty(),
+        status = ExpenseAdvanceStatus.fromRaw(doc.getString("status").orEmpty()).name,
+        requesterSignatureDataUrl = doc.getString("requesterSignatureDataUrl").orEmpty(),
+        approverEmail = doc.getString("approverEmail").orEmpty().trim().lowercase(Locale.ROOT),
+        approverUid = doc.getString("approverUid").orEmpty(),
+        approverName = doc.getString("approverName").orEmpty(),
+        approverRole = doc.getString("approverRole").orEmpty(),
+        approverSignatureDataUrl = doc.getString("approverSignatureDataUrl").orEmpty(),
+        supervisorResolvedDateIso = doc.getString("supervisorResolvedDateIso").orEmpty(),
+        supervisorComment = doc.getString("supervisorComment").orEmpty(),
+        supervisorApprovedAtMillis = (doc.get("supervisorApprovedAtMillis") as? Number)?.toLong() ?: 0L,
+        sentToFinanceAtMillis = (doc.get("sentToFinanceAtMillis") as? Number)?.toLong() ?: 0L,
+        sentToFinanceByEmail = doc.getString("sentToFinanceByEmail").orEmpty(),
+        financeHeadEmail = doc.getString("financeHeadEmail").orEmpty().trim().lowercase(Locale.ROOT),
+        financeHeadName = doc.getString("financeHeadName").orEmpty(),
+        financeSignatureDataUrl = doc.getString("financeSignatureDataUrl").orEmpty(),
+        financeResolvedDateIso = doc.getString("financeResolvedDateIso").orEmpty(),
+        financeComment = doc.getString("financeComment").orEmpty(),
+        financeApprovedAtMillis = (doc.get("financeApprovedAtMillis") as? Number)?.toLong() ?: 0L,
+        sentToAccountingAtMillis = (doc.get("sentToAccountingAtMillis") as? Number)?.toLong() ?: 0L,
+        sentToAccountingByEmail = doc.getString("sentToAccountingByEmail").orEmpty(),
+        accountingHeadEmail = doc.getString("accountingHeadEmail").orEmpty().trim().lowercase(Locale.ROOT),
+        accountingHeadName = doc.getString("accountingHeadName").orEmpty(),
+        accountingResolvedDateIso = doc.getString("accountingResolvedDateIso").orEmpty(),
+        accountingComment = doc.getString("accountingComment").orEmpty(),
+        accountingApprovedAtMillis = (doc.get("accountingApprovedAtMillis") as? Number)?.toLong() ?: 0L,
+        rejectedByRole = doc.getString("rejectedByRole").orEmpty(),
+        rejectedByName = doc.getString("rejectedByName").orEmpty(),
+        rejectionComment = doc.getString("rejectionComment").orEmpty(),
+        chainEmails = rawChain,
+        unreadRejectionForEmails = rawUnread,
+        walletCredited = doc.getBoolean("walletCredited") ?: false,
+        walletTransactionId = doc.getString("walletTransactionId").orEmpty(),
+        requestedAtMillis = (doc.get("requestedAtMillis") as? Number)?.toLong() ?: 0L,
+        createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+        updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+        hasPendingWrites = doc.metadata.hasPendingWrites(),
+      )
+    }.getOrNull()
+
+  fun observeExpenseAdvancesForActor(
+    uid: String,
+    email: String,
+    isFinanceHead: Boolean,
+    isAccountingHead: Boolean,
+    isPlatinum: Boolean,
+  ): Flow<List<ExpenseAdvanceRequest>> {
+    val cleanUid = uid.trim()
+    val cleanEmail = email.trim().lowercase(Locale.ROOT)
+    if (cleanUid.isBlank() || cleanEmail.isBlank() || auth.currentUser?.uid != cleanUid) {
+      return flow { emit(emptyList()) }
+    }
+    if (isFinanceHead || isAccountingHead || isPlatinum) {
+      return expenseAdvancesCollection()
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snap ->
+          snap.documents.mapNotNull(::parseExpenseAdvanceSnapshot)
+            .sortedByDescending {
+              maxOf(
+                it.requestedAtMillis,
+                it.supervisorApprovedAtMillis,
+                it.sentToFinanceAtMillis,
+                it.financeApprovedAtMillis,
+                it.sentToAccountingAtMillis,
+                it.accountingApprovedAtMillis,
+              )
+            }
+        }
+        .catch { error ->
+          logFlowError(error, OperationType.LIST, "expenseAdvances(roleAll)", cleanUid)
+          emit(emptyList())
+        }
+    }
+
+    val mineFlow = expenseAdvancesCollection()
+      .whereEqualTo("requesterUid", cleanUid)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap -> snap.documents.mapNotNull(::parseExpenseAdvanceSnapshot) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, "expenseAdvances(mine)", cleanUid)
+        emit(emptyList())
+      }
+
+    val approverFlow = expenseAdvancesCollection()
+      .whereEqualTo("approverEmail", cleanEmail)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap -> snap.documents.mapNotNull(::parseExpenseAdvanceSnapshot) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, "expenseAdvances(approver)", cleanUid)
+        emit(emptyList())
+      }
+
+    val chainFlow = expenseAdvancesCollection()
+      .whereArrayContains("chainEmails", cleanEmail)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap -> snap.documents.mapNotNull(::parseExpenseAdvanceSnapshot) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, "expenseAdvances(chain)", cleanUid)
+        emit(emptyList())
+      }
+
+    return combine(mineFlow, approverFlow, chainFlow) { mine, incoming, chain ->
+      (mine + incoming + chain)
+        .distinctBy { it.id }
+        .sortedByDescending {
+          maxOf(
+            it.requestedAtMillis,
+            it.supervisorApprovedAtMillis,
+            it.sentToFinanceAtMillis,
+            it.financeApprovedAtMillis,
+            it.sentToAccountingAtMillis,
+            it.accountingApprovedAtMillis,
+          )
+        }
+    }
+  }
+
+  suspend fun submitOrResubmitExpenseAdvance(
+    existingAdvanceId: String = "",
+    requesterName: String,
+    requesterRut: String,
+    requesterRole: String,
+    projectId: String,
+    projectName: String,
+    amount: Double,
+    reason: String,
+    requesterSignatureDataUrl: String,
+    approverEmail: String,
+    approverName: String,
+    approverRole: String,
+    financeHeadEmail: String,
+    accountingHeadEmail: String,
+  ): Result<ExpenseAdvanceRequest> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val targetApprover = approverEmail.trim().lowercase(Locale.ROOT)
+    if (!targetApprover.contains("@")) {
+      return Result.failure(IllegalArgumentException("Selecciona un supervisor o superior válido."))
+    }
+    if (targetApprover == actorEmail) {
+      return Result.failure(IllegalArgumentException("No puedes seleccionarte a ti mismo para autorizar el anticipo."))
+    }
+    if (amount <= 0.0 || amount > 1_000_000_000.0) {
+      return Result.failure(IllegalArgumentException("Ingresa un monto válido mayor a $0."))
+    }
+    val cleanReason = reason.trim().take(500)
+    if (cleanReason.isBlank()) {
+      return Result.failure(IllegalArgumentException("Ingresa el motivo del anticipo."))
+    }
+    val cleanSig = requesterSignatureDataUrl.trim().take(350_000)
+    if (!cleanSig.startsWith("data:image/png;base64,") || cleanSig.length <= 40) {
+      return Result.failure(IllegalArgumentException("Se requiere tu firma para enviar la solicitud de anticipo."))
+    }
+
+    val cleanFin = financeHeadEmail.trim().lowercase(Locale.ROOT).take(120)
+    val cleanAcc = accountingHeadEmail.trim().lowercase(Locale.ROOT).take(120)
+    val chain = buildAdvanceChainEmails(actorEmail, targetApprover, cleanFin, cleanAcc)
+    val nowMs = System.currentTimeMillis()
+    val docId = existingAdvanceId.trim().take(128).ifBlank {
+      "expadv_${nowMs}_${UUID.randomUUID().toString().take(6)}"
+    }
+    val path = "expenseAdvances/$docId"
+    return try {
+      val docRef = expenseAdvancesCollection().document(docId)
+      val existingSnap = if (existingAdvanceId.isNotBlank()) getDocumentCacheFirstOrNull(docRef) else null
+      val fields = mapOf(
+        "requesterUid" to uid,
+        "requesterEmail" to actorEmail.take(120),
+        "requesterName" to requesterName.trim().take(100),
+        "requesterRut" to requesterRut.trim().take(30),
+        "requesterRole" to requesterRole.trim().take(80),
+        "projectId" to projectId.trim().take(128),
+        "projectName" to projectName.trim().take(120),
+        "amount" to amount,
+        "reason" to cleanReason,
+        "status" to ExpenseAdvanceStatus.PENDIENTE_SUPERVISOR.name,
+        "requesterSignatureDataUrl" to cleanSig,
+        "approverEmail" to targetApprover.take(120),
+        "approverUid" to "",
+        "approverName" to approverName.trim().take(100),
+        "approverRole" to approverRole.trim().take(80),
+        "approverSignatureDataUrl" to "",
+        "supervisorResolvedDateIso" to "",
+        "supervisorComment" to "",
+        "supervisorApprovedAtMillis" to 0L,
+        "sentToFinanceAtMillis" to 0L,
+        "sentToFinanceByEmail" to "",
+        "financeHeadEmail" to cleanFin,
+        "financeHeadName" to "",
+        "financeSignatureDataUrl" to "",
+        "financeResolvedDateIso" to "",
+        "financeComment" to "",
+        "financeApprovedAtMillis" to 0L,
+        "sentToAccountingAtMillis" to 0L,
+        "sentToAccountingByEmail" to "",
+        "accountingHeadEmail" to cleanAcc,
+        "accountingHeadName" to "",
+        "accountingResolvedDateIso" to "",
+        "accountingComment" to "",
+        "accountingApprovedAtMillis" to 0L,
+        "rejectedByRole" to "",
+        "rejectedByName" to "",
+        "rejectionComment" to "",
+        "chainEmails" to chain,
+        "unreadRejectionForEmails" to emptyList<String>(),
+        "walletCredited" to false,
+        "walletTransactionId" to "",
+        "requestedAtMillis" to nowMs,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      if (existingSnap?.exists() == true) {
+        docRef.update(fields).awaitQueued()
+      } else {
+        docRef.set(fields + ("createdAt" to FieldValue.serverTimestamp())).awaitQueued()
+      }
+      Result.success(
+        ExpenseAdvanceRequest(
+          id = docId,
+          requesterUid = uid,
+          requesterEmail = actorEmail,
+          requesterName = requesterName.trim(),
+          requesterRut = requesterRut.trim(),
+          requesterRole = requesterRole.trim(),
+          projectId = projectId.trim(),
+          projectName = projectName.trim(),
+          amount = amount,
+          reason = cleanReason,
+          status = ExpenseAdvanceStatus.PENDIENTE_SUPERVISOR.name,
+          requesterSignatureDataUrl = cleanSig,
+          approverEmail = targetApprover,
+          approverName = approverName.trim(),
+          approverRole = approverRole.trim(),
+          financeHeadEmail = cleanFin,
+          accountingHeadEmail = cleanAcc,
+          chainEmails = chain,
+          requestedAtMillis = nowMs,
+        )
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun resolveAdvanceAsSupervisor(
+    advanceId: String,
+    approve: Boolean,
+    signatureDataUrl: String,
+    comment: String,
+    approverName: String,
+    approverRole: String,
+    financeHeadEmail: String,
+    accountingHeadEmail: String,
+  ): Result<Unit> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val cleanId = advanceId.trim()
+    if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Solicitud inválida."))
+    val cleanComment = comment.trim().take(400)
+    val cleanSig = signatureDataUrl.trim().take(350_000)
+    if (approve && (!cleanSig.startsWith("data:image/png;base64,") || cleanSig.length <= 40)) {
+      return Result.failure(IllegalArgumentException("Se requiere tu firma para aprobar el anticipo."))
+    }
+    if (!approve && cleanComment.isBlank()) {
+      return Result.failure(IllegalArgumentException("Ingresa el motivo del rechazo."))
+    }
+    val path = "expenseAdvances/$cleanId"
+    return try {
+      val docRef = expenseAdvancesCollection().document(cleanId)
+      val snap = getDocumentCacheFirstOrNull(docRef)
+        ?: return Result.failure(IllegalStateException("No se encontró la solicitud."))
+      @Suppress("UNCHECKED_CAST")
+      val existingChain = (snap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+      val reqEmail = snap.getString("requesterEmail").orEmpty()
+      val finEmail = financeHeadEmail.trim().lowercase(Locale.ROOT).ifBlank {
+        snap.getString("financeHeadEmail").orEmpty()
+      }
+      val accEmail = accountingHeadEmail.trim().lowercase(Locale.ROOT).ifBlank {
+        snap.getString("accountingHeadEmail").orEmpty()
+      }
+      val updatedChain = buildAdvanceChainEmails(
+        *(existingChain + listOf(reqEmail, actorEmail, finEmail, accEmail)).toTypedArray(),
+      )
+      val nowMs = System.currentTimeMillis()
+      val todayIso = currentTodayDateKey()
+      val cleanName = approverName.trim().ifBlank { actorEmail }.take(100)
+      val cleanRole = approverRole.trim().ifBlank { "Supervisor" }.take(80)
+
+      val updates = if (approve) {
+        mapOf(
+          "approverUid" to uid,
+          "approverName" to cleanName,
+          "approverRole" to cleanRole,
+          "approverSignatureDataUrl" to cleanSig,
+          "supervisorResolvedDateIso" to todayIso,
+          "supervisorComment" to cleanComment,
+          "supervisorApprovedAtMillis" to nowMs,
+          "financeHeadEmail" to finEmail.take(120),
+          "accountingHeadEmail" to accEmail.take(120),
+          "status" to ExpenseAdvanceStatus.APROBADA_SUPERVISOR_POR_ENVIAR.name,
+          "chainEmails" to updatedChain,
+          "unreadRejectionForEmails" to emptyList<String>(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      } else {
+        val notifyEmails = updatedChain.filter { it != actorEmail }.ifEmpty {
+          listOf(reqEmail.trim().lowercase(Locale.ROOT)).filter { it.isNotBlank() }
+        }
+        mapOf(
+          "approverUid" to uid,
+          "approverName" to cleanName,
+          "approverRole" to cleanRole,
+          "supervisorResolvedDateIso" to todayIso,
+          "supervisorComment" to cleanComment,
+          "rejectedByRole" to "Supervisor",
+          "rejectedByName" to cleanName,
+          "rejectionComment" to cleanComment,
+          "status" to ExpenseAdvanceStatus.RECHAZADA_SUPERVISOR.name,
+          "chainEmails" to updatedChain,
+          "unreadRejectionForEmails" to notifyEmails,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      }
+      docRef.update(updates).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun confirmAdvanceSentToFinance(
+    advanceId: String,
+    financeHeadEmail: String,
+  ): Result<Unit> {
+    runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val cleanId = advanceId.trim()
+    if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Solicitud inválida."))
+    val path = "expenseAdvances/$cleanId"
+    return try {
+      val docRef = expenseAdvancesCollection().document(cleanId)
+      val snap = getDocumentCacheFirstOrNull(docRef)
+        ?: return Result.failure(IllegalStateException("No se encontró la solicitud."))
+      @Suppress("UNCHECKED_CAST")
+      val existingChain = (snap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+      val finEmail = financeHeadEmail.trim().lowercase(Locale.ROOT).ifBlank {
+        snap.getString("financeHeadEmail").orEmpty()
+      }.take(120)
+      val updatedChain = buildAdvanceChainEmails(*(existingChain + listOf(actorEmail, finEmail)).toTypedArray())
+      docRef.update(
+        mapOf(
+          "status" to ExpenseAdvanceStatus.ENVIADA_A_FINANZAS.name,
+          "sentToFinanceAtMillis" to System.currentTimeMillis(),
+          "sentToFinanceByEmail" to actorEmail.take(120),
+          "financeHeadEmail" to finEmail,
+          "chainEmails" to updatedChain,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun resolveAdvanceAsFinance(
+    advanceId: String,
+    approve: Boolean,
+    signatureDataUrl: String,
+    comment: String,
+    financeHeadName: String,
+    accountingHeadEmail: String,
+  ): Result<Unit> {
+    runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val cleanId = advanceId.trim()
+    if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Solicitud inválida."))
+    val cleanComment = comment.trim().take(400)
+    val cleanSig = signatureDataUrl.trim().take(350_000)
+    if (approve && (!cleanSig.startsWith("data:image/png;base64,") || cleanSig.length <= 40)) {
+      return Result.failure(IllegalArgumentException("Se requiere la firma de Finanzas para aprobar."))
+    }
+    if (!approve && cleanComment.isBlank()) {
+      return Result.failure(IllegalArgumentException("Ingresa el motivo del rechazo."))
+    }
+    val path = "expenseAdvances/$cleanId"
+    return try {
+      val docRef = expenseAdvancesCollection().document(cleanId)
+      val snap = getDocumentCacheFirstOrNull(docRef)
+        ?: return Result.failure(IllegalStateException("No se encontró la solicitud."))
+      @Suppress("UNCHECKED_CAST")
+      val existingChain = (snap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+      val reqEmail = snap.getString("requesterEmail").orEmpty()
+      val supEmail = snap.getString("approverEmail").orEmpty()
+      val accEmail = accountingHeadEmail.trim().lowercase(Locale.ROOT).ifBlank {
+        snap.getString("accountingHeadEmail").orEmpty()
+      }.take(120)
+      val updatedChain = buildAdvanceChainEmails(
+        *(existingChain + listOf(reqEmail, supEmail, actorEmail, accEmail)).toTypedArray(),
+      )
+      val nowMs = System.currentTimeMillis()
+      val todayIso = currentTodayDateKey()
+      val cleanName = financeHeadName.trim().ifBlank { actorEmail }.take(100)
+
+      val updates = if (approve) {
+        mapOf(
+          "financeHeadEmail" to actorEmail.take(120),
+          "financeHeadName" to cleanName,
+          "financeSignatureDataUrl" to cleanSig,
+          "financeResolvedDateIso" to todayIso,
+          "financeComment" to cleanComment,
+          "financeApprovedAtMillis" to nowMs,
+          "accountingHeadEmail" to accEmail,
+          "status" to ExpenseAdvanceStatus.APROBADA_FINANZAS_POR_ENVIAR.name,
+          "chainEmails" to updatedChain,
+          "unreadRejectionForEmails" to emptyList<String>(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      } else {
+        val notifyEmails = updatedChain.filter { it != actorEmail }.ifEmpty {
+          buildAdvanceChainEmails(reqEmail, supEmail)
+        }
+        mapOf(
+          "financeHeadEmail" to actorEmail.take(120),
+          "financeHeadName" to cleanName,
+          "financeResolvedDateIso" to todayIso,
+          "financeComment" to cleanComment,
+          "rejectedByRole" to "Jefa de Finanzas",
+          "rejectedByName" to cleanName,
+          "rejectionComment" to cleanComment,
+          "status" to ExpenseAdvanceStatus.RECHAZADA_FINANZAS.name,
+          "chainEmails" to updatedChain,
+          "unreadRejectionForEmails" to notifyEmails,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      }
+      docRef.update(updates).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun confirmAdvanceSentToAccounting(
+    advanceId: String,
+    accountingHeadEmail: String,
+  ): Result<Unit> {
+    runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val cleanId = advanceId.trim()
+    if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Solicitud inválida."))
+    val path = "expenseAdvances/$cleanId"
+    return try {
+      val docRef = expenseAdvancesCollection().document(cleanId)
+      val snap = getDocumentCacheFirstOrNull(docRef)
+        ?: return Result.failure(IllegalStateException("No se encontró la solicitud."))
+      @Suppress("UNCHECKED_CAST")
+      val existingChain = (snap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+      val accEmail = accountingHeadEmail.trim().lowercase(Locale.ROOT).ifBlank {
+        snap.getString("accountingHeadEmail").orEmpty()
+      }.take(120)
+      val updatedChain = buildAdvanceChainEmails(*(existingChain + listOf(actorEmail, accEmail)).toTypedArray())
+      docRef.update(
+        mapOf(
+          "status" to ExpenseAdvanceStatus.ENVIADA_A_CONTABILIDAD.name,
+          "sentToAccountingAtMillis" to System.currentTimeMillis(),
+          "sentToAccountingByEmail" to actorEmail.take(120),
+          "accountingHeadEmail" to accEmail,
+          "chainEmails" to updatedChain,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun finalizeAdvanceAsAccounting(
+    advanceId: String,
+    approve: Boolean,
+    comment: String,
+    accountingHeadName: String,
+  ): Result<Unit> {
+    runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val cleanId = advanceId.trim()
+    if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Solicitud inválida."))
+    val cleanComment = comment.trim().take(400)
+    if (!approve && cleanComment.isBlank()) {
+      return Result.failure(IllegalArgumentException("Ingresa el motivo del rechazo."))
+    }
+    val path = "expenseAdvances/$cleanId"
+    return try {
+      val advRef = expenseAdvancesCollection().document(cleanId)
+      val nowMs = System.currentTimeMillis()
+      val todayIso = currentTodayDateKey()
+      val cleanAccName = accountingHeadName.trim().ifBlank { actorEmail }.take(100)
+
+      if (!approve) {
+        val snap = getDocumentCacheFirstOrNull(advRef)
+          ?: return Result.failure(IllegalStateException("No se encontró la solicitud."))
+        @Suppress("UNCHECKED_CAST")
+        val existingChain = (snap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+        val reqEmail = snap.getString("requesterEmail").orEmpty()
+        val supEmail = snap.getString("approverEmail").orEmpty()
+        val finEmail = snap.getString("financeHeadEmail").orEmpty()
+        val updatedChain = buildAdvanceChainEmails(
+          *(existingChain + listOf(reqEmail, supEmail, finEmail, actorEmail)).toTypedArray(),
+        )
+        val notifyEmails = updatedChain.filter { it != actorEmail }.ifEmpty {
+          buildAdvanceChainEmails(reqEmail, supEmail, finEmail)
+        }
+        advRef.update(
+          mapOf(
+            "accountingHeadEmail" to actorEmail.take(120),
+            "accountingHeadName" to cleanAccName,
+            "accountingResolvedDateIso" to todayIso,
+            "accountingComment" to cleanComment,
+            "rejectedByRole" to "Jefa de Contabilidad",
+            "rejectedByName" to cleanAccName,
+            "rejectionComment" to cleanComment,
+            "status" to ExpenseAdvanceStatus.RECHAZADA_CONTABILIDAD.name,
+            "chainEmails" to updatedChain,
+            "unreadRejectionForEmails" to notifyEmails,
+            "walletCredited" to false,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        ).awaitQueued()
+        return Result.success(Unit)
+      }
+
+      db.runTransaction { tx ->
+        val advSnap = tx.get(advRef)
+        if (!advSnap.exists()) {
+          throw IllegalStateException("La solicitud de anticipo no existe.")
+        }
+        val curStatus = ExpenseAdvanceStatus.fromRaw(advSnap.getString("status").orEmpty())
+        if (curStatus == ExpenseAdvanceStatus.CONTABILIZADA_APROBADA && advSnap.getBoolean("walletCredited") == true) {
+          return@runTransaction
+        }
+        if (curStatus != ExpenseAdvanceStatus.ENVIADA_A_CONTABILIDAD) {
+          throw IllegalStateException("El anticipo debe estar en bandeja de Contabilidad para acreditarse.")
+        }
+        val requesterUid = advSnap.getString("requesterUid").orEmpty().trim()
+        val requesterEmail = advSnap.getString("requesterEmail").orEmpty().trim().lowercase(Locale.ROOT)
+        if (requesterUid.isBlank() || requesterEmail.isBlank()) {
+          throw IllegalStateException("El anticipo no tiene usuario solicitante válido.")
+        }
+        val amount = (advSnap.get("amount") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        if (amount <= 0.0) {
+          throw IllegalStateException("El monto del anticipo debe ser mayor a $0.")
+        }
+        val projectName = advSnap.getString("projectName").orEmpty().trim().take(120)
+        val reasonText = advSnap.getString("reason").orEmpty().trim().take(200)
+        val txId = "cred_$cleanId"
+        val walletRef = expenseWalletDoc(requesterUid)
+        val txRef = expenseWalletTransactionsCollection(requesterUid).document(txId)
+
+        val walletSnap = tx.get(walletRef)
+        val existingTxSnap = tx.get(txRef)
+        if (existingTxSnap.exists()) {
+          throw IllegalStateException("Este anticipo ya fue acreditado anteriormente.")
+        }
+
+        val curBal = if (walletSnap.exists()) {
+          (walletSnap.get("balanceClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        } else 0.0
+        val curCred = if (walletSnap.exists()) {
+          (walletSnap.get("totalCreditedClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        } else 0.0
+        val curDeb = if (walletSnap.exists()) {
+          (walletSnap.get("totalDebitedClp") as? Number)?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
+        } else 0.0
+
+        val nextBal = curBal + amount
+        val nextCred = curCred + amount
+
+        @Suppress("UNCHECKED_CAST")
+        val existingChain = (advSnap.get("chainEmails") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+        val supEmail = advSnap.getString("approverEmail").orEmpty()
+        val finEmail = advSnap.getString("financeHeadEmail").orEmpty()
+        val updatedChain = buildAdvanceChainEmails(
+          *(existingChain + listOf(requesterEmail, supEmail, finEmail, actorEmail)).toTypedArray(),
+        )
+
+        tx.update(
+          advRef,
+          mapOf(
+            "accountingHeadEmail" to actorEmail.take(120),
+            "accountingHeadName" to cleanAccName,
+            "accountingResolvedDateIso" to todayIso,
+            "accountingComment" to cleanComment,
+            "accountingApprovedAtMillis" to nowMs,
+            "status" to ExpenseAdvanceStatus.CONTABILIZADA_APROBADA.name,
+            "walletCredited" to true,
+            "walletTransactionId" to txId,
+            "chainEmails" to updatedChain,
+            "unreadRejectionForEmails" to emptyList<String>(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+
+        if (walletSnap.exists()) {
+          tx.update(
+            walletRef,
+            mapOf(
+              "balanceClp" to nextBal,
+              "totalCreditedClp" to nextCred,
+              "lastAdvanceId" to cleanId,
+              "lastTxId" to txId,
+              "lastMovementAtMillis" to nowMs,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+        } else {
+          tx.set(
+            walletRef,
+            mapOf(
+              "userId" to requesterUid,
+              "userEmail" to requesterEmail.take(120),
+              "balanceClp" to nextBal,
+              "totalCreditedClp" to nextCred,
+              "totalDebitedClp" to curDeb,
+              "lastAdvanceId" to cleanId,
+              "lastAuthId" to "",
+              "lastTxId" to txId,
+              "lastMovementAtMillis" to nowMs,
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+        }
+
+        tx.set(
+          txRef,
+          mapOf(
+            "id" to txId,
+            "walletUid" to requesterUid,
+            "type" to ExpenseWalletTransactionType.ANTICIPO_APROBADO.name,
+            "amountClp" to amount,
+            "balanceAfterClp" to nextBal,
+            "referenceId" to cleanId,
+            "projectName" to projectName,
+            "note" to reasonText.ifBlank { "Anticipo aprobado y acreditado por Contabilidad" },
+            "actorEmail" to actorEmail.take(120),
+            "createdAtMillis" to nowMs,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+      }.await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun acknowledgeAdvanceRejection(advanceId: String): Result<Unit> {
+    runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val cleanId = advanceId.trim()
+    if (cleanId.isBlank() || actorEmail.isBlank()) return Result.success(Unit)
+    val path = "expenseAdvances/$cleanId"
+    return try {
+      expenseAdvancesCollection().document(cleanId).update(
+        mapOf(
+          "unreadRejectionForEmails" to FieldValue.arrayRemove(actorEmail),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      ).awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  private fun attendanceBitacorasCollection() = db.collection("attendanceBitacoras")
+
+  private fun parseAttendanceBitacoraSnapshot(doc: DocumentSnapshot): DailyBitacora? = runCatching {
+    val rawEntries = (doc.get("entries") as? List<*>)
+      ?.mapNotNull { (it as? Map<*, *>)?.let(BitacoraSegment::fromMap) }
+      .orEmpty()
+    DailyBitacora(
+      id = doc.id,
+      ownerId = doc.getString("ownerId").orEmpty(),
+      sourceProjectId = doc.getString("sourceProjectId").orEmpty(),
+      userId = doc.getString("userId").orEmpty(),
+      userEmail = doc.getString("userEmail").orEmpty().trim().lowercase(Locale.ROOT),
+      userName = doc.getString("userName").orEmpty(),
+      userCode = doc.getString("userCode").orEmpty(),
+      dateKey = doc.getString("dateKey").orEmpty(),
+      displayDate = doc.getString("displayDate").orEmpty(),
+      monthKey = doc.getString("monthKey").orEmpty(),
+      primaryProjectId = doc.getString("primaryProjectId").orEmpty(),
+      primaryProjectName = doc.getString("primaryProjectName").orEmpty(),
+      primaryCostCenter = doc.getString("primaryCostCenter").orEmpty(),
+      entryTime = doc.getString("entryTime").orEmpty(),
+      lunchTime = doc.getString("lunchTime").orEmpty(),
+      exitTime = doc.getString("exitTime").orEmpty(),
+      totalEffectiveMinutes = (doc.get("totalEffectiveMinutes") as? Number)?.toInt() ?: 0,
+      deviationMinutes = (doc.get("deviationMinutes") as? Number)?.toInt() ?: 0,
+      standbyMinutes = (doc.get("standbyMinutes") as? Number)?.toInt() ?: 0,
+      overtime50Minutes = (doc.get("overtime50Minutes") as? Number)?.toInt() ?: 0,
+      overtime100Minutes = (doc.get("overtime100Minutes") as? Number)?.toInt() ?: 0,
+      isFullDayAbsence = doc.getBoolean("isFullDayAbsence") ?: false,
+      absenceCode = doc.getString("absenceCode").orEmpty(),
+      syncedWorkType = doc.getString("syncedWorkType").orEmpty().ifBlank { AttendanceWorkType.PROYECTO.name },
+      syncedModality = doc.getString("syncedModality").orEmpty().ifBlank { AttendanceModality.NORMAL.name },
+      markedByEmail = doc.getString("markedByEmail").orEmpty(),
+      markedByName = doc.getString("markedByName").orEmpty(),
+      approvedByEmail = doc.getString("approvedByEmail").orEmpty(),
+      approvedByName = doc.getString("approvedByName").orEmpty(),
+      updatedAtMillis = (doc.get("updatedAtMillis") as? Number)?.toLong() ?: 0L,
+      entries = sortBitacoraSegments(rawEntries),
+      createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+      updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+    )
+  }.getOrNull()
+
+  fun observeAttendanceBitacoras(
+    userEmail: String,
+    isWorkspacePlatinum: Boolean,
+  ): Flow<List<DailyBitacora>> = flow {
+    val uid = auth.currentUser?.uid
+    val cleanEmail = userEmail.trim().lowercase(Locale.ROOT)
+    if (uid == null || cleanEmail.isBlank()) {
+      emit(emptyList())
+      return@flow
+    }
+    val ownerFlow = attendanceBitacorasCollection()
+      .whereEqualTo("ownerId", uid)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap -> snap.documents.mapNotNull(::parseAttendanceBitacoraSnapshot) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, "attendanceBitacoras(owner)", uid)
+        emit(emptyList())
+      }
+
+    val selfFlow = attendanceBitacorasCollection()
+      .whereEqualTo("userEmail", cleanEmail)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap -> snap.documents.mapNotNull(::parseAttendanceBitacoraSnapshot) }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, "attendanceBitacoras(self)", uid)
+        emit(emptyList())
+      }
+
+    val baseFlow = combine(ownerFlow, selfFlow) { mineOwned, mineEmail ->
+      (mineOwned + mineEmail).distinctBy { it.id.ifBlank { "${it.dateKey}_${it.normalizedEmail}" } }
+    }
+
+    if (!isWorkspacePlatinum) {
+      emitAll(
+        baseFlow.map { list ->
+          list.sortedWith(compareByDescending<DailyBitacora> { it.dateKey }.thenBy { it.userName })
+        }
+      )
+    } else {
+      val allFlow = attendanceBitacorasCollection()
+        .snapshots(MetadataChanges.INCLUDE)
+        .map { snap -> snap.documents.mapNotNull(::parseAttendanceBitacoraSnapshot) }
+        .catch { error ->
+          logFlowError(error, OperationType.LIST, "attendanceBitacoras(all)", uid)
+          emit(emptyList())
+        }
+      emitAll(
+        combine(baseFlow, allFlow) { mine, all ->
+          (all + mine)
+            .distinctBy { it.id.ifBlank { "${it.dateKey}_${it.normalizedEmail}" } }
+            .sortedWith(compareByDescending<DailyBitacora> { it.dateKey }.thenBy { it.userName })
+        }
+      )
+    }
+  }
+
+  suspend fun saveDailyBitacora(
+    bitacora: DailyBitacora,
+    fallbackSourceProjectId: String = STANDALONE_OFICINA_PROJECT_ID,
+  ): Result<DailyBitacora> {
+    val uid = runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val actorEmail = runCatching { requireUserEmail() }.getOrElse { return Result.failure(it) }
+      .trim().lowercase(Locale.ROOT)
+    val cleanDateKey = sanitizeIsoDateKey(bitacora.dateKey).ifBlank { currentTodayDateKey() }
+    val cleanMonthKey = bitacora.monthKey.trim().take(7).ifBlank { cleanDateKey.take(7) }
+    val cleanDisplayDate = bitacora.displayDate.trim().take(20).ifBlank {
+      val parts = cleanDateKey.split("-")
+      if (parts.size == 3) "${parts[2]}/${parts[1]}/${parts[0]}" else cleanDateKey
+    }
+    val targetEmail = bitacora.userEmail.trim().lowercase(Locale.ROOT).ifBlank { actorEmail }.take(120)
+    val targetName = bitacora.userName.trim().ifBlank { targetEmail.substringBefore("@") }.take(100)
+    val targetUserId = bitacora.userId.trim().ifBlank {
+      if (targetEmail == actorEmail) uid else attendanceMemberKeyId(targetEmail)
+    }.take(128)
+    val normalizedEntries = applySection11TransferOtRules(bitacora.entries).take(40)
+    val totals = computeBitacoraDayTotals(normalizedEntries)
+    val resolvedSourceProj = bitacora.sourceProjectId.trim().takeIf { it.isNotBlank() }
+      ?: fallbackSourceProjectId.trim().takeIf { it.isNotBlank() }
+      ?: STANDALONE_OFICINA_PROJECT_ID
+    val docId = bitacora.id.trim().ifBlank { bitacoraDocId(cleanDateKey, targetEmail) }.take(128)
+    val docRef = attendanceBitacorasCollection().document(docId)
+    val path = "attendanceBitacoras/$docId"
+
+    return try {
+      val existingSnap = getDocumentCacheFirstOrNull(docRef)
+      val existingCreatedAt = existingSnap?.getTimestamp("createdAt")
+      val ownerToStore = existingSnap?.getString("ownerId")?.takeIf { it.isNotBlank() } ?: uid
+      val nowMs = System.currentTimeMillis()
+      val payload = buildMap<String, Any> {
+        put("ownerId", ownerToStore)
+        put("sourceProjectId", resolvedSourceProj.take(128))
+        put("userId", targetUserId)
+        put("userEmail", targetEmail)
+        put("userName", targetName)
+        if (bitacora.userCode.isNotBlank()) put("userCode", bitacora.userCode.trim().take(30))
+        put("dateKey", cleanDateKey)
+        put("displayDate", cleanDisplayDate)
+        put("monthKey", cleanMonthKey)
+        put("primaryProjectId", bitacora.primaryProjectId.trim().take(128))
+        put("primaryProjectName", bitacora.primaryProjectName.trim().take(120))
+        put("primaryCostCenter", bitacora.primaryCostCenter.trim().take(120))
+        put("entryTime", normalizeTimeHhMm(bitacora.entryTime))
+        put("lunchTime", normalizeTimeHhMm(bitacora.lunchTime))
+        put("exitTime", normalizeTimeHhMm(bitacora.exitTime))
+        put("totalEffectiveMinutes", totals.effectiveMinutes.coerceIn(0, 1440))
+        put("deviationMinutes", totals.deviationMinutes.coerceIn(0, 1440))
+        put("standbyMinutes", totals.standbyMinutes.coerceIn(0, 1440))
+        put("overtime50Minutes", totals.overtime50Minutes.coerceIn(0, 1440))
+        put("overtime100Minutes", totals.overtime100Minutes.coerceIn(0, 1440))
+        put("isFullDayAbsence", totals.isFullDayAbsence)
+        put("absenceCode", totals.absenceCode.take(10))
+        put("syncedWorkType", bitacora.syncedWorkType.ifBlank { AttendanceWorkType.PROYECTO.name })
+        put("syncedModality", bitacora.syncedModality.ifBlank { AttendanceModality.NORMAL.name })
+        put("markedByEmail", actorEmail.take(120))
+        put("markedByName", bitacora.markedByName.trim().ifBlank { targetName }.take(100))
+        put("approvedByEmail", bitacora.approvedByEmail.trim().lowercase(Locale.ROOT).take(120))
+        put("approvedByName", bitacora.approvedByName.trim().take(100))
+        put("updatedAtMillis", nowMs)
+        put("entries", normalizedEntries.map { it.toMap() })
+        put("createdAt", existingCreatedAt ?: FieldValue.serverTimestamp())
+        put("updatedAt", FieldValue.serverTimestamp())
+      }
+      if (existingSnap?.exists() == true) {
+        val updateMap = payload.toMutableMap().apply {
+          remove("ownerId")
+          remove("userEmail")
+          remove("dateKey")
+          remove("createdAt")
+        }
+        docRef.update(updateMap).awaitQueued()
+      } else {
+        docRef.set(payload).awaitQueued()
+      }
+      Result.success(
+        bitacora.copy(
+          id = docId,
+          ownerId = ownerToStore,
+          sourceProjectId = resolvedSourceProj,
+          userId = targetUserId,
+          userEmail = targetEmail,
+          userName = targetName,
+          dateKey = cleanDateKey,
+          displayDate = cleanDisplayDate,
+          monthKey = cleanMonthKey,
+          totalEffectiveMinutes = totals.effectiveMinutes,
+          deviationMinutes = totals.deviationMinutes,
+          standbyMinutes = totals.standbyMinutes,
+          overtime50Minutes = totals.overtime50Minutes,
+          overtime100Minutes = totals.overtime100Minutes,
+          isFullDayAbsence = totals.isFullDayAbsence,
+          absenceCode = totals.absenceCode,
+          updatedAtMillis = nowMs,
+          entries = normalizedEntries,
+        )
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteDailyBitacora(bitacoraId: String): Result<Unit> {
+    runCatching { requireUserId() }.getOrElse { return Result.failure(it) }
+    val cleanId = bitacoraId.trim()
+    if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("ID de bitácora inválido."))
+    val path = "attendanceBitacoras/$cleanId"
+    return try {
+      attendanceBitacorasCollection().document(cleanId).delete().awaitQueued()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  fun observeEmailDispatches(uid: String): Flow<List<EmailDispatchServerRecord>> {
+    val cleanUid = uid.trim()
+    if (cleanUid.isBlank() || auth.currentUser?.uid != cleanUid) {
+      return flow { emit(emptyList()) }
+    }
+    return db.collection("rendiciones_envios")
+      .whereEqualTo("requesterUid", cleanUid)
+      .snapshots(MetadataChanges.INCLUDE)
+      .map { snap ->
+        snap.documents.mapNotNull { doc ->
+          runCatching {
+            doc.toObject(EmailDispatchServerRecord::class.java)?.let { rec ->
+              if (rec.idRendicion.isBlank()) rec.copy(idRendicion = doc.id) else rec
+            }
+          }.getOrNull()
+        }.sortedByDescending { maxOf(it.fechaEnvioMillis, it.updatedAtMillis) }
+      }
+      .catch { error ->
+        logFlowError(error, OperationType.LIST, "rendiciones_envios", cleanUid)
+        emit(emptyList())
+      }
   }
 
   private fun logFlowError(

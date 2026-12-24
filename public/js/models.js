@@ -4113,8 +4113,26 @@ export function normalizeWorkspaceExpenseSettings(raw = null) {
     showDocNumberInForm: src.showDocNumberInForm !== false,
     expenseSectionEnabled: src.expenseSectionEnabled !== false,
     expenseEnabledByUser: byUser,
+    financeHeadEmail: normalizeEmail(src.financeHeadEmail || ''),
+    accountingHeadEmail: normalizeEmail(src.accountingHeadEmail || ''),
     updatedByEmail: String(src.updatedByEmail || '').trim(),
   };
+}
+
+export function isFinanceHeadUser(settings = null, userEmail = '') {
+  const norm = normalizeWorkspaceExpenseSettings(settings);
+  const clean = normalizeEmail(userEmail);
+  return !!(clean && norm.financeHeadEmail && clean === norm.financeHeadEmail);
+}
+
+export function isAccountingHeadUser(settings = null, userEmail = '') {
+  const norm = normalizeWorkspaceExpenseSettings(settings);
+  const clean = normalizeEmail(userEmail);
+  return !!(clean && norm.accountingHeadEmail && clean === norm.accountingHeadEmail);
+}
+
+export function isSpecialExpenseTrayUser(settings = null, userEmail = '') {
+  return isFinanceHeadUser(settings, userEmail) || isAccountingHeadUser(settings, userEmail);
 }
 
 export function isExpenseSectionVisibleForUser(settings = null, userEmail = '') {
@@ -4124,6 +4142,13 @@ export function isExpenseSectionVisibleForUser(settings = null, userEmail = '') 
     return norm.expenseEnabledByUser[cleanEmail];
   }
   return norm.expenseSectionEnabled !== false;
+}
+
+export function canAccessExpenseModuleForUser(settings = null, userEmail = '') {
+  return (
+    isExpenseSectionVisibleForUser(settings, userEmail) ||
+    isSpecialExpenseTrayUser(settings, userEmail)
+  );
 }
 
 export function withExpenseSectionVisibility(settings = null, targetEmail = '', enabled = true) {
@@ -4257,6 +4282,8 @@ export function normalizeExpenseAuthorization(raw = {}, docId = '') {
     resolutionComment: String(src.resolutionComment || '').trim().slice(0, 400),
     requestedAtMillis: Number(src.requestedAtMillis) || 0,
     resolvedAtMillis: Number(src.resolvedAtMillis) || 0,
+    walletDebited: !!src.walletDebited,
+    debitedAmount: Math.max(0, Number(src.debitedAmount) || 0),
     updatedAtMillis: Number(src.updatedAtMillis) || (src.updatedAt?.toMillis?.() ?? 0),
   };
 }
@@ -4534,6 +4561,223 @@ export function buildExpenseReportEmailBody(report = {}) {
   if (report.workerName) lines.push(report.workerName);
   return lines.join('\n');
 }
+
+export const EXPENSE_ADVANCE_STATUS_LABELS = {
+  PENDIENTE_SUPERVISOR: 'Pendiente Supervisor',
+  RECHAZADA_SUPERVISOR: 'Rechazada por Supervisor',
+  APROBADA_SUPERVISOR_POR_ENVIAR: 'Aprobada Sup. · Por enviar a Finanzas',
+  ENVIADA_A_FINANZAS: 'En bandeja de Finanzas',
+  RECHAZADA_FINANZAS: 'Rechazada por Finanzas',
+  APROBADA_FINANZAS_POR_ENVIAR: 'Aprobada Finanzas · Por enviar a Contabilidad',
+  ENVIADA_A_CONTABILIDAD: 'En bandeja de Contabilidad',
+  RECHAZADA_CONTABILIDAD: 'Rechazada por Contabilidad',
+  CONTABILIZADA_APROBADA: 'Aprobada · Abonada en Billetera',
+};
+
+export function isAdvanceRejectedStatus(status = '') {
+  return String(status || '').startsWith('RECHAZADA_');
+}
+
+export function normalizeExpenseAdvance(raw = {}, docId = '') {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const validStatuses = Object.keys(EXPENSE_ADVANCE_STATUS_LABELS);
+  const rawSt = String(src.status || 'PENDIENTE_SUPERVISOR').trim().toUpperCase();
+  const status = validStatuses.includes(rawSt) ? rawSt : 'PENDIENTE_SUPERVISOR';
+  const reqSig = String(src.requesterSignatureDataUrl || '').trim();
+  const supSig = String(src.approverSignatureDataUrl || '').trim();
+  const finSig = String(src.financeSignatureDataUrl || '').trim();
+  const amtNum = Number(src.amount);
+  const chainEmails = Array.isArray(src.chainEmails)
+    ? Array.from(new Set(src.chainEmails.map((e) => normalizeEmail(e)).filter(Boolean))).slice(0, 20)
+    : [];
+  const unreadRejectionForEmails = Array.isArray(src.unreadRejectionForEmails)
+    ? Array.from(new Set(src.unreadRejectionForEmails.map((e) => normalizeEmail(e)).filter(Boolean))).slice(0, 20)
+    : [];
+
+  return {
+    id: String(docId || src.id || '').trim(),
+    requesterUid: String(src.requesterUid || '').trim(),
+    requesterEmail: normalizeEmail(src.requesterEmail || ''),
+    requesterName: String(src.requesterName || '').trim().slice(0, 100),
+    requesterRut: String(src.requesterRut || '').trim().slice(0, 30),
+    requesterRole: String(src.requesterRole || '').trim().slice(0, 80),
+    projectId: String(src.projectId || '').trim().slice(0, 128),
+    projectName: String(src.projectName || '').trim().slice(0, 120),
+    amount: Number.isFinite(amtNum) ? Math.max(0, Math.min(1_000_000_000, amtNum)) : 0,
+    reason: String(src.reason || '').trim().slice(0, 500),
+    status,
+    requesterSignatureDataUrl: reqSig.startsWith('data:image/png;base64,') ? reqSig : '',
+    approverEmail: normalizeEmail(src.approverEmail || ''),
+    approverUid: String(src.approverUid || '').trim(),
+    approverName: String(src.approverName || '').trim().slice(0, 100),
+    approverRole: String(src.approverRole || '').trim().slice(0, 80),
+    approverSignatureDataUrl: supSig.startsWith('data:image/png;base64,') ? supSig : '',
+    supervisorResolvedDateIso: sanitizeIsoDateKey(src.supervisorResolvedDateIso),
+    supervisorComment: String(src.supervisorComment || '').trim().slice(0, 400),
+    supervisorApprovedAtMillis: Number(src.supervisorApprovedAtMillis) || 0,
+    sentToFinanceAtMillis: Number(src.sentToFinanceAtMillis) || 0,
+    sentToFinanceByEmail: normalizeEmail(src.sentToFinanceByEmail || ''),
+    financeHeadEmail: normalizeEmail(src.financeHeadEmail || ''),
+    financeHeadName: String(src.financeHeadName || '').trim().slice(0, 100),
+    financeSignatureDataUrl: finSig.startsWith('data:image/png;base64,') ? finSig : '',
+    financeResolvedDateIso: sanitizeIsoDateKey(src.financeResolvedDateIso),
+    financeComment: String(src.financeComment || '').trim().slice(0, 400),
+    financeApprovedAtMillis: Number(src.financeApprovedAtMillis) || 0,
+    sentToAccountingAtMillis: Number(src.sentToAccountingAtMillis) || 0,
+    sentToAccountingByEmail: normalizeEmail(src.sentToAccountingByEmail || ''),
+    accountingHeadEmail: normalizeEmail(src.accountingHeadEmail || ''),
+    accountingHeadName: String(src.accountingHeadName || '').trim().slice(0, 100),
+    accountingResolvedDateIso: sanitizeIsoDateKey(src.accountingResolvedDateIso),
+    accountingComment: String(src.accountingComment || '').trim().slice(0, 400),
+    accountingApprovedAtMillis: Number(src.accountingApprovedAtMillis) || 0,
+    rejectedByRole: String(src.rejectedByRole || '').trim(),
+    rejectedByName: String(src.rejectedByName || '').trim().slice(0, 100),
+    rejectionComment: String(src.rejectionComment || '').trim().slice(0, 400),
+    chainEmails,
+    unreadRejectionForEmails,
+    walletCredited: !!src.walletCredited,
+    walletTransactionId: String(src.walletTransactionId || '').trim(),
+    requestedAtMillis: Number(src.requestedAtMillis) || 0,
+    updatedAtMillis: Number(src.updatedAtMillis) || (src.updatedAt?.toMillis?.() ?? 0),
+  };
+}
+
+export function normalizeExpenseWallet(raw = null, docId = '') {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    id: String(docId || src.userId || '').trim(),
+    userId: String(src.userId || docId || '').trim(),
+    userEmail: normalizeEmail(src.userEmail || ''),
+    balanceClp: Math.max(0, Number(src.balanceClp) || 0),
+    totalCreditedClp: Math.max(0, Number(src.totalCreditedClp) || 0),
+    totalDebitedClp: Math.max(0, Number(src.totalDebitedClp) || 0),
+    lastAdvanceId: String(src.lastAdvanceId || '').trim(),
+    lastAuthId: String(src.lastAuthId || '').trim(),
+    lastTxId: String(src.lastTxId || '').trim(),
+    lastMovementAtMillis: Number(src.lastMovementAtMillis) || 0,
+  };
+}
+
+export function normalizeExpenseWalletTransaction(raw = {}, docId = '') {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawType = String(src.type || 'ANTICIPO_APROBADO').trim().toUpperCase();
+  return {
+    docId: String(docId || src.id || '').trim(),
+    id: String(src.id || docId || '').trim(),
+    walletUid: String(src.walletUid || '').trim(),
+    type: rawType === 'RENDICION_APROBADA' ? 'RENDICION_APROBADA' : 'ANTICIPO_APROBADO',
+    amountClp: Math.max(0, Number(src.amountClp) || 0),
+    balanceAfterClp: Math.max(0, Number(src.balanceAfterClp) || 0),
+    referenceId: String(src.referenceId || '').trim(),
+    projectName: String(src.projectName || '').trim().slice(0, 120),
+    note: String(src.note || '').trim().slice(0, 300),
+    actorEmail: normalizeEmail(src.actorEmail || ''),
+    createdAtMillis: Number(src.createdAtMillis) || 0,
+  };
+}
+
+export function computeWalletApplication(walletBalance = 0, reportTotal = 0) {
+  const safeBalance = Math.max(0, Number(walletBalance) || 0);
+  const safeTotal = Math.max(0, Number(reportTotal) || 0);
+  const appliedFromWallet = Math.min(safeBalance, safeTotal);
+  const remainingWalletBalance = Math.max(0, safeBalance - appliedFromWallet);
+  const reimbursableDifference = Math.max(0, safeTotal - safeBalance);
+  return {
+    walletBalanceBefore: safeBalance,
+    reportTotal: safeTotal,
+    appliedFromWallet,
+    remainingWalletBalance,
+    reimbursableDifference,
+  };
+}
+
+export function buildAdvanceChainEmails(...emails) {
+  return Array.from(
+    new Set(
+      emails
+        .map((e) => normalizeEmail(e))
+        .filter((e) => e.includes('@') && e.length <= 120)
+    )
+  ).slice(0, 20);
+}
+
+export function buildAdvanceToFinanceEmailSubject(advance = {}) {
+  const worker = advance.requesterName || String(advance.requesterEmail || '').split('@')[0];
+  return ['Solicitud de Anticipo', worker, advance.projectName, formatClpCurrency(advance.amount)]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+export function buildAdvanceToFinanceEmailBody(advance = {}) {
+  const lines = [
+    'Estimada Jefatura de Finanzas,',
+    '',
+    'Adjunto planilla Excel de Solicitud de Anticipo con la firma del trabajador solicitante y autorización V°B° de su superior:',
+    '',
+    `• Solicitante: ${advance.requesterName || advance.requesterEmail}${advance.requesterRut ? ` (RUT ${advance.requesterRut})` : ''}`,
+  ];
+  if (advance.requesterRole) lines.push(`• Cargo: ${advance.requesterRole}`);
+  if (advance.projectName) lines.push(`• Proyecto: ${advance.projectName}`);
+  lines.push(`• Monto solicitado: ${formatClpCurrency(advance.amount)}`);
+  lines.push(`• Motivo: ${advance.reason || '—'}`);
+  lines.push(`• Autorizado por Supervisor: ${advance.approverName || advance.approverEmail} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})`);
+  lines.push('');
+  lines.push('Esta solicitud queda disponible en su bandeja dentro de la app Avance WTG para su firma y envío a Contabilidad.');
+  return lines.join('\n');
+}
+
+export function buildAdvanceToAccountingEmailSubject(advance = {}) {
+  const worker = advance.requesterName || String(advance.requesterEmail || '').split('@')[0];
+  return ['Anticipo Autorizado Finanzas', worker, advance.projectName, formatClpCurrency(advance.amount)]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+export function buildAdvanceToAccountingEmailBody(advance = {}) {
+  const lines = [
+    'Estimada Jefatura de Contabilidad,',
+    '',
+    'Adjunto planilla Excel de Solicitud de Anticipo con las 3 firmas aprobatorias (Trabajador, Supervisor y Jefatura de Finanzas):',
+    '',
+    `• Solicitante: ${advance.requesterName || advance.requesterEmail}${advance.requesterRut ? ` (RUT ${advance.requesterRut})` : ''}`,
+  ];
+  if (advance.projectName) lines.push(`• Proyecto: ${advance.projectName}`);
+  lines.push(`• Monto aprobado: ${formatClpCurrency(advance.amount)}`);
+  lines.push(`• Motivo: ${advance.reason || '—'}`);
+  lines.push(`• Supervisor: ${advance.approverName || advance.approverEmail} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})`);
+  lines.push(`• Jefatura de Finanzas: ${advance.financeHeadName || advance.financeHeadEmail} (${formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso)})`);
+  lines.push('');
+  lines.push('Queda disponible en su bandeja de Contabilidad en Avance WTG para acreditar el saldo en la billetera del trabajador.');
+  return lines.join('\n');
+}
+
+export function countPendingExpenseTabBadges({
+  userEmail = '',
+  settings = null,
+  authorizations = [],
+  advances = [],
+} = {}) {
+  const clean = normalizeEmail(userEmail);
+  if (!clean) return 0;
+  const isFin = isFinanceHeadUser(settings, clean);
+  const isAcc = isAccountingHeadUser(settings, clean);
+  const pendingAuths = deduplicateExpenseAuthorizations(authorizations).filter(
+    (a) => normalizeEmail(a.approverEmail) === clean && a.status === 'PENDIENTE'
+  ).length;
+  const pendingAdvances = (advances || []).filter((adv) => {
+    const st = adv.status;
+    const isSupAction =
+      normalizeEmail(adv.approverEmail) === clean &&
+      (st === 'PENDIENTE_SUPERVISOR' || st === 'APROBADA_SUPERVISOR_POR_ENVIAR');
+    const isFinAction =
+      isFin && (st === 'ENVIADA_A_FINANZAS' || st === 'APROBADA_FINANZAS_POR_ENVIAR');
+    const isAccAction = isAcc && st === 'ENVIADA_A_CONTABILIDAD';
+    const hasUnreadRej = (adv.unreadRejectionForEmails || []).some((e) => normalizeEmail(e) === clean);
+    return isSupAction || isFinAction || isAccAction || hasUnreadRej;
+  }).length;
+  return pendingAuths + pendingAdvances;
+}
+
 
 
 

@@ -62,6 +62,7 @@ import {
   enqueuePendingApprovalAction,
   isTransientOfflineError,
   rejectAttendanceRequest,
+  seedBitacoraOnClassicEntry,
   submitAttendanceApprovalRequests,
   updateProjectOvertimePolicy,
   updateWorkspaceAttendanceSettings,
@@ -86,6 +87,10 @@ import {
   renderTimePillsHtml,
 } from './views-profiles.js';
 import { downloadExcelWorkbook } from './xlsx-exporter.js';
+import {
+  bindBitacoraEvents,
+  renderBitacoraAdvancedView,
+} from './views-bitacora.js';
 
 const MONTHS_ES = [
   'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
@@ -515,10 +520,131 @@ export function renderAttendanceTab(state) {
       })
     : null;
 
+  const canAccessAdvancedMode = !!state.capabilities?.isPlatinumEffective;
+  const isAdvancedMode = canAccessAdvancedMode && !!state.attAdvancedMode;
+
+  const advancedToggleBtn = canAccessAdvancedMode
+    ? `<button type="button" class="btn ${isAdvancedMode ? 'btn-primary' : 'btn-tonal'} btn-sm att-advanced-toggle-btn" data-action="toggle-att-advanced-mode">
+        ${isAdvancedMode ? '← Modo Clásico' : '✨ Modo Avanzado'}
+      </button>`
+    : '';
+
+  const todayClockHtml = !clockProject
+    ? `<div class="card" style="text-align:center;padding:24px 16px;">
+        <div style="font-weight:800;font-size:15px;">Sin proyectos asignados.</div>
+      </div>`
+    : `<div class="card" id="today-clock-card">
+        ${
+          (!isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)) ||
+          pendingUploadCount > 0
+            ? `<div class="chips-row" style="margin-bottom:10px;">
+                ${
+                  !isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)
+                    ? `<span class="att-solo-gestion-pill">ⓘ Solo Gestión</span>`
+                    : ''
+                }
+                ${
+                  pendingUploadCount > 0
+                    ? `<span class="badge badge-standby" id="pending-upload-sync-badge">↻ ${pendingUploadCount} por subir · Auto-sync</span>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
+
+        <div class="row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <div class="att-today-headline" style="margin-bottom:0;">${esc(todayHeadlineEs)}</div>
+          <span class="att-day-status-pill ${dayStatusPill.cls}">${esc(dayStatusPill.text)}</span>
+        </div>
+
+        <div class="chips-scroll att-dest-scroll" style="margin-bottom:12px;">
+          ${
+            !isSoloRestricted
+              ? activeProjects
+                  .map(
+                    (p) => `<button class="chip ${selectedProject?.id === p.id && workType === 'PROYECTO' ? 'selected' : ''}" data-action="select-att-project" data-id="${esc(p.id)}">
+                      ${p.code ? `${esc(p.code)} · ` : ''}${esc(p.name)}
+                    </button>`
+                  )
+                  .join('')
+              : ''
+          }
+          ${visibleTodayFixedTypes
+            .map(
+              (wtKey) =>
+                `<button class="chip ${workTypeChipClass(wtKey)} ${workType === wtKey ? 'selected' : ''}" data-action="select-att-worktype" data-wt="${wtKey}">${esc(pillLabelForWorkType(codeCatalog, wtKey))}</button>`
+            )
+            .join('')}
+          ${customActivities
+            .map((act) => {
+              const isSel = workType === 'CUSTOM' && selectedCustomId === act.id;
+              return `<button class="chip chip-wt-custom ${isSel ? 'selected' : ''}" data-action="select-att-custom" data-custom-id="${esc(act.id)}">${esc(act.code ? `${act.code} · ${act.label}` : act.label)}</button>`;
+            })
+            .join('')}
+        </div>
+
+        ${
+          !isSoloRestricted && workType === 'PROYECTO'
+            ? `<div class="att-modality-stack" style="margin-bottom:12px;">
+                <div class="att-modality-label">Modalidad:</div>
+                <div class="att-modality-track">
+                  <button type="button" class="att-modality-seg ${modality === 'NORMAL' ? 'selected' : ''}" data-action="select-att-modality" data-mod="NORMAL"><svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Normal</button>
+                  <button type="button" class="att-modality-seg ${modality === 'STANDBY' ? 'selected is-standby' : ''}" data-action="select-att-modality" data-mod="STANDBY"><svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 17v-6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v6"/><path d="M2 15h20"/><path d="M6 9V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></svg> Standby</button>
+                </div>
+              </div>`
+            : ''
+        }
+
+        <div class="att-clock-grid" style="margin-bottom:10px;">
+          <button class="clock-tile is-primary-entry ${markedEntries.length > 0 || pendingEntriesToday.length > 0 ? 'is-marked-entry' : ''}" data-action="mark-entry">
+            <span class="clock-tile-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg></span>
+            <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Entrada' : 'Inicio')}</div>
+            <div class="clock-tile-sub">${esc(markedEntries.length > 0 || pendingEntriesToday.length > 0 ? entryTimeSub : entryTileLabel)}</div>
+          </button>
+          <button class="clock-tile ${markedExits.length > 0 || pendingExitsToday.length > 0 ? 'is-marked-exit' : ''}" data-action="mark-exit">
+            <span class="clock-tile-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></span>
+            <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Salida' : 'Fin')}</div>
+            <div class="clock-tile-sub">${esc(markedExits.length > 0 || pendingExitsToday.length > 0 ? exitTimeSub : exitTileLabel)}</div>
+          </button>
+        </div>
+
+        <div class="att-clock-grid">
+          <button class="att-lunch-btn ${markedLunches.length > 0 ? 'is-active' : ''}" data-action="mark-lunch">
+            <svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><line x1="6" y1="2" x2="6" y2="4"/><line x1="10" y1="2" x2="10" y2="4"/><line x1="14" y1="2" x2="14" y2="4"/></svg>
+            <span>${esc(markedLunches.length > 0 ? `Almuerzo · ${markedLunches[markedLunches.length - 1].lunchTime}` : 'Almuerzo (1h)')}</span>
+          </button>
+          <button class="att-lunch-btn" data-action="open-past-date">
+            <svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="12" y1="14" x2="12" y2="18"/><line x1="10" y1="16" x2="14" y2="16"/></svg>
+            <span>Fecha anterior</span>
+          </button>
+        </div>
+
+        ${
+          todayRecordsForScope.length > 0
+            ? `<div style="font-size:11.5px;color:var(--primary);font-weight:600;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                Hoy (${todayRecordsForScope.length}): ${esc(todaySummaryNames.join(', '))}${todayExtraCount > 0 ? ` +${todayExtraCount} más` : ''}
+              </div>`
+            : ''
+        }
+      </div>`;
+
+  if (isAdvancedMode) {
+    return `
+      <div class="list-stack">
+        <div class="att-page-header">
+          <div class="att-page-title">Asistencia · Avanzado</div>
+          ${advancedToggleBtn}
+        </div>
+        ${renderBitacoraAdvancedView(state, { todayClockHtml })}
+      </div>
+    `;
+  }
+
   return `
     <div class="list-stack">
       <div class="att-page-header">
         <div class="att-page-title">Asistencia</div>
+        ${advancedToggleBtn}
       </div>
 
       ${
@@ -527,106 +653,7 @@ export function renderAttendanceTab(state) {
           : ''
       }
 
-      ${
-        !clockProject
-          ? `<div class="card" style="text-align:center;padding:24px 16px;">
-              <div style="font-weight:800;font-size:15px;">Sin proyectos asignados.</div>
-            </div>`
-          : `<div class="card" id="today-clock-card">
-              ${
-                (!isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)) ||
-                pendingUploadCount > 0
-                  ? `<div class="chips-row" style="margin-bottom:10px;">
-                      ${
-                        !isSoloRestricted && workType === 'PROYECTO' && isProjectAttendanceExempt(clockProject, state.userEmail)
-                          ? `<span class="att-solo-gestion-pill">ⓘ Solo Gestión</span>`
-                          : ''
-                      }
-                      ${
-                        pendingUploadCount > 0
-                          ? `<span class="badge badge-standby" id="pending-upload-sync-badge">↻ ${pendingUploadCount} por subir · Auto-sync</span>`
-                          : ''
-                      }
-                    </div>`
-                  : ''
-              }
-
-              <div class="row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-                <div class="att-today-headline" style="margin-bottom:0;">${esc(todayHeadlineEs)}</div>
-                <span class="att-day-status-pill ${dayStatusPill.cls}">${esc(dayStatusPill.text)}</span>
-              </div>
-
-              <div class="chips-scroll att-dest-scroll" style="margin-bottom:12px;">
-                ${
-                  !isSoloRestricted
-                    ? activeProjects
-                        .map(
-                          (p) => `<button class="chip ${selectedProject?.id === p.id && workType === 'PROYECTO' ? 'selected' : ''}" data-action="select-att-project" data-id="${esc(p.id)}">
-                            ${p.code ? `${esc(p.code)} · ` : ''}${esc(p.name)}
-                          </button>`
-                        )
-                        .join('')
-                    : ''
-                }
-                ${visibleTodayFixedTypes
-                  .map(
-                    (wtKey) =>
-                      `<button class="chip ${workTypeChipClass(wtKey)} ${workType === wtKey ? 'selected' : ''}" data-action="select-att-worktype" data-wt="${wtKey}">${esc(pillLabelForWorkType(codeCatalog, wtKey))}</button>`
-                  )
-                  .join('')}
-                ${customActivities
-                  .map((act) => {
-                    const isSel = workType === 'CUSTOM' && selectedCustomId === act.id;
-                    return `<button class="chip chip-wt-custom ${isSel ? 'selected' : ''}" data-action="select-att-custom" data-custom-id="${esc(act.id)}">${esc(act.code ? `${act.code} · ${act.label}` : act.label)}</button>`;
-                  })
-                  .join('')}
-              </div>
-
-              ${
-                !isSoloRestricted && workType === 'PROYECTO'
-                  ? `<div class="att-modality-stack" style="margin-bottom:12px;">
-                      <div class="att-modality-label">Modalidad:</div>
-                      <div class="att-modality-track">
-                        <button type="button" class="att-modality-seg ${modality === 'NORMAL' ? 'selected' : ''}" data-action="select-att-modality" data-mod="NORMAL"><svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Normal</button>
-                        <button type="button" class="att-modality-seg ${modality === 'STANDBY' ? 'selected is-standby' : ''}" data-action="select-att-modality" data-mod="STANDBY"><svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 17v-6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v6"/><path d="M2 15h20"/><path d="M6 9V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></svg> Standby</button>
-                      </div>
-                    </div>`
-                  : ''
-              }
-
-              <div class="att-clock-grid" style="margin-bottom:10px;">
-                <button class="clock-tile is-primary-entry ${markedEntries.length > 0 || pendingEntriesToday.length > 0 ? 'is-marked-entry' : ''}" data-action="mark-entry">
-                  <span class="clock-tile-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg></span>
-                  <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Entrada' : 'Inicio')}</div>
-                  <div class="clock-tile-sub">${esc(markedEntries.length > 0 || pendingEntriesToday.length > 0 ? entryTimeSub : entryTileLabel)}</div>
-                </button>
-                <button class="clock-tile ${markedExits.length > 0 || pendingExitsToday.length > 0 ? 'is-marked-exit' : ''}" data-action="mark-exit">
-                  <span class="clock-tile-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></span>
-                  <div class="clock-tile-title">${esc(workType === 'PROYECTO' ? 'Salida' : 'Fin')}</div>
-                  <div class="clock-tile-sub">${esc(markedExits.length > 0 || pendingExitsToday.length > 0 ? exitTimeSub : exitTileLabel)}</div>
-                </button>
-              </div>
-
-              <div class="att-clock-grid">
-                <button class="att-lunch-btn ${markedLunches.length > 0 ? 'is-active' : ''}" data-action="mark-lunch">
-                  <svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><line x1="6" y1="2" x2="6" y2="4"/><line x1="10" y1="2" x2="10" y2="4"/><line x1="14" y1="2" x2="14" y2="4"/></svg>
-                  <span>${esc(markedLunches.length > 0 ? `Almuerzo · ${markedLunches[markedLunches.length - 1].lunchTime}` : 'Almuerzo (1h)')}</span>
-                </button>
-                <button class="att-lunch-btn" data-action="open-past-date">
-                  <svg class="att-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="12" y1="14" x2="12" y2="18"/><line x1="10" y1="16" x2="14" y2="16"/></svg>
-                  <span>Fecha anterior</span>
-                </button>
-              </div>
-
-              ${
-                todayRecordsForScope.length > 0
-                  ? `<div style="font-size:11.5px;color:var(--primary);font-weight:600;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                      Hoy (${todayRecordsForScope.length}): ${esc(todaySummaryNames.join(', '))}${todayExtraCount > 0 ? ` +${todayExtraCount} más` : ''}
-                    </div>`
-                  : ''
-              }
-            </div>`
-      }
+      ${todayClockHtml}
 
       ${
         myPendingApprovals.length > 0
@@ -1102,6 +1129,8 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
     }
   });
 
+  bindBitacoraEvents(root, getState, { setState });
+
   root.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
@@ -1117,6 +1146,14 @@ export function bindAttendanceEvents(root, getState, { setState, ackApprovalKey 
     const action = btn.dataset.action;
     const allRecords = Object.values(state.attendanceByProject).flat();
 
+    if (action === 'toggle-att-advanced-mode') {
+      if (!state.capabilities?.isPlatinumEffective) return;
+      setState({
+        attAdvancedMode: !state.attAdvancedMode,
+        attAdvancedInspectedSegmentId: '',
+      });
+      return;
+    }
     if (action === 'ack-banner') {
       ackApprovalKey(btn.dataset.key);
       return;
@@ -1770,14 +1807,30 @@ function openCrewConfirmModal({
 
   const modalTitle =
     workType === 'CASA' ? 'En casa' : isEntry ? 'Confirmar ingreso' : 'Confirmar salida';
-  const placeSubtitle =
+  let activeModality =
+    soloLocked || workType !== 'PROYECTO'
+      ? 'NORMAL'
+      : clampModalityForWorkType(workType, modality || 'NORMAL');
+  const formatPlaceSubtitle = () =>
     workType === 'PROYECTO'
-      ? `${project.code ? `${project.code} · ` : ''}${project.name} · ${modality === 'STANDBY' ? 'Standby' : 'Normal'}`
+      ? `${project.code ? `${project.code} · ` : ''}${project.name} · ${activeModality === 'STANDBY' ? 'Standby' : 'Normal'}`
       : pillLabelForWorkType(codeCatalog, workType, customActivityId);
+  const canToggleStandbyHere = workType === 'PROYECTO' && !soloLocked;
   openModal(
     modalTitle,
     `<div class="list-stack" id="cc-modal-wrap">
-      <div style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-6px;">${esc(placeSubtitle)}</div>
+      <div id="cc-place-subtitle" style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-6px;">${esc(formatPlaceSubtitle())}</div>
+      ${
+        canToggleStandbyHere
+          ? `<div style="display:flex;flex-direction:column;gap:6px;">
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;" id="cc-mod-toggle">
+                <button type="button" class="chip ${activeModality !== 'STANDBY' ? 'selected' : ''}" data-cc-mod="NORMAL" style="justify-content:center;min-height:40px;">Normal</button>
+                <button type="button" class="chip ${activeModality === 'STANDBY' ? 'selected' : ''}" data-cc-mod="STANDBY" style="justify-content:center;min-height:40px;">Standby</button>
+              </div>
+              <div id="cc-standby-group-note"></div>
+            </div>`
+          : ''
+      }
       <div id="cc-missing-warning"></div>
       ${
         soloLocked
@@ -1817,6 +1870,8 @@ function openCrewConfirmModal({
       </div>
     </div>`,
     (body, close, registerOnClose) => {
+      const placeSubtitleEl = body.querySelector('#cc-place-subtitle');
+      const standbyGroupNoteEl = body.querySelector('#cc-standby-group-note');
       const warningEl = body.querySelector('#cc-missing-warning');
       const headingEl = body.querySelector('#cc-members-heading');
       const chipsEl = body.querySelector('#cc-members-chips');
@@ -1832,6 +1887,17 @@ function openCrewConfirmModal({
       const cancelBtn = body.querySelector('#cc-cancel-btn');
       const confirmBtn = body.querySelector('#cc-confirm-btn');
 
+      body.querySelectorAll('[data-cc-mod]').forEach((btn) => {
+        btn.onclick = () => {
+          activeModality = btn.dataset.ccMod === 'STANDBY' ? 'STANDBY' : 'NORMAL';
+          state.attModality = activeModality;
+          body.querySelectorAll('[data-cc-mod]').forEach((b) => {
+            b.classList.toggle('selected', b.dataset.ccMod === activeModality);
+          });
+          syncDynamicSections();
+        };
+      });
+
       const getChosenMembers = () =>
         [...chosen].map((em) => memberMap.get(em) || { email: em, displayName: em.split('@')[0] });
 
@@ -1844,6 +1910,16 @@ function openCrewConfirmModal({
       };
 
       const syncDynamicSections = () => {
+        if (placeSubtitleEl) {
+          placeSubtitleEl.textContent = formatPlaceSubtitle();
+        }
+        if (standbyGroupNoteEl) {
+          if (activeModality === 'STANDBY' && chosen.size > 0) {
+            standbyGroupNoteEl.innerHTML = `<div class="att-modal-notice is-warn">⏸️ Standby se aplicará a ${chosen.size === 1 ? '1 integrante seleccionado' : `los ${chosen.size} integrantes seleccionados`}</div>`;
+          } else {
+            standbyGroupNoteEl.innerHTML = '';
+          }
+        }
         if (headingEl) {
           headingEl.textContent = `Equipo (${chosen.size})`;
         }
@@ -2120,27 +2196,37 @@ function openCrewConfirmModal({
               return isEntry ? !!ex.entryTime : !!ex.exitTime;
             });
             if (needAdminEdit.length > 0) {
-              await submitAttendanceApprovalRequests({
-                project,
-                requestType: 'EDIT_ATTENDANCE',
-                members: needAdminEdit,
-                workType,
-                customActivityId,
-                codeCatalog,
-                modality,
-                dateKey: confirmDateKey,
-                displayDate: confirmDisplayDate,
-                monthKey: confirmMonthKey,
-                entryTime: isEntry ? finalTime : (findMemberRecord(needAdminEdit[0])?.entryTime || ''),
-                exitTime: isEntry ? '' : finalTime,
-                holiday: !!state.attHoliday,
-                manualTime: isManualTime,
-                latitude: validLat,
-                longitude: validLon,
-                note: noteToSave,
-                requesterRole: myRole,
-                knownWorkerProfiles: state.workerProfiles,
-              });
+              for (const m of needAdminEdit) {
+                const ex = findMemberRecord(m);
+                const mergedEditModality =
+                  workType === 'PROYECTO' && (ex?.modality === 'STANDBY' || activeModality === 'STANDBY')
+                    ? 'STANDBY'
+                    : activeModality;
+                await submitAttendanceApprovalRequests({
+                  project,
+                  requestType: 'EDIT_ATTENDANCE',
+                  members: [m],
+                  workType,
+                  customActivityId,
+                  codeCatalog,
+                  modality: mergedEditModality,
+                  dateKey: confirmDateKey,
+                  displayDate: confirmDisplayDate,
+                  monthKey: confirmMonthKey,
+                  entryTime: isEntry ? finalTime : (ex?.entryTime || ''),
+                  lunchTime: ex?.lunchTime || '',
+                  exitTime: isEntry ? (ex?.exitTime || '') : finalTime,
+                  holiday: !!state.attHoliday,
+                  manualTime: isManualTime,
+                  latitude: validLat,
+                  longitude: validLon,
+                  note: noteToSave,
+                  targetRecordId: ex?.id || '',
+                  originalSummary: ex ? `${ex.entryTime || '--:--'} - ${ex.exitTime || '--:--'}` : '',
+                  requesterRole: myRole,
+                  knownWorkerProfiles: state.workerProfiles,
+                });
+              }
               showToast(`Solicitud de edición enviada a Administrativo${offlineNote}`);
             }
             const restAfterEdit = chosenList.filter((m) => !needAdminEdit.some((x) => x.email === m.email));
@@ -2164,6 +2250,7 @@ function openCrewConfirmModal({
                   project,
                   request: pendingReq,
                   exitTime: finalTime,
+                  modality: activeModality,
                   holiday: !!state.attHoliday,
                   manualTime: isManualTime,
                   latitude: validLat,
@@ -2187,7 +2274,7 @@ function openCrewConfirmModal({
                 workType,
                 customActivityId,
                 codeCatalog,
-                modality,
+                modality: activeModality,
                 dateKey: confirmDateKey,
                 displayDate: confirmDisplayDate,
                 monthKey: confirmMonthKey,
@@ -2216,7 +2303,7 @@ function openCrewConfirmModal({
                   workType,
                   customActivityId,
                   codeCatalog,
-                  modality,
+                  modality: activeModality,
                   dateKey: confirmDateKey,
                   displayDate: confirmDisplayDate,
                   monthKey: confirmMonthKey,
@@ -2243,7 +2330,7 @@ function openCrewConfirmModal({
                   workType,
                   customActivityId,
                   codeCatalog,
-                  modality,
+                  modality: activeModality,
                   latitude: validLat,
                   longitude: validLon,
                   holiday: false,
@@ -2277,7 +2364,7 @@ function openCrewConfirmModal({
               workType,
               customActivityId,
               codeCatalog,
-              modality,
+              modality: activeModality,
               latitude: validLat,
               longitude: validLon,
               holiday: false,
@@ -2286,6 +2373,23 @@ function openCrewConfirmModal({
               existingRecordsForDate: existingForDate,
               knownWorkerProfiles: state.workerProfiles,
             });
+            if (state.attAdvancedMode && state.capabilities?.isPlatinumEffective) {
+              await seedBitacoraOnClassicEntry({
+                project,
+                members: chosenList,
+                dateKey: confirmDateKey,
+                displayDate: confirmDisplayDate,
+                monthKey: confirmMonthKey,
+                entryTimeHhMm: finalTime,
+                workType,
+                modality: activeModality,
+                existingBitacoras: state.attendanceBitacoras || [],
+                projects: (state.projects || []).filter((p) => !p.deleted),
+                knownWorkerProfiles: state.workerProfiles || [],
+                wtg: state.attAdvancedWtg || 'WTG 01',
+                ot: state.attAdvancedOt || 'OT-001',
+              });
+            }
           } else {
             const directWithExisting = chosenList.filter((m) => !!String(findMemberRecord(m)?.entryTime || '').trim());
             const directFromPending = chosenList.filter(
@@ -2306,7 +2410,7 @@ function openCrewConfirmModal({
                 workType,
                 customActivityId,
                 codeCatalog,
-                modality,
+                modality: activeModality,
                 latitude: validLat,
                 longitude: validLon,
                 holiday: false,
@@ -2318,6 +2422,10 @@ function openCrewConfirmModal({
             }
             for (const m of directFromPending) {
               const pendingReq = findMemberPendingEntryRequest(m);
+              const mergedPendingModality =
+                workType === 'PROYECTO' && (pendingReq?.modality === 'STANDBY' || activeModality === 'STANDBY')
+                  ? 'STANDBY'
+                  : activeModality;
               await upsertAttendanceBatch({
                 project,
                 members: [m],
@@ -2330,7 +2438,7 @@ function openCrewConfirmModal({
                 workType,
                 customActivityId,
                 codeCatalog,
-                modality,
+                modality: mergedPendingModality,
                 latitude: validLat,
                 longitude: validLon,
                 holiday: false,
@@ -2352,7 +2460,7 @@ function openCrewConfirmModal({
                 workType,
                 customActivityId,
                 codeCatalog,
-                modality,
+                modality: activeModality,
                 latitude: validLat,
                 longitude: validLon,
                 holiday: false,
@@ -2510,10 +2618,10 @@ function openTodayLunchModal({
               project,
               requestType: 'EDIT_ATTENDANCE',
               members: [m],
-              workType,
-              customActivityId,
+              workType: rec.workType || workType,
+              customActivityId: rec.customActivityId || customActivityId,
               codeCatalog,
-              modality,
+              modality: (rec.workType || workType) === 'PROYECTO' && (rec.modality === 'STANDBY' || modality === 'STANDBY') ? 'STANDBY' : modality,
               dateKey,
               displayDate,
               monthKey,
@@ -2555,6 +2663,7 @@ function openTodayLunchModal({
                 request: pend,
                 exitTime: '',
                 lunchTime: lunchVal,
+                modality,
               });
             } catch {
               await submitAttendanceApprovalRequests({
@@ -2673,50 +2782,128 @@ function parseWtChoice(rawVal) {
 export function openPastDateModal(project, initialMembers, roster, state, isApprover, myRole, opts = {}) {
   const existingRecord = opts.existingRecord || null;
   const isModifyMode = !!opts.isModifyMode || !!existingRecord;
+  const isPlatinum = !!state.capabilities?.isPlatinumEffective;
   const isCorporateSolo = !!state.capabilities?.isCorporateSolo;
   const isBodegueroSolo = !!state.capabilities?.isBodegueroSolo;
   const isSoloRestricted = !!state.capabilities?.isSoloRestrictedAttendance;
   const isCorpTarget =
     isCorporateSolo ||
-    project?.id === STANDALONE_OFICINA_PROJECT_ID ||
-    opts.initialWorkType === 'OFICINA' ||
-    existingRecord?.workType === 'OFICINA';
-  const isBodTarget = !isCorpTarget && (isBodegueroSolo || project?.id === STANDALONE_BODEGA_PROJECT_ID);
+    (!isPlatinum && (
+      project?.id === STANDALONE_OFICINA_PROJECT_ID ||
+      opts.initialWorkType === 'OFICINA' ||
+      existingRecord?.workType === 'OFICINA'
+    ));
+  const isBodTarget = !isCorpTarget && (isBodegueroSolo || (!isPlatinum && project?.id === STANDALONE_BODEGA_PROJECT_ID));
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
+  const customActivities = codeCatalog.customActivities || [];
   const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
-  const allowedPast = pastSelectableTypesFor(
-    markingSettings,
-    state.userEmail,
-    isCorpTarget,
-    isBodTarget,
-    !!state.capabilities?.isNonCorporateAdmin
+
+  // Active real projects available for switching in Modificar Fecha / Fecha anterior
+  const activeRealProjects = (state.projects || []).filter(
+    (p) => p && !p.deleted && !isProjectAttendanceExempt(p) && !isStandaloneAttendanceProjectId(p.id)
   );
+  if (project && !isStandaloneAttendanceProjectId(project.id) && !activeRealProjects.some((p) => p.id === project.id)) {
+    activeRealProjects.unshift(project);
+  }
+  const hasRealProjects = activeRealProjects.length > 0;
+
+  // Compute selectable work types: Platinum gets all categories; other users get all active options enabled for them
+  const baseSelectable = isPlatinum
+    ? ['PROYECTO', 'BODEGA', 'OFICINA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA'].filter(
+        (wt) => wt !== 'PROYECTO' || hasRealProjects
+      )
+    : selectableWorkTypesFor(
+        isCorporateSolo,
+        isBodegueroSolo,
+        hasRealProjects && !isCorporateSolo && !isBodegueroSolo,
+        markingSettings,
+        state.userEmail,
+        !!state.capabilities?.isNonCorporateAdmin
+      );
   const requestedWt =
     opts.initialWorkType ||
     existingRecord?.workType ||
     state.attWorkType ||
     (isCorpTarget ? 'OFICINA' : isBodTarget ? 'BODEGA' : 'PROYECTO');
   const clampedRequestedWt =
-    isCorpTarget && requestedWt === 'PROYECTO' ? 'OFICINA' : requestedWt;
-  const workType =
-    clampedRequestedWt === 'CUSTOM'
+    !isPlatinum && isCorporateSolo && requestedWt === 'PROYECTO' ? 'OFICINA' : requestedWt;
+  const allowedWorkTypes = [...new Set([
+    ...baseSelectable,
+    ...(clampedRequestedWt && clampedRequestedWt !== 'CUSTOM' ? [clampedRequestedWt] : []),
+  ])].filter((wt) => wt !== 'PROYECTO' || hasRealProjects);
+
+  let activeWorkType =
+    clampedRequestedWt === 'CUSTOM' && customActivities.some((a) => a.id === (existingRecord?.customActivityId || state.attCustomActivityId || ''))
       ? 'CUSTOM'
-      : allowedPast.includes(clampedRequestedWt)
+      : allowedWorkTypes.includes(clampedRequestedWt)
       ? clampedRequestedWt
-      : isCorpTarget
-      ? 'OFICINA'
-      : isBodTarget
-      ? 'BODEGA'
-      : 'PROYECTO';
-  const customActivityId =
-    workType === 'CUSTOM' ? (existingRecord?.customActivityId || state.attCustomActivityId || '') : '';
-  const modality = isSoloRestricted
-    ? 'NORMAL'
-    : clampModalityForWorkType(workType, existingRecord?.modality || state.attModality || 'NORMAL');
-  const placeLabel =
-    workType === 'PROYECTO'
-      ? `${project.code ? `${project.code} · ` : ''}${project.name}${modality === 'STANDBY' ? ' · Standby' : ' · Normal'}`
-      : pillLabelForWorkType(codeCatalog, workType, customActivityId);
+      : allowedWorkTypes[0] || 'OFICINA';
+  let activeCustomActivityId =
+    activeWorkType === 'CUSTOM' ? (existingRecord?.customActivityId || state.attCustomActivityId || '') : '';
+  let activeProject =
+    !isStandaloneAttendanceProjectId(project?.id)
+      ? activeRealProjects.find((p) => p.id === project?.id) || activeRealProjects[0] || project
+      : project;
+  let activeModality =
+    (isSoloRestricted && !isPlatinum) || activeWorkType !== 'PROYECTO'
+      ? 'NORMAL'
+      : clampModalityForWorkType(activeWorkType, existingRecord?.modality || state.attModality || 'NORMAL');
+
+  const resolveEffectiveProjectForChoice = (wt, chosenRealProj) => {
+    if (wt === 'PROYECTO') {
+      return chosenRealProj || activeRealProjects[0] || project;
+    }
+    if (!isStandaloneAttendanceProjectId(chosenRealProj?.id)) {
+      return chosenRealProj;
+    }
+    if (wt === 'OFICINA' && (isCorporateSolo || project?.id === STANDALONE_OFICINA_PROJECT_ID || !hasRealProjects)) {
+      return project?.id === STANDALONE_OFICINA_PROJECT_ID
+        ? project
+        : createStandaloneAttendanceProject({
+            isCorporate: true,
+            ownerId: state.userUid,
+            ownerEmail: state.userEmail,
+            adminEmails: [state.userEmail],
+            adminTiers: {},
+            codeCatalog,
+          });
+    }
+    if (wt === 'BODEGA' && (isBodegueroSolo || project?.id === STANDALONE_BODEGA_PROJECT_ID || !hasRealProjects)) {
+      return project?.id === STANDALONE_BODEGA_PROJECT_ID
+        ? project
+        : createStandaloneAttendanceProject({
+            isCorporate: false,
+            ownerId: state.userUid,
+            ownerEmail: state.userEmail,
+            adminEmails: [state.userEmail],
+            adminTiers: {},
+            codeCatalog,
+          });
+    }
+    return chosenRealProj || activeRealProjects[0] || project;
+  };
+
+  const getEffectiveApproverAndRole = (targetProj) => {
+    if (isPlatinum) return { approver: true, role: 'ADMIN' };
+    if (isStandaloneAttendanceProjectId(targetProj?.id)) {
+      return {
+        approver: !!state.capabilities?.canApproveAllAttendanceRequests,
+        role: isCorporateSolo ? 'ADMIN' : isBodegueroSolo ? 'BODEGUERO' : myRole,
+      };
+    }
+    return {
+      approver: effectiveIsApproverAdmin(targetProj, state.capabilities, state.userEmail, state.userUid),
+      role: effectiveRoleForProject(targetProj, state.capabilities, state.userEmail, state.userUid),
+    };
+  };
+
+  const formatPlaceLabel = () => {
+    const effProj = resolveEffectiveProjectForChoice(activeWorkType, activeProject);
+    if (activeWorkType === 'PROYECTO' && effProj) {
+      return `${effProj.code ? `${effProj.code} · ` : ''}${effProj.name}${activeModality === 'STANDBY' ? ' · Standby' : ' · Normal'}`;
+    }
+    return pillLabelForWorkType(codeCatalog, activeWorkType, activeCustomActivityId);
+  };
 
   const memberMap = new Map();
   (roster || []).forEach((m) => {
@@ -2739,9 +2926,10 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
       });
     }
   });
-  const soloLocked = !!isSoloRestricted || !allowsCrewSelectionForWorkType(workType);
+  const isSoloLockedFor = (wt) =>
+    (!!isSoloRestricted && !isPlatinum) || (!isPlatinum && !allowsCrewSelectionForWorkType(wt)) || (isModifyMode && forcedEmails.length === 1);
   const lockedSoloEmail = normalizeEmail(forcedEmails[0] || initialMembers?.[0]?.email || state.userEmail);
-  const initialChosenList = soloLocked
+  const initialChosenList = isSoloLockedFor(activeWorkType)
     ? [lockedSoloEmail].filter(Boolean)
     : forcedEmails.length > 0
     ? forcedEmails
@@ -2764,12 +2952,15 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
 
   const renderMemberChips = (container) => {
     if (!container) return;
+    const effProj = resolveEffectiveProjectForChoice(activeWorkType, activeProject);
+    const soloNow = isSoloLockedFor(activeWorkType);
     const membersHtml = [...memberMap.values()]
       .map((m) => {
         const isBodOverride =
-          !soloLocked &&
-          workType === 'PROYECTO' &&
-          isOfficialBodegueroMember(project, m.email, state.workerProfiles);
+          !soloNow &&
+          activeWorkType === 'PROYECTO' &&
+          !isStandaloneAttendanceProjectId(effProj?.id) &&
+          isOfficialBodegueroMember(effProj, m.email, state.workerProfiles);
         return `<button type="button" class="chip ${chosen.has(m.email) ? 'selected' : ''}" data-pd-m="${esc(m.email)}">${esc(m.displayName)}${isBodOverride ? ' · Bodega' : ''}</button>`;
       })
       .join('');
@@ -2847,32 +3038,85 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
 
   const initialEntryVal = existingRecord ? (existingRecord.entryTime || '') : '08:00';
   const initialExitVal = existingRecord ? (existingRecord.exitTime || '') : '18:00';
-  const defaultSubmitLabel = isModifyMode
-    ? isApprover
-      ? 'Guardar cambios'
-      : 'Solicitar modificación'
-    : isApprover
-    ? 'Confirmar'
-    : 'Enviar solicitud';
+  const initialWtSelectVal =
+    activeWorkType === 'CUSTOM' && activeCustomActivityId ? `CUSTOM:${activeCustomActivityId}` : activeWorkType;
+  const initialRealProjId = !isStandaloneAttendanceProjectId(activeProject?.id)
+    ? activeProject?.id || activeRealProjects[0]?.id || ''
+    : activeRealProjects[0]?.id || '';
+  const canDeleteRecord =
+    isPlatinum && !!existingRecord && !!existingRecord.id && !String(existingRecord.id).startsWith('auto_');
+  const getSubmitLabel = () => {
+    const { approver } = getEffectiveApproverAndRole(resolveEffectiveProjectForChoice(activeWorkType, activeProject));
+    return isModifyMode
+      ? approver
+        ? 'Guardar cambios'
+        : 'Solicitar modificación'
+      : approver
+      ? 'Confirmar'
+      : 'Enviar solicitud';
+  };
 
   openModal(
     isModifyMode ? 'Modificar fecha' : 'Fecha anterior',
     `<form id="past-form" class="list-stack">
-      <div style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-4px;">${esc(placeLabel)}</div>
+      <div id="pd-place-label" style="font-size:12.5px;font-weight:700;color:var(--primary);margin-top:-4px;">${esc(formatPlaceLabel())}</div>
+      <div id="pd-notice-wrap"></div>
+      <div class="field" style="margin:0;">
+        <label>Categoría / Actividad</label>
+        <select class="select" id="pd-wt">
+          ${allowedWorkTypes
+            .map(
+              (wt) =>
+                `<option value="${esc(wt)}" ${initialWtSelectVal === wt ? 'selected' : ''}>${esc(
+                  pillLabelForWorkType(codeCatalog, wt)
+                )}</option>`
+            )
+            .join('')}
+          ${customActivities
+            .map((act) => {
+              const val = `CUSTOM:${act.id}`;
+              return `<option value="${esc(val)}" ${initialWtSelectVal === val ? 'selected' : ''}>${esc(
+                act.code ? `${act.code} · ${act.label}` : act.label
+              )}</option>`;
+            })
+            .join('')}
+        </select>
+      </div>
       ${
-        !isApprover
-          ? `<div class="att-modal-notice is-warn">🔒 Requiere autorización Gold/Platinum</div>`
-          : isModifyMode
-          ? `<div class="att-modal-notice is-warn">✏️ Registrada anteriormente</div>`
+        hasRealProjects
+          ? `<div class="field" id="pd-project-wrap" style="margin:0;display:${activeWorkType === 'PROYECTO' ? 'flex' : 'none'};">
+              <label>Proyecto</label>
+              <select class="select" id="pd-project">
+                ${activeRealProjects
+                  .map(
+                    (p) =>
+                      `<option value="${esc(p.id)}" ${p.id === initialRealProjId ? 'selected' : ''}>${esc(
+                        `${p.code ? `${p.code} · ` : ''}${p.name}`
+                      )}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>`
           : ''
       }
       ${
-        !soloLocked
-          ? `<div class="field" style="margin:0;"><label>Equipo (${chosen.size})</label>
+        !isSoloRestricted || isPlatinum
+          ? `<div class="field" id="pd-mod-wrap" style="margin:0;display:${activeWorkType === 'PROYECTO' ? 'flex' : 'none'};">
+              <label>Modalidad</label>
+              <select class="select" id="pd-mod">
+                <option value="NORMAL" ${activeModality !== 'STANDBY' ? 'selected' : ''}>Normal</option>
+                <option value="STANDBY" ${activeModality === 'STANDBY' ? 'selected' : ''}>Standby</option>
+              </select>
+            </div>`
+          : ''
+      }
+      ${
+        !isSoloLockedFor(activeWorkType)
+          ? `<div class="field" id="pd-team-wrap" style="margin:0;"><label>Equipo (${chosen.size})</label>
               <div class="chips-row" id="pd-members"></div>
               <div id="pd-ficha-picker-inline" style="display:none;"></div>
             </div>`
-          : `<div class="att-modal-person-pill">
+          : `<div class="att-modal-person-pill" id="pd-solo-pill">
               <span>👤</span>
               <span>${esc(
                 memberMap.get(lockedSoloEmail)?.displayName ||
@@ -2882,34 +3126,122 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
               )}</span>
             </div>`
       }
+      <div class="att-modal-time-grid" id="pd-times-wrap" style="display:${activeWorkType === 'CASA' ? 'none' : 'grid'};">
+        <label class="att-modal-time-card is-entry">
+          <span class="att-modal-time-kicker">➔ Ingreso</span>
+          <input type="time" id="pd-entry" value="${esc(initialEntryVal)}" />
+        </label>
+        <label class="att-modal-time-card is-exit">
+          <span class="att-modal-time-kicker">⇠ Salida</span>
+          <input type="time" id="pd-exit" value="${esc(initialExitVal)}" />
+        </label>
+      </div>
+      <div class="field" style="margin:0;"><label>📅 Fecha *</label><input class="input" type="date" id="pd-date" value="${esc(initialDateVal)}" max="${esc(todayKeyNow)}" required /></div>
+      <button type="submit" class="btn btn-primary btn-block" id="pd-submit-btn">${esc(getSubmitLabel())}</button>
       ${
-        workType !== 'CASA'
-          ? `<div class="att-modal-time-grid" id="pd-times-wrap">
-              <label class="att-modal-time-card is-entry">
-                <span class="att-modal-time-kicker">➔ Ingreso</span>
-                <input type="time" id="pd-entry" value="${esc(initialEntryVal)}" />
-              </label>
-              <label class="att-modal-time-card is-exit">
-                <span class="att-modal-time-kicker">⇠ Salida</span>
-                <input type="time" id="pd-exit" value="${esc(initialExitVal)}" />
-              </label>
-            </div>`
+        canDeleteRecord
+          ? `<button type="button" class="btn btn-danger btn-block" id="pd-delete-btn">🗑️ Borrar marcación</button>`
           : ''
       }
-      <div class="field" style="margin:0;"><label>📅 Fecha *</label><input class="input" type="date" id="pd-date" value="${esc(initialDateVal)}" max="${esc(todayKeyNow)}" required /></div>
-      <button type="submit" class="btn btn-primary btn-block" id="pd-submit-btn">${esc(defaultSubmitLabel)}</button>
     </form>`,
     (body, close, registerOnClose) => {
-      if (!soloLocked) {
-        renderMemberChips(body.querySelector('#pd-members'));
-      }
+      const placeLabelEl = body.querySelector('#pd-place-label');
+      const noticeWrap = body.querySelector('#pd-notice-wrap');
+      const wtSelect = body.querySelector('#pd-wt');
+      const projWrap = body.querySelector('#pd-project-wrap');
+      const projSelect = body.querySelector('#pd-project');
+      const modWrap = body.querySelector('#pd-mod-wrap');
+      const modSelect = body.querySelector('#pd-mod');
+      const timesWrap = body.querySelector('#pd-times-wrap');
       const submitBtn = body.querySelector('#pd-submit-btn');
-      const syncSubmitAndLocation = () => {
+      const deleteBtn = body.querySelector('#pd-delete-btn');
+      const membersEl = body.querySelector('#pd-members');
+
+      const syncDynamicFields = () => {
+        const effProj = resolveEffectiveProjectForChoice(activeWorkType, activeProject);
+        const { approver } = getEffectiveApproverAndRole(effProj);
+        if (placeLabelEl) placeLabelEl.textContent = formatPlaceLabel();
+        if (noticeWrap) {
+          noticeWrap.innerHTML = !approver
+            ? `<div class="att-modal-notice is-warn">🔒 Requiere autorización Gold/Platinum</div>`
+            : isModifyMode
+            ? `<div class="att-modal-notice is-warn">✏️ Registrada anteriormente</div>`
+            : '';
+        }
+        if (projWrap) {
+          projWrap.style.display = activeWorkType === 'PROYECTO' ? 'flex' : 'none';
+        }
+        if (modWrap) {
+          modWrap.style.display = activeWorkType === 'PROYECTO' ? 'flex' : 'none';
+        }
+        if (timesWrap) {
+          timesWrap.style.display = activeWorkType === 'CASA' ? 'none' : 'grid';
+        }
+        if (membersEl) {
+          renderMemberChips(membersEl);
+        }
         if (submitBtn) {
           submitBtn.disabled = isSubmitting;
-          if (!isSubmitting) submitBtn.textContent = defaultSubmitLabel;
+          if (!isSubmitting) submitBtn.textContent = getSubmitLabel();
         }
       };
+
+      wtSelect?.addEventListener('change', () => {
+        const parsed = parseWtChoice(wtSelect.value);
+        activeWorkType = parsed.workType;
+        activeCustomActivityId = parsed.customActivityId;
+        if (activeWorkType !== 'PROYECTO') {
+          activeModality = 'NORMAL';
+          if (modSelect) modSelect.value = 'NORMAL';
+        } else if (projSelect && hasRealProjects) {
+          const picked = activeRealProjects.find((p) => p.id === projSelect.value);
+          if (picked) activeProject = picked;
+        }
+        syncDynamicFields();
+      });
+
+      projSelect?.addEventListener('change', () => {
+        const picked = activeRealProjects.find((p) => p.id === projSelect.value);
+        if (picked) activeProject = picked;
+        syncDynamicFields();
+      });
+
+      modSelect?.addEventListener('change', () => {
+        activeModality = clampModalityForWorkType(activeWorkType, modSelect.value);
+        syncDynamicFields();
+      });
+
+      if (deleteBtn && canDeleteRecord) {
+        deleteBtn.onclick = () => {
+          if (isSubmitting) return;
+          const targetName =
+            existingRecord.userName ||
+            resolveProfileDisplayName(existingRecord.userEmail, '', state.workerProfiles, state.projects);
+          openOverlayAlert({
+            title: 'Borrar marcación',
+            message: `¿Eliminar la marcación de ${targetName} del ${existingRecord.displayDate || formatDisplayDate(existingRecord.dateKey)}? Esta acción no se puede deshacer.`,
+            confirmText: 'Borrar',
+            cancelText: 'Cancelar',
+            danger: true,
+            onConfirm: async () => {
+              isSubmitting = true;
+              deleteBtn.disabled = true;
+              if (submitBtn) submitBtn.disabled = true;
+              try {
+                await deleteAttendanceRecord(existingRecord.projectId, existingRecord.id);
+                showToast('Marcación eliminada');
+                close();
+              } catch (err) {
+                isSubmitting = false;
+                deleteBtn.disabled = false;
+                syncDynamicFields();
+                showToast(err?.message || 'Error al borrar marcación');
+              }
+            },
+          });
+        };
+      }
+
       const triggerPdGps = (forceFresh = false) => {
         gpsCancelRef.cancel?.();
         gpsState.locating = true;
@@ -2931,7 +3263,7 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
         closeOverlayAlert();
       });
 
-      syncSubmitAndLocation();
+      syncDynamicFields();
       if (!gpsState.coords) {
         canAutoWarmGpsOnModalOpen().then((allowWarm) => {
           if (allowWarm && !isModalClosed && !gpsState.coords) {
@@ -2942,67 +3274,89 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
       const submitPastAttendance = async (coords) => {
         const dk = body.querySelector('#pd-date').value;
         if (!dk) return showToast('Selecciona la fecha');
-        const entryVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-entry')?.value);
-        const exitVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-exit')?.value);
-        if (workType !== 'CASA' && !entryVal && !exitVal) {
+        const entryVal = activeWorkType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-entry')?.value);
+        const exitVal = activeWorkType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-exit')?.value);
+        if (activeWorkType !== 'CASA' && !entryVal && !exitVal) {
           return showToast('Ingresa al menos hora de entrada o de salida.');
         }
+        const soloNow = isSoloLockedFor(activeWorkType);
         const membersList = [...chosen].map((em) => memberMap.get(em) || { email: em, displayName: em.split('@')[0] });
-        if (!soloLocked && membersList.length === 0) {
+        if (!soloNow && membersList.length === 0) {
           return showToast('Selecciona al menos un integrante con ficha y código.');
         }
+        const targetProj = resolveEffectiveProjectForChoice(activeWorkType, activeProject);
+        const { approver: targetIsApprover, role: targetRole } = getEffectiveApproverAndRole(targetProj);
+        const finalModality =
+          activeWorkType === 'PROYECTO' && !isStandaloneAttendanceProjectId(targetProj?.id)
+            ? clampModalityForWorkType(activeWorkType, activeModality)
+            : 'NORMAL';
         const validLat = coords && typeof coords.latitude === 'number' && Number.isFinite(coords.latitude) ? coords.latitude : null;
         const validLon = coords && typeof coords.longitude === 'number' && Number.isFinite(coords.longitude) ? coords.longitude : null;
+        const movedProject =
+          !!existingRecord &&
+          !!existingRecord.id &&
+          !String(existingRecord.id).startsWith('auto_') &&
+          !!existingRecord.projectId &&
+          existingRecord.projectId !== targetProj.id;
         isSubmitting = true;
         if (submitBtn) {
           submitBtn.disabled = true;
           submitBtn.textContent = 'Guardando…';
         }
         try {
-          if (isApprover) {
+          if (targetIsApprover) {
             await upsertAttendanceBatch({
-              project,
+              project: targetProj,
               members: membersList,
               dateKey: dk,
               displayDate: formatDisplayDate(dk),
               monthKey: dk.slice(0, 7),
               entryTime: entryVal,
-              lunchTime: existingRecord?.lunchTime || '',
+              lunchTime: activeWorkType === 'CASA' ? '' : (existingRecord?.lunchTime || ''),
               exitTime: exitVal,
               holiday: false,
-              workType,
-              customActivityId,
+              workType: activeWorkType,
+              customActivityId: activeCustomActivityId,
               codeCatalog,
-              modality,
+              modality: finalModality,
               latitude: validLat,
               longitude: validLon,
               manualTime: false,
-              existingRecordsForDate: existingRecord ? [existingRecord] : [],
+              existingRecordsForDate: !movedProject && existingRecord ? [existingRecord] : [],
               knownWorkerProfiles: state.workerProfiles,
             });
+            if (movedProject) {
+              try {
+                await deleteAttendanceRecord(existingRecord.projectId, existingRecord.id);
+              } catch {
+                // Non-blocking cleanup if old record was already deleted
+              }
+            }
             showToast(isModifyMode ? 'Fecha actualizada' : 'Fecha anterior guardada');
           } else {
             await submitAttendanceApprovalRequests({
-              project,
-              requestType: isModifyMode ? 'EDIT_ATTENDANCE' : 'PAST_DATE',
+              project: targetProj,
+              requestType: isModifyMode && !movedProject ? 'EDIT_ATTENDANCE' : 'PAST_DATE',
               members: membersList,
-              workType,
-              customActivityId,
+              workType: activeWorkType,
+              customActivityId: activeCustomActivityId,
               codeCatalog,
-              modality,
+              modality: finalModality,
               dateKey: dk,
               displayDate: formatDisplayDate(dk),
               monthKey: dk.slice(0, 7),
               entryTime: entryVal,
-              lunchTime: existingRecord?.lunchTime || '',
+              lunchTime: activeWorkType === 'CASA' ? '' : (existingRecord?.lunchTime || ''),
               exitTime: exitVal,
               holiday: false,
               latitude: validLat,
               longitude: validLon,
               manualTime: false,
-              targetRecordId: existingRecord?.id || '',
-              originalSummary: existingRecord ? `${existingRecord.entryTime || '--:--'} - ${existingRecord.exitTime || '--:--'}` : '',
-              requesterRole: myRole,
+              targetRecordId: !movedProject ? (existingRecord?.id || '') : '',
+              originalSummary: existingRecord
+                ? `${movedProject ? `Cambio desde ${existingRecord.projectName || 'anterior'} · ` : ''}${existingRecord.entryTime || '--:--'} - ${existingRecord.exitTime || '--:--'}`
+                : '',
+              requesterRole: targetRole,
               knownWorkerProfiles: state.workerProfiles,
             });
             showToast(
@@ -3014,7 +3368,7 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
           close();
         } catch (err) {
           isSubmitting = false;
-          syncSubmitAndLocation();
+          syncDynamicFields();
           showToast(err.message);
         }
       };
@@ -3024,12 +3378,12 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
         if (isSubmitting) return;
         const dk = body.querySelector('#pd-date').value;
         if (!dk) return showToast('Selecciona la fecha');
-        const entryVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-entry')?.value);
-        const exitVal = workType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-exit')?.value);
-        if (workType !== 'CASA' && !entryVal && !exitVal) {
+        const entryVal = activeWorkType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-entry')?.value);
+        const exitVal = activeWorkType === 'CASA' ? '' : normalizeTimeHhMm(body.querySelector('#pd-exit')?.value);
+        if (activeWorkType !== 'CASA' && !entryVal && !exitVal) {
           return showToast('Ingresa al menos hora de entrada o de salida.');
         }
-        if (!soloLocked && chosen.size === 0) {
+        if (!isSoloLockedFor(activeWorkType) && chosen.size === 0) {
           return showToast('Selecciona al menos un integrante con ficha y código.');
         }
         await submitPastAttendance(gpsState.coords || getCachedGpsCoordinates() || null);
@@ -3039,35 +3393,48 @@ export function openPastDateModal(project, initialMembers, roster, state, isAppr
 }
 
 function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
+  const isPlatinum = !!state.capabilities?.isPlatinumEffective;
   const isStandalone = isStandaloneAttendanceProjectId(project.id);
   const isCorpStandalone = project.id === STANDALONE_OFICINA_PROJECT_ID;
   const isBodStandalone = project.id === STANDALONE_BODEGA_PROJECT_ID;
-  const isCorpSolo = isCorpStandalone || rec.workType === 'OFICINA' || !!state.capabilities?.isCorporateSolo;
-  const isBodSolo = isBodStandalone || !!state.capabilities?.isBodegueroSolo;
-  const hideProyectoOpt = isStandalone || isCorpSolo || isBodSolo;
+  const isCorpSolo = (!isPlatinum && (isCorpStandalone || rec.workType === 'OFICINA')) || !!state.capabilities?.isCorporateSolo;
+  const isBodSolo = (!isPlatinum && isBodStandalone) || !!state.capabilities?.isBodegueroSolo;
   const codeCatalog = normalizeCodeCatalog(state.workspaceCodeCatalog);
   const customActivities = codeCatalog.customActivities || [];
   const markingSettings = normalizeAttendanceMarkingSettings(state.workspaceAttendanceSettings);
-  const allowedTypes = selectableWorkTypesFor(
-    isCorpSolo,
-    isBodSolo,
-    !hideProyectoOpt,
-    markingSettings,
-    state.userEmail,
-    !!state.capabilities?.isNonCorporateAdmin
+  const activeRealProjects = (state.projects || []).filter(
+    (p) => p && !p.deleted && !isProjectAttendanceExempt(p) && !isStandaloneAttendanceProjectId(p.id)
   );
-  const rawWt = isCorpSolo && rec.workType === 'PROYECTO' ? 'OFICINA' : (rec.workType || 'PROYECTO');
+  if (project && !isStandalone && !activeRealProjects.some((p) => p.id === project.id)) {
+    activeRealProjects.unshift(project);
+  }
+  const hasRealProjects = activeRealProjects.length > 0;
+  const hideProyectoOpt = !isPlatinum && (isStandalone || isCorpSolo || isBodSolo || !hasRealProjects);
+  const allowedTypes = isPlatinum
+    ? ['PROYECTO', 'BODEGA', 'OFICINA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA'].filter(
+        (k) => k !== 'PROYECTO' || hasRealProjects
+      )
+    : selectableWorkTypesFor(
+        isCorpSolo,
+        isBodSolo,
+        !hideProyectoOpt,
+        markingSettings,
+        state.userEmail,
+        !!state.capabilities?.isNonCorporateAdmin
+      );
+  const rawWt = !isPlatinum && isCorpSolo && rec.workType === 'PROYECTO' ? 'OFICINA' : (rec.workType || 'PROYECTO');
   const initialChoice =
     rawWt === 'CUSTOM' && customActivities.some((a) => a.id === rec.customActivityId)
       ? `CUSTOM:${rec.customActivityId}`
       : allowedTypes.includes(rawWt)
       ? rawWt
       : allowedTypes[0];
+  const initialRealProjId = !isStandalone ? project.id : (activeRealProjects[0]?.id || '');
 
   openModal(
     isApprover ? 'Editar asistencia' : 'Solicitar edición',
     `<form id="edit-att-form" class="list-stack">
-      <div class="field" style="margin:0;"><label>Actividad</label>
+      <div class="field" style="margin:0;"><label>Categoría / Actividad</label>
         <select class="select" id="ea-wt">
           ${allowedTypes.map((k) => `<option value="${k}" ${initialChoice === k ? 'selected' : ''}>${esc(pillLabelForWorkType(codeCatalog, k))}</option>`).join('')}
           ${customActivities.map((act) => {
@@ -3076,6 +3443,22 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
           }).join('')}
         </select>
       </div>
+      ${
+        hasRealProjects && (!hideProyectoOpt || isPlatinum)
+          ? `<div class="field" id="ea-proj-wrap" style="margin:0;display:${initialChoice === 'PROYECTO' ? 'flex' : 'none'};"><label>Proyecto</label>
+              <select class="select" id="ea-proj">
+                ${activeRealProjects
+                  .map(
+                    (p) =>
+                      `<option value="${esc(p.id)}" ${p.id === initialRealProjId ? 'selected' : ''}>${esc(
+                        `${p.code ? `${p.code} · ` : ''}${p.name}`
+                      )}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>`
+          : ''
+      }
       ${
         !hideProyectoOpt
           ? `<div class="field" id="ea-mod-wrap" style="margin:0;display:${initialChoice === 'PROYECTO' ? 'flex' : 'none'};"><label>Modalidad</label>
@@ -3086,7 +3469,7 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
             </div>`
           : ''
       }
-      <div class="att-modal-time-grid">
+      <div class="att-modal-time-grid" id="ea-times-wrap" style="display:${initialChoice === 'CASA' ? 'none' : 'grid'};">
         <label class="att-modal-time-card is-entry">
           <span class="att-modal-time-kicker">➔ Ingreso</span>
           <input type="time" id="ea-entry" value="${esc(rec.entryTime || '')}" />
@@ -3101,15 +3484,41 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
         <div class="field" style="margin:0;"><label>Nota</label><input class="input" id="ea-note" value="${esc(rec.note || '')}" /></div>
       </div>
       <button class="btn btn-primary btn-block" type="submit">${isApprover ? 'Guardar cambios' : 'Enviar solicitud'}</button>
+      ${
+        isPlatinum && rec.id && !String(rec.id).startsWith('auto_')
+          ? `<button type="button" class="btn btn-danger btn-block" id="ea-delete-btn">🗑️ Borrar marcación</button>`
+          : ''
+      }
     </form>`,
     (body, close) => {
       const wtEl = body.querySelector('#ea-wt');
+      const projWrap = body.querySelector('#ea-proj-wrap');
+      const projEl = body.querySelector('#ea-proj');
       const modWrap = body.querySelector('#ea-mod-wrap');
-      if (modWrap) {
-        wtEl.onchange = () => {
-          modWrap.style.display = wtEl.value === 'PROYECTO' ? 'flex' : 'none';
-        };
-      }
+      const timesWrap = body.querySelector('#ea-times-wrap');
+      wtEl.onchange = () => {
+        if (projWrap) projWrap.style.display = wtEl.value === 'PROYECTO' ? 'flex' : 'none';
+        if (modWrap) modWrap.style.display = wtEl.value === 'PROYECTO' ? 'flex' : 'none';
+        if (timesWrap) timesWrap.style.display = wtEl.value === 'CASA' ? 'none' : 'grid';
+      };
+      body.querySelector('#ea-delete-btn')?.addEventListener('click', () => {
+        openOverlayAlert({
+          title: 'Borrar marcación',
+          message: `¿Eliminar la marcación de ${rec.userName || rec.userEmail} del ${rec.displayDate || formatDisplayDate(rec.dateKey)}?`,
+          confirmText: 'Borrar',
+          cancelText: 'Cancelar',
+          danger: true,
+          onConfirm: async () => {
+            try {
+              await deleteAttendanceRecord(rec.projectId, rec.id);
+              showToast('Marcación eliminada');
+              close();
+            } catch (err) {
+              showToast(err?.message || 'Error al borrar marcación');
+            }
+          },
+        });
+      });
       body.querySelector('#edit-att-form').onsubmit = async (ev) => {
         ev.preventDefault();
         const { workType: wt, customActivityId: customId } = parseWtChoice(wtEl.value);
@@ -3119,12 +3528,17 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
         if (wt !== 'CASA' && !entryVal && !exitVal && !lunchVal) {
           return showToast('Ingresa al menos hora de entrada, salida o colación.');
         }
+        const selectedRealProj = projEl ? activeRealProjects.find((p) => p.id === projEl.value) : null;
+        const targetProj = wt === 'PROYECTO' && selectedRealProj ? selectedRealProj : project;
+        const movedProject = targetProj.id !== rec.projectId;
         const modSel = body.querySelector('#ea-mod');
-        const mod = isStandalone ? 'NORMAL' : clampModalityForWorkType(wt, modSel ? modSel.value : 'NORMAL');
+        const mod = isStandaloneAttendanceProjectId(targetProj.id)
+          ? 'NORMAL'
+          : clampModalityForWorkType(wt, modSel ? modSel.value : 'NORMAL');
         try {
-          if (isApprover) {
+          if (isApprover || isPlatinum) {
             await upsertAttendanceBatch({
-              project,
+              project: targetProj,
               members: [{ email: rec.userEmail, displayName: rec.userName }],
               dateKey: rec.dateKey,
               displayDate: rec.displayDate,
@@ -3138,14 +3552,21 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
               modality: mod,
               manualTime: !!rec.manualTime,
               note: body.querySelector('#ea-note').value,
-              existingRecordsForDate: [rec],
+              existingRecordsForDate: movedProject ? [] : [rec],
               knownWorkerProfiles: state.workerProfiles,
             });
+            if (movedProject && rec.id) {
+              try {
+                await deleteAttendanceRecord(rec.projectId, rec.id);
+              } catch {
+                // Non-blocking cleanup
+              }
+            }
             showToast('Asistencia actualizada');
           } else {
             await submitAttendanceApprovalRequests({
-              project,
-              requestType: 'EDIT_ATTENDANCE',
+              project: targetProj,
+              requestType: movedProject ? 'PAST_DATE' : 'EDIT_ATTENDANCE',
               members: [{ email: rec.userEmail, displayName: rec.userName }],
               workType: wt,
               customActivityId: customId,
@@ -3160,8 +3581,8 @@ function openEditAttendanceModal(project, rec, isApprover, myRole, state) {
               holiday: !!rec.holiday,
               manualTime: !!rec.manualTime,
               note: body.querySelector('#ea-note').value,
-              targetRecordId: rec.id,
-              originalSummary: `${rec.entryTime || '--:--'} - ${rec.exitTime || '--:--'}`,
+              targetRecordId: movedProject ? '' : rec.id,
+              originalSummary: `${movedProject ? `Cambio desde ${rec.projectName || 'anterior'} · ` : ''}${rec.entryTime || '--:--'} - ${rec.exitTime || '--:--'}`,
               requesterRole: myRole,
               knownWorkerProfiles: state.workerProfiles,
             });

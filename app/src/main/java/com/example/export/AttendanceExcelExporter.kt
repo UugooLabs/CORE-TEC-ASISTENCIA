@@ -23,6 +23,7 @@ import com.example.model.formatLunchWindow
 import com.example.model.formatRecordLocationSummary
 import com.example.model.normalizePersonNameForDedup
 import com.example.model.normalizeUserCode
+import com.example.model.parseTimeToMinutes
 import com.example.model.resolveAttendanceApproverDisplay
 import com.example.model.resolveCanonicalPersonKey
 import com.example.model.resolveDominantDisplacedProject
@@ -44,6 +45,11 @@ object AttendanceExcelExporter {
     "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
     "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
   )
+
+  private fun markingTimeMinutesForSort(rec: AttendanceRecord): Int =
+    parseTimeToMinutes(rec.entryTime)
+      ?: parseTimeToMinutes(rec.exitTime)
+      ?: Int.MAX_VALUE
 
   private data class SheetSpec(
     val sheetName: String,
@@ -290,10 +296,11 @@ object AttendanceExcelExporter {
 
         val ordered = filledMonthRecords.sortedWith(
           compareBy<AttendanceRecord> { it.dateKey }
-            .thenBy { bestMemberName(it, workerProfiles, projects).lowercase(Locale.ROOT) }
             .thenBy { it.resolvedWorkType == AttendanceWorkType.CASA }
+            .thenBy { markingTimeMinutesForSort(it) }
+            .thenBy { bestMemberName(it, workerProfiles, projects).lowercase(Locale.ROOT) }
+            .thenBy { it.resolvedMarkedAtMillis }
             .thenBy { it.projectName.lowercase(Locale.ROOT) }
-            .thenBy { it.entryTime }
         )
 
         sheets.add(
@@ -609,9 +616,7 @@ object AttendanceExcelExporter {
       }
     })
 
-    val sortedRollups = rollups.values.sortedWith(
-      compareByDescending<PersonRollup> { it.workedDaysCount }.thenBy { it.displayName.lowercase(Locale.ROOT) }
-    )
+    val sortedRollups = rollups.values.sortedBy { it.displayName.lowercase(Locale.ROOT) }
     val summaryStartRow = rowIndex
     sortedRollups.forEach { p ->
       val r = rowIndex++

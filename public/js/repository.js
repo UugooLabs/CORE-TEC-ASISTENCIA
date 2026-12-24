@@ -1,4 +1,5 @@
 import {
+  arrayRemove,
   collection,
   deleteDoc,
   deleteField,
@@ -29,10 +30,12 @@ import {
   adminTierForEmail,
   attendanceDocId,
   attendanceMemberKeyId,
+  buildAdvanceChainEmails,
   calculateHoistPercent,
   clampModalityForWorkType,
   codeForWorkType,
   computeProjectSummary,
+  createStandaloneAttendanceProject,
   currentTodayDateKey,
   deduplicateExpenseAuthorizations,
   defaultAttendanceMarkingSettings,
@@ -56,9 +59,12 @@ import {
   normalizeConsumableAssignedStages,
   normalizeConsumableLineSequence,
   normalizeEmail,
+  normalizeExpenseAdvance,
   normalizeExpenseAuthorization,
   normalizeExpenseReport,
   normalizeExpenseReportItem,
+  normalizeExpenseWallet,
+  normalizeExpenseWalletTransaction,
   normalizeOptionalPercent,
   normalizePersonNameForDedup,
   normalizeStageWorkDays,
@@ -77,6 +83,18 @@ import {
   validateMonotonicRepairTaskPercents,
   workerProfileDocId,
 } from './models.js';
+import {
+  applySection11TransferOtRules,
+  bitacoraDocId,
+  computeBitacoraDayTotals,
+  computeClassicAttendanceSyncSummary,
+  findBitacoraCode,
+  initialActivityCodeForWorkType,
+  normalizeBitacoraSegment,
+  normalizeDailyBitacora,
+  snapHhMmToQuarterHour,
+  sortBitacoraSegments,
+} from './bitacora-models.js';
 import {
   buildFirestoreSnapshotPayload,
   buildPortableBackupBundle,
@@ -2145,9 +2163,20 @@ export async function upsertAttendanceBatch({
     }
     const isOpenShiftUpdateOnly = !isApproverAdmin && existingExit === '';
     const effectiveExistingWt = String(existingData.workType || memberWtKey).toUpperCase();
-    const clampedUpdateModality = isOpenShiftUpdateOnly
+    const existingModality = String(existingData.modality || 'NORMAL').toUpperCase() === 'STANDBY' ? 'STANDBY' : 'NORMAL';
+    let clampedUpdateModality = isOpenShiftUpdateOnly
       ? (isStandalone ? 'NORMAL' : clampModalityForWorkType(effectiveExistingWt, memberModality))
       : memberModality;
+    // Exit-only / lunch-only updates (entryTime == null) must never downgrade an existing STANDBY shift back to NORMAL
+    if (
+      entryTime == null &&
+      !isStandalone &&
+      effectiveExistingWt === 'PROYECTO' &&
+      existingModality === 'STANDBY' &&
+      clampedUpdateModality === 'NORMAL'
+    ) {
+      clampedUpdateModality = 'STANDBY';
+    }
     const updates = {
       userName: resolvedName,
       markedByEmail: actorEmail,
@@ -2499,10 +2528,20 @@ export async function submitAttendanceApprovalRequests({
           const reqEntry = normalizeTimeHhMm(matchingReq.entryTime);
           const reqExit = normalizeTimeHhMm(matchingReq.exitTime);
           const reqLunch = normalizeTimeHhMm(matchingReq.lunchTime);
+          const isOfficialBodOverride =
+            !isStandalone && wtKey === 'PROYECTO' && isOfficialBodegueroMember(project, m.email, knownWorkerProfiles);
+          const memberEffectiveModality = isOfficialBodOverride ? 'NORMAL' : effectiveModality;
+          const reqModality = String(matchingReq.modality || 'NORMAL').toUpperCase() === 'STANDBY' ? 'STANDBY' : 'NORMAL';
+          const reqWorkType = String(matchingReq.workType || 'PROYECTO').toUpperCase();
+          const needsStandbyUpgrade =
+            !isStandalone &&
+            reqWorkType === 'PROYECTO' &&
+            memberEffectiveModality === 'STANDBY' &&
+            reqModality !== 'STANDBY';
           const canAttachToExisting =
             !!matchingReq.id &&
-            cleanEntry === '' &&
-            ((cleanExit !== '' && reqExit === '') || (cleanLunch !== '' && reqLunch === ''));
+            ((cleanEntry === '' && ((cleanExit !== '' && reqExit === '') || (cleanLunch !== '' && reqLunch === ''))) ||
+              needsStandbyUpgrade);
           if (canAttachToExisting) {
             try {
               await attachExitToPendingApprovalRequest({
@@ -2510,6 +2549,7 @@ export async function submitAttendanceApprovalRequests({
                 request: matchingReq,
                 exitTime: cleanExit,
                 lunchTime: cleanLunch,
+                modality: memberEffectiveModality,
                 holiday,
                 manualTime,
                 latitude,
@@ -2525,8 +2565,9 @@ export async function submitAttendanceApprovalRequests({
           const isExactDuplicate =
             reqEntry === cleanEntry &&
             reqExit === cleanExit &&
-            (cleanLunch === '' || reqLunch === cleanLunch);
-          if (!isExactDuplicate && (cleanExit !== '' || cleanLunch !== '')) {
+            (cleanLunch === '' || reqLunch === cleanLunch) &&
+            reqModality === memberEffectiveModality;
+          if (!isExactDuplicate && (cleanExit !== '' || cleanLunch !== '' || memberEffectiveModality === 'STANDBY')) {
             nextSubmit.push(m);
           }
         }
@@ -2627,6 +2668,7 @@ export async function attachExitToPendingApprovalRequest({
   request,
   exitTime = '',
   lunchTime = '',
+  modality = null,
   holiday = null,
   manualTime = false,
   latitude = null,
@@ -2637,12 +2679,19 @@ export async function attachExitToPendingApprovalRequest({
   if (!project?.id || !request?.id) {
     throw new Error('Solicitud pendiente inválida.');
   }
+  const isStandalone = isStandaloneAttendanceProjectId(project.id);
   const cleanExitInput = normalizeTimeHhMm(exitTime);
   const cleanLunchInput = normalizeTimeHhMm(lunchTime);
-  if (!cleanExitInput && !cleanLunchInput) {
+  const reqWorkType = String(request.workType || 'PROYECTO').toUpperCase();
+  const reqModality = String(request.modality || 'NORMAL').toUpperCase();
+  const shouldUpgradeStandby =
+    !isStandalone &&
+    reqWorkType === 'PROYECTO' &&
+    String(modality || '').toUpperCase() === 'STANDBY' &&
+    reqModality !== 'STANDBY';
+  if (!cleanExitInput && !cleanLunchInput && !shouldUpgradeStandby) {
     throw new Error('Hora de salida o colación inválida.');
   }
-  const isStandalone = isStandaloneAttendanceProjectId(project.id);
   const reqRef = isStandalone
     ? doc(db, 'standaloneApprovals', request.id)
     : doc(db, 'projects', project.id, 'approvalRequests', request.id);
@@ -2659,6 +2708,9 @@ export async function attachExitToPendingApprovalRequest({
     note: effectiveNote,
     updatedAt: serverTimestamp(),
   };
+  if (shouldUpgradeStandby) {
+    updates.modality = 'STANDBY';
+  }
   if (typeof latitude === 'number' && Number.isFinite(latitude) && typeof longitude === 'number' && Number.isFinite(longitude)) {
     updates.latitude = latitude;
     updates.longitude = longitude;
@@ -7691,7 +7743,24 @@ export async function updateWorkspaceExpenseSettings(settings = {}, adminProject
         normalizeEmail(p.ownerEmail) === email ||
         adminTierForEmail(p, email) === ADMIN_TIERS.PLATINUM)
   );
-  const cleanRecipient = String(settings.defaultRecipientEmail || '').trim().slice(0, 160);
+  const cleanRecipient = normalizeEmail(settings.defaultRecipientEmail || '').slice(0, 120);
+  if (cleanRecipient && (!cleanRecipient.includes('@') || /\s/.test(cleanRecipient))) {
+    throw new Error('Ingresa un correo destinatario válido.');
+  }
+  const cleanFinanceHead =
+    settings.financeHeadEmail !== undefined
+      ? normalizeEmail(settings.financeHeadEmail || '').slice(0, 120)
+      : undefined;
+  if (cleanFinanceHead && (!cleanFinanceHead.includes('@') || /\s/.test(cleanFinanceHead))) {
+    throw new Error('Ingresa un correo válido para Jefa de Finanzas.');
+  }
+  const cleanAccountingHead =
+    settings.accountingHeadEmail !== undefined
+      ? normalizeEmail(settings.accountingHeadEmail || '').slice(0, 120)
+      : undefined;
+  if (cleanAccountingHead && (!cleanAccountingHead.includes('@') || /\s/.test(cleanAccountingHead))) {
+    throw new Error('Ingresa un correo válido para Jefa de Contabilidad.');
+  }
   const cleanCc = String(settings.defaultCcEmails || '').trim().slice(0, 240);
   const cleanPrefix = String(settings.defaultSubjectPrefix || 'Rendición de Gastos').trim().slice(0, 100) || 'Rendición de Gastos';
 
@@ -7714,13 +7783,15 @@ export async function updateWorkspaceExpenseSettings(settings = {}, adminProject
     }
   }
   const baseFields = {
-    sourceProjectId: sourceProj?.id || '',
+    sourceProjectId: sourceProj?.id || existingNorm.sourceProjectId || '',
     defaultRecipientEmail: cleanRecipient,
     defaultCcEmails: cleanCc,
     defaultSubjectPrefix: cleanPrefix,
     showDocNumberInForm: settings.showDocNumberInForm !== false,
     expenseSectionEnabled: cleanEnabled,
     expenseEnabledByUser: cleanByUser,
+    financeHeadEmail: cleanFinanceHead !== undefined ? cleanFinanceHead : existingNorm.financeHeadEmail || '',
+    accountingHeadEmail: cleanAccountingHead !== undefined ? cleanAccountingHead : existingNorm.accountingHeadEmail || '',
     updatedByEmail: email.slice(0, 120),
     updatedAt: serverTimestamp(),
   };
@@ -7806,6 +7877,52 @@ export function observeUserExpenseReports(uid, onData, onError) {
         .sort((a, b) =>
           (b.updatedAtMillis || 0) - (a.updatedAtMillis || 0) ||
           String(b.submissionDate || '').localeCompare(String(a.submissionDate || ''))
+        );
+      onData(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export function observeUserEmailDispatches(uid, onData, onError) {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'rendiciones_envios'),
+    where('requesterUid', '==', cleanUid)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => {
+          const data = d.data() || {};
+          return {
+            id: d.id,
+            idRendicion: String(data.idRendicion || d.id).trim(),
+            docType: String(data.docType || 'RENDICION').trim().toUpperCase(),
+            advanceStage: String(data.advanceStage || '').trim().toLowerCase(),
+            sourceRecordId: String(data.sourceRecordId || '').trim(),
+            requesterUid: String(data.requesterUid || '').trim(),
+            correoTrabajador: normalizeEmail(data.correoTrabajador || ''),
+            correoDestino: String(data.correoDestino || '').trim(),
+            estado: String(data.estado || 'ENVIADO').trim().toUpperCase(),
+            resendEmailId: String(data.resendEmailId || '').trim(),
+            fechaEnvio: String(data.fechaEnvio || '').trim(),
+            fechaEnvioMillis: Number(data.fechaEnvioMillis) || 0,
+            errorMessage: String(data.errorMessage || '').trim(),
+            updatedAtMillis: Number(data.updatedAt?.toMillis?.() ?? 0),
+          };
+        })
+        .sort(
+          (a, b) =>
+            Math.max(b.fechaEnvioMillis || 0, b.updatedAtMillis || 0) -
+            Math.max(a.fechaEnvioMillis || 0, a.updatedAtMillis || 0)
         );
       onData(list);
     },
@@ -8095,6 +8212,8 @@ export async function sendExpenseAuthorizationRequest(
     resolutionComment: '',
     requestedAtMillis: nowMs,
     resolvedAtMillis: 0,
+    walletDebited: false,
+    debitedAmount: 0,
     updatedAt: serverTimestamp(),
   };
 
@@ -8151,28 +8270,118 @@ export async function resolveExpenseAuthorization(
     throw new Error('Ingresa un comentario al observar o rechazar.');
   }
 
-  const ref = doc(db, 'expenseAuthorizations', cleanId);
-  const snap = await getDocCacheFirst(ref);
-  if (snap?.exists?.() === true) {
-    const existingApprover = normalizeEmail(snap.data()?.approverEmail || '');
-    if (existingApprover && existingApprover !== actorEmail) {
-      throw new Error('Solo el superior asignado puede firmar esta autorización.');
+  const authRef = doc(db, 'expenseAuthorizations', cleanId);
+  const todayIso = currentTodayDateKey();
+  const nowMs = Date.now();
+  const cleanApproverName = String(approverName || '').trim().slice(0, 100);
+  const cleanApproverRole = String(approverRole || '').trim().slice(0, 80);
+
+  if (cleanStatus !== 'APROBADA') {
+    const snap = await getDocCacheFirst(authRef);
+    if (snap?.exists?.() === true) {
+      const existingApprover = normalizeEmail(snap.data()?.approverEmail || '');
+      if (existingApprover && existingApprover !== actorEmail) {
+        throw new Error('Solo el superior asignado puede firmar esta autorización.');
+      }
     }
+    await commitWriteQueued(
+      updateDoc(authRef, {
+        approverUid: uid,
+        approverName: cleanApproverName,
+        approverRole: cleanApproverRole,
+        status: cleanStatus,
+        approverSignatureDataUrl: cleanSig,
+        resolvedDateIso: todayIso,
+        resolutionComment: cleanComment,
+        resolvedAtMillis: nowMs,
+        walletDebited: false,
+        debitedAmount: 0,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    return;
   }
 
-  await commitWriteQueued(
-    updateDoc(ref, {
+  await runTransaction(db, async (tx) => {
+    const authSnap = await tx.get(authRef);
+    if (!authSnap.exists()) {
+      throw new Error('La solicitud de rendición ya no existe.');
+    }
+    const authData = authSnap.data() || {};
+    const existingApprover = normalizeEmail(authData.approverEmail || '');
+    if (existingApprover !== actorEmail) {
+      throw new Error('Solo el superior asignado puede aprobar esta rendición.');
+    }
+    if (String(authData.status || '').toUpperCase() === 'APROBADA' && authData.walletDebited === true) {
+      return;
+    }
+
+    const requesterUid = String(authData.requesterUid || '').trim();
+    const reportTotal = Math.max(0, Number(authData.totalAmount) || 0);
+    const projectName = String(authData.projectName || '').trim().slice(0, 120);
+
+    let debitAmount = 0;
+    let walletRef = null;
+    let nextWalletBalance = 0;
+    let nextTotalDebited = 0;
+
+    if (requesterUid) {
+      const wRef = doc(db, 'expenseWallets', requesterUid);
+      const wSnap = await tx.get(wRef);
+      if (wSnap.exists()) {
+        const wData = wSnap.data() || {};
+        const curBalance = Math.max(0, Number(wData.balanceClp) || 0);
+        const curDebited = Math.max(0, Number(wData.totalDebitedClp) || 0);
+        debitAmount = Math.min(curBalance, reportTotal);
+        if (debitAmount > 0) {
+          walletRef = wRef;
+          nextWalletBalance = Math.max(0, curBalance - debitAmount);
+          nextTotalDebited = curDebited + debitAmount;
+        }
+      }
+    }
+
+    const txId = `deb_${cleanId}`;
+    tx.update(authRef, {
       approverUid: uid,
-      approverName: String(approverName || '').trim().slice(0, 100),
-      approverRole: String(approverRole || '').trim().slice(0, 80),
-      status: cleanStatus,
+      approverName: cleanApproverName,
+      approverRole: cleanApproverRole,
+      status: 'APROBADA',
       approverSignatureDataUrl: cleanSig,
-      resolvedDateIso: currentTodayDateKey(),
+      resolvedDateIso: todayIso,
       resolutionComment: cleanComment,
-      resolvedAtMillis: Date.now(),
+      resolvedAtMillis: nowMs,
+      walletDebited: true,
+      debitedAmount: debitAmount,
       updatedAt: serverTimestamp(),
-    })
-  );
+    });
+
+    if (walletRef && debitAmount > 0) {
+      tx.update(walletRef, {
+        balanceClp: nextWalletBalance,
+        totalDebitedClp: nextTotalDebited,
+        lastAuthId: cleanId,
+        lastTxId: txId,
+        lastMovementAtMillis: nowMs,
+        updatedAt: serverTimestamp(),
+      });
+      const txRef = doc(db, 'expenseWallets', requesterUid, 'transactions', txId);
+      tx.set(txRef, {
+        id: txId,
+        walletUid: requesterUid,
+        type: 'RENDICION_APROBADA',
+        amountClp: debitAmount,
+        balanceAfterClp: nextWalletBalance,
+        referenceId: cleanId,
+        projectName,
+        note: 'Descuento automático al aprobar rendición',
+        actorEmail: actorEmail.slice(0, 120),
+        createdAtMillis: nowMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
 }
 
 export async function deleteExpenseAuthorization(authorizationId) {
@@ -8181,6 +8390,1081 @@ export async function deleteExpenseAuthorization(authorizationId) {
   if (!cleanId) return;
   await commitWriteQueued(deleteDoc(doc(db, 'expenseAuthorizations', cleanId)));
 }
+
+export function observeExpenseWallet(uid, onData, onError) {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) {
+    onData(normalizeExpenseWallet(null));
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'expenseWallets', cleanUid),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(normalizeExpenseWallet({ userId: cleanUid }, cleanUid));
+        return;
+      }
+      onData(normalizeExpenseWallet(snap.data() || {}, snap.id));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function ensureZeroExpenseWalletInitialized(uid, email) {
+  const { uid: authUid, email: authEmail } = requireUser();
+  const cleanUid = String(uid || authUid || '').trim();
+  const cleanEmail = normalizeEmail(email || authEmail || '').slice(0, 120);
+  if (!cleanUid || cleanUid !== authUid || !cleanEmail.includes('@')) return;
+  const ref = doc(db, 'expenseWallets', cleanUid);
+  const snap = await getDocCacheFirst(ref);
+  if (snap?.exists?.() !== true) {
+    await commitWriteQueued(
+      setDoc(ref, {
+        userId: cleanUid,
+        userEmail: cleanEmail,
+        balanceClp: 0,
+        totalCreditedClp: 0,
+        totalDebitedClp: 0,
+        lastAdvanceId: '',
+        lastAuthId: '',
+        lastTxId: '',
+        lastMovementAtMillis: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+}
+
+export function observeExpenseWalletTransactions(uid, onData, onError) {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) {
+    onData([]);
+    return () => {};
+  }
+  return onSnapshot(
+    collection(db, 'expenseWallets', cleanUid, 'transactions'),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => normalizeExpenseWalletTransaction(d.data() || {}, d.id))
+        .sort((a, b) => (b.createdAtMillis || 0) - (a.createdAtMillis || 0));
+      onData(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+function sortExpenseAdvancesDesc(list = []) {
+  const scoreOf = (a) =>
+    Math.max(
+      a.requestedAtMillis || 0,
+      a.supervisorApprovedAtMillis || 0,
+      a.sentToFinanceAtMillis || 0,
+      a.financeApprovedAtMillis || 0,
+      a.sentToAccountingAtMillis || 0,
+      a.accountingApprovedAtMillis || 0
+    );
+  return [...list].sort((a, b) => scoreOf(b) - scoreOf(a));
+}
+
+export function observeExpenseAdvancesForActor(
+  { uid = '', email = '', isFinanceHead = false, isAccountingHead = false, isPlatinum = false } = {},
+  onData,
+  onError
+) {
+  const cleanUid = String(uid || '').trim();
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanUid || !cleanEmail) {
+    onData([]);
+    return () => {};
+  }
+  if (isFinanceHead || isAccountingHead || isPlatinum) {
+    return onSnapshot(
+      collection(db, 'expenseAdvances'),
+      (snap) => {
+        const list = snap.docs.map((d) => normalizeExpenseAdvance(d.data() || {}, d.id));
+        onData(sortExpenseAdvancesDesc(list));
+      },
+      (err) => {
+        onError?.(err);
+      }
+    );
+  }
+
+  let mineDocs = [];
+  let approverDocs = [];
+  let chainDocs = [];
+  const emitCombined = () => {
+    const byId = new Map();
+    for (const item of [...mineDocs, ...approverDocs, ...chainDocs]) {
+      if (item?.id) byId.set(item.id, item);
+    }
+    onData(sortExpenseAdvancesDesc(Array.from(byId.values())));
+  };
+
+  const unsubMine = onSnapshot(
+    query(collection(db, 'expenseAdvances'), where('requesterUid', '==', cleanUid)),
+    (snap) => {
+      mineDocs = snap.docs.map((d) => normalizeExpenseAdvance(d.data() || {}, d.id));
+      emitCombined();
+    },
+    (err) => {
+      mineDocs = [];
+      emitCombined();
+      onError?.(err);
+    }
+  );
+
+  const unsubApprover = onSnapshot(
+    query(collection(db, 'expenseAdvances'), where('approverEmail', '==', cleanEmail)),
+    (snap) => {
+      approverDocs = snap.docs.map((d) => normalizeExpenseAdvance(d.data() || {}, d.id));
+      emitCombined();
+    },
+    (err) => {
+      approverDocs = [];
+      emitCombined();
+      onError?.(err);
+    }
+  );
+
+  const unsubChain = onSnapshot(
+    query(collection(db, 'expenseAdvances'), where('chainEmails', 'array-contains', cleanEmail)),
+    (snap) => {
+      chainDocs = snap.docs.map((d) => normalizeExpenseAdvance(d.data() || {}, d.id));
+      emitCombined();
+    },
+    (err) => {
+      chainDocs = [];
+      emitCombined();
+      onError?.(err);
+    }
+  );
+
+  return () => {
+    unsubMine();
+    unsubApprover();
+    unsubChain();
+  };
+}
+
+export async function submitOrResubmitExpenseAdvance({
+  existingAdvanceId = '',
+  requesterName = '',
+  requesterRut = '',
+  requesterRole = '',
+  projectId = '',
+  projectName = '',
+  amount = 0,
+  reason = '',
+  requesterSignatureDataUrl = '',
+  approverEmail = '',
+  approverName = '',
+  approverRole = '',
+  financeHeadEmail = '',
+  accountingHeadEmail = '',
+} = {}) {
+  const { uid, email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const targetApprover = normalizeEmail(approverEmail);
+  if (!targetApprover.includes('@')) {
+    throw new Error('Selecciona un supervisor o superior válido.');
+  }
+  if (targetApprover === actorEmail) {
+    throw new Error('No puedes seleccionarte a ti mismo para autorizar el anticipo.');
+  }
+  const cleanAmount = Number(amount);
+  if (!Number.isFinite(cleanAmount) || cleanAmount <= 0 || cleanAmount > 1_000_000_000) {
+    throw new Error('Ingresa un monto válido mayor a $0.');
+  }
+  const cleanReason = String(reason || '').trim().slice(0, 500);
+  if (!cleanReason) {
+    throw new Error('Ingresa el motivo del anticipo.');
+  }
+  const cleanSig = String(requesterSignatureDataUrl || '').trim().slice(0, 350000);
+  if (!cleanSig.startsWith('data:image/png;base64,') || cleanSig.length <= 40) {
+    throw new Error('Se requiere tu firma para enviar la solicitud de anticipo.');
+  }
+
+  const cleanFin = normalizeEmail(financeHeadEmail).slice(0, 120);
+  const cleanAcc = normalizeEmail(accountingHeadEmail).slice(0, 120);
+  const chain = buildAdvanceChainEmails(actorEmail, targetApprover, cleanFin, cleanAcc);
+  const nowMs = Date.now();
+  const docId = isValidFirestoreId(existingAdvanceId) ? existingAdvanceId : makeSubId('expadv');
+  const ref = doc(db, 'expenseAdvances', docId);
+  const existingSnap = existingAdvanceId ? await getDocCacheFirst(ref) : null;
+
+  const fields = {
+    requesterUid: uid,
+    requesterEmail: actorEmail.slice(0, 120),
+    requesterName: String(requesterName || '').trim().slice(0, 100),
+    requesterRut: String(requesterRut || '').trim().slice(0, 30),
+    requesterRole: String(requesterRole || '').trim().slice(0, 80),
+    projectId: String(projectId || '').trim().slice(0, 128),
+    projectName: String(projectName || '').trim().slice(0, 120),
+    amount: cleanAmount,
+    reason: cleanReason,
+    status: 'PENDIENTE_SUPERVISOR',
+    requesterSignatureDataUrl: cleanSig,
+    approverEmail: targetApprover.slice(0, 120),
+    approverUid: '',
+    approverName: String(approverName || '').trim().slice(0, 100),
+    approverRole: String(approverRole || '').trim().slice(0, 80),
+    approverSignatureDataUrl: '',
+    supervisorResolvedDateIso: '',
+    supervisorComment: '',
+    supervisorApprovedAtMillis: 0,
+    sentToFinanceAtMillis: 0,
+    sentToFinanceByEmail: '',
+    financeHeadEmail: cleanFin,
+    financeHeadName: '',
+    financeSignatureDataUrl: '',
+    financeResolvedDateIso: '',
+    financeComment: '',
+    financeApprovedAtMillis: 0,
+    sentToAccountingAtMillis: 0,
+    sentToAccountingByEmail: '',
+    accountingHeadEmail: cleanAcc,
+    accountingHeadName: '',
+    accountingResolvedDateIso: '',
+    accountingComment: '',
+    accountingApprovedAtMillis: 0,
+    rejectedByRole: '',
+    rejectedByName: '',
+    rejectionComment: '',
+    chainEmails: chain,
+    unreadRejectionForEmails: [],
+    walletCredited: false,
+    walletTransactionId: '',
+    requestedAtMillis: nowMs,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (existingSnap?.exists?.() === true) {
+    await commitWriteQueued(updateDoc(ref, fields));
+  } else {
+    await commitWriteQueued(setDoc(ref, { ...fields, createdAt: serverTimestamp() }));
+  }
+  return normalizeExpenseAdvance({ ...fields, id: docId }, docId);
+}
+
+export async function resolveAdvanceAsSupervisor(
+  advanceId,
+  {
+    approve = true,
+    signatureDataUrl = '',
+    comment = '',
+    approverName = '',
+    approverRole = 'Supervisor',
+    financeHeadEmail = '',
+    accountingHeadEmail = '',
+  } = {}
+) {
+  const { uid, email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(advanceId || '').trim();
+  if (!cleanId) throw new Error('Solicitud inválida.');
+  const cleanComment = String(comment || '').trim().slice(0, 400);
+  const cleanSig = String(signatureDataUrl || '').trim().slice(0, 350000);
+  if (approve && (!cleanSig.startsWith('data:image/png;base64,') || cleanSig.length <= 40)) {
+    throw new Error('Se requiere tu firma para aprobar el anticipo.');
+  }
+  if (!approve && !cleanComment) {
+    throw new Error('Ingresa el motivo del rechazo.');
+  }
+  const ref = doc(db, 'expenseAdvances', cleanId);
+  const snap = await getDocCacheFirst(ref);
+  if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
+  const data = snap.data() || {};
+  const finEmail = normalizeEmail(financeHeadEmail || data.financeHeadEmail || '').slice(0, 120);
+  const accEmail = normalizeEmail(accountingHeadEmail || data.accountingHeadEmail || '').slice(0, 120);
+  const updatedChain = buildAdvanceChainEmails(
+    ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
+    data.requesterEmail,
+    actorEmail,
+    finEmail,
+    accEmail
+  );
+  const cleanName = String(approverName || '').trim().slice(0, 100) || actorEmail;
+  const cleanRole = String(approverRole || '').trim().slice(0, 80) || 'Supervisor';
+  const todayIso = currentTodayDateKey();
+  const nowMs = Date.now();
+
+  if (approve) {
+    await commitWriteQueued(
+      updateDoc(ref, {
+        approverUid: uid,
+        approverName: cleanName,
+        approverRole: cleanRole,
+        approverSignatureDataUrl: cleanSig,
+        supervisorResolvedDateIso: todayIso,
+        supervisorComment: cleanComment,
+        supervisorApprovedAtMillis: nowMs,
+        financeHeadEmail: finEmail,
+        accountingHeadEmail: accEmail,
+        status: 'APROBADA_SUPERVISOR_POR_ENVIAR',
+        chainEmails: updatedChain,
+        unreadRejectionForEmails: [],
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } else {
+    const notify = updatedChain.filter((em) => em !== actorEmail);
+    await commitWriteQueued(
+      updateDoc(ref, {
+        approverUid: uid,
+        approverName: cleanName,
+        approverRole: cleanRole,
+        supervisorResolvedDateIso: todayIso,
+        supervisorComment: cleanComment,
+        rejectedByRole: 'Supervisor',
+        rejectedByName: cleanName,
+        rejectionComment: cleanComment,
+        status: 'RECHAZADA_SUPERVISOR',
+        chainEmails: updatedChain,
+        unreadRejectionForEmails: notify.length ? notify : [normalizeEmail(data.requesterEmail)].filter(Boolean),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+}
+
+export async function confirmAdvanceSentToFinance(advanceId, { financeHeadEmail = '' } = {}) {
+  const { email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(advanceId || '').trim();
+  if (!cleanId) throw new Error('Solicitud inválida.');
+  const ref = doc(db, 'expenseAdvances', cleanId);
+  const snap = await getDocCacheFirst(ref);
+  if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
+  const data = snap.data() || {};
+  const finEmail = normalizeEmail(financeHeadEmail || data.financeHeadEmail || '').slice(0, 120);
+  const updatedChain = buildAdvanceChainEmails(
+    ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
+    actorEmail,
+    finEmail
+  );
+  await commitWriteQueued(
+    updateDoc(ref, {
+      status: 'ENVIADA_A_FINANZAS',
+      sentToFinanceAtMillis: Date.now(),
+      sentToFinanceByEmail: actorEmail.slice(0, 120),
+      financeHeadEmail: finEmail,
+      chainEmails: updatedChain,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export async function resolveAdvanceAsFinance(
+  advanceId,
+  {
+    approve = true,
+    signatureDataUrl = '',
+    comment = '',
+    financeHeadName = '',
+    accountingHeadEmail = '',
+  } = {}
+) {
+  const { email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(advanceId || '').trim();
+  if (!cleanId) throw new Error('Solicitud inválida.');
+  const cleanComment = String(comment || '').trim().slice(0, 400);
+  const cleanSig = String(signatureDataUrl || '').trim().slice(0, 350000);
+  if (approve && (!cleanSig.startsWith('data:image/png;base64,') || cleanSig.length <= 40)) {
+    throw new Error('Se requiere la firma de Finanzas para aprobar.');
+  }
+  if (!approve && !cleanComment) {
+    throw new Error('Ingresa el motivo del rechazo.');
+  }
+  const ref = doc(db, 'expenseAdvances', cleanId);
+  const snap = await getDocCacheFirst(ref);
+  if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
+  const data = snap.data() || {};
+  const accEmail = normalizeEmail(accountingHeadEmail || data.accountingHeadEmail || '').slice(0, 120);
+  const updatedChain = buildAdvanceChainEmails(
+    ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
+    data.requesterEmail,
+    data.approverEmail,
+    actorEmail,
+    accEmail
+  );
+  const cleanName = String(financeHeadName || '').trim().slice(0, 100) || actorEmail;
+  const todayIso = currentTodayDateKey();
+  const nowMs = Date.now();
+
+  if (approve) {
+    await commitWriteQueued(
+      updateDoc(ref, {
+        financeHeadEmail: actorEmail.slice(0, 120),
+        financeHeadName: cleanName,
+        financeSignatureDataUrl: cleanSig,
+        financeResolvedDateIso: todayIso,
+        financeComment: cleanComment,
+        financeApprovedAtMillis: nowMs,
+        accountingHeadEmail: accEmail,
+        status: 'APROBADA_FINANZAS_POR_ENVIAR',
+        chainEmails: updatedChain,
+        unreadRejectionForEmails: [],
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } else {
+    const notify = updatedChain.filter((em) => em !== actorEmail);
+    await commitWriteQueued(
+      updateDoc(ref, {
+        financeHeadEmail: actorEmail.slice(0, 120),
+        financeHeadName: cleanName,
+        financeResolvedDateIso: todayIso,
+        financeComment: cleanComment,
+        rejectedByRole: 'Jefa de Finanzas',
+        rejectedByName: cleanName,
+        rejectionComment: cleanComment,
+        status: 'RECHAZADA_FINANZAS',
+        chainEmails: updatedChain,
+        unreadRejectionForEmails: notify.length
+          ? notify
+          : buildAdvanceChainEmails(data.requesterEmail, data.approverEmail),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+}
+
+export async function confirmAdvanceSentToAccounting(advanceId, { accountingHeadEmail = '' } = {}) {
+  const { email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(advanceId || '').trim();
+  if (!cleanId) throw new Error('Solicitud inválida.');
+  const ref = doc(db, 'expenseAdvances', cleanId);
+  const snap = await getDocCacheFirst(ref);
+  if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
+  const data = snap.data() || {};
+  const accEmail = normalizeEmail(accountingHeadEmail || data.accountingHeadEmail || '').slice(0, 120);
+  const updatedChain = buildAdvanceChainEmails(
+    ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
+    actorEmail,
+    accEmail
+  );
+  await commitWriteQueued(
+    updateDoc(ref, {
+      status: 'ENVIADA_A_CONTABILIDAD',
+      sentToAccountingAtMillis: Date.now(),
+      sentToAccountingByEmail: actorEmail.slice(0, 120),
+      accountingHeadEmail: accEmail,
+      chainEmails: updatedChain,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export async function finalizeAdvanceAsAccounting(
+  advanceId,
+  { approve = true, comment = '', accountingHeadName = '' } = {}
+) {
+  const { email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(advanceId || '').trim();
+  if (!cleanId) throw new Error('Solicitud inválida.');
+  const cleanComment = String(comment || '').trim().slice(0, 400);
+  if (!approve && !cleanComment) {
+    throw new Error('Ingresa el motivo del rechazo.');
+  }
+
+  const advRef = doc(db, 'expenseAdvances', cleanId);
+  const cleanAccName = String(accountingHeadName || '').trim().slice(0, 100) || actorEmail;
+  const todayIso = currentTodayDateKey();
+  const nowMs = Date.now();
+
+  if (!approve) {
+    const snap = await getDocCacheFirst(advRef);
+    if (!snap?.exists?.()) throw new Error('No se encontró la solicitud.');
+    const data = snap.data() || {};
+    const updatedChain = buildAdvanceChainEmails(
+      ...(Array.isArray(data.chainEmails) ? data.chainEmails : []),
+      data.requesterEmail,
+      data.approverEmail,
+      data.financeHeadEmail,
+      actorEmail
+    );
+    const notify = updatedChain.filter((em) => em !== actorEmail);
+    await commitWriteQueued(
+      updateDoc(advRef, {
+        accountingHeadEmail: actorEmail.slice(0, 120),
+        accountingHeadName: cleanAccName,
+        accountingResolvedDateIso: todayIso,
+        accountingComment: cleanComment,
+        rejectedByRole: 'Jefa de Contabilidad',
+        rejectedByName: cleanAccName,
+        rejectionComment: cleanComment,
+        status: 'RECHAZADA_CONTABILIDAD',
+        chainEmails: updatedChain,
+        unreadRejectionForEmails: notify.length
+          ? notify
+          : buildAdvanceChainEmails(data.requesterEmail, data.approverEmail, data.financeHeadEmail),
+        walletCredited: false,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    return;
+  }
+
+  await runTransaction(db, async (tx) => {
+    const advSnap = await tx.get(advRef);
+    if (!advSnap.exists()) throw new Error('La solicitud de anticipo no existe.');
+    const adv = advSnap.data() || {};
+    if (adv.status === 'CONTABILIZADA_APROBADA' && adv.walletCredited === true) return;
+    if (adv.status !== 'ENVIADA_A_CONTABILIDAD') {
+      throw new Error('El anticipo debe estar en bandeja de Contabilidad para acreditarse.');
+    }
+
+    const requesterUid = String(adv.requesterUid || '').trim();
+    const requesterEmail = normalizeEmail(adv.requesterEmail || '');
+    const amount = Math.max(0, Number(adv.amount) || 0);
+    if (!requesterUid || !requesterEmail || amount <= 0) {
+      throw new Error('Datos inválidos del solicitante o monto.');
+    }
+
+    const txId = `cred_${cleanId}`;
+    const walletRef = doc(db, 'expenseWallets', requesterUid);
+    const txRef = doc(db, 'expenseWallets', requesterUid, 'transactions', txId);
+
+    const walletSnap = await tx.get(walletRef);
+    const existingTxSnap = await tx.get(txRef);
+    if (existingTxSnap.exists()) {
+      throw new Error('Este anticipo ya fue acreditado anteriormente.');
+    }
+
+    const curBal = walletSnap.exists() ? Math.max(0, Number(walletSnap.data()?.balanceClp) || 0) : 0;
+    const curCred = walletSnap.exists() ? Math.max(0, Number(walletSnap.data()?.totalCreditedClp) || 0) : 0;
+    const curDeb = walletSnap.exists() ? Math.max(0, Number(walletSnap.data()?.totalDebitedClp) || 0) : 0;
+    const nextBal = curBal + amount;
+    const nextCred = curCred + amount;
+
+    const updatedChain = buildAdvanceChainEmails(
+      ...(Array.isArray(adv.chainEmails) ? adv.chainEmails : []),
+      requesterEmail,
+      adv.approverEmail,
+      adv.financeHeadEmail,
+      actorEmail
+    );
+
+    tx.update(advRef, {
+      accountingHeadEmail: actorEmail.slice(0, 120),
+      accountingHeadName: cleanAccName,
+      accountingResolvedDateIso: todayIso,
+      accountingComment: cleanComment,
+      accountingApprovedAtMillis: nowMs,
+      status: 'CONTABILIZADA_APROBADA',
+      walletCredited: true,
+      walletTransactionId: txId,
+      chainEmails: updatedChain,
+      unreadRejectionForEmails: [],
+      updatedAt: serverTimestamp(),
+    });
+
+    if (walletSnap.exists()) {
+      tx.update(walletRef, {
+        balanceClp: nextBal,
+        totalCreditedClp: nextCred,
+        lastAdvanceId: cleanId,
+        lastTxId: txId,
+        lastMovementAtMillis: nowMs,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      tx.set(walletRef, {
+        userId: requesterUid,
+        userEmail: requesterEmail.slice(0, 120),
+        balanceClp: nextBal,
+        totalCreditedClp: nextCred,
+        totalDebitedClp: curDeb,
+        lastAdvanceId: cleanId,
+        lastAuthId: '',
+        lastTxId: txId,
+        lastMovementAtMillis: nowMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    tx.set(txRef, {
+      id: txId,
+      walletUid: requesterUid,
+      type: 'ANTICIPO_APROBADO',
+      amountClp: amount,
+      balanceAfterClp: nextBal,
+      referenceId: cleanId,
+      projectName: String(adv.projectName || '').trim().slice(0, 120),
+      note: String(adv.reason || '').trim().slice(0, 200) || 'Anticipo aprobado y acreditado por Contabilidad',
+      actorEmail: actorEmail.slice(0, 120),
+      createdAtMillis: nowMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+export async function acknowledgeAdvanceRejection(advanceId) {
+  const { email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(advanceId || '').trim();
+  if (!cleanId || !actorEmail) return;
+  await commitWriteQueued(
+    updateDoc(doc(db, 'expenseAdvances', cleanId), {
+      unreadRejectionForEmails: arrayRemove(actorEmail),
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+export function observeAttendanceBitacoras(emailLower, uid, isWorkspacePlatinum, onData, onError) {
+  const cleanEmail = normalizeEmail(emailLower);
+  const cleanUid = String(uid || '').trim();
+  if (!cleanEmail || !cleanUid) {
+    onData([]);
+    return () => {};
+  }
+  const ownerMap = new Map();
+  const selfMap = new Map();
+  const allMap = new Map();
+  let ownerSettled = false;
+  let selfSettled = false;
+  let allSettled = !isWorkspacePlatinum;
+
+  const emit = () => {
+    if (!ownerSettled || !selfSettled || !allSettled) return;
+    const merged = new Map([...allMap, ...ownerMap, ...selfMap]);
+    const list = [...merged.values()].sort(
+      (a, b) => String(b.dateKey).localeCompare(String(a.dateKey)) || String(a.userName).localeCompare(String(b.userName))
+    );
+    onData(list);
+  };
+
+  const unsubOwner = onSnapshot(
+    query(collection(db, 'attendanceBitacoras'), where('ownerId', '==', cleanUid)),
+    { includeMetadataChanges: true },
+    (snap) => {
+      ownerMap.clear();
+      snap.docs.forEach((d) => ownerMap.set(d.id, normalizeDailyBitacora(d.id, d.data() || {})));
+      ownerSettled = true;
+      emit();
+    },
+    (err) => {
+      ownerSettled = true;
+      emit();
+      onError?.(err);
+    }
+  );
+
+  const unsubSelf = onSnapshot(
+    query(collection(db, 'attendanceBitacoras'), where('userEmail', '==', cleanEmail)),
+    { includeMetadataChanges: true },
+    (snap) => {
+      selfMap.clear();
+      snap.docs.forEach((d) => selfMap.set(d.id, normalizeDailyBitacora(d.id, d.data() || {})));
+      selfSettled = true;
+      emit();
+    },
+    (err) => {
+      selfSettled = true;
+      emit();
+      onError?.(err);
+    }
+  );
+
+  let unsubAll = () => {};
+  if (isWorkspacePlatinum) {
+    unsubAll = onSnapshot(
+      collection(db, 'attendanceBitacoras'),
+      { includeMetadataChanges: true },
+      (snap) => {
+        allMap.clear();
+        snap.docs.forEach((d) => allMap.set(d.id, normalizeDailyBitacora(d.id, d.data() || {})));
+        allSettled = true;
+        emit();
+      },
+      (err) => {
+        allSettled = true;
+        emit();
+        onError?.(err);
+      }
+    );
+  }
+
+  return () => {
+    unsubOwner();
+    unsubSelf();
+    unsubAll();
+  };
+}
+
+export async function saveDailyBitacoraAndSyncAttendance({
+  member,
+  dateKey,
+  displayDate,
+  monthKey,
+  segments = [],
+  projects = [],
+  fallbackProject = null,
+  existingRecordsForDate = [],
+  knownWorkerProfiles = [],
+  codeCatalog = null,
+  latitude = null,
+  longitude = null,
+}) {
+  const { uid, email: actorEmail, displayName: actorAuthName } = requireUser();
+  const cleanEmail = normalizeEmail(member?.email) || actorEmail;
+  const cleanCode = normalizeUserCode(member?.userCode || '');
+  const cleanName = String(member?.displayName || '').trim() ||
+    resolveProfileDisplayName(cleanEmail, '', knownWorkerProfiles, projects, cleanCode) ||
+    actorAuthName ||
+    cleanEmail.split('@')[0];
+
+  const cleanDateKey = sanitizeIsoDateKey(dateKey) || currentTodayDateKey();
+  const cleanMonthKey = String(monthKey || '').trim().slice(0, 7) || cleanDateKey.slice(0, 7);
+  const parts = cleanDateKey.split('-');
+  const cleanDisplayDate = String(displayDate || '').trim().slice(0, 20) ||
+    (parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : cleanDateKey);
+
+  const normalizedEntries = applySection11TransferOtRules(segments).slice(0, 40);
+  const totals = computeBitacoraDayTotals(normalizedEntries);
+  const activeProjects = (projects || []).filter((p) => !p.deleted);
+  const syncSummary = computeClassicAttendanceSyncSummary(
+    normalizedEntries,
+    String(fallbackProject?.id || '').trim()
+  );
+
+  const matchedProject =
+    activeProjects.find((p) => p.id === syncSummary.projectId) ||
+    (fallbackProject && !isStandaloneAttendanceProjectId(fallbackProject.id) ? fallbackProject : null) ||
+    activeProjects.find((p) => adminTierForEmail(p, actorEmail) === 'PLATINUM' || isProjectAdmin(p, actorEmail, uid)) ||
+    null;
+
+  const targetClassicProject =
+    matchedProject ||
+    createStandaloneAttendanceProject(
+      syncSummary.workType === 'BODEGA' ? STANDALONE_BODEGA_PROJECT_ID : STANDALONE_OFICINA_PROJECT_ID
+    );
+
+  const platinumSourceProjectId =
+    activeProjects.find(
+      (p) =>
+        !isStandaloneAttendanceProjectId(p.id) &&
+        (adminTierForEmail(p, actorEmail) === 'PLATINUM' ||
+          p.ownerId === uid ||
+          normalizeEmail(p.ownerEmail) === actorEmail)
+    )?.id ||
+    matchedProject?.id ||
+    targetClassicProject.id ||
+    STANDALONE_OFICINA_PROJECT_ID;
+
+  const primaryFieldSeg =
+    normalizedEntries.find((s) => s.activityCode === '1100') ||
+    normalizedEntries.find((s) => s.projectId || s.projectName) ||
+    null;
+  const primaryProj = activeProjects.find((p) => p.id === primaryFieldSeg?.projectId) || matchedProject;
+  const primaryProjectName =
+    String(primaryFieldSeg?.projectName || '').trim() ||
+    String(primaryProj?.name || '').trim() ||
+    targetClassicProject.name;
+  const primaryCostCenter =
+    String(primaryFieldSeg?.costCenter || '').trim() ||
+    String(primaryProj?.code || '').trim() ||
+    primaryProjectName;
+
+  const existingClassicRecord = (existingRecordsForDate || []).find(
+    (r) =>
+      r.dateKey === cleanDateKey &&
+      recordBelongsToUser(r, cleanEmail === actorEmail ? uid : '', cleanEmail, cleanCode, knownWorkerProfiles)
+  ) || null;
+
+  const effectiveClassicProject = existingClassicRecord
+    ? activeProjects.find((p) => p.id === existingClassicRecord.projectId) ||
+      (isStandaloneAttendanceProjectId(existingClassicRecord.projectId)
+        ? createStandaloneAttendanceProject(existingClassicRecord.projectId)
+        : targetClassicProject)
+    : targetClassicProject;
+
+  const docId = bitacoraDocId(cleanDateKey, cleanEmail);
+  const bitacoraRef = doc(db, 'attendanceBitacoras', docId);
+  const existingSnap = await getDocCacheFirst(bitacoraRef);
+  const existingData = existingSnap?.exists?.() ? existingSnap.data() || {} : null;
+  const ownerToStore = existingData?.ownerId || uid;
+  const targetUserId = cleanEmail === actorEmail ? uid : attendanceMemberKeyId(cleanEmail);
+  const nowMs = Date.now();
+
+  const payload = {
+    ownerId: ownerToStore,
+    sourceProjectId: String(platinumSourceProjectId).slice(0, 128),
+    userId: String(targetUserId).slice(0, 128),
+    userEmail: cleanEmail.slice(0, 120),
+    userName: cleanName.slice(0, 100),
+    ...(cleanCode ? { userCode: cleanCode.slice(0, 30) } : {}),
+    dateKey: cleanDateKey,
+    displayDate: cleanDisplayDate,
+    monthKey: cleanMonthKey,
+    primaryProjectId: String(primaryProj?.id || primaryFieldSeg?.projectId || '').slice(0, 128),
+    primaryProjectName: primaryProjectName.slice(0, 120),
+    primaryCostCenter: primaryCostCenter.slice(0, 120),
+    entryTime: normalizeTimeHhMm(syncSummary.entryTime),
+    lunchTime: normalizeTimeHhMm(syncSummary.lunchTime),
+    exitTime: normalizeTimeHhMm(syncSummary.exitTime),
+    totalEffectiveMinutes: Math.max(0, Math.min(1440, totals.effectiveMinutes)),
+    deviationMinutes: Math.max(0, Math.min(1440, totals.deviationMinutes)),
+    standbyMinutes: Math.max(0, Math.min(1440, totals.standbyMinutes)),
+    overtime50Minutes: Math.max(0, Math.min(1440, totals.overtime50Minutes)),
+    overtime100Minutes: Math.max(0, Math.min(1440, totals.overtime100Minutes)),
+    isFullDayAbsence: !!totals.isFullDayAbsence,
+    absenceCode: String(totals.absenceCode || '').slice(0, 10),
+    syncedWorkType: syncSummary.workType || 'PROYECTO',
+    syncedModality: syncSummary.modality || 'NORMAL',
+    markedByEmail: actorEmail.slice(0, 120),
+    markedByName: String(actorAuthName || cleanName).slice(0, 100),
+    approvedByEmail: String(existingData?.approvedByEmail || '').slice(0, 120),
+    approvedByName: String(existingData?.approvedByName || '').slice(0, 100),
+    updatedAtMillis: nowMs,
+    entries: sortBitacoraSegments(normalizedEntries).map((s) => {
+      const out = {
+        id: s.id,
+        activityCode: s.activityCode,
+        deviationCode: s.deviationCode,
+        hourType: s.hourType,
+        projectId: s.projectId,
+        projectName: s.projectName,
+        costCenter: s.costCenter,
+        wtg: s.wtg,
+        ot: s.ot,
+        startTime: s.startTime,
+        endTime: s.endTime,
+        isActive: !!s.isActive,
+        description: s.description,
+        backupNote: s.backupNote,
+        supervisorAuthName: s.supervisorAuthName,
+        templateLockedNoHe: !!s.templateLockedNoHe,
+      };
+      if (s.backupPhotoDataUrl) out.backupPhotoDataUrl = s.backupPhotoDataUrl;
+      return out;
+    }),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (existingData) {
+    const updatePayload = { ...payload };
+    delete updatePayload.ownerId;
+    delete updatePayload.userEmail;
+    delete updatePayload.dateKey;
+    await commitWriteQueued(updateDoc(bitacoraRef, updatePayload));
+  } else {
+    await commitWriteQueued(setDoc(bitacoraRef, { ...payload, createdAt: serverTimestamp() }));
+  }
+
+  let syncResult = null;
+  let syncWarning = '';
+  if (normalizedEntries.length > 0 || existingClassicRecord) {
+    const isStandaloneClassic = isStandaloneAttendanceProjectId(effectiveClassicProject?.id);
+    const safeClassicWorkType =
+      isStandaloneClassic && syncSummary.workType === 'PROYECTO' ? 'OFICINA' : syncSummary.workType;
+    const safeClassicModality = isStandaloneClassic ? 'NORMAL' : syncSummary.modality;
+    try {
+      syncResult = await upsertAttendanceBatch({
+        project: effectiveClassicProject,
+        members: [{ email: cleanEmail, displayName: cleanName, userCode: cleanCode }],
+        dateKey: cleanDateKey,
+        displayDate: cleanDisplayDate,
+        monthKey: cleanMonthKey,
+        entryTime: syncSummary.entryTime,
+        exitTime: syncSummary.exitTime,
+        lunchTime: syncSummary.lunchTime,
+        workType: safeClassicWorkType,
+        modality: safeClassicModality,
+        latitude,
+        longitude,
+        note: syncSummary.absenceNote || null,
+        existingRecordsForDate,
+        knownWorkerProfiles,
+        codeCatalog,
+        manualTime: true,
+      });
+    } catch (err) {
+      syncWarning = err?.message || 'No se pudo sincronizar con Asistencia Clásica';
+    }
+  }
+
+  return {
+    bitacora: normalizeDailyBitacora(docId, payload),
+    syncSummary,
+    syncResult,
+    syncWarning,
+  };
+}
+
+export async function seedBitacoraOnClassicEntry({
+  project = null,
+  members = [],
+  dateKey = '',
+  displayDate = '',
+  monthKey = '',
+  entryTimeHhMm = '',
+  workType = 'PROYECTO',
+  modality = 'NORMAL',
+  existingBitacoras = [],
+  projects = [],
+  knownWorkerProfiles = [],
+  wtg = 'WTG 01',
+  ot = 'OT-001',
+}) {
+  const { uid, email: actorEmail, displayName: actorAuthName } = requireUser();
+  const cleanDateKey = sanitizeIsoDateKey(dateKey) || currentTodayDateKey();
+  const cleanMonthKey = String(monthKey || '').trim().slice(0, 7) || cleanDateKey.slice(0, 7);
+  const parts = cleanDateKey.split('-');
+  const cleanDisplayDate = String(displayDate || '').trim().slice(0, 20) ||
+    (parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : cleanDateKey);
+  const snappedStart = snapHhMmToQuarterHour(entryTimeHhMm) || normalizeTimeHhMm(entryTimeHhMm);
+  if (!snappedStart) return [];
+
+  const activeProjects = (projects || []).filter((p) => !p.deleted);
+  const isStandaloneProj = project && isStandaloneAttendanceProjectId(project.id);
+  const platinumSourceProjectId =
+    activeProjects.find(
+      (p) =>
+        !isStandaloneAttendanceProjectId(p.id) &&
+        (adminTierForEmail(p, actorEmail) === 'PLATINUM' ||
+          p.ownerId === uid ||
+          normalizeEmail(p.ownerEmail) === actorEmail)
+    )?.id ||
+    (!isStandaloneProj ? project?.id : '') ||
+    STANDALONE_OFICINA_PROJECT_ID;
+
+  const actCode = initialActivityCodeForWorkType(workType, modality);
+  const spec = findBitacoraCode(actCode);
+  const isInternal = actCode.startsWith('2');
+  const projId = isStandaloneProj ? '' : String(project?.id || '').slice(0, 128);
+  const projName = String(project?.name || 'Bodega Central').slice(0, 120);
+  const costCenter = String(project?.code || project?.name || 'CT-GES-002').slice(0, 120);
+  const list = members.length > 0 ? members : [{ email: actorEmail, displayName: actorAuthName }];
+  const saved = [];
+
+  for (const m of list) {
+    const cleanEmail = normalizeEmail(m?.email) || actorEmail;
+    const existingEntry = (existingBitacoras || []).find(
+      (b) => b.dateKey === cleanDateKey && normalizeEmail(b.userEmail) === cleanEmail
+    );
+    if (existingEntry && Array.isArray(existingEntry.entries) && existingEntry.entries.length > 0) {
+      continue;
+    }
+    const cleanCode = normalizeUserCode(m?.userCode || '');
+    const cleanName = String(m?.displayName || '').trim() ||
+      resolveProfileDisplayName(cleanEmail, '', knownWorkerProfiles, projects, cleanCode) ||
+      actorAuthName ||
+      cleanEmail.split('@')[0];
+
+    const seg = normalizeBitacoraSegment({
+      id: `seg_entry_${Date.now()}_${saved.length}`,
+      activityCode: actCode,
+      hourType: actCode === '4200' ? 'StandBy' : 'Normal',
+      projectId: projId,
+      projectName: projName,
+      costCenter,
+      wtg: isInternal ? '' : String(wtg || 'WTG 01').trim(),
+      ot: isInternal ? '' : String(ot || 'OT-001').trim(),
+      startTime: snappedStart,
+      endTime: '',
+      isActive: true,
+      description: `${spec.label} (Ingreso ${snappedStart})`,
+      templateLockedNoHe: workType === 'BODEGA',
+    });
+
+    const docId = bitacoraDocId(cleanDateKey, cleanEmail);
+    const bitacoraRef = doc(db, 'attendanceBitacoras', docId);
+    const existingSnap = await getDocCacheFirst(bitacoraRef);
+    const existingData = existingSnap?.exists?.() ? existingSnap.data() || {} : null;
+    if (existingData && Array.isArray(existingData.entries) && existingData.entries.length > 0) {
+      continue;
+    }
+
+    const nowMs = Date.now();
+    const targetUserId = cleanEmail === actorEmail ? uid : attendanceMemberKeyId(cleanEmail);
+    const payload = {
+      ownerId: existingData?.ownerId || uid,
+      sourceProjectId: String(platinumSourceProjectId).slice(0, 128),
+      userId: String(targetUserId).slice(0, 128),
+      userEmail: cleanEmail.slice(0, 120),
+      userName: cleanName.slice(0, 100),
+      ...(cleanCode ? { userCode: cleanCode.slice(0, 30) } : {}),
+      dateKey: cleanDateKey,
+      displayDate: cleanDisplayDate,
+      monthKey: cleanMonthKey,
+      primaryProjectId: projId,
+      primaryProjectName: projName,
+      primaryCostCenter: costCenter,
+      entryTime: snappedStart,
+      lunchTime: '',
+      exitTime: '',
+      totalEffectiveMinutes: 0,
+      deviationMinutes: 0,
+      standbyMinutes: 0,
+      overtime50Minutes: 0,
+      overtime100Minutes: 0,
+      isFullDayAbsence: false,
+      absenceCode: '',
+      syncedWorkType: workType || 'PROYECTO',
+      syncedModality: workType === 'PROYECTO' ? (modality || 'NORMAL') : 'NORMAL',
+      markedByEmail: actorEmail.slice(0, 120),
+      markedByName: String(actorAuthName || cleanName).slice(0, 100),
+      approvedByEmail: String(existingData?.approvedByEmail || '').slice(0, 120),
+      approvedByName: String(existingData?.approvedByName || '').slice(0, 100),
+      updatedAtMillis: nowMs,
+      entries: [
+        {
+          id: seg.id,
+          activityCode: seg.activityCode,
+          deviationCode: seg.deviationCode,
+          hourType: seg.hourType,
+          projectId: seg.projectId,
+          projectName: seg.projectName,
+          costCenter: seg.costCenter,
+          wtg: seg.wtg,
+          ot: seg.ot,
+          startTime: seg.startTime,
+          endTime: seg.endTime,
+          isActive: !!seg.isActive,
+          description: seg.description,
+          backupNote: seg.backupNote,
+          supervisorAuthName: seg.supervisorAuthName,
+          templateLockedNoHe: !!seg.templateLockedNoHe,
+        },
+      ],
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existingData) {
+      const updatePayload = { ...payload };
+      delete updatePayload.ownerId;
+      delete updatePayload.userEmail;
+      delete updatePayload.dateKey;
+      await commitWriteQueued(updateDoc(bitacoraRef, updatePayload));
+    } else {
+      await commitWriteQueued(setDoc(bitacoraRef, { ...payload, createdAt: serverTimestamp() }));
+    }
+    saved.push(normalizeDailyBitacora(docId, payload));
+  }
+  return saved;
+}
+
+export async function deleteDailyBitacora(bitacoraId) {
+  requireUser();
+  const cleanId = String(bitacoraId || '').trim();
+  if (!cleanId) return;
+  await commitWriteQueued(deleteDoc(doc(db, 'attendanceBitacoras', cleanId)));
+}
+
+
 
 
 

@@ -5281,6 +5281,109 @@ Lote</t></si>
       ),
     )
   }
+
+  @Test
+  fun attendanceExcelExporter_sortsByMarkingTimeThenAlphabeticalNameAndSummary() {
+    val profiles = listOf(
+      com.example.model.WorkerProfile(id = "w1", email = "zulema@acme.cl", displayName = "Zulema Vera", userCode = "U01"),
+      com.example.model.WorkerProfile(id = "w2", email = "carlos@acme.cl", displayName = "Carlos Rojas", userCode = "U02"),
+      com.example.model.WorkerProfile(id = "w3", email = "ana@acme.cl", displayName = "Ana Muñoz", userCode = "U03"),
+      com.example.model.WorkerProfile(id = "w4", email = "diego@acme.cl", displayName = "Diego Tapia", userCode = "U04"),
+      com.example.model.WorkerProfile(id = "w5", email = "bruno@acme.cl", displayName = "Bruno Castro", userCode = "U05"),
+    )
+    val project = com.example.model.Project(
+      id = "p1",
+      name = "Parque Norte",
+      code = "101",
+      memberEmails = profiles.map { it.email },
+    )
+    val records = listOf(
+      com.example.model.AttendanceRecord(
+        id = "r1", projectId = "p1", projectName = "Parque Norte", projectCode = "101",
+        userEmail = "zulema@acme.cl", userName = "Zulema Vera",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        modality = com.example.model.AttendanceModality.STANDBY.name,
+        dateKey = "2026-12-10", displayDate = "10/12/2026", monthKey = "2026-12",
+        entryTime = "08:00", exitTime = "17:00", markedAtMillis = 100L,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r2", projectId = "p1", projectName = "Parque Norte", projectCode = "101",
+        userEmail = "bruno@acme.cl", userName = "Bruno Castro",
+        workType = com.example.model.AttendanceWorkType.CASA.name,
+        modality = com.example.model.AttendanceModality.NORMAL.name,
+        dateKey = "2026-12-10", displayDate = "10/12/2026", monthKey = "2026-12",
+        entryTime = "", exitTime = "", markedAtMillis = 101L,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r3", projectId = "p1", projectName = "Parque Norte", projectCode = "101",
+        userEmail = "carlos@acme.cl", userName = "Carlos Rojas",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        modality = com.example.model.AttendanceModality.STANDBY.name,
+        dateKey = "2026-12-10", displayDate = "10/12/2026", monthKey = "2026-12",
+        entryTime = "08:00", exitTime = "17:00", markedAtMillis = 102L,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r4", projectId = "p1", projectName = "Parque Norte", projectCode = "101",
+        userEmail = "ana@acme.cl", userName = "Ana Muñoz",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        modality = com.example.model.AttendanceModality.STANDBY.name,
+        dateKey = "2026-12-10", displayDate = "10/12/2026", monthKey = "2026-12",
+        entryTime = "08:00", exitTime = "17:00", markedAtMillis = 103L,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r5", projectId = "p1", projectName = "Parque Norte", projectCode = "101",
+        userEmail = "diego@acme.cl", userName = "Diego Tapia",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        modality = com.example.model.AttendanceModality.NORMAL.name,
+        dateKey = "2026-12-10", displayDate = "10/12/2026", monthKey = "2026-12",
+        entryTime = "07:30", exitTime = "16:30", markedAtMillis = 104L,
+      ),
+      com.example.model.AttendanceRecord(
+        id = "r6", projectId = "p1", projectName = "Parque Norte", projectCode = "101",
+        userEmail = "diego@acme.cl", userName = "Diego Tapia",
+        workType = com.example.model.AttendanceWorkType.PROYECTO.name,
+        modality = com.example.model.AttendanceModality.NORMAL.name,
+        dateKey = "2026-12-11", displayDate = "11/12/2026", monthKey = "2026-12",
+        entryTime = "08:00", exitTime = "17:00", markedAtMillis = 105L,
+      ),
+    )
+
+    val bytes = com.example.export.AttendanceExcelExporter.buildWorkbookBytes(
+      records = records,
+      projects = listOf(project),
+      workerProfiles = profiles,
+      asOfDateKey = "2026-12-11",
+    )
+    val entries = linkedMapOf<String, String>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+        entry = zis.nextEntry
+      }
+    }
+    val sheet1 = entries["xl/worksheets/sheet1.xml"].orEmpty()
+    val summaryIdx = sheet1.indexOf("Resumen de asistencia por integrante (días)")
+    assertEquals(true, summaryIdx > 0)
+    val detailXml = sheet1.substring(0, summaryIdx)
+    val summaryXml = sheet1.substring(summaryIdx, sheet1.indexOf("TOTAL EQUIPO", summaryIdx))
+
+    val knownNames = listOf("Diego Tapia", "Ana Muñoz", "Carlos Rojas", "Zulema Vera", "Bruno Castro")
+    val day10Order = detailXml.split("</row>")
+      .filter { it.contains("10-12-2026") }
+      .mapNotNull { row -> knownNames.firstOrNull { row.contains(it) } }
+    assertEquals(
+      listOf("Diego Tapia", "Ana Muñoz", "Carlos Rojas", "Zulema Vera", "Bruno Castro"),
+      day10Order,
+    )
+
+    val summaryOrder = summaryXml.split("</row>")
+      .mapNotNull { row -> knownNames.firstOrNull { row.contains(it) } }
+    assertEquals(
+      listOf("Ana Muñoz", "Bruno Castro", "Carlos Rojas", "Diego Tapia", "Zulema Vera"),
+      summaryOrder,
+    )
+  }
 }
 
 

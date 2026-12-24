@@ -15,6 +15,12 @@ import {
   persistentMultipleTabManager,
   persistentSingleTabManager,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+import {
+  getStorage,
+  ref as storageRef,
+  uploadBytes,
+  getDownloadURL,
+} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js';
 
 export const FIRESTORE_DATABASE_ID =
   'ai-studio-android-avancewt-a1e8992b-a0a3-412d-a6c0-dc43c85344b5';
@@ -53,6 +59,30 @@ export function isIosSafari() {
 
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+export const storage = getStorage(app);
+
+export async function uploadDispatchBlobToStorage(uid, dispatchId, fileName, blob) {
+  const cleanUid = String(uid || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  const cleanDispatchId = String(dispatchId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  const cleanFileName = String(fileName || 'archivo')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, 140) || 'archivo';
+  if (!cleanUid || !cleanDispatchId || !blob) {
+    throw new Error('Datos inválidos para subir archivo a Firebase Storage.');
+  }
+  const storagePath = `expenseDispatches/${cleanUid}/${cleanDispatchId}/${cleanFileName}`;
+  const ref = storageRef(storage, storagePath);
+  const contentType = String(blob.type || '').trim() || 'application/octet-stream';
+  await uploadBytes(ref, blob, { contentType });
+  const downloadUrl = await getDownloadURL(ref);
+  return {
+    fileName: cleanFileName,
+    storagePath,
+    downloadUrl,
+    sizeBytes: Number(blob.size) || 0,
+  };
+}
 
 let dbInstance;
 try {

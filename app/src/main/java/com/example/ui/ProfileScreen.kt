@@ -231,6 +231,7 @@ fun ProfileScreen(
   val overtimePolicy by viewModel.overtimePolicy.collectAsStateWithLifecycle()
   val overtimePolicyByProject by viewModel.overtimePolicyByProject.collectAsStateWithLifecycle()
   val workspaceCodeCatalog by viewModel.workspaceCodeCatalog.collectAsStateWithLifecycle()
+  val attendanceMarkingSettings by viewModel.attendanceMarkingSettings.collectAsStateWithLifecycle()
   val attendanceReminderConfig by viewModel.attendanceReminderConfig.collectAsStateWithLifecycle()
   val appReleaseInfo by viewModel.appReleaseInfo.collectAsStateWithLifecycle()
   val dismissedReleaseKey by viewModel.dismissedAppReleaseKey.collectAsStateWithLifecycle()
@@ -242,12 +243,15 @@ fun ProfileScreen(
   val userExpenseProfile by viewModel.userExpenseProfileState.collectAsStateWithLifecycle()
   val workspaceExpenseSettings by viewModel.workspaceExpenseSettings.collectAsStateWithLifecycle()
   val expenseAuthorizations by viewModel.expenseAuthorizationsState.collectAsStateWithLifecycle()
-  val pendingExpenseAuthCount = remember(expenseAuthorizations, userEmail) {
-    val cleanSelf = userEmail.trim().lowercase(Locale.ROOT)
-    com.example.model.deduplicateExpenseAuthorizations(expenseAuthorizations).count { auth ->
-      auth.approverEmail.equals(cleanSelf, ignoreCase = true) &&
-        auth.resolvedStatus == com.example.model.ExpenseAuthorizationStatus.PENDIENTE
-    }
+  val expenseWallet by viewModel.expenseWalletState.collectAsStateWithLifecycle()
+  val expenseAdvances by viewModel.expenseAdvancesState.collectAsStateWithLifecycle()
+  val pendingExpenseAuthCount = remember(expenseAuthorizations, expenseAdvances, workspaceExpenseSettings, userEmail) {
+    com.example.model.countPendingExpenseTabBadges(
+      userEmail = userEmail,
+      settings = workspaceExpenseSettings,
+      authorizations = expenseAuthorizations,
+      advances = expenseAdvances,
+    )
   }
 
   val context = LocalContext.current
@@ -850,8 +854,8 @@ fun ProfileScreen(
           )
         }
 
-        // 1b. Rendición de Gastos – Boletas y Documentos (controlado por Platinum globalmente y por usuario)
-        if (workspaceExpenseSettings.isExpenseSectionVisibleFor(cleanUserEmail)) {
+        // 1b. Rendición de Gastos – Billetera y Documentos (siempre visible para Finanzas/Contabilidad o cuando esté activo)
+        if (workspaceExpenseSettings.canAccessExpenseModuleFor(cleanUserEmail)) {
           item {
             Card(
               shape = RoundedCornerShape(18.dp),
@@ -892,7 +896,7 @@ fun ProfileScreen(
                       horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                       Text(
-                        text = "Rendición de Gastos",
+                        text = "Billetera y Rendición de Gastos",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                       )
                       if (pendingExpenseAuthCount > 0) {
@@ -901,7 +905,7 @@ fun ProfileScreen(
                           color = MaterialTheme.colorScheme.secondaryContainer,
                         ) {
                           Text(
-                            text = "$pendingExpenseAuthCount por firmar",
+                            text = "$pendingExpenseAuthCount pend.",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -910,9 +914,9 @@ fun ProfileScreen(
                       }
                     }
                     val summaryParts = listOfNotNull(
-                      "${savedExpenseReports.size} guardada(s)",
-                      if (userExpenseProfile.hasSignature) "Firma guardada" else "Sin firma",
-                      workspaceExpenseSettings.defaultRecipientEmail.takeIf { it.isNotBlank() }?.let { "Destino: $it" },
+                      "Saldo ${com.example.model.formatClpCurrency(expenseWallet.balanceClp)}",
+                      "${savedExpenseReports.size} rendición(es)",
+                      if (userExpenseProfile.hasSignature) "Con firma" else "Sin firma",
                     )
                     Text(
                       text = summaryParts.joinToString(" · "),
@@ -937,7 +941,7 @@ fun ProfileScreen(
                 ) {
                   Icon(Icons.AutoMirrored.Rounded.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
                   Spacer(modifier = Modifier.width(8.dp))
-                  Text("Abrir Rendición de Gastos")
+                  Text("Abrir Billetera y Gastos")
                 }
               }
             }
@@ -2148,6 +2152,13 @@ fun ProfileScreen(
       initialExistingRecord = req.existingRecord,
       isModifyMode = req.isModifyMode,
       codeCatalog = workspaceCodeCatalog,
+      availableProjects = allProjects,
+      markingSettings = attendanceMarkingSettings,
+      currentUserEmail = userEmail,
+      isCorporateSolo = capabilities.isCorporateSolo,
+      isBodegueroSolo = capabilities.isBodegueroSolo,
+      isNonCorporateAdmin = capabilities.isNonCorporateAdmin,
+      isPlatinumAdmin = capabilities.isPlatinumEffective,
       approvalNoticeForProject = { chosenProj, alreadyRegistered ->
         val isProjApproverAdmin = viewModel.effectiveIsApproverAdmin(chosenProj, capabilities.activePreview)
         when {
@@ -2166,6 +2177,9 @@ fun ProfileScreen(
       onRequestOrRefreshLocation = requestOrRefreshLocation,
       isMutating = isMutating,
       onAddFichaMember = { proj, prof -> viewModel.addFichaCrewMember(proj, prof) },
+      onDeleteRecord = if (capabilities.isPlatinumEffective) {
+        { rec -> viewModel.deleteAttendanceRecord(rec) }
+      } else null,
       onDismiss = { calendarPastRequest = null },
       onSave = { proj, utcMillis, members, entry, exit, lunchTime, _, note, workType, customActivityId, modality, lat, lon ->
         viewModel.savePastAttendance(
@@ -2182,6 +2196,7 @@ fun ProfileScreen(
           latitude = lat,
           longitude = lon,
           customActivityId = customActivityId,
+          previousRecordToReplace = req.existingRecord,
         )
         calendarPastRequest = null
       },

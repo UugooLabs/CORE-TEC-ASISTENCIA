@@ -180,4 +180,51 @@ object AttendanceNotificationHelper {
       }
     }
   }
+
+  fun notifyAdvanceRejections(
+    context: Context,
+    advances: List<com.example.model.ExpenseAdvanceRequest>,
+  ) {
+    if (advances.isEmpty() || !hasNotificationPermission(context)) return
+    ensureChannel(context)
+
+    val launchIntent = Intent(context, MainActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    val pendingIntent = PendingIntent.getActivity(
+      context,
+      2021,
+      launchIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    val nm = NotificationManagerCompat.from(context)
+    advances.take(3).forEach { adv ->
+      val byRole = adv.rejectedByRole.ifBlank { "Revisión" }
+      val byName = adv.rejectedByName.ifBlank { "" }
+      val title = "Anticipo rechazado · $byRole"
+      val reasonTxt = adv.rejectionComment.ifBlank { "Revisa el motivo en la bandeja de anticipos." }
+      val body = buildString {
+        append(adv.requesterName.ifBlank { adv.requesterEmail })
+        if (adv.projectName.isNotBlank()) append(" · ${adv.projectName}")
+        append(" · ${com.example.model.formatClpCurrency(adv.amount)}")
+        if (byName.isNotBlank()) append(" · Por $byName")
+        append(" · Motivo: $reasonTxt")
+      }
+      val builder = NotificationCompat.Builder(context, REMINDER_CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher_round)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setContentIntent(pendingIntent)
+        .setAutoCancel(true)
+
+      try {
+        nm.notify(("adv_rej_${adv.id}").hashCode(), builder.build())
+      } catch (_: SecurityException) {
+        // Ignore
+      }
+    }
+  }
 }

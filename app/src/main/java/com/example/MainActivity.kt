@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.EventAvailable
 import androidx.compose.material.icons.rounded.Person
@@ -34,6 +35,8 @@ import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Warehouse
 import androidx.compose.material.icons.rounded.WindPower
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -80,6 +83,7 @@ import com.example.data.AppPreferencesStore
 import com.example.data.TurbineWorkRepository
 import com.example.model.ApprovalStatus
 import com.example.model.approvalNotificationKey
+import com.example.model.countPendingExpenseTabBadges
 import com.example.notifications.AttendanceNotificationHelper
 import com.example.telegram.TelegramDailyDispatcher
 import com.example.ui.AttendanceScreen
@@ -210,10 +214,24 @@ private fun AuthenticatedAppNav(
   val dismissedReleaseKey by projectsViewModel.dismissedAppReleaseKey.collectAsStateWithLifecycle()
   val completedReleaseKey by projectsViewModel.completedAppReleaseKey.collectAsStateWithLifecycle()
   val workspaceExpenseSettings by projectsViewModel.workspaceExpenseSettings.collectAsStateWithLifecycle()
+  val expenseAuthorizations by projectsViewModel.expenseAuthorizationsState.collectAsStateWithLifecycle()
+  val expenseAdvances by projectsViewModel.expenseAdvancesState.collectAsStateWithLifecycle()
+  val isExpenseSectionVisible = workspaceExpenseSettings.canAccessExpenseModuleFor(currentUserEmail)
+  val isSpecialTrayUser = workspaceExpenseSettings.isSpecialExpenseTrayUser(currentUserEmail)
+  val expenseTabBadgeCount = remember(currentUserEmail, workspaceExpenseSettings, expenseAuthorizations, expenseAdvances) {
+    countPendingExpenseTabBadges(
+      userEmail = currentUserEmail,
+      settings = workspaceExpenseSettings,
+      authorizations = expenseAuthorizations,
+      advances = expenseAdvances,
+    )
+  }
+  var notifiedAdvanceRejKeys by remember(currentUserId) { mutableStateOf(emptySet<String>()) }
   var installedAppInfo by remember { mutableStateOf(readInstalledAppPackageInfo(context)) }
   val apkDownloadState by ApkUpdateDownloader.state.collectAsStateWithLifecycle()
   val inventoryItems by projectsViewModel.inventoryItemsState.collectAsStateWithLifecycle()
   val showBottomBar = currentRoute in setOf(ROUTE_OVERVIEW, ROUTE_ATTENDANCE, ROUTE_PROFILE) ||
+    (isExpenseSectionVisible && currentRoute == ROUTE_EXPENSE_REPORTS) ||
     (capabilities.hasBodegaNavTab && currentRoute == ROUTE_INVENTORY)
 
   val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -227,6 +245,7 @@ private fun AuthenticatedAppNav(
     ) {
       notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
+    projectsViewModel.ensureEmailOutboxInitialized(context.applicationContext)
   }
 
   DisposableEffect(lifecycleOwner, projectsViewModel, context) {
@@ -281,6 +300,22 @@ private fun AuthenticatedAppNav(
     }
   }
 
+  LaunchedEffect(expenseAdvances, currentUserEmail) {
+    val cleanEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
+    if (cleanEmail.isBlank()) return@LaunchedEffect
+    val toNotify = expenseAdvances.filter { adv ->
+      adv.resolvedStatus.isRejected &&
+        adv.unreadRejectionForEmails.any { it.equals(cleanEmail, ignoreCase = true) } &&
+        "${adv.id}_${adv.resolvedStatus.name}_${adv.requestedAtMillis}" !in notifiedAdvanceRejKeys
+    }
+    if (toNotify.isNotEmpty() && AttendanceNotificationHelper.hasNotificationPermission(context)) {
+      AttendanceNotificationHelper.notifyAdvanceRejections(context, toNotify)
+      notifiedAdvanceRejKeys = notifiedAdvanceRejKeys + toNotify.map {
+        "${it.id}_${it.resolvedStatus.name}_${it.requestedAtMillis}"
+      }
+    }
+  }
+
   if (capabilities.isWorkspaceLoading) {
     Surface(
       color = MaterialTheme.colorScheme.background,
@@ -316,7 +351,6 @@ private fun AuthenticatedAppNav(
     }
   }
 
-  val isExpenseSectionVisible = workspaceExpenseSettings.isExpenseSectionVisibleFor(currentUserEmail)
   LaunchedEffect(isExpenseSectionVisible, currentRoute) {
     if (!isExpenseSectionVisible && currentRoute == ROUTE_EXPENSE_REPORTS) {
       navController.navigate(ROUTE_PROFILE) {
@@ -366,6 +400,34 @@ private fun AuthenticatedAppNav(
               icon = { Icon(Icons.Rounded.Warehouse, contentDescription = "Bodega") },
               label = { Text("Bodega") },
               modifier = Modifier.testTag("nav_inventory"),
+            )
+          }
+          if (isExpenseSectionVisible) {
+            NavigationBarItem(
+              selected = currentRoute == ROUTE_EXPENSE_REPORTS,
+              onClick = { navigateTopTab(ROUTE_EXPENSE_REPORTS) },
+              icon = {
+                BadgedBox(
+                  badge = {
+                    if (expenseTabBadgeCount > 0) {
+                      Badge { Text(expenseTabBadgeCount.toString()) }
+                    }
+                  },
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.AccountBalanceWallet,
+                    contentDescription = if (isSpecialTrayUser && !capabilities.canSeeProjectsTab) "Bandeja" else "Gastos",
+                  )
+                }
+              },
+              label = {
+                Text(
+                  text = if (isSpecialTrayUser && !capabilities.canSeeProjectsTab) "Bandeja" else "Gastos",
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              },
+              modifier = Modifier.testTag("nav_expenses"),
             )
           }
           NavigationBarItem(
@@ -697,6 +759,7 @@ private fun AuthenticatedAppNav(
           userDisplayName = userDisplayName,
           userEmail = currentUserEmail,
           userId = currentUserId,
+          isRootTab = isExpenseSectionVisible,
           onNavigateBack = { navController.popBackStack() },
         )
       }

@@ -793,6 +793,9 @@
     },
     "/expenseAuthorizations/{authId}": {
       "description": "Solicitudes de V°B° y firma de superior inmediato para rendiciones de gastos (aprobada, observada o rechazada con fecha y firma)."
+    },
+    "/attendanceBitacoras/{bitacoraId}": {
+      "description": "Bitácora diaria de horas por tramos (Manual CT-MAN-002) en modo avanzado de prueba para Platinum, con sincronización directa de Ingreso, Almuerzo y Salida hacia Asistencia."
     }
   }
 }
