@@ -93,11 +93,14 @@ data class WorkspaceExpenseSettings(
   val expenseEnabledByUser: Map<String, Boolean> = emptyMap(),
   val financeHeadEmail: String = "",
   val accountingHeadEmail: String = "",
+  val ownerHeadEmail: String = "",
   val updatedByEmail: String = "",
 ) {
   fun normalizedFinanceHeadEmail(): String = financeHeadEmail.trim().lowercase(Locale.ROOT)
 
   fun normalizedAccountingHeadEmail(): String = accountingHeadEmail.trim().lowercase(Locale.ROOT)
+
+  fun normalizedOwnerHeadEmail(): String = ownerHeadEmail.trim().lowercase(Locale.ROOT)
 
   fun isFinanceHead(email: String): Boolean {
     val fin = normalizedFinanceHeadEmail()
@@ -111,8 +114,14 @@ data class WorkspaceExpenseSettings(
     return acc.isNotBlank() && clean.isNotBlank() && acc == clean
   }
 
+  fun isOwnerHead(email: String): Boolean {
+    val owner = normalizedOwnerHeadEmail()
+    val clean = email.trim().lowercase(Locale.ROOT)
+    return owner.isNotBlank() && clean.isNotBlank() && owner == clean
+  }
+
   fun isSpecialExpenseTrayUser(email: String): Boolean =
-    isFinanceHead(email) || isAccountingHead(email)
+    isFinanceHead(email) || isAccountingHead(email) || isOwnerHead(email)
 
   fun isExpenseSectionVisibleFor(email: String): Boolean {
     val clean = email.trim().lowercase(Locale.ROOT)
@@ -160,6 +169,16 @@ data class UserExpenseProfile(
     get() = signatureDataUrl.startsWith("data:image/png;base64,") && signatureDataUrl.length > 40
 }
 
+fun isExpenseItemOutOfCycle(itemDate: String, periodFrom: String, periodTo: String): Boolean {
+  val d = sanitizeIsoDateKey(itemDate)
+  if (d.length != 10) return false
+  val from = sanitizeIsoDateKey(periodFrom)
+  val to = sanitizeIsoDateKey(periodTo)
+  if (from.length == 10 && d < from) return true
+  if (to.length == 10 && d > to) return true
+  return false
+}
+
 @Keep
 @IgnoreExtraProperties
 data class ExpenseReportItem(
@@ -172,6 +191,7 @@ data class ExpenseReportItem(
   val description: String = "",
   val amount: Double = 0.0,
   val hasReceipt: Boolean = true,
+  val isSwornDeclaration: Boolean = false,
 ) {
   @get:Exclude
   val resolvedDocType: ExpenseDocumentType
@@ -180,6 +200,10 @@ data class ExpenseReportItem(
   @get:Exclude
   val resolvedCategory: ExpenseCategory
     get() = ExpenseCategory.fromRaw(category)
+
+  @get:Exclude
+  val effectiveSwornDeclaration: Boolean
+    get() = isSwornDeclaration || !hasReceipt
 
   fun toMap(): Map<String, Any> = mapOf(
     "id" to id.trim().ifBlank { UUID.randomUUID().toString().take(12) }.take(64),
@@ -191,6 +215,7 @@ data class ExpenseReportItem(
     "description" to description.trim().take(200),
     "amount" to amount.coerceIn(0.0, 1_000_000_000.0),
     "hasReceipt" to hasReceipt,
+    "isSwornDeclaration" to effectiveSwornDeclaration,
   )
 }
 
@@ -218,6 +243,7 @@ data class ExpenseReport(
   val sentAtMillis: Long = 0L,
   val authorizationId: String = "",
   val approverEmail: String = "",
+  val rendicionNumber: String = "",
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
   @get:Exclude val hasPendingWrites: Boolean = false,
@@ -271,6 +297,7 @@ data class ExpenseAuthorizationRequest(
   val periodTo: String = "",
   val submissionDate: String = "",
   val totalAmount: Double = 0.0,
+  val advanceAmountSnapshot: Double = 0.0,
   val itemCount: Int = 0,
   val items: List<ExpenseReportItem> = emptyList(),
   val approverEmail: String = "",
@@ -285,6 +312,33 @@ data class ExpenseAuthorizationRequest(
   val resolvedAtMillis: Long = 0L,
   val walletDebited: Boolean = false,
   val debitedAmount: Double = 0.0,
+  val rendicionNumber: String = "",
+  val accountingStatus: String = "",
+  val accountingHeadEmail: String = "",
+  val accountingHeadName: String = "",
+  val accountingResolvedDateIso: String = "",
+  val accountingComment: String = "",
+  val accountingApprovedAtMillis: Long = 0L,
+  val financeStatus: String = "",
+  val financeHeadEmail: String = "",
+  val financeHeadName: String = "",
+  val financeSignatureDataUrl: String = "",
+  val financeResolvedDateIso: String = "",
+  val financeComment: String = "",
+  val financeApprovedAtMillis: Long = 0L,
+  val settlementType: String = "", // SIN_DIFERENCIA | REEMBOLSO | DEVOLUCION | MANTENER_EN_BILLETERA
+  val settlementAmount: Double = 0.0,
+  val reimbursementReceiptDataUrl: String = "",
+  val reimbursementAmount: Double = 0.0,
+  val reimbursementDateIso: String = "",
+  val returnStatus: String = "", // "" | PENDIENTE_TRABAJADOR | DEVOLUCION_ENVIADA | DEVOLUCION_VALIDADA
+  val returnWorkerSignatureDataUrl: String = "",
+  val returnReceiptDataUrl: String = "",
+  val returnSubmittedAtMillis: Long = 0L,
+  val returnComment: String = "",
+  val accountingArchiveStatus: String = "", // "" | PENDIENTE_ARCHIVO | ARCHIVADA_CERRADA
+  val accountingArchivedAtMillis: Long = 0L,
+  val accountingArchiveComment: String = "",
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
   @get:Exclude val hasPendingWrites: Boolean = false,
@@ -297,6 +351,41 @@ data class ExpenseAuthorizationRequest(
   val hasSignature: Boolean
     get() = approverSignatureDataUrl.startsWith("data:image/png;base64,") &&
       approverSignatureDataUrl.length > 40
+
+  @get:Exclude
+  val isAccountingApproved: Boolean
+    get() = accountingStatus.equals("CONFORME_CONTABILIDAD", ignoreCase = true) ||
+      accountingStatus.equals("APROBADA_CONTABILIDAD", ignoreCase = true) ||
+      rendicionNumber.isNotBlank()
+
+  @get:Exclude
+  val isFinanceApproved: Boolean
+    get() = financeStatus.equals("APROBADA_FINANZAS", ignoreCase = true)
+
+  @get:Exclude
+  val isArchivedClosed: Boolean
+    get() = accountingArchiveStatus.equals("ARCHIVADA_CERRADA", ignoreCase = true)
+}
+
+fun formatRendicionNumber(year: Int, sequence: Int): String {
+  val safeYear = year.coerceIn(2024, 2100)
+  val safeSeq = sequence.coerceAtLeast(1)
+  return "REN-$safeYear-${safeSeq.toString().padStart(3, '0')}"
+}
+
+fun formatDemoRendicionNumber(year: Int, sequence: Int): String {
+  val safeYear = year.coerceIn(2024, 2100)
+  val safeSeq = sequence.coerceAtLeast(1)
+  return "DEMO-REN-$safeYear-${safeSeq.toString().padStart(3, '0')}"
+}
+
+fun resolveRendicionYearFromIso(isoDate: String = ""): Int {
+  val clean = sanitizeIsoDateKey(isoDate)
+  if (clean.length >= 4) {
+    val parsed = clean.take(4).toIntOrNull()
+    if (parsed != null && parsed in 2024..2100) return parsed
+  }
+  return java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
 }
 
 data class ExpenseSuperiorCandidate(
@@ -339,16 +428,22 @@ fun resolveExpenseSuperiorCandidates(
   allProjects: List<Project>,
   workerProfiles: List<WorkerProfile>,
   workspaceAdminsConfig: WorkspaceAdminsConfig?,
+  expenseSettings: WorkspaceExpenseSettings? = null,
 ): ExpenseSuperiorResolution {
   val selfEmail = currentUserEmail.trim().lowercase(Locale.ROOT)
   val activeProjects = allProjects.filter { !it.deleted }
   val selfFicha = workerProfiles.firstOrNull { it.normalizedEmail == selfEmail }
   val selectedProjRole = selectedProject?.roleFor(selfEmail, currentUserUid)
+  val ownerHeadEmail = expenseSettings?.normalizedOwnerHeadEmail().orEmpty()
+  val financeHeadEmail = expenseSettings?.normalizedFinanceHeadEmail().orEmpty()
 
+  val isAdminRequester = effectiveAdminTier != null ||
+    effectiveRole == CollaboratorRole.OWNER ||
+    effectiveRole == CollaboratorRole.ADMIN
+  val isSupervisorRequester = !isAdminRequester &&
+    (effectiveRole == CollaboratorRole.SUPERVISOR || selectedProjRole == CollaboratorRole.SUPERVISOR)
   val isWorkerOrBodeguero = when {
-    effectiveAdminTier != null -> false
-    effectiveRole == CollaboratorRole.SUPERVISOR -> false
-    effectiveRole == CollaboratorRole.OWNER || effectiveRole == CollaboratorRole.ADMIN -> false
+    isAdminRequester || isSupervisorRequester -> false
     effectiveRole == CollaboratorRole.BODEGUERO || effectiveRole == CollaboratorRole.EDITOR -> true
     isBodegueroEffective -> true
     selectedProjRole == CollaboratorRole.EDITOR || selectedProjRole == CollaboratorRole.BODEGUERO -> true
@@ -402,23 +497,30 @@ fun resolveExpenseSuperiorCandidates(
     }
   }
 
+  val operationsManagers = linkedMapOf<String, ExpenseSuperiorCandidate>()
   val adminCandidates = linkedMapOf<String, ExpenseSuperiorCandidate>()
   fun putAdminCandidate(email: String, tier: AdminTier?) {
     val em = email.trim().lowercase(Locale.ROOT)
     if (!em.contains("@") || em == selfEmail) return
     val label = when (tier) {
-      AdminTier.PLATINUM -> "Administrativo Platinum"
+      AdminTier.PLATINUM -> "Encargado Operaciones · Platinum"
       AdminTier.CORPORATE -> "Administrativo Corporativo"
-      AdminTier.NORMAL, null -> "Administrativo Gold"
+      AdminTier.NORMAL, null -> "Encargado Operaciones · Gold"
     }
     val existing = adminCandidates[em]
     if (existing == null || tier == AdminTier.PLATINUM) {
-      adminCandidates[em] = ExpenseSuperiorCandidate(
+      val entry = ExpenseSuperiorCandidate(
         email = em,
         displayName = displayNameFor(em),
         roleLabel = label,
         isPrimarySupervisor = false,
       )
+      adminCandidates[em] = entry
+      if (tier != AdminTier.CORPORATE) {
+        operationsManagers[em] = entry
+      } else {
+        operationsManagers.remove(em)
+      }
     }
   }
 
@@ -440,6 +542,54 @@ fun resolveExpenseSuperiorCandidates(
     putAdminCandidate(wp.normalizedEmail, wp.resolvedAdminTier)
   }
 
+  if (ownerHeadEmail.isNotBlank() && selfEmail == ownerHeadEmail) {
+    val ownerApprovers = mutableListOf<ExpenseSuperiorCandidate>()
+    if (financeHeadEmail.isNotBlank() && financeHeadEmail != selfEmail) {
+      ownerApprovers += ExpenseSuperiorCandidate(
+        email = financeHeadEmail,
+        displayName = displayNameFor(financeHeadEmail),
+        roleLabel = "Jefatura de Finanzas (Sección 5)",
+        isPrimarySupervisor = true,
+      )
+    }
+    adminCandidates.values.filter { it.email != financeHeadEmail }.sortedBy { it.displayName.lowercase(Locale.ROOT) }
+      .forEach { ownerApprovers += it }
+    return ExpenseSuperiorResolution(
+      candidates = ownerApprovers,
+      usedAdminFallback = false,
+      isWorkerOrWarehouse = false,
+    )
+  }
+
+  if (isAdminRequester || (financeHeadEmail.isNotBlank() && selfEmail == financeHeadEmail)) {
+    val execApprovers = mutableListOf<ExpenseSuperiorCandidate>()
+    if (ownerHeadEmail.isNotBlank() && ownerHeadEmail != selfEmail) {
+      execApprovers += ExpenseSuperiorCandidate(
+        email = ownerHeadEmail,
+        displayName = displayNameFor(ownerHeadEmail),
+        roleLabel = "Jefe / Dueño (Sección 5)",
+        isPrimarySupervisor = true,
+      )
+    }
+    adminCandidates.values.filter { it.email != ownerHeadEmail }.sortedBy { it.displayName.lowercase(Locale.ROOT) }
+      .forEach { execApprovers += it }
+    return ExpenseSuperiorResolution(
+      candidates = execApprovers,
+      usedAdminFallback = execApprovers.isNotEmpty() && ownerHeadEmail.isBlank(),
+      isWorkerOrWarehouse = false,
+    )
+  }
+
+  if (isSupervisorRequester) {
+    val ops = operationsManagers.values.sortedBy { it.displayName.lowercase(Locale.ROOT) }
+    val list = ops.ifEmpty { adminCandidates.values.sortedBy { it.displayName.lowercase(Locale.ROOT) } }
+    return ExpenseSuperiorResolution(
+      candidates = list,
+      usedAdminFallback = false,
+      isWorkerOrWarehouse = false,
+    )
+  }
+
   return if (isWorkerOrBodeguero) {
     if (supervisorCandidates.isNotEmpty()) {
       ExpenseSuperiorResolution(
@@ -448,15 +598,17 @@ fun resolveExpenseSuperiorCandidates(
         isWorkerOrWarehouse = true,
       )
     } else {
+      val ops = operationsManagers.values.sortedBy { it.displayName.lowercase(Locale.ROOT) }
       ExpenseSuperiorResolution(
-        candidates = adminCandidates.values.sortedBy { it.displayName.lowercase(Locale.ROOT) },
+        candidates = ops.ifEmpty { adminCandidates.values.sortedBy { it.displayName.lowercase(Locale.ROOT) } },
         usedAdminFallback = true,
         isWorkerOrWarehouse = true,
       )
     }
   } else {
     val combined = linkedMapOf<String, ExpenseSuperiorCandidate>()
-    adminCandidates.forEach { (k, v) -> combined[k] = v }
+    operationsManagers.forEach { (k, v) -> combined[k] = v }
+    adminCandidates.forEach { (k, v) -> if (k !in combined) combined[k] = v }
     supervisorCandidates.forEach { (k, v) -> if (k !in combined) combined[k] = v }
     ExpenseSuperiorResolution(
       candidates = combined.values.sortedBy { it.displayName.lowercase(Locale.ROOT) },
@@ -519,14 +671,23 @@ fun formatIsoDateToDashDdMmYyyy(isoDate: String): String {
 fun buildExpenseReportEmailSubject(
   report: ExpenseReport,
   subjectPrefix: String = "Rendición de Gastos",
+  stageTag: String = "",
 ): String {
   val prefix = subjectPrefix.trim().ifBlank { "Rendición de Gastos" }
+  val renNum = report.rendicionNumber.trim()
   val worker = report.workerName.trim().ifBlank { report.userEmail.substringBefore("@") }
   val proj = report.projectName.trim()
   val date = formatIsoDateToDashDdMmYyyy(report.submissionDate).ifBlank {
     formatIsoDateToDashDdMmYyyy(report.periodTo)
   }
-  return listOf(prefix, worker, proj, date)
+  return listOf(
+    if (stageTag.isNotBlank()) "[$stageTag]" else "",
+    prefix,
+    renNum,
+    worker,
+    proj,
+    date,
+  )
     .filter { it.isNotBlank() }
     .joinToString(" · ")
 }
@@ -534,8 +695,9 @@ fun buildExpenseReportEmailSubject(
 fun buildExpenseReportEmailBody(report: ExpenseReport): String = buildString {
   appendLine("Estimados,")
   appendLine()
-  appendLine("Adjunto la planilla Excel de Rendición de Gastos correspondiente al siguiente detalle:")
+  appendLine("Adjunto los documentos PDF oficiales ADM-FO-04 / ADM-PR-02 correspondientes al siguiente detalle:")
   appendLine()
+  if (report.rendicionNumber.isNotBlank()) appendLine("• N° de rendición: ${report.rendicionNumber}")
   appendLine("• Trabajador: ${report.workerName.ifBlank { "—" }}${if (report.workerRut.isNotBlank()) " (RUT ${report.workerRut})" else ""}")
   if (report.workerRole.isNotBlank()) appendLine("• Cargo: ${report.workerRole}")
   if (report.projectName.isNotBlank()) appendLine("• Proyecto / Centro de costo: ${report.projectName}")
@@ -635,6 +797,9 @@ data class ExpenseAdvanceRequest(
   val accountingResolvedDateIso: String = "",
   val accountingComment: String = "",
   val accountingApprovedAtMillis: Long = 0L,
+  val transferReceiptDataUrl: String = "",
+  val transferDateIso: String = "",
+  val transferNote: String = "",
   val rejectedByRole: String = "",
   val rejectedByName: String = "",
   val rejectionComment: String = "",
@@ -665,6 +830,81 @@ data class ExpenseAdvanceRequest(
   val hasFinanceSignature: Boolean
     get() = financeSignatureDataUrl.startsWith("data:image/png;base64,") &&
       financeSignatureDataUrl.length > 40
+
+  @get:Exclude
+  val hasTransferReceipt: Boolean
+    get() = transferReceiptDataUrl.startsWith("data:image/", ignoreCase = true) &&
+      transferReceiptDataUrl.length > 40
+}
+
+data class AdvanceEligibilityResult(
+  val allowed: Boolean,
+  val unsettledAdvanceCount: Int,
+  val pendingReturnCount: Int,
+  val reasons: List<String>,
+) {
+  val reasonText: String
+    get() = reasons.joinToString(" ")
+}
+
+fun checkAdvanceEligibility(
+  userEmail: String,
+  userUid: String,
+  advances: List<ExpenseAdvanceRequest>,
+  authorizations: List<ExpenseAuthorizationRequest>,
+  walletBalance: Double? = null,
+): AdvanceEligibilityResult {
+  val cleanEmail = userEmail.trim().lowercase(Locale.ROOT)
+  val cleanUid = userUid.trim()
+  val mineAdv = advances.filter { adv ->
+    (cleanUid.isNotBlank() && adv.requesterUid == cleanUid) ||
+      (cleanEmail.isNotBlank() && adv.requesterEmail.equals(cleanEmail, ignoreCase = true))
+  }
+  val mineAuth = deduplicateExpenseAuthorizations(authorizations).filter { auth ->
+    (cleanUid.isNotBlank() && auth.requesterUid == cleanUid) ||
+      (cleanEmail.isNotBlank() && auth.requesterEmail.equals(cleanEmail, ignoreCase = true))
+  }
+
+  val pendingReturns = mineAuth.filter { auth ->
+    auth.settlementType.equals("DEVOLUCION", ignoreCase = true) &&
+      auth.returnStatus.equals("PENDIENTE_TRABAJADOR", ignoreCase = true)
+  }
+
+  val inTransit = mineAdv.filter { it.resolvedStatus.isInTransit }
+  val credited = mineAdv
+    .filter { it.resolvedStatus == ExpenseAdvanceStatus.CONTABILIZADA_APROBADA }
+    .sortedByDescending { maxOf(it.accountingApprovedAtMillis, it.requestedAtMillis) }
+
+  val unrendidoCredited = if (walletBalance != null) {
+    var rem = walletBalance.coerceAtLeast(0.0)
+    var count = 0
+    for (adv in credited) {
+      if (rem <= 0.0) break
+      count += 1
+      rem -= adv.amount.coerceAtLeast(0.0)
+    }
+    count
+  } else {
+    val settledCount = mineAuth.count {
+      (it.isFinanceApproved || it.isArchivedClosed) && it.advanceAmountSnapshot > 0.0
+    }
+    (credited.size - settledCount).coerceAtLeast(0)
+  }
+
+  val unsettledCount = inTransit.size + unrendidoCredited
+  val reasons = mutableListOf<String>()
+  if (pendingReturns.isNotEmpty()) {
+    reasons += "Tienes ${pendingReturns.size} devolución(es) de saldo pendiente(s) por transferir a CORE-TEC."
+  }
+  if (unsettledCount > 2) {
+    reasons += "Mantienes $unsettledCount anticipos sin rendir (máximo permitido: 2 según Sección 12 ADM-PR-02)."
+  }
+  return AdvanceEligibilityResult(
+    allowed = reasons.isEmpty(),
+    unsettledAdvanceCount = unsettledCount,
+    pendingReturnCount = pendingReturns.size,
+    reasons = reasons,
+  )
 }
 
 enum class ExpenseWalletTransactionType(val label: String) {
@@ -760,7 +1000,7 @@ fun buildAdvanceToFinanceEmailSubject(advance: ExpenseAdvanceRequest): String {
 fun buildAdvanceToFinanceEmailBody(advance: ExpenseAdvanceRequest): String = buildString {
   appendLine("Estimada Jefatura de Finanzas,")
   appendLine()
-  appendLine("Adjunto planilla Excel de Solicitud de Anticipo con la firma del trabajador solicitante y autorización V°B° de su superior:")
+  appendLine("Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con la firma del trabajador solicitante y autorización V°B° de su superior:")
   appendLine()
   appendLine("• Solicitante: ${advance.requesterName.ifBlank { advance.requesterEmail }}${if (advance.requesterRut.isNotBlank()) " (RUT ${advance.requesterRut})" else ""}")
   if (advance.requesterRole.isNotBlank()) appendLine("• Cargo: ${advance.requesterRole}")
@@ -783,7 +1023,7 @@ fun buildAdvanceToAccountingEmailSubject(advance: ExpenseAdvanceRequest): String
 fun buildAdvanceToAccountingEmailBody(advance: ExpenseAdvanceRequest): String = buildString {
   appendLine("Estimada Jefatura de Contabilidad,")
   appendLine()
-  appendLine("Adjunto planilla Excel de Solicitud de Anticipo con las 3 firmas aprobatorias (Trabajador, Supervisor y Jefatura de Finanzas):")
+  appendLine("Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con las 3 firmas aprobatorias (Trabajador, Supervisor y Jefatura de Finanzas):")
   appendLine()
   appendLine("• Solicitante: ${advance.requesterName.ifBlank { advance.requesterEmail }}${if (advance.requesterRut.isNotBlank()) " (RUT ${advance.requesterRut})" else ""}")
   if (advance.projectName.isNotBlank()) appendLine("• Proyecto: ${advance.projectName}")
@@ -792,7 +1032,7 @@ fun buildAdvanceToAccountingEmailBody(advance: ExpenseAdvanceRequest): String = 
   appendLine("• Supervisor: ${advance.approverName.ifBlank { advance.approverEmail }} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})")
   appendLine("• Jefatura de Finanzas: ${advance.financeHeadName.ifBlank { advance.financeHeadEmail }} (${formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso)})")
   appendLine()
-  appendLine("Queda disponible en su bandeja de Contabilidad en Avance WTG para acreditar el saldo en la billetera del trabajador.")
+  appendLine("Queda disponible en su bandeja de Contabilidad en Avance WTG para adjuntar comprobante de transferencia y acreditar el saldo en la billetera del trabajador.")
 }
 
 fun countPendingExpenseTabBadges(
@@ -806,9 +1046,21 @@ fun countPendingExpenseTabBadges(
   val isFin = settings.isFinanceHead(clean)
   val isAcc = settings.isAccountingHead(clean)
 
-  val pendingAuths = deduplicateExpenseAuthorizations(authorizations).count {
-    it.approverEmail.equals(clean, ignoreCase = true) &&
-      it.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE
+  val pendingAuths = deduplicateExpenseAuthorizations(authorizations).count { a ->
+    val isSupPend = a.approverEmail.equals(clean, ignoreCase = true) &&
+      a.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE
+    val isAccStage5 = isAcc && a.resolvedStatus == ExpenseAuthorizationStatus.APROBADA &&
+      (a.accountingStatus.isBlank() || a.accountingStatus.equals("PENDIENTE_CONTABILIDAD", ignoreCase = true))
+    val isAccArchive = isAcc && a.isFinanceApproved &&
+      !a.accountingArchiveStatus.equals("ARCHIVADA_CERRADA", ignoreCase = true) &&
+      !a.returnStatus.equals("PENDIENTE_TRABAJADOR", ignoreCase = true)
+    val isFinStage6 = isFin && a.isAccountingApproved &&
+      (a.financeStatus.isBlank() || a.financeStatus.equals("PENDIENTE_FINANZAS", ignoreCase = true))
+    val isFinReturnVal = isFin && a.returnStatus.equals("DEVOLUCION_ENVIADA", ignoreCase = true)
+    val isWorkerReturn = a.requesterEmail.equals(clean, ignoreCase = true) &&
+      a.settlementType.equals("DEVOLUCION", ignoreCase = true) &&
+      a.returnStatus.equals("PENDIENTE_TRABAJADOR", ignoreCase = true)
+    isSupPend || isAccStage5 || isAccArchive || isFinStage6 || isFinReturnVal || isWorkerReturn
   }
   val advanceActionCount = advances.count { adv ->
     val st = adv.resolvedStatus
@@ -879,6 +1131,12 @@ data class OutboxPhotoEntry(
   val sizeBytes: Long,
 )
 
+data class OutboxPdfEntry(
+  val fileName: String,
+  val localPath: String,
+  val sizeBytes: Long,
+)
+
 data class OutboxDispatchItem(
   val idRendicion: String,
   val docType: String = "RENDICION",
@@ -895,6 +1153,7 @@ data class OutboxDispatchItem(
   val excelFileName: String = "",
   val excelPath: String = "",
   val excelSizeBytes: Long = 0L,
+  val pdfs: List<OutboxPdfEntry> = emptyList(),
   val fotos: List<OutboxPhotoEntry> = emptyList(),
   val estado: EmailDispatchStatus = EmailDispatchStatus.EN_COLA,
   val errorMessage: String = "",

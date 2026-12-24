@@ -1,5 +1,10 @@
 package com.example.ui
 
+import android.graphics.BitmapFactory
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,11 +32,14 @@ import androidx.compose.material.icons.rounded.AddCard
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -50,29 +58,36 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.export.ExpensePhotoHelper
 import com.example.model.AdminTier
+import com.example.model.AdvanceEligibilityResult
 import com.example.model.CollaboratorRole
 import com.example.model.ExpenseAdvanceRequest
 import com.example.model.ExpenseAdvanceStatus
+import com.example.model.ExpenseAuthorizationRequest
 import com.example.model.ExpenseSuperiorCandidate
 import com.example.model.ExpenseWallet
 import com.example.model.ExpenseWalletTransaction
 import com.example.model.ExpenseWalletTransactionType
 import com.example.model.Project
 import com.example.model.UserExpenseProfile
-import com.example.model.WorkspaceAdminsConfig
 import com.example.model.WorkerProfile
+import com.example.model.WorkspaceAdminsConfig
+import com.example.model.WorkspaceExpenseSettings
 import com.example.model.formatClpCurrency
 import com.example.model.formatIsoDateToDashDdMmYyyy
 import com.example.model.resolveExpenseSuperiorCandidates
@@ -82,11 +97,20 @@ import com.example.ui.components.parseClpInputAmount
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ExpenseWalletHeroCard(
   wallet: ExpenseWallet,
   inTransitCount: Int,
+  advanceEligibility: AdvanceEligibilityResult = AdvanceEligibilityResult(
+    allowed = true,
+    unsettledAdvanceCount = 0,
+    pendingReturnCount = 0,
+    reasons = emptyList(),
+  ),
   onRequestAdvance: () -> Unit,
   onOpenLedger: () -> Unit,
   modifier: Modifier = Modifier,
@@ -142,7 +166,7 @@ fun ExpenseWalletHeroCard(
               color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
             Text(
-              text = "Se descuenta solo al aprobarse una rendición",
+              text = "Se descuenta únicamente cuando Finanzas aprueba la rendición (Etapa 6)",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
             )
@@ -184,12 +208,42 @@ fun ExpenseWalletHeroCard(
         }
       }
 
+      if (!advanceEligibility.allowed) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.errorContainer,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("expense_wallet_section12_block_banner"),
+        ) {
+          Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.WarningAmber,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onErrorContainer,
+              modifier = Modifier.size(18.dp),
+            )
+            Text(
+              text = "Nuevos anticipos bloqueados (Sección 12): ${advanceEligibility.reasonText}",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+          }
+        }
+      }
+
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         Button(
           onClick = onRequestAdvance,
+          enabled = advanceEligibility.allowed,
           modifier = Modifier
             .weight(1f)
             .height(48.dp)
@@ -212,6 +266,320 @@ fun ExpenseWalletHeroCard(
       }
     }
   }
+}
+
+@Composable
+fun WorkerPendingReturnsSection(
+  pendingReturns: List<ExpenseAuthorizationRequest>,
+  onOpenReturnDialog: (ExpenseAuthorizationRequest) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  if (pendingReturns.isEmpty()) return
+  Column(
+    modifier = modifier.fillMaxWidth(),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Text(
+      text = "Devoluciones de saldo pendientes (${pendingReturns.size})",
+      style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+      color = Color(0xFFB45309),
+    )
+    pendingReturns.forEach { auth ->
+      Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF3C7)),
+        border = BorderStroke(1.dp, Color(0xFFD97706)),
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("worker_pending_return_card_${auth.id}"),
+      ) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(14.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Devolución solicitada por Finanzas",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = Color(0xFF92400E),
+              )
+              Text(
+                text = listOfNotNull(
+                  auth.rendicionNumber.takeIf { it.isNotBlank() },
+                  auth.projectName.ifBlank { "Sin proyecto" },
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF78350F),
+              )
+            }
+            Text(
+              text = formatClpCurrency(auth.settlementAmount),
+              style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+              color = Color(0xFF92400E),
+            )
+          }
+          if (auth.financeComment.isNotBlank()) {
+            Text(
+              text = "Nota Finanzas: ${auth.financeComment}",
+              style = MaterialTheme.typography.bodySmall,
+              color = Color(0xFF78350F),
+            )
+          }
+          Button(
+            onClick = { onOpenReturnDialog(auth) },
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("worker_return_open_btn_${auth.id}"),
+          ) {
+            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Firmar y subir comprobante")
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+fun WorkerReturnProofDialog(
+  authorization: ExpenseAuthorizationRequest,
+  savedSignatureDataUrl: String,
+  isSaving: Boolean,
+  onDismiss: () -> Unit,
+  onSubmit: (workerSignatureDataUrl: String, returnReceiptDataUrl: String, comment: String) -> Unit,
+) {
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+  var signatureDataUrl by remember(authorization.id, savedSignatureDataUrl) {
+    mutableStateOf(savedSignatureDataUrl)
+  }
+  var returnReceiptDataUrl by remember(authorization.id) { mutableStateOf("") }
+  var comment by remember(authorization.id) { mutableStateOf("") }
+  var showSignaturePad by remember { mutableStateOf(false) }
+  var isEncodingReceipt by remember { mutableStateOf(false) }
+
+  val sigBitmap = remember(signatureDataUrl) { decodeSignatureDataUrlToImageBitmap(signatureDataUrl) }
+  val receiptBitmap = remember(returnReceiptDataUrl) {
+    val bytes = ExpensePhotoHelper.decodeDataUrlImageBytes(returnReceiptDataUrl) ?: return@remember null
+    runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+  }
+
+  val pickReceiptLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) {
+      isEncodingReceipt = true
+      scope.launch {
+        val result = withContext(Dispatchers.IO) {
+          ExpensePhotoHelper.encodeProofUriToDataUrl(context, uri)
+        }
+        isEncodingReceipt = false
+        result.onSuccess { encoded ->
+          returnReceiptDataUrl = encoded
+        }.onFailure { err ->
+          Toast.makeText(
+            context,
+            err.localizedMessage ?: "No se pudo comprimir el comprobante",
+            Toast.LENGTH_LONG,
+          ).show()
+        }
+      }
+    }
+  }
+
+  val canSubmit = !isSaving && !isEncodingReceipt && sigBitmap != null && returnReceiptDataUrl.isNotBlank()
+
+  if (showSignaturePad) {
+    SignaturePadDialog(
+      titleText = "Firma de devolución · ADM-PR-02",
+      subtitleText = "Esta firma se incluirá en el PDF oficial de devolución de saldo.",
+      confirmButtonText = "Usar firma",
+      onDismiss = { showSignaturePad = false },
+      onSaveSignature = { newSig ->
+        signatureDataUrl = newSig
+        showSignaturePad = false
+      },
+    )
+  }
+
+  AlertDialog(
+    onDismissRequest = { if (!isSaving) onDismiss() },
+    title = {
+      Text(
+        text = "Devolución de saldo · Etapa 7",
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+      )
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = Color(0xFFFEF3C7),
+          border = BorderStroke(1.dp, Color(0xFFD97706)),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+          ) {
+            Text(
+              text = "Monto a devolver: ${formatClpCurrency(authorization.settlementAmount)}",
+              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+              color = Color(0xFF92400E),
+            )
+            Text(
+              text = listOfNotNull(
+                authorization.rendicionNumber.takeIf { it.isNotBlank() },
+                authorization.projectName.ifBlank { "Sin proyecto" },
+              ).joinToString(" · "),
+              style = MaterialTheme.typography.bodySmall,
+              color = Color(0xFF78350F),
+            )
+            Text(
+              text = "Total rendido: ${formatClpCurrency(authorization.totalAmount)} · Anticipo: ${formatClpCurrency(authorization.advanceAmountSnapshot)}",
+              style = MaterialTheme.typography.labelSmall,
+              color = Color(0xFF78350F),
+            )
+          }
+        }
+
+        Text(
+          text = "1. Tu firma de devolución (obligatoria)",
+          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+        )
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+          color = Color.White,
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(78.dp),
+        ) {
+          Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (sigBitmap != null) {
+              Image(
+                bitmap = sigBitmap,
+                contentDescription = "Firma de devolución del trabajador",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                  .fillMaxSize()
+                  .padding(6.dp),
+              )
+            } else {
+              Text(
+                text = "Falta firma del trabajador",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF64748B),
+              )
+            }
+          }
+        }
+        OutlinedButton(
+          onClick = { showSignaturePad = true },
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("worker_return_draw_sig_btn"),
+        ) {
+          Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(if (sigBitmap == null) "Dibujar firma" else "Cambiar firma")
+        }
+
+        Text(
+          text = "2. Comprobante de transferencia (obligatorio)",
+          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+        )
+        if (receiptBitmap != null) {
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(140.dp),
+          ) {
+            Image(
+              bitmap = receiptBitmap,
+              contentDescription = "Comprobante de transferencia adjunto",
+              contentScale = ContentScale.Fit,
+              modifier = Modifier
+                .fillMaxSize()
+                .padding(6.dp),
+            )
+          }
+        }
+        FilledTonalButton(
+          onClick = {
+            pickReceiptLauncher.launch(
+              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+            )
+          },
+          enabled = !isEncodingReceipt && !isSaving,
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("worker_return_pick_receipt_btn"),
+        ) {
+          Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            when {
+              isEncodingReceipt -> "Comprimiendo comprobante..."
+              returnReceiptDataUrl.isNotBlank() -> "Cambiar comprobante"
+              else -> "Subir comprobante de transferencia"
+            },
+          )
+        }
+
+        OutlinedTextField(
+          value = comment,
+          onValueChange = { comment = it.take(300) },
+          label = { Text("Nota / referencia transferencia (opcional)") },
+          minLines = 2,
+          maxLines = 3,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("worker_return_comment_input"),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onSubmit(signatureDataUrl, returnReceiptDataUrl, comment.trim()) },
+        enabled = canSubmit,
+        modifier = Modifier
+          .height(48.dp)
+          .testTag("worker_return_submit_btn"),
+      ) {
+        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Enviar devolución")
+      }
+    },
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        enabled = !isSaving,
+        modifier = Modifier.height(48.dp),
+      ) {
+        Text("Cancelar")
+      }
+    },
+  )
 }
 
 @Composable
@@ -347,7 +715,7 @@ fun WalletTransactionsLedgerDialog(
         }
         if (transactions.isEmpty()) {
           Text(
-            text = "Aún no hay movimientos registrados. Cuando Contabilidad apruebe un anticipo o un supervisor apruebe una rendición verás el detalle aquí.",
+            text = "Aún no hay movimientos registrados. Cuando Contabilidad acredite un anticipo o Finanzas apruebe una rendición (Etapa 6) verás el detalle aquí.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -427,6 +795,13 @@ fun AdvanceRequestFormDialog(
   activeProjects: List<Project>,
   workerProfiles: List<WorkerProfile>,
   workspaceAdminsConfig: WorkspaceAdminsConfig?,
+  expenseSettings: WorkspaceExpenseSettings = WorkspaceExpenseSettings(),
+  advanceEligibility: AdvanceEligibilityResult = AdvanceEligibilityResult(
+    allowed = true,
+    unsettledAdvanceCount = 0,
+    pendingReturnCount = 0,
+    reasons = emptyList(),
+  ),
   userExpenseProfile: UserExpenseProfile,
   userEmail: String,
   userUid: String,
@@ -496,6 +871,7 @@ fun AdvanceRequestFormDialog(
     activeProjects,
     workerProfiles,
     workspaceAdminsConfig,
+    expenseSettings,
   ) {
     resolveExpenseSuperiorCandidates(
       currentUserEmail = userEmail,
@@ -507,6 +883,7 @@ fun AdvanceRequestFormDialog(
       allProjects = activeProjects,
       workerProfiles = workerProfiles,
       workspaceAdminsConfig = workspaceAdminsConfig,
+      expenseSettings = expenseSettings,
     )
   }
   var selectedApproverEmail by remember(initialAdvance, superiorResolution.candidates) {
@@ -520,9 +897,11 @@ fun AdvanceRequestFormDialog(
     it.email.equals(selectedApproverEmail, ignoreCase = true)
   } ?: superiorResolution.candidates.firstOrNull()
 
+  val isBlockedNewAdvance = initialAdvance == null && !advanceEligibility.allowed
   val parsedAmount = parseClpInputAmount(amountText)
   val sigBitmap = remember(signatureDataUrl) { decodeSignatureDataUrlToImageBitmap(signatureDataUrl) }
   val canSubmit = !isSaving &&
+    !isBlockedNewAdvance &&
     parsedAmount > 0.0 &&
     reason.trim().isNotBlank() &&
     projectName.trim().isNotBlank() &&
@@ -564,6 +943,22 @@ fun AdvanceRequestFormDialog(
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
+        if (isBlockedNewAdvance) {
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.errorContainer,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("advance_section12_block_banner"),
+          ) {
+            Text(
+              text = "No es posible solicitar nuevos anticipos (Sección 12 ADM-PR-02): ${advanceEligibility.reasonText}",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onErrorContainer,
+              modifier = Modifier.padding(10.dp),
+            )
+          }
+        }
         if (initialAdvance?.rejectionComment?.isNotBlank() == true) {
           Surface(
             shape = RoundedCornerShape(12.dp),
@@ -834,7 +1229,7 @@ fun AdvanceStatusStepper(advance: ExpenseAdvanceRequest) {
 fun WorkerAdvanceCard(
   advance: ExpenseAdvanceRequest,
   onEditResubmit: (ExpenseAdvanceRequest) -> Unit,
-  onExportExcel: (ExpenseAdvanceRequest) -> Unit,
+  onExportPdf: (ExpenseAdvanceRequest) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val st = advance.resolvedStatus
@@ -882,6 +1277,15 @@ fun WorkerAdvanceCard(
 
       AdvanceStatusStepper(advance)
 
+      if (advance.hasTransferReceipt) {
+        Text(
+          text = "Comprobante transferencia adjunto" +
+            (advance.transferDateIso.takeIf { it.isNotBlank() }?.let { " (${formatIsoDateToDashDdMmYyyy(it)})" } ?: ""),
+          style = MaterialTheme.typography.labelSmall,
+          color = Color(0xFF059669),
+        )
+      }
+
       if (st.isRejected && advance.rejectionComment.isNotBlank()) {
         Surface(
           shape = RoundedCornerShape(10.dp),
@@ -915,15 +1319,15 @@ fun WorkerAdvanceCard(
           }
         }
         OutlinedButton(
-          onClick = { onExportExcel(advance) },
+          onClick = { onExportPdf(advance) },
           modifier = Modifier
             .weight(1f)
             .height(48.dp)
-            .testTag("worker_advance_excel_${advance.id}"),
+            .testTag("worker_advance_pdf_${advance.id}"),
         ) {
-          Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+          Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(modifier = Modifier.width(6.dp))
-          Text("Excel firmas")
+          Text("PDF ADM-FO-06")
         }
       }
     }
@@ -1009,7 +1413,7 @@ fun WalletAutoApplyCard(
           )
         }
         Text(
-          text = "El descuento de tu billetera se ejecuta únicamente cuando el superior aprueba esta rendición.",
+          text = "El descuento de tu billetera se ejecuta únicamente cuando Finanzas aprueba la rendición (Etapa 6 ADM-PR-02).",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

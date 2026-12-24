@@ -314,3 +314,249 @@ test('Demo Mode (TEST- prefix / isDemo:true) prefixes [PRUEBA DEMO], adds amber 
   assert.equal(db.store.get('expenseAdvances/demo_adv_1').status, 'APROBADA_SUPERVISOR_POR_ENVIAR');
 });
 
+test('Renders real amounts, period, advance, difference, and items in Demo and Real RENDICION emails (canonical English & Spanish alias resumen)', async () => {
+  const sendAndCaptureHtml = async (idRendicion, docType, resumen) => {
+    const db = createMemoryFirestore();
+    let captured = null;
+    const h = createSendRendicionHandler({
+      resendApiKey: 're_test',
+      resendFrom: 'CORE-TEC Rendiciones <rendiciones@wind-farm-core-tec.cl>',
+      serverTimestamp: () => 'SERVER_TS',
+      getAdminServices: () => ({
+        db,
+        auth: { verifyIdToken: async () => ({ uid: 'plat1', email: 'platinum@core-tec.cl', email_verified: true }) },
+        bucket: null,
+      }),
+      createResendClient: () => ({
+        emails: {
+          send: async (payload) => {
+            captured = payload;
+            return { data: { id: 're_amt_1' } };
+          },
+        },
+      }),
+    });
+    const res = createMockRes();
+    await h(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer valid_tok' },
+        body: {
+          idRendicion,
+          docType,
+          isDemo: true,
+          correoDestino: 'platinum@core-tec.cl',
+          correoTrabajador: 'platinum@core-tec.cl',
+          nombreTrabajador: 'Victor Hugo',
+          proyecto: 'Cururos Polipasto 2026',
+          resumen,
+          excel: {
+            fileName: 'Demo.xlsx',
+            contentBase64: Buffer.from('PK_DEMO').toString('base64'),
+          },
+          fotos: [],
+        },
+      },
+      res
+    );
+    assert.equal(res.statusCode, 200);
+    return captured.html;
+  };
+
+  // 1. Canonical English resumen
+  const htmlCanonical = await sendAndCaptureHtml('TEST-REND-20261224-ENG1', 'RENDICION', {
+    totalAmount: 110000,
+    itemCount: 2,
+    advanceAmount: 150000,
+    differenceAmount: 40000,
+    differenceLabel: 'Saldo a favor empresa / billetera',
+    periodFrom: '2026-12-20',
+    periodTo: '2026-12-24',
+    customMessage: 'Adjunto rendición aprobada con 3 firmas.',
+    items: [
+      { itemNumber: 1, date: '2026-12-20', provider: 'Copec', documentType: 'Boleta', amount: 65000 },
+      { itemNumber: 2, date: '2026-12-24', provider: 'Restaurant Ruta 5', documentType: 'Boleta', amount: 45000 },
+    ],
+  });
+  assert.match(htmlCanonical, /\$110\.000/);
+  assert.match(htmlCanonical, /2 doc\./);
+  assert.match(htmlCanonical, /\$150\.000/);
+  assert.match(htmlCanonical, /\$40\.000/);
+  assert.match(htmlCanonical, /2026-12-20/);
+  assert.match(htmlCanonical, /2026-12-24/);
+  assert.match(htmlCanonical, /Copec/);
+  assert.match(htmlCanonical, /Adjunto rendición aprobada con 3 firmas\./);
+  assert.doesNotMatch(htmlCanonical, /\$0 \(0 doc\.\)/);
+
+  // 2. Legacy Spanish resumen aliases (defensive compatibility)
+  const htmlSpanish = await sendAndCaptureHtml('TEST-REND-20261224-ESP1', 'RENDICION', {
+    montoTotal: 110000,
+    cantidadDocumentos: 2,
+    anticipoAplicado: 150000,
+    detalle: 'Rendición demo con alias en español',
+    items: [
+      { itemNumber: 1, date: '2026-12-21', provider: 'Shell', documentType: 'Factura', amount: 110000 },
+    ],
+  });
+  assert.match(htmlSpanish, /\$110\.000/);
+  assert.match(htmlSpanish, /2 doc\./);
+  assert.match(htmlSpanish, /\$150\.000/);
+  assert.match(htmlSpanish, /2026-12-21/);
+  assert.match(htmlSpanish, /Rendición demo con alias en español/);
+
+  // 3. ANTICIPO with Spanish montoTotal / motivo / fechaSolicitud aliases
+  const htmlAdvSpanish = await sendAndCaptureHtml('TEST-ANT-20261224-ESP1', 'ANTICIPO', {
+    montoTotal: 250000,
+    motivo: 'Viáticos terreno Cururos',
+    fechaSolicitud: '2026-12-24',
+  });
+  assert.match(htmlAdvSpanish, /\$250\.000/);
+  assert.match(htmlAdvSpanish, /Viáticos terreno Cururos/);
+  assert.match(htmlAdvSpanish, /2026-12-24/);
+});
+
+test('Renders CORE-TEC ADM-FO-04 v02 green header and correlative rendicionNumber badge & row when present', async () => {
+  const db = createMemoryFirestore();
+  let captured = null;
+  const h = createSendRendicionHandler({
+    resendApiKey: 're_test',
+    resendFrom: 'CORE-TEC Rendiciones <rendiciones@wind-farm-core-tec.cl>',
+    serverTimestamp: () => 'SERVER_TS',
+    getAdminServices: () => ({
+      db,
+      auth: { verifyIdToken: async () => ({ uid: 'acc1', email: 'jocelyn.nunez@core-tec.cl', email_verified: true }) },
+      bucket: null,
+    }),
+    createResendClient: () => ({
+      emails: {
+        send: async (payload) => {
+          captured = payload;
+          return { data: { id: 're_ren_001' } };
+        },
+      },
+    }),
+  });
+  const res = createMockRes();
+  await h(
+    {
+      method: 'POST',
+      headers: { authorization: 'Bearer valid_tok' },
+      body: {
+        idRendicion: 'REND-20261224-RN01',
+        docType: 'RENDICION',
+        correoDestino: 'jocelyn.nunez@core-tec.cl',
+        correoTrabajador: 'ana@core-tec.cl',
+        nombreTrabajador: 'Ana Muñoz',
+        proyecto: 'Parque Cururos',
+        resumen: {
+          rendicionNumber: 'REN-2026-001',
+          totalAmount: 45000,
+          itemCount: 1,
+          advanceAmount: 100000,
+          differenceAmount: -55000,
+        },
+        excel: {
+          fileName: 'ADM-FO-04_REN-2026-001_Ana.xlsx',
+          contentBase64: Buffer.from('PK_V02').toString('base64'),
+        },
+        fotos: [],
+      },
+    },
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.match(captured.html, /#2E6B3E/);
+  assert.match(captured.html, /ADM-FO-04 v02/);
+  assert.match(captured.html, /N° REN-2026-001/);
+  assert.match(captured.html, /N° de rendición:/);
+});
+
+test('Supports PDF-only package (pdfs array without excel), renders D.J. badge, and preserves primary PDFs directly when >= 18MB', async () => {
+  const db = createMemoryFirestore();
+  let captured = null;
+  const hugeDocsSize = RESEND_ATTACHMENT_LIMIT_BYTES + 2048;
+  const h = createSendRendicionHandler({
+    resendApiKey: 're_test',
+    resendFrom: 'CORE-TEC Rendiciones <rendiciones@wind-farm-core-tec.cl>',
+    serverTimestamp: () => 'SERVER_TS',
+    getAdminServices: () => ({
+      db,
+      auth: { verifyIdToken: async () => ({ uid: 'acc1', email: 'contabilidad@core-tec.cl', email_verified: true }) },
+      bucket: null,
+    }),
+    createResendClient: () => ({
+      emails: {
+        send: async (payload) => {
+          captured = payload;
+          return { data: { id: 're_pdf_pack_1' } };
+        },
+      },
+    }),
+  });
+
+  const res = createMockRes();
+  await h(
+    {
+      method: 'POST',
+      headers: { authorization: 'Bearer valid_tok' },
+      body: {
+        idRendicion: 'REND-20261224-PDF1',
+        docType: 'RENDICION',
+        rendicionStage: 'accounting_archive',
+        correoDestino: 'contabilidad@core-tec.cl',
+        correoTrabajador: 'ana@core-tec.cl',
+        nombreTrabajador: 'Ana Muñoz',
+        proyecto: 'Cururos',
+        resumen: {
+          rendicionNumber: 'REN-2026-005',
+          totalAmount: 55000,
+          itemCount: 1,
+          advanceAmount: 40000,
+          items: [
+            {
+              itemNumber: 1,
+              date: '2026-12-24',
+              provider: 'Peaje Troncal',
+              documentType: 'Sin boleta',
+              isSwornDeclaration: true,
+              amount: 55000,
+            },
+          ],
+        },
+        pdfs: [
+          {
+            fileName: 'Rendicion_Ana_2026-12_firmas.pdf',
+            contentBase64: Buffer.from('%PDF-1.4-FIRMAS').toString('base64'),
+            sizeBytes: 15,
+          },
+          {
+            fileName: 'Rendicion_Ana_2026-12_reembolso.pdf',
+            contentBase64: Buffer.from('%PDF-1.4-REEMBOLSO').toString('base64'),
+            sizeBytes: 18,
+          },
+          {
+            fileName: 'Rendicion_Ana_2026-12_documentos.pdf',
+            downloadUrl: 'https://storage.example/Rendicion_Ana_2026-12_documentos.pdf',
+            sizeBytes: hugeDocsSize,
+          },
+        ],
+        fotos: [],
+      },
+    },
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.attachmentMode, 'STORAGE_LINKS');
+  assert.match(captured.subject, /REN-2026-005/);
+  assert.match(captured.subject, /Archivo y cierre/);
+  assert.equal(captured.attachments.length, 2);
+  assert.equal(captured.attachments[0].filename, 'Rendicion_Ana_2026-12_firmas.pdf');
+  assert.equal(captured.attachments[1].filename, 'Rendicion_Ana_2026-12_reembolso.pdf');
+  assert.match(captured.html, /Sin boleta · D\.J\./);
+  assert.match(captured.html, /https:\/\/storage\.example\/Rendicion_Ana_2026-12_documentos\.pdf/);
+});
+
+
+
+

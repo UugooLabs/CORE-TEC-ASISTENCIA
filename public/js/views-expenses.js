@@ -3,15 +3,19 @@ import {
   EXPENSE_DOCUMENT_TYPES,
   buildExpenseReportEmailBody,
   buildExpenseReportEmailSubject,
+  checkAdvanceEligibility,
   computeExpenseReportTotals,
   computeWalletApplication,
   currentTodayDateKey,
   deduplicateExpenseAuthorizations,
   formatClpCurrency,
   formatIsoDateToDashDdMmYyyy,
+  isAccountingConformingStatus,
   isAccountingHeadUser,
+  isExpenseItemOutOfCycle,
   isExpenseSectionVisibleForUser,
   isFinanceHeadUser,
+  isOwnerHeadUser,
   normalizeEmail,
   normalizeExpenseReport,
   normalizeExpenseReportItem,
@@ -32,32 +36,39 @@ import {
   saveExpenseReport,
   saveUserExpenseProfile,
   sendExpenseAuthorizationRequest,
+  submitAuthorizationReturnProof,
   updateWorkspaceExpenseSettings,
+  validateAuthorizationReturnAndSendToArchive,
 } from './repository.js';
+import { buildRendicionPdfPackage } from './expense-pdf.js';
 import {
-  buildExpenseReportExcelFile,
-  defaultExpenseReportFileName,
-} from './expense-report-excel.js';
-import { buildExpenseAdvanceExcelFile } from './expense-advance-excel.js';
-import {
+  buildAuthPdfPackage,
+  exportAdvancePdfBundle,
+  openAccountingArchiveModal,
+  openAccountingRendicionReviewModal,
   openAdvanceRequestModal,
   openAdvanceReviewModal,
   openDirectSendAdvanceModal,
+  openFinanceRendicionReviewModal,
   openWalletLedgerModal,
   renderAccountingTrayHtml,
   renderChainRejectionBannersHtml,
   renderFinanceTrayHtml,
   renderMyAdvancesListHtml,
+  renderRendicionLifecycleChipsHtml,
   renderSupervisorAdvanceTrayHtml,
   renderWalletHeroCardHtml,
+  shareOrDownloadPdfBundles,
 } from './views-expense-advances.js';
 import {
   OFFLINE_SAVED_NOTICE,
+  compressProofFileToDataUrl,
   enqueueDispatchItem,
   generateUniqueDispatchId,
   idbGetAllOutboxItems,
   renderDispatchStatusHtml,
   resolveEffectiveDispatchDisplay,
+  stampCorrelativeCornerBadgeOnCanvas,
 } from './outbox-dispatch.js';
 import {
   renderExpenseDemoSandboxHtml,
@@ -402,66 +413,22 @@ async function stampReceiptPhotoCornerBadge(file, itemNumber, reportSlug = '') {
   let previewUrl = '';
   let imageBase64 = '';
   try {
-    const scale = Math.min(
-      1,
-      1200 / Math.max(1, decoded.width),
-      1600 / Math.max(1, decoded.height)
-    );
-    const w = Math.max(240, Math.round(decoded.width * scale));
-    const h = Math.max(240, Math.round(decoded.height * scale));
+    const safeW = Math.max(1, decoded.width || 800);
+    const safeH = Math.max(1, decoded.height || 600);
+    const scale = Math.min(1, 1600 / Math.max(safeW, safeH));
+    const w = Math.max(1, Math.round(safeW * scale));
+    const h = Math.max(1, Math.round(safeH * scale));
 
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, w, h);
     decoded.draw(ctx, w, h);
 
-    // Stamp upper-right correlative badge "#N"
-    const minDim = Math.max(240, Math.min(w, h));
-    const label = `#${safeNumber}`;
-    const fontPx = Math.max(32, Math.min(110, Math.round(minDim * 0.072)));
-    ctx.font = `800 ${fontPx}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
-    const textMetrics = ctx.measureText(label);
-    const padX = fontPx * 0.55;
-    const padY = fontPx * 0.30;
-    const margin = Math.max(14, Math.min(44, minDim * 0.03));
-    const badgeW = textMetrics.width + padX * 2;
-    const badgeH = fontPx * 1.15 + padY * 2;
-    const left = Math.max(margin, w - margin - badgeW);
-    const top = margin;
-    const radius = badgeH * 0.32;
-
-    const drawRounded = (x, y, rw, rh, r) => {
-      ctx.beginPath();
-      ctx.moveTo(x + r, y);
-      ctx.lineTo(x + rw - r, y);
-      ctx.quadraticCurveTo(x + rw, y, x + rw, y + r);
-      ctx.lineTo(x + rw, y + rh - r);
-      ctx.quadraticCurveTo(x + rw, y + rh, x + rw - r, y + rh);
-      ctx.lineTo(x + r, y + rh);
-      ctx.quadraticCurveTo(x, y + rh, x, y + rh - r);
-      ctx.lineTo(x, y + r);
-      ctx.quadraticCurveTo(x, y, x + r, y);
-      ctx.closePath();
-    };
-
-    const shadowOff = Math.max(3, fontPx * 0.08);
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.38)';
-    drawRounded(left + shadowOff, top + shadowOff, badgeW, badgeH, radius);
-    ctx.fill();
-
-    ctx.fillStyle = '#1B365D';
-    drawRounded(left, top, badgeW, badgeH, radius);
-    ctx.fill();
-
-    ctx.lineWidth = Math.max(3, fontPx * 0.075);
-    ctx.strokeStyle = '#FFFFFF';
-    drawRounded(left, top, badgeW, badgeH, radius);
-    ctx.stroke();
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(label, left + padX, top + badgeH / 2 + fontPx * 0.04);
+    // Stamp upper-right correlative badge "#N" safely for portrait, landscape, square & panoramic images
+    stampCorrelativeCornerBadgeOnCanvas(ctx, w, h, safeNumber);
 
     blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.72));
     if (!blob) throw new Error('No se pudo generar el comprobante etiquetado.');
@@ -673,6 +640,7 @@ export function renderExpenseReportsView(state) {
   const ios = isIosDevice();
   const isFinanceHead = isFinanceHeadUser(settings, selfEmail);
   const isAccountingHead = isAccountingHeadUser(settings, selfEmail);
+  const isOwnerHead = isOwnerHeadUser(settings, selfEmail);
   const isSectionVisibleForSelf = isExpenseSectionVisibleForUser(settings, selfEmail);
   const isRootNavTab = state.activeTab === 'expenses';
 
@@ -688,6 +656,12 @@ export function renderExpenseReportsView(state) {
 
   const mySubmittedAdvances = advances.filter(
     (a) => a.requesterUid === selfUid || normalizeEmail(a.requesterEmail) === selfEmail
+  );
+  const myPendingReturnAuths = authorizations.filter(
+    (a) =>
+      (a.requesterUid === selfUid || normalizeEmail(a.requesterEmail) === selfEmail) &&
+      a.settlementType === 'DEVOLUCION' &&
+      a.returnStatus === 'PENDIENTE_TRABAJADOR'
   );
   const incomingSupervisorAdvances = advances.filter(
     (a) => normalizeEmail(a.approverEmail) === selfEmail
@@ -705,6 +679,16 @@ export function renderExpenseReportsView(state) {
           ].includes(a.status)
         )
       : [];
+  const financeTrayRendiciones =
+    isFinanceHead || isPlatinum
+      ? authorizations.filter(
+          (a) =>
+            a.status === 'APROBADA' &&
+            (isAccountingConformingStatus(a.accountingStatus) ||
+              Boolean(a.financeStatus) ||
+              a.returnStatus === 'DEVOLUCION_ENVIADA')
+        )
+      : [];
   const accountingTrayAdvances =
     isAccountingHead || isPlatinum
       ? advances.filter((a) =>
@@ -715,6 +699,30 @@ export function renderExpenseReportsView(state) {
           ].includes(a.status)
         )
       : [];
+  const accountingTrayRendiciones =
+    isAccountingHead || isPlatinum
+      ? authorizations
+          .filter((a) => a.status === 'APROBADA')
+          .sort((a, b) => {
+            const aPend =
+              !a.rendicionNumber &&
+              !isAccountingConformingStatus(a.accountingStatus) &&
+              a.accountingStatus !== 'RECHAZADA_CONTABILIDAD' &&
+              a.accountingStatus !== 'OBSERVADA_CONTABILIDAD'
+                ? 0
+                : 1;
+            const bPend =
+              !b.rendicionNumber &&
+              !isAccountingConformingStatus(b.accountingStatus) &&
+              b.accountingStatus !== 'RECHAZADA_CONTABILIDAD' &&
+              b.accountingStatus !== 'OBSERVADA_CONTABILIDAD'
+                ? 0
+                : 1;
+            if (aPend !== bPend) return aPend - bPend;
+            return Math.max(b.accountingApprovedAtMillis || 0, b.resolvedAtMillis || 0, b.requestedAtMillis || 0) -
+              Math.max(a.accountingApprovedAtMillis || 0, a.resolvedAtMillis || 0, a.requestedAtMillis || 0);
+          })
+      : [];
 
   if (!editing) {
     const supPendCount =
@@ -722,13 +730,38 @@ export function renderExpenseReportsView(state) {
       incomingSupervisorAdvances.filter(
         (a) => a.status === 'PENDIENTE_SUPERVISOR' || a.status === 'APROBADA_SUPERVISOR_POR_ENVIAR'
       ).length;
-    const finPendCount = financeTrayAdvances.filter(
-      (a) => a.status === 'ENVIADA_A_FINANZAS' || a.status === 'APROBADA_FINANZAS_POR_ENVIAR'
-    ).length;
-    const accPendCount = accountingTrayAdvances.filter((a) => a.status === 'ENVIADA_A_CONTABILIDAD').length;
+    const finPendCount =
+      financeTrayAdvances.filter(
+        (a) => a.status === 'ENVIADA_A_FINANZAS' || a.status === 'APROBADA_FINANZAS_POR_ENVIAR'
+      ).length +
+      financeTrayRendiciones.filter(
+        (r) =>
+          !r.financeStatus ||
+          r.financeStatus === 'PENDIENTE_FINANZAS' ||
+          r.returnStatus === 'DEVOLUCION_ENVIADA'
+      ).length;
+    const accPendCount =
+      accountingTrayAdvances.filter((a) => a.status === 'ENVIADA_A_CONTABILIDAD').length +
+      accountingTrayRendiciones.filter(
+        (r) =>
+          !r.rendicionNumber &&
+          !isAccountingConformingStatus(r.accountingStatus) &&
+          r.accountingStatus !== 'RECHAZADA_CONTABILIDAD' &&
+          r.accountingStatus !== 'OBSERVADA_CONTABILIDAD'
+      ).length +
+      accountingTrayRendiciones.filter(
+        (r) => r.financeStatus === 'APROBADA_FINANZAS' && r.accountingArchiveStatus === 'PENDIENTE_ARCHIVO'
+      ).length;
     const inTransitCount = mySubmittedAdvances.filter(
       (a) => a.status !== 'CONTABILIZADA_APROBADA'
     ).length;
+    const advanceEligibility = checkAdvanceEligibility({
+      userEmail: selfEmail,
+      userUid: selfUid,
+      advances,
+      authorizations,
+      walletBalance: wallet.balanceClp || 0,
+    });
 
     const tabs = [];
     if (isSectionVisibleForSelf || isPlatinum) {
@@ -802,11 +835,33 @@ export function renderExpenseReportsView(state) {
             : activeSubTab === 'supervisor'
               ? renderSupervisorAdvanceTrayHtml(incomingSupervisorAdvances, incomingAuthorizations, state)
               : activeSubTab === 'finance'
-                ? renderFinanceTrayHtml(financeTrayAdvances, state)
+                ? renderFinanceTrayHtml(financeTrayAdvances, financeTrayRendiciones, state)
                 : activeSubTab === 'accounting'
-                  ? renderAccountingTrayHtml(accountingTrayAdvances)
+                  ? renderAccountingTrayHtml(accountingTrayAdvances, accountingTrayRendiciones)
                   : `
-                  ${renderWalletHeroCardHtml(wallet, inTransitCount)}
+                  ${renderWalletHeroCardHtml(wallet, inTransitCount, advanceEligibility)}
+
+                  ${
+                    myPendingReturnAuths.length > 0
+                      ? `<div class="list-stack">
+                          ${myPendingReturnAuths
+                            .map(
+                              (retAuth) => `
+                              <div class="card exp-section-card" style="border:1.5px solid var(--error);background:rgba(220,38,38,0.06);">
+                                <div class="row-between" style="gap:8px;align-items:flex-start;">
+                                  <div style="min-width:0;flex:1;">
+                                    <div style="font-weight:800;font-size:14px;color:var(--error);">🏦 Devolución de saldo solicitada por Finanzas</div>
+                                    <div style="font-weight:800;font-size:15.5px;margin-top:3px;">${esc(formatClpCurrency(retAuth.settlementAmount || 0))} · ${esc(retAuth.rendicionNumber || retAuth.projectName || 'Rendición')}</div>
+                                    <div class="muted" style="font-size:12px;margin-top:3px;">${esc(retAuth.financeComment || 'Debes transferir el saldo restante a CORE-TEC y adjuntar comprobante + firma.')}</div>
+                                  </div>
+                                </div>
+                                <button type="button" class="btn btn-primary btn-block" style="margin-top:10px;" data-exp-action="submit-worker-return" data-auth-id="${esc(retAuth.id)}">✍️ Firmar y adjuntar comprobante de devolución</button>
+                              </div>`
+                            )
+                            .join('')}
+                        </div>`
+                      : ''
+                  }
 
                   <div class="card exp-section-card">
                     <div class="exp-section-head">
@@ -860,7 +915,7 @@ export function renderExpenseReportsView(state) {
                       ? `<div class="card exp-section-card" style="padding:26px 18px;text-align:center;">
                           <div style="font-size:36px;margin-bottom:8px;">🧾</div>
                           <div style="font-weight:800;font-size:16px;">Aún no tienes rendiciones</div>
-                          <div class="muted" style="font-size:13px;margin-top:6px;">Crea una nueva rendición para descontar gastos contra tu billetera, solicitar V°B°, generar el Excel con firmas y adjuntar tus fotos numeradas.</div>
+                          <div class="muted" style="font-size:13px;margin-top:6px;">Crea una nueva rendición para solicitar V°B°, generar los PDF oficiales ADM-FO-04 con firmas y compilar tus boletas numeradas.</div>
                         </div>`
                       : `<div class="section-header" style="margin:4px 2px 0;">
                            <div class="section-title">Mis rendiciones</div>
@@ -893,8 +948,8 @@ export function renderExpenseReportsView(state) {
                                      <div class="exp-report-body" data-exp-action="open-report" data-report-id="${esc(rep.id)}">
                                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                                          <span style="font-weight:800;font-size:15px;">${esc(title)}</span>
-                                         ${disp.status === 'NONE' ? `<span class="badge badge-amber">Borrador</span>` : ''}
-                                         ${linkedAuth ? authBadgeHtml(linkedAuth.status) : ''}
+                                         ${disp.status === 'NONE' && !linkedAuth ? `<span class="badge badge-amber">Borrador</span>` : ''}
+                                         ${linkedAuth ? `${authBadgeHtml(linkedAuth.status)}${renderRendicionLifecycleChipsHtml(linkedAuth)}` : ''}
                                        </div>
                                        <div class="muted" style="font-size:12px;margin-top:3px;">${esc(metaParts.join(' · '))}</div>
                                        <div class="exp-report-amount">${esc(formatClpCurrency(totals.totalAmount))}</div>
@@ -916,7 +971,8 @@ export function renderExpenseReportsView(state) {
   }
 
   const effectiveAuth = resolveEffectiveAuthorizationForReport(editing, authorizations);
-  const isApprovedAndDebited = effectiveAuth?.status === 'APROBADA' && !!effectiveAuth?.walletDebited;
+  const isApprovedAndDebited =
+    effectiveAuth?.financeStatus === 'APROBADA_FINANZAS' && !!effectiveAuth?.walletDebited;
   const walletBalanceNow = Math.max(0, Number(wallet.balanceClp) || 0);
   const autoAdvanceAmount = isApprovedAndDebited
     ? Math.max(0, Number(editing.advanceAmount) || 0)
@@ -941,6 +997,7 @@ export function renderExpenseReportsView(state) {
     allProjects: activeProjects,
     workerProfiles: state.workerProfiles || [],
     workspaceAdminsConfig: state.workspaceAdmins || null,
+    expenseSettings: settings,
   });
   const chosenSuperiorEmail =
     normalizeEmail(state.expenseSelectedSuperiorEmail || editing.approverEmail || '') ||
@@ -974,7 +1031,11 @@ export function renderExpenseReportsView(state) {
             <div class="exp-hero-kicker">Total rendido</div>
             <div class="exp-hero-amount">${esc(formatClpCurrency(totals.totalAmount))}</div>
           </div>
-          <span class="exp-hero-pill">🧾 ${totals.itemCount} doc(s)</span>
+          <span class="exp-hero-pill">${
+            effectiveAuth?.rendicionNumber || editing.rendicionNumber
+              ? `N° ${esc(effectiveAuth?.rendicionNumber || editing.rendicionNumber)} · `
+              : ''
+          }🧾 ${totals.itemCount} doc(s)</span>
         </div>
         <div class="exp-hero-metrics">
           <div class="exp-hero-metric-box">
@@ -1077,8 +1138,8 @@ export function renderExpenseReportsView(state) {
               <div class="section-title">Boletas y documentos (${editing.items.length})</div>
               <div class="muted" style="font-size:11.5px;">${
                 settings.showDocNumberInForm === false
-                  ? 'N° de documento oculto en formulario (columna D en Excel intacta)'
-                  : 'N° de documento se guarda en columna oculta D del Excel'
+                  ? 'N° de documento oculto en formulario (se conserva en PDF ADM-FO-04)'
+                  : 'N° de documento se incluye en la planilla PDF ADM-FO-04 v02'
               }</div>
             </div>
           </div>
@@ -1090,13 +1151,9 @@ export function renderExpenseReportsView(state) {
             : `<div class="list-stack">
                 ${editing.items
                   .map((it, idx) => {
-                    const meta = [
-                      formatIsoDateToDashDdMmYyyy(it.date),
-                      it.docType,
-                      it.docNumber ? `N° ${it.docNumber}` : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · ');
+                    const outOfCycle = isExpenseItemOutOfCycle(it.date, editing.periodFrom, editing.periodTo);
+                    const isDj = Boolean(it.isSwornDeclaration) || !it.hasReceipt;
+                    const dateFormatted = formatIsoDateToDashDdMmYyyy(it.date);
                     return `
                       <div class="exp-item-card">
                         <div class="exp-item-num">#${idx + 1}</div>
@@ -1104,12 +1161,17 @@ export function renderExpenseReportsView(state) {
                           <div style="font-weight:800;font-size:14px;line-height:1.25;">${esc(
                             it.vendor || it.description || it.docType
                           )}</div>
-                          <div class="muted" style="font-size:11.5px;margin-top:2px;">${esc(meta)}</div>
+                          <div class="muted" style="font-size:11.5px;margin-top:2px;">
+                            <span style="${outOfCycle ? 'color:var(--error);font-weight:800;' : ''}">${esc(dateFormatted)}</span>
+                            ${it.docType ? ` · ${esc(it.docType)}` : ''}
+                            ${it.docNumber ? ` · N° ${esc(it.docNumber)}` : ''}
+                          </div>
                           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:5px;">
                             <span class="badge badge-green">${esc(it.category)}</span>
                             <span class="badge ${it.hasReceipt ? 'badge-oficina' : 'badge-amber'}">${
-                              it.hasReceipt ? 'Con respaldo' : 'Sin respaldo'
+                              isDj ? 'Sin boleta · Decl. Jurada' : 'Con respaldo'
                             }</span>
+                            ${outOfCycle ? `<span class="badge badge-red">Fuera de ciclo</span>` : ''}
                           </div>
                           ${it.description ? `<div style="font-size:12.5px;margin-top:5px;color:var(--text-muted);">${esc(it.description)}</div>` : ''}
                           <div class="exp-item-amount" style="margin-top:6px;">${esc(formatClpCurrency(it.amount))}</div>
@@ -1185,7 +1247,7 @@ export function renderExpenseReportsView(state) {
                 <button type="button" class="btn btn-secondary btn-sm" data-exp-action="open-signature">✍️ Cambiar firma</button>
                 <button type="button" class="btn btn-danger btn-sm" data-exp-action="clear-signature">Quitar firma</button>
               </div>`
-            : `<div class="muted" style="font-size:12.5px;margin-bottom:10px;">Dibuja y guarda tu firma para incrustarla automáticamente en el Excel.</div>
+            : `<div class="muted" style="font-size:12.5px;margin-bottom:10px;">Dibuja y guarda tu firma para incrustarla automáticamente en el PDF ADM-FO-04.</div>
                <button type="button" class="btn btn-tonal btn-block" data-exp-action="open-signature">✍️ Dibujar y guardar firma</button>`
         }
       </div>
@@ -1194,27 +1256,44 @@ export function renderExpenseReportsView(state) {
         <div class="exp-section-head">
           <div class="exp-section-title-group">
             <span class="exp-step-icon">5</span>
-            <div class="section-title">Autorización de superior (V°B°)</div>
+            <div class="section-title">Autorización y flujo ADM-PR-02</div>
           </div>
           ${effectiveAuth ? authBadgeHtml(effectiveAuth.status) : ''}
         </div>
         ${
           effectiveAuth
             ? `<div class="exp-auth-status-box">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                  ${renderRendicionLifecycleChipsHtml(effectiveAuth)}
+                </div>
                 <div style="font-size:13px;font-weight:800;">${esc(
                   effectiveAuth.approverName || effectiveAuth.approverEmail
                 )} <span class="muted" style="font-weight:600;">(${esc(effectiveAuth.approverRole || 'Superior')})</span></div>
                 ${
                   effectiveAuth.resolvedDateIso
-                    ? `<div style="font-size:12px;color:var(--primary);font-weight:700;margin-top:3px;">Fecha autorización: ${esc(
+                    ? `<div style="font-size:12px;color:var(--primary);font-weight:700;margin-top:3px;">Fecha V°B° Supervisor: ${esc(
                         formatIsoDateToDashDdMmYyyy(effectiveAuth.resolvedDateIso)
                       )}</div>`
                     : ''
                 }
                 ${
                   effectiveAuth.resolutionComment
-                    ? `<div style="font-size:12.5px;color:var(--error);font-weight:600;margin-top:4px;">Observación: ${esc(
+                    ? `<div style="font-size:12.5px;color:var(--error);font-weight:600;margin-top:4px;">Obs. Supervisor: ${esc(
                         effectiveAuth.resolutionComment
+                      )}</div>`
+                    : ''
+                }
+                ${
+                  effectiveAuth.accountingComment
+                    ? `<div style="font-size:12px;color:var(--error);font-weight:600;margin-top:3px;">Obs. Contabilidad: ${esc(
+                        effectiveAuth.accountingComment
+                      )}</div>`
+                    : ''
+                }
+                ${
+                  effectiveAuth.financeComment
+                    ? `<div style="font-size:12px;color:var(--error);font-weight:600;margin-top:3px;">Obs. Finanzas: ${esc(
+                        effectiveAuth.financeComment
                       )}</div>`
                     : ''
                 }
@@ -1228,13 +1307,17 @@ export function renderExpenseReportsView(state) {
               </div>`
             : ''
         }
-        ${
-          effectiveAuth?.status === 'APROBADA'
-            ? ''
-            : `
+        ${(() => {
+          const isRejectedOrObserved =
+            effectiveAuth &&
+            (['OBSERVADA', 'RECHAZADA'].includes(String(effectiveAuth.status || '').toUpperCase()) ||
+              ['OBSERVADA_CONTABILIDAD', 'RECHAZADA_CONTABILIDAD'].includes(String(effectiveAuth.accountingStatus || '').toUpperCase()) ||
+              ['OBSERVADA_FINANZAS', 'RECHAZADA_FINANZAS'].includes(String(effectiveAuth.financeStatus || '').toUpperCase()));
+          if (effectiveAuth?.status === 'APROBADA' && !isRejectedOrObserved) return '';
+          return `
                 ${
                   superiorResolution.usedAdminFallback && superiorResolution.candidates.length > 0
-                    ? `<div class="muted" style="font-size:11.5px;margin-bottom:8px;">Este proyecto no tiene Supervisor asignado; se muestran Administrativos disponibles como respaldo.</div>`
+                    ? `<div class="muted" style="font-size:11.5px;margin-bottom:8px;">Este proyecto no tiene Supervisor asignado; se muestran Encargados de Operaciones disponibles.</div>`
                     : ''
                 }
                 ${
@@ -1242,8 +1325,8 @@ export function renderExpenseReportsView(state) {
                     ? `<div class="muted" style="font-size:12.5px;">No hay otros superiores disponibles para seleccionar (no puedes seleccionarte a ti mismo).</div>`
                     : `<div class="muted" style="font-size:12px;margin-bottom:8px;">${
                         superiorResolution.isWorkerOrWarehouse
-                          ? 'Selecciona a tu supervisor o superior para solicitar firma y V°B°:'
-                          : 'Selecciona a otro administrativo o supervisor para autorización:'
+                          ? 'Selecciona a tu supervisor o superior para solicitar firma V°B° (luego pasa a Contabilidad y Finanzas):'
+                          : 'Selecciona a tu jefatura según Sección 5 ADM-PR-02:'
                       }</div>
                        <div class="chips-row" style="margin-bottom:12px;">
                          ${superiorResolution.candidates
@@ -1259,8 +1342,8 @@ export function renderExpenseReportsView(state) {
                          chosenSuperiorEmail
                        )}">🛡️ ${effectiveAuth ? 'Reenviar solicitud de autorización' : 'Enviar solicitud de autorización'}</button>`
                 }
-              `
-        }
+              `;
+        })()}
       </div>
 
       <div class="card exp-section-card">
@@ -1268,17 +1351,24 @@ export function renderExpenseReportsView(state) {
           <div class="exp-section-title-group">
             <span class="exp-step-icon">6</span>
             <div>
-              <div class="section-title">Fotos de respaldo</div>
-              <div class="muted" style="font-size:11.5px;">Numeradas #N en esquina · se adjuntan al correo (NO van dentro del Excel)</div>
+              <div class="section-title">Comprobantes obligatorios</div>
+              <div class="muted" style="font-size:11.5px;">Obligatorio 1 imagen por ítem (boleta o Declaración Jurada) · se compilan en PDF Documentos</div>
             </div>
           </div>
           ${
             reportPhotos.length > 0
-              ? `<span class="badge badge-green">${reportPhotos.length} foto(s)</span>`
+              ? `<span class="badge ${reportPhotos.length >= editing.items.length ? 'badge-green' : 'badge-amber'}">${reportPhotos.length}/${Math.max(1, editing.items.length)} foto(s)</span>`
               : ''
           }
         </div>
-        <div class="muted" style="font-size:11.5px;font-weight:700;margin-bottom:6px;">Correlativo en el Excel para la próxima foto:</div>
+        ${
+          editing.items.length > 0 && reportPhotos.length < editing.items.length
+            ? `<div class="banner banner-rejected" style="font-size:12px;margin-bottom:10px;">
+                ⚠️ Faltan comprobantes por adjuntar (${reportPhotos.length}/${editing.items.length}). Toda transacción debe incluir su imagen de respaldo antes de enviar.
+              </div>`
+            : ''
+        }
+        <div class="muted" style="font-size:11.5px;font-weight:700;margin-bottom:6px;">Correlativo en PDF Documentos para la próxima foto:</div>
         <div class="chips-scroll" style="margin-bottom:10px;">
           ${Array.from({ length: Math.min(30, maxCorrelative) }, (_, i) => i + 1)
             .map((num) => {
@@ -1304,7 +1394,7 @@ export function renderExpenseReportsView(state) {
         </div>
         ${
           ios
-            ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">En iPhone: usa <strong>📥 Fotos</strong> en cada boleta si deseas guardarla en tu carrete (Fotos), o envíala directo con el Excel al final.</div>`
+            ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">En iPhone: usa <strong>📥 Fotos</strong> en cada comprobante si deseas guardarlo en tu carrete, o genera el paquete PDF al final.</div>`
             : ''
         }
         ${
@@ -1319,7 +1409,7 @@ export function renderExpenseReportsView(state) {
                         <span class="exp-photo-corner-badge">#${ph.itemNumber}</span>
                       </div>
                       <div class="exp-photo-card-footer">
-                        <div class="exp-photo-card-meta">Boleta #${ph.itemNumber}</div>
+                        <div class="exp-photo-card-meta">Documento #${ph.itemNumber}</div>
                         <div class="exp-photo-card-btns">
                           <button type="button" class="btn btn-secondary btn-sm" style="flex:1;min-height:40px;" data-exp-action="save-photo" data-photo-id="${esc(
                             ph.id
@@ -1363,19 +1453,19 @@ export function renderExpenseReportsView(state) {
             ${renderDispatchStatusHtml(disp)}
             <div class="exp-grid-2" style="margin-top:${disp.status !== 'NONE' ? '10px' : '0'};margin-bottom:8px;">
               <button type="button" class="btn btn-secondary" data-exp-action="save-draft">💾 Guardar</button>
-              <button type="button" class="btn btn-tonal" data-exp-action="export-excel">📊 ${
-                ios ? 'Excel / Compartir' : 'Generar Excel'
+              <button type="button" class="btn btn-tonal" data-exp-action="export-pdf">📄 ${
+                ios ? 'PDFs / Compartir' : 'Generar PDFs'
               }</button>
             </div>
             <button type="button" class="btn btn-primary btn-block" data-exp-action="send-email" ${
               locked ? 'disabled' : ''
             }>${
               disp.status === 'ENVIANDO'
-                ? 'Enviando rendición...'
+                ? 'Enviando rendición PDF...'
                 : disp.status === 'EN_COLA'
                   ? 'En cola (sin señal)'
-                  : `✉️ Enviar rendición${
-                      reportPhotos.length > 0 ? ` (Excel + ${reportPhotos.length} foto${reportPhotos.length === 1 ? '' : 's'})` : ''
+                  : `✉️ Enviar rendición PDF${
+                      reportPhotos.length > 0 ? ` (Firmas + ${reportPhotos.length} doc.)` : ''
                     }`
             }</button>
           `;
@@ -1388,7 +1478,7 @@ export function renderExpenseReportsView(state) {
 function openSignaturePadModal(state, setState) {
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
-      <div class="muted" style="font-size:12.5px;">Dibuja tu firma dentro del recuadro. Se guardará para insertarse automáticamente sobre "Firma del trabajador" en el Excel.</div>
+      <div class="muted" style="font-size:12.5px;">Dibuja tu firma dentro del recuadro. Se guardará para insertarse automáticamente en los PDF ADM-FO-04 y ADM-FO-06.</div>
       <div class="exp-sig-canvas-wrap">
         <canvas id="exp-sig-canvas" width="560" height="200"></canvas>
       </div>
@@ -1615,6 +1705,7 @@ function openExpenseItemModal(state, setState, existingItem = null) {
     docType: 'Boleta',
     category: 'Alimentación',
     hasReceipt: true,
+    isSwornDeclaration: false,
   });
 
   const bodyHtml = `
@@ -1633,10 +1724,15 @@ function openExpenseItemModal(state, setState, existingItem = null) {
           </select>
         </div>
       </div>
+      <div id="exp-it-cycle-warn" class="banner banner-rejected" style="font-size:11.5px;display:${
+        isExpenseItemOutOfCycle(init.date, editing.periodFrom, editing.periodTo) ? '' : 'none'
+      };">
+        ⚠️ La fecha seleccionada está fuera del período rendido (${esc(formatIsoDateToDashDdMmYyyy(editing.periodFrom))} al ${esc(formatIsoDateToDashDdMmYyyy(editing.periodTo))}) y aparecerá destacada en rojo.
+      </div>
       ${
         showDocNumField || init.docNumber
           ? `<div class="field" style="margin-bottom:0;">
-              <label for="exp-it-docnum">N° de documento (opcional · columna oculta D en Excel)</label>
+              <label for="exp-it-docnum">N° de documento (opcional · ADM-FO-04)</label>
               <input type="text" class="input" id="exp-it-docnum" value="${esc(init.docNumber)}" maxlength="40" placeholder="Ej. 123456" />
             </div>`
           : ''
@@ -1665,8 +1761,18 @@ function openExpenseItemModal(state, setState, existingItem = null) {
       </div>
       <label class="exp-toggle-card">
         <input type="checkbox" id="exp-it-receipt" ${init.hasReceipt ? 'checked' : ''} />
-        <span>¿Adjunta respaldo? (boleta o factura)</span>
+        <span>Con boleta / factura tributaria (desmarcar si es "Sin boleta")</span>
       </label>
+      <div id="exp-it-dj-box" class="banner" style="font-size:12px;background:rgba(245,158,11,0.14);border-color:rgba(217,119,6,0.45);display:${
+        !init.hasReceipt ? '' : 'none'
+      };">
+        <div style="font-weight:800;">⚠️ Sin boleta · Declaración Jurada requerida</div>
+        <div style="margin-top:3px;">Debes subir la foto/PDF de tu Declaración Jurada firmada en la sección "Comprobantes obligatorios". Contabilidad aprobará o rechazará este respaldo.</div>
+        <label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;font-weight:700;cursor:pointer;">
+          <input type="checkbox" id="exp-it-dj-confirm" ${init.isSwornDeclaration || !init.hasReceipt ? 'checked' : ''} style="margin-top:2px;" />
+          <span>Confirmo que adjunto Declaración Jurada por pérdida/sin boleta</span>
+        </label>
+      </div>
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary" style="flex:1;" id="exp-it-cancel">Cancelar</button>
         <button type="button" class="btn btn-primary" style="flex:1;" id="exp-it-save">${existingItem ? 'Guardar' : 'Agregar'}</button>
@@ -1675,6 +1781,28 @@ function openExpenseItemModal(state, setState, existingItem = null) {
   `;
 
   openModal(existingItem ? 'Editar documento' : 'Agregar documento', bodyHtml, (body, close) => {
+    const dateInput = body.querySelector('#exp-it-date');
+    const cycleWarn = body.querySelector('#exp-it-cycle-warn');
+    dateInput?.addEventListener('change', () => {
+      if (cycleWarn) {
+        cycleWarn.style.display = isExpenseItemOutOfCycle(dateInput.value, editing.periodFrom, editing.periodTo)
+          ? ''
+          : 'none';
+      }
+    });
+
+    const receiptCb = body.querySelector('#exp-it-receipt');
+    const djBox = body.querySelector('#exp-it-dj-box');
+    const djConfirmCb = body.querySelector('#exp-it-dj-confirm');
+    const docTypeSel = body.querySelector('#exp-it-doctype');
+    receiptCb?.addEventListener('change', () => {
+      const noReceipt = !receiptCb.checked;
+      if (djBox) djBox.style.display = noReceipt ? '' : 'none';
+      if (noReceipt && docTypeSel && docTypeSel.value === 'Boleta') {
+        docTypeSel.value = 'Sin boleta (Declaración Jurada)';
+      }
+    });
+
     body.querySelector('#exp-it-cancel')?.addEventListener('click', close);
     body.querySelector('#exp-it-save')?.addEventListener('click', () => {
       const amount = parseClpAmount(body.querySelector('#exp-it-amount').value);
@@ -1683,17 +1811,22 @@ function openExpenseItemModal(state, setState, existingItem = null) {
       if (amount <= 0 && !vendor && !description) {
         return showToast('Ingresa un monto o detalle del gasto');
       }
+      const hasRec = !!receiptCb?.checked;
+      if (!hasRec && !djConfirmCb?.checked) {
+        return showToast('Debes confirmar el respaldo con Declaración Jurada cuando marcas "Sin boleta"');
+      }
       const docNumEl = body.querySelector('#exp-it-docnum');
       const nextItem = normalizeExpenseReportItem({
         id: init.id,
-        date: body.querySelector('#exp-it-date').value,
-        docType: body.querySelector('#exp-it-doctype').value,
+        date: dateInput.value,
+        docType: docTypeSel.value,
         docNumber: docNumEl ? docNumEl.value : init.docNumber || '',
         vendor,
         category: body.querySelector('#exp-it-cat').value,
         description,
         amount,
-        hasReceipt: body.querySelector('#exp-it-receipt').checked,
+        hasReceipt: hasRec,
+        isSwornDeclaration: !hasRec,
       });
       const nextItems = existingItem
         ? editing.items.map((x) => (x.id === nextItem.id ? nextItem : x))
@@ -1719,7 +1852,7 @@ function openPlatinumSettingsModal(state) {
 
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
-      <div class="muted" style="font-size:12.5px;">Exclusivo Administrativo Platinum. Configura destinatarios, campos del formulario y correos corporativos del flujo de anticipos.</div>
+      <div class="muted" style="font-size:12.5px;">Exclusivo Administrativo Platinum. Configura destinatarios, campos del formulario y jerarquía corporativa (Sección 5 ADM-PR-02).</div>
       <div class="field" style="margin-bottom:0;">
         <label for="exp-cfg-to">Correo destino por defecto (Rendiciones)</label>
         <input type="email" class="input" id="exp-cfg-to" value="${esc(cur.defaultRecipientEmail || '')}" maxlength="160" placeholder="rendiciones@empresa.cl" />
@@ -1762,11 +1895,30 @@ function openPlatinumSettingsModal(state) {
             : ''
         }
       </div>
+      <div class="field" style="margin-bottom:0;">
+        <label for="exp-cfg-owner">Correo Jefe / Dueño (Sección 5 · aprueba a Finanzas y Enc. Operaciones)</label>
+        <input type="email" class="input" id="exp-cfg-owner" value="${esc(cur.ownerHeadEmail || '')}" maxlength="120" placeholder="gerencia@core-tec.cl" />
+        ${
+          adminSuggestions.length > 0
+            ? `<div class="chips-scroll" style="margin-top:6px;">
+                ${adminSuggestions
+                  .slice(0, 8)
+                  .map(
+                    (wp) =>
+                      `<button type="button" class="chip" data-cfg-pick-owner="${esc(normalizeEmail(wp.email))}">${esc(
+                        wp.displayName || wp.email
+                      )}</button>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+      </div>
       <label class="exp-toggle-card">
         <input type="checkbox" id="exp-cfg-show-docnum" ${showDocChecked ? 'checked' : ''} />
         <span>
           Mostrar N° de boleta / documento en formulario
-          <span class="muted" style="display:block;font-weight:500;font-size:11.5px;margin-top:2px;">Si se desactiva, solo se oculta del formulario; la columna D oculta del Excel se conserva intacta.</span>
+          <span class="muted" style="display:block;font-weight:500;font-size:11.5px;margin-top:2px;">Si se desactiva, solo se oculta del formulario; el formato PDF ADM-FO-04 conserva su columna.</span>
         </span>
       </label>
       <div class="field" style="margin-bottom:0;">
@@ -1787,6 +1939,7 @@ function openPlatinumSettingsModal(state) {
   openModal('⚙️ Configuración de rendiciones', bodyHtml, (body, close) => {
     const finInput = body.querySelector('#exp-cfg-fin');
     const accInput = body.querySelector('#exp-cfg-acc');
+    const ownerInput = body.querySelector('#exp-cfg-owner');
     body.querySelectorAll('[data-cfg-pick-fin]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (finInput) finInput.value = btn.dataset.cfgPickFin || '';
@@ -1795,6 +1948,11 @@ function openPlatinumSettingsModal(state) {
     body.querySelectorAll('[data-cfg-pick-acc]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (accInput) accInput.value = btn.dataset.cfgPickAcc || '';
+      });
+    });
+    body.querySelectorAll('[data-cfg-pick-owner]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (ownerInput) ownerInput.value = btn.dataset.cfgPickOwner || '';
       });
     });
     body.querySelector('#exp-cfg-cancel')?.addEventListener('click', close);
@@ -1811,6 +1969,7 @@ function openPlatinumSettingsModal(state) {
             showDocNumberInForm: !!body.querySelector('#exp-cfg-show-docnum').checked,
             financeHeadEmail: normalizeEmail(finInput?.value || ''),
             accountingHeadEmail: normalizeEmail(accInput?.value || ''),
+            ownerHeadEmail: normalizeEmail(ownerInput?.value || ''),
           },
           activeProjectsOf(state)
         );
@@ -1819,6 +1978,272 @@ function openPlatinumSettingsModal(state) {
       } catch (err) {
         saveBtn.disabled = false;
         showToast(err?.message || 'No se pudo guardar la configuración');
+      }
+    });
+  });
+}
+
+function openWorkerReturnModal(state, auth) {
+  if (!auth) return;
+  const savedSig = state.userExpenseProfile?.signatureDataUrl || '';
+  let currentSig = auth.returnWorkerSignatureDataUrl || savedSig || '';
+  let receiptDataUrl = auth.returnReceiptDataUrl || '';
+
+  const bodyHtml = `
+    <div class="list-stack exp-modal-form">
+      <div class="card-subtle" style="border:1px solid rgba(220,38,38,0.4);">
+        <div style="font-weight:800;font-size:14px;color:var(--error);">🏦 Devolución de saldo · ${esc(auth.rendicionNumber || 'Rendición')}</div>
+        <div style="font-weight:800;font-size:16px;margin-top:3px;">Monto a devolver: ${esc(formatClpCurrency(auth.settlementAmount || 0))}</div>
+        <div class="muted" style="font-size:12px;margin-top:2px;">${esc(auth.projectName || 'General')} · ${esc(auth.financeComment || 'Transferir saldo restante a CORE-TEC')}</div>
+      </div>
+
+      <div>
+        <label class="exp-photo-trigger-btn secondary" style="width:100%;">
+          🖼️ Adjuntar comprobante bancario de devolución *
+          <input type="file" accept="image/*" id="ret-proof-file" class="exp-sr-file-input" />
+        </label>
+        <div id="ret-proof-preview" class="muted" style="font-size:11.5px;margin-top:6px;">
+          ${receiptDataUrl ? '✓ Comprobante adjunto listo' : 'Sin comprobante adjunto aún (obligatorio)'}
+        </div>
+      </div>
+
+      <div>
+        <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:6px;">Tu firma de respaldo (Trabajador)</div>
+        <div class="exp-sig-canvas-wrap">
+          <canvas id="ret-sig-canvas" width="560" height="160"></canvas>
+        </div>
+        <div class="exp-grid-2" style="margin-top:8px;">
+          <button type="button" class="btn btn-secondary btn-sm" id="ret-sig-clear">🗑️ Limpiar</button>
+          ${savedSig ? `<button type="button" class="btn btn-tonal btn-sm" id="ret-sig-saved">✍️ Usar mi firma</button>` : `<span></span>`}
+        </div>
+      </div>
+
+      <div class="field" style="margin-bottom:0;">
+        <label for="ret-comment">Nota / número de operación (opcional)</label>
+        <input type="text" class="input" id="ret-comment" maxlength="300" placeholder="Ej. Transferencia realizada desde cuenta personal" />
+      </div>
+
+      <div class="modal-sticky-actions">
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="ret-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="ret-submit">Enviar devolución a Finanzas</button>
+      </div>
+    </div>
+  `;
+
+  openModal('🏦 Comprobante de Devolución · Etapa 7', bodyHtml, (body, close) => {
+    const fileEl = body.querySelector('#ret-proof-file');
+    const prevEl = body.querySelector('#ret-proof-preview');
+    fileEl?.addEventListener('change', async () => {
+      const f = fileEl.files?.[0];
+      fileEl.value = '';
+      if (!f) return;
+      try {
+        const res = await compressProofFileToDataUrl(f);
+        receiptDataUrl = res.dataUrl;
+        if (prevEl) {
+          prevEl.innerHTML = `<div style="color:var(--primary);font-weight:700;">✓ Comprobante adjunto (${Math.round(res.sizeBytes / 1024)} KB)</div><img src="${esc(receiptDataUrl)}" alt="Comprobante devolución" style="max-height:90px;border-radius:8px;margin-top:4px;" />`;
+        }
+      } catch (err) {
+        showToast(err?.message || 'No se pudo procesar el comprobante');
+      }
+    });
+
+    const canvas = body.querySelector('#ret-sig-canvas');
+    const ctx = canvas.getContext('2d');
+    let hasDrawnNew = false;
+    const pad = attachSignatureCanvasHandlers(canvas, {
+      onStrokeStart: () => {
+        hasDrawnNew = true;
+      },
+    });
+    const drawCur = () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (!currentSig) return;
+      const img = new Image();
+      img.onload = () => {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
+        const dw = img.width * scale;
+        const dh = img.height * scale;
+        ctx.drawImage(img, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
+      };
+      img.src = currentSig;
+    };
+    if (currentSig) drawCur();
+    body.querySelector('#ret-sig-clear')?.addEventListener('click', () => {
+      hasDrawnNew = false;
+      currentSig = '';
+      pad.clear();
+    });
+    body.querySelector('#ret-sig-saved')?.addEventListener('click', () => {
+      pad.strokes.length = 0;
+      hasDrawnNew = false;
+      currentSig = savedSig;
+      drawCur();
+    });
+
+    body.querySelector('#ret-cancel')?.addEventListener('click', close);
+    const submitBtn = body.querySelector('#ret-submit');
+    submitBtn?.addEventListener('click', async () => {
+      if (!receiptDataUrl) return showToast('Debes adjuntar el comprobante bancario de devolución');
+      const finalSig =
+        hasDrawnNew && pad.strokes.length > 0 ? canvas.toDataURL('image/png') : currentSig;
+      if (!finalSig || !finalSig.startsWith('data:image/png;base64,')) {
+        return showToast('Dibuja o usa tu firma para respaldar la devolución');
+      }
+      submitBtn.disabled = true;
+      try {
+        await submitAuthorizationReturnProof(auth.id, {
+          workerSignatureDataUrl: finalSig,
+          returnReceiptDataUrl: receiptDataUrl,
+          comment: body.querySelector('#ret-comment')?.value.trim() || '',
+        });
+        showToast('Comprobante y firma de devolución enviados a Finanzas');
+        close();
+      } catch (err) {
+        submitBtn.disabled = false;
+        showToast(err?.message || 'No se pudo enviar la devolución');
+      }
+    });
+  });
+}
+
+async function resolvePhotosForAuthorization(state, auth) {
+  if (!auth?.reportId) return [];
+  const inMem = state.expenseReceiptPhotosByReport?.[auth.reportId];
+  if (Array.isArray(inMem) && inMem.length > 0) {
+    return inMem.map(materializeStoredPhoto).filter(Boolean);
+  }
+  const fromIdb = await idbReadReportPhotos(auth.reportId);
+  if (Array.isArray(fromIdb) && fromIdb.length > 0) {
+    return fromIdb.map(materializeStoredPhoto).filter(Boolean);
+  }
+  try {
+    const cloud = await loadExpenseReceiptPhotosForReport(auth.reportId);
+    return cloud.map(materializeStoredPhoto).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function openSendArchiveRendicionModal(state, setState, auth) {
+  if (!auth) return;
+  const settings = normalizeWorkspaceExpenseSettings(state.workspaceExpenseSettings);
+  const linkedRep = (state.expenseReports || []).find((r) => r.id === auth.reportId) || null;
+  const photos = await resolvePhotosForAuthorization(state, auth);
+  const repObj = {
+    ...(linkedRep || {}),
+    id: auth.reportId || linkedRep?.id || '',
+    workerName: linkedRep?.workerName || auth.requesterName || auth.requesterEmail,
+    workerRut: linkedRep?.workerRut || '',
+    workerRole: linkedRep?.workerRole || auth.requesterRole || '',
+    projectName: auth.projectName || linkedRep?.projectName || '',
+    periodFrom: auth.periodFrom || linkedRep?.periodFrom || '',
+    periodTo: auth.periodTo || linkedRep?.periodTo || '',
+    submissionDate: auth.submissionDate || linkedRep?.submissionDate || '',
+    advanceAmount: auth.advanceAmountSnapshot ?? linkedRep?.advanceAmount ?? 0,
+    rendicionNumber: auth.rendicionNumber || linkedRep?.rendicionNumber || '',
+    items: (linkedRep?.items?.length ? linkedRep.items : auth.items) || [],
+  };
+
+  const pdfBundles = await buildAuthPdfPackage(auth, {
+    workerSig: linkedRep?.includeSignature ? state.userExpenseProfile?.signatureDataUrl || '' : '',
+    reportOverride: repObj,
+    photos,
+  });
+  const totalBytes = pdfBundles.reduce((acc, p) => acc + (Number(p?.sizeBytes || p?.blob?.size) || 0), 0);
+  const totalMbLabel = `${(totalBytes / (1024 * 1024)).toFixed(2)} MB`;
+  const initTo = settings.accountingHeadEmail || auth.accountingHeadEmail || settings.defaultRecipientEmail || '';
+  const initCc = [settings.defaultCcEmails, auth.requesterEmail].filter(Boolean).join(', ');
+  const initSubj = buildExpenseReportEmailSubject(repObj, 'Cierre y Archivo Contable', auth.rendicionNumber || 'ADM-PR-02');
+  const initBody = buildExpenseReportEmailBody(repObj);
+
+  const bodyHtml = `
+    <div class="list-stack exp-modal-form">
+      <div class="exp-ios-share-banner">
+        <div style="font-weight:800;font-size:13px;">📄 Paquete oficial (${pdfBundles.length} PDFs · ${esc(totalMbLabel)})</div>
+        <div style="font-size:11.5px;margin-top:3px;">${pdfBundles.map((b) => esc(b.fileName)).join(' · ')}</div>
+      </div>
+
+      <div class="field" style="margin-bottom:0;">
+        <label for="arch-mail-to">Para (Contabilidad · Etapa 8)</label>
+        <input type="email" class="input" id="arch-mail-to" value="${esc(initTo)}" placeholder="jocelyn.nunez@core-tec.cl" />
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <label for="arch-mail-cc">CC</label>
+        <input type="text" class="input" id="arch-mail-cc" value="${esc(initCc)}" />
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <label for="arch-mail-subj">Asunto</label>
+        <input type="text" class="input" id="arch-mail-subj" value="${esc(initSubj)}" />
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <label for="arch-mail-body">Detalle</label>
+        <textarea class="textarea" id="arch-mail-body" rows="3">${esc(initBody)}</textarea>
+      </div>
+
+      <div class="modal-sticky-actions">
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="arch-mail-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="arch-mail-send">✉️ Enviar PDFs a Contabilidad</button>
+      </div>
+    </div>
+  `;
+
+  openModal('✉️ Enviar paquete PDF a Contabilidad', bodyHtml, (body, close) => {
+    body.querySelector('#arch-mail-cancel')?.addEventListener('click', close);
+    const sendBtn = body.querySelector('#arch-mail-send');
+    sendBtn?.addEventListener('click', async () => {
+      const to = body.querySelector('#arch-mail-to')?.value.trim() || '';
+      const cc = body.querySelector('#arch-mail-cc')?.value.trim() || '';
+      const subject = body.querySelector('#arch-mail-subj')?.value.trim() || '';
+      const msgBody = body.querySelector('#arch-mail-body')?.value.trim() || '';
+      if (!to || !to.includes('@')) return showToast('Ingresa un correo válido para Contabilidad');
+      const totals = computeExpenseReportTotals(repObj);
+      sendBtn.disabled = true;
+      try {
+        const dispatchId = generateUniqueDispatchId('RENDICION');
+        await enqueueDispatchItem({
+          idRendicion: dispatchId,
+          docType: 'RENDICION',
+          rendicionStage: 'archive',
+          sourceRecordId: auth.reportId || auth.id,
+          requesterUid: state.userUid || '',
+          nombreTrabajador: repObj.workerName,
+          correoTrabajador: normalizeEmail(state.userEmail),
+          proyecto: repObj.projectName || 'General',
+          correoDestino: to,
+          ccEmails: cc,
+          asunto: subject,
+          resumen: {
+            rendicionNumber: auth.rendicionNumber || '',
+            workerRut: repObj.workerRut || '',
+            workerRole: repObj.workerRole || '',
+            periodFrom: repObj.periodFrom || '',
+            periodTo: repObj.periodTo || '',
+            submissionDate: repObj.submissionDate || '',
+            advanceAmount: totals.advanceAmount,
+            totalAmount: totals.totalAmount,
+            differenceAmount: totals.differenceAmount,
+            differenceLabel: totals.differenceLabel,
+            itemCount: totals.itemCount,
+            items: (repObj.items || []).slice(0, 60),
+            customMessage: msgBody,
+            message: msgBody,
+          },
+          pdfs: pdfBundles.map((b) => ({ fileName: b.fileName, blob: b.blob })),
+          fotos: [],
+        });
+        setState({ outboxDispatches: await idbGetAllOutboxItems() });
+        close();
+        if (!isDeviceOnline()) {
+          showToast(OFFLINE_SAVED_NOTICE);
+        } else {
+          showToast(`Enviando paquete PDF ${dispatchId} a Contabilidad…`);
+          window.dispatchEvent(new CustomEvent('avance:process-email-outbox'));
+        }
+      } catch (err) {
+        sendBtn.disabled = false;
+        showToast(err?.message || 'No se pudo enviar el paquete PDF');
       }
     });
   });
@@ -1878,47 +2303,57 @@ async function persistDraftWithProfile(state, setState, report, { silent = false
   return updated;
 }
 
-function openDirectSendRendicionModal(state, setState, report) {
+async function openDirectSendRendicionModal(state, setState, report) {
   const settings = state.workspaceExpenseSettings || {};
   const sigUrl = report.includeSignature ? state.userExpenseProfile?.signatureDataUrl || '' : '';
   const effectiveAuth = resolveEffectiveAuthorizationForReport(report, state.expenseAuthorizations || []);
   const photos = getReportPhotos(state, report).map(materializeStoredPhoto).filter(Boolean);
-  const photoBlobs = photos
-    .map((p, idx) => ({
-      fileName: p.fileName || `Comprobante_${idx + 1}.jpg`,
-      blob: p.file,
-    }))
-    .filter((p) => p.blob);
-  const prebuiltExcel = buildExpenseReportExcelFile(report, sigUrl, effectiveAuth);
-  const fileName = prebuiltExcel.fileName || defaultExpenseReportFileName(report);
-  const totals = computeExpenseReportTotals(report);
-  const totalBytes =
-    (Number(prebuiltExcel.blob?.size) || 0) +
-    photoBlobs.reduce((acc, p) => acc + (Number(p.blob?.size) || 0), 0);
+  if ((report.items || []).length === 0) {
+    return showToast('Agrega al menos un gasto antes de enviar.');
+  }
+  if (photos.length < (report.items || []).length) {
+    return showToast(`Debes adjuntar 1 imagen por cada ítem (${photos.length}/${report.items.length}) antes de enviar.`);
+  }
+
+  const effectiveRendicionNumber = String(
+    effectiveAuth?.rendicionNumber || report.rendicionNumber || ''
+  ).trim();
+  const reportWithNumber = effectiveRendicionNumber
+    ? { ...report, rendicionNumber: effectiveRendicionNumber }
+    : report;
+
+  const pdfBundles = await buildRendicionPdfPackage({
+    report: reportWithNumber,
+    authorization: effectiveAuth,
+    photos,
+    signatureDataUrl: sigUrl,
+    supervisorSignatureDataUrl: effectiveAuth?.approverSignatureDataUrl || '',
+    financeSignatureDataUrl: effectiveAuth?.financeSignatureDataUrl || '',
+  });
+  const totals = computeExpenseReportTotals(reportWithNumber);
+  const totalBytes = pdfBundles.reduce((acc, p) => acc + (Number(p?.sizeBytes || p?.blob?.size) || 0), 0);
   const totalMbLabel = `${(totalBytes / (1024 * 1024)).toFixed(2)} MB`;
 
   const initTo = settings.defaultRecipientEmail || report.sentToEmail || '';
   const initCc = settings.defaultCcEmails || '';
-  const initSubj = buildExpenseReportEmailSubject(report, settings.defaultSubjectPrefix);
-  const initBody = buildExpenseReportEmailBody(report);
+  const initSubj = buildExpenseReportEmailSubject(reportWithNumber, settings.defaultSubjectPrefix);
+  const initBody = buildExpenseReportEmailBody(reportWithNumber);
   const workerEmail = normalizeEmail(state.userEmail);
 
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
       <div class="exp-ios-share-banner">
-        <div style="font-weight:800;font-size:13px;">📎 ${esc(fileName)}${
-          photoBlobs.length > 0 ? ` + ${photoBlobs.length} foto(s)` : ''
-        } (${esc(totalMbLabel)})</div>
+        <div style="font-weight:800;font-size:13px;">📄 ${pdfBundles.map((b) => esc(b.fileName)).join(' + ')} (${esc(totalMbLabel)})</div>
         <div style="font-size:12px;margin-top:2px;">${totals.itemCount} doc(s) · ${esc(formatClpCurrency(totals.totalAmount))} · ${
           sigUrl ? 'Con firma' : 'Sin firma'
         }</div>
         <div style="font-size:11.5px;opacity:0.92;margin-top:4px;">
-          Envío directo sin salir de la app · Copia automática CC a <strong>${esc(workerEmail)}</strong>. Si estás sin señal, se guardará en tu equipo y saldrá apenas vuelva internet.
+          Envío 100% en PDF sin salir de la app · Copia CC a <strong>${esc(workerEmail)}</strong>. Si estás sin señal, saldrá apenas vuelva internet.
         </div>
       </div>
 
       <div class="field" style="margin-bottom:0;">
-        <label for="exp-mail-to">Para (Finanzas / Destino)</label>
+        <label for="exp-mail-to">Para (Destino)</label>
         <input type="email" class="input" id="exp-mail-to" value="${esc(initTo)}" placeholder="finanzas@empresa.cl" />
       </div>
       <div class="field" style="margin-bottom:0;">
@@ -1936,12 +2371,12 @@ function openDirectSendRendicionModal(state, setState, report) {
 
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary" style="flex:1;" id="exp-mail-close">Cancelar</button>
-        <button type="button" class="btn btn-primary" style="flex:1.4;" id="exp-mail-send-direct">✉️ Enviar rendición</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="exp-mail-send-direct">✉️ Enviar rendición PDF</button>
       </div>
     </div>
   `;
 
-  openModal('✉️ Enviar rendición de cuentas', bodyHtml, (body, close) => {
+  openModal('✉️ Enviar rendición PDF ADM-FO-04', bodyHtml, (body, close) => {
     body.querySelector('#exp-mail-close')?.addEventListener('click', close);
     const sendBtn = body.querySelector('#exp-mail-send-direct');
     sendBtn?.addEventListener('click', async () => {
@@ -1964,6 +2399,7 @@ function openDirectSendRendicionModal(state, setState, report) {
         await enqueueDispatchItem({
           idRendicion: dispatchId,
           docType: 'RENDICION',
+          rendicionStage: effectiveAuth?.accountingArchiveStatus === 'PENDIENTE_ARCHIVO' ? 'archive' : 'worker',
           sourceRecordId: savedReport.id,
           requesterUid: state.userUid || '',
           nombreTrabajador: savedReport.workerName || state.userDisplayName || workerEmail,
@@ -1973,6 +2409,7 @@ function openDirectSendRendicionModal(state, setState, report) {
           ccEmails: cc,
           asunto: subject,
           resumen: {
+            rendicionNumber: effectiveRendicionNumber,
             workerRut: savedReport.workerRut || '',
             workerRole: savedReport.workerRole || '',
             periodFrom: savedReport.periodFrom || '',
@@ -1984,11 +2421,11 @@ function openDirectSendRendicionModal(state, setState, report) {
             differenceLabel: totals.differenceLabel,
             itemCount: totals.itemCount,
             items: (savedReport.items || []).slice(0, 60),
+            customMessage: msgBody,
             message: msgBody,
           },
-          excelFileName: fileName,
-          excelBlob: prebuiltExcel.blob,
-          fotos: photoBlobs,
+          pdfs: pdfBundles.map((b) => ({ fileName: b.fileName, blob: b.blob })),
+          fotos: [],
         });
         const items = await idbGetAllOutboxItems();
         setState({ outboxDispatches: items });
@@ -1996,7 +2433,7 @@ function openDirectSendRendicionModal(state, setState, report) {
         if (!isDeviceOnline()) {
           showToast(OFFLINE_SAVED_NOTICE);
         } else {
-          showToast(`Enviando rendición ${dispatchId} en segundo plano…`);
+          showToast(`Enviando rendición PDF ${dispatchId} en segundo plano…`);
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('avance:process-email-outbox'));
           }
@@ -2082,18 +2519,9 @@ export function bindExpenseReportsEvents(root, state, setState) {
         openDirectSendAdvanceModal('accounting', state, setState, adv);
       } else if (act === 'review-acc-advance' && adv) {
         openAdvanceReviewModal('accounting', state, adv, setState);
-      } else if (act === 'export-advance-excel' && adv) {
-        const bundle = buildExpenseAdvanceExcelFile(adv);
-        if (isIosDevice() && canShareFilesWithNavigator([bundle.file])) {
-          try {
-            await navigator.share({ files: [bundle.file], title: bundle.fileName });
-            return;
-          } catch (err) {
-            if (err?.name === 'AbortError') return;
-          }
-        }
-        triggerFileDownload(bundle.blob, bundle.fileName);
-        showToast('Excel de solicitud de anticipo descargado');
+      } else if (act === 'export-advance-pdf' && adv) {
+        await exportAdvancePdfBundle(adv);
+        showToast('PDF ADM-FO-06 de anticipo generado');
       }
     });
   });
@@ -2195,6 +2623,66 @@ export function bindExpenseReportsEvents(root, state, setState) {
         const authId = btn.dataset.authId;
         const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
         if (found) openAuthorizationReviewModal(state, found);
+      } else if (action === 'review-acc-rendicion') {
+        const authId = btn.dataset.authId;
+        const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
+        if (found) openAccountingRendicionReviewModal(state, found);
+      } else if (action === 'review-fin-rendicion') {
+        const authId = btn.dataset.authId;
+        const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
+        if (found) {
+          openFinanceRendicionReviewModal(state, setState, found, {
+            onSuccessSendEmail: (updatedAuth) => openSendArchiveRendicionModal(state, setState, updatedAuth),
+          });
+        }
+      } else if (action === 'validate-fin-return') {
+        const authId = btn.dataset.authId;
+        const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
+        if (found) {
+          try {
+            await validateAuthorizationReturnAndSendToArchive(found.id, {});
+            showToast('Devolución validada · envía el paquete PDF a Contabilidad');
+            const updatedAuth = {
+              ...found,
+              returnStatus: 'DEVOLUCION_VALIDADA',
+              accountingArchiveStatus: 'PENDIENTE_ARCHIVO',
+            };
+            await openSendArchiveRendicionModal(state, setState, updatedAuth);
+          } catch (err) {
+            showToast(err?.message || 'No se pudo validar la devolución');
+          }
+        }
+      } else if (action === 'submit-worker-return') {
+        const authId = btn.dataset.authId;
+        const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
+        if (found) openWorkerReturnModal(state, found);
+      } else if (action === 'send-rendicion-archive-email') {
+        const authId = btn.dataset.authId;
+        const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
+        if (found) await openSendArchiveRendicionModal(state, setState, found);
+      } else if (action === 'archive-acc-rendicion') {
+        const authId = btn.dataset.authId;
+        const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
+        if (found) {
+          openAccountingArchiveModal(state, found, {
+            onDownloadPdfs: async (authObj) => {
+              const photos = await resolvePhotosForAuthorization(state, authObj);
+              const linkedRep = (state.expenseReports || []).find((r) => r.id === authObj.reportId) || null;
+              const bundles = await buildAuthPdfPackage(authObj, { reportOverride: linkedRep, photos });
+              await shareOrDownloadPdfBundles(bundles);
+            },
+          });
+        }
+      } else if (action === 'download-auth-pdfs') {
+        const authId = btn.dataset.authId;
+        const found = (state.expenseAuthorizations || []).find((a) => a.id === authId);
+        if (found) {
+          const photos = await resolvePhotosForAuthorization(state, found);
+          const linkedRep = (state.expenseReports || []).find((r) => r.id === found.reportId) || null;
+          const bundles = await buildAuthPdfPackage(found, { reportOverride: linkedRep, photos });
+          await shareOrDownloadPdfBundles(bundles);
+          showToast(`${bundles.length} PDF(s) generados`);
+        }
       } else if (action === 'delete-report') {
         const id = btn.dataset.reportId;
         const target = (state.expenseReports || []).find((r) => r.id === id);
@@ -2262,6 +2750,13 @@ export function bindExpenseReportsEvents(root, state, setState) {
         const cur = state.editingExpenseReport;
         const supEmail = normalizeEmail(btn.dataset.supEmail || '');
         if (!cur || !supEmail) return;
+        const photos = getReportPhotos(state, cur);
+        if ((cur.items || []).length === 0) {
+          return showToast('Agrega al menos un gasto antes de solicitar autorización');
+        }
+        if (photos.length < (cur.items || []).length) {
+          return showToast(`Debes adjuntar 1 imagen de respaldo por cada ítem (${photos.length}/${cur.items.length})`);
+        }
         const activeProjects = activeProjectsOf(state);
         const selProj =
           activeProjects.find((p) => p.id === cur.projectId) ||
@@ -2277,15 +2772,18 @@ export function bindExpenseReportsEvents(root, state, setState) {
           allProjects: activeProjects,
           workerProfiles: state.workerProfiles || [],
           workspaceAdminsConfig: state.workspaceAdmins || null,
+          expenseSettings: state.workspaceExpenseSettings || null,
         });
         const cand = res.candidates.find((c) => normalizeEmail(c.email) === supEmail);
         if (!cand) return showToast('Superior no válido o no disponible');
         try {
           const saved = await persistDraftWithProfile(state, setState, cur, { silent: true });
+          const savedPhotos = getReportPhotos(state, saved);
           const created = await sendExpenseAuthorizationRequest(saved, {
             approverEmail: cand.email,
             approverName: cand.displayName,
             approverRole: cand.roleLabel,
+            photoCount: savedPhotos.length,
           });
           setState({
             editingExpenseReport: normalizeExpenseReport(
@@ -2367,35 +2865,28 @@ export function bindExpenseReportsEvents(root, state, setState) {
         } catch (err) {
           showToast(err?.message || 'No se pudo guardar');
         }
-      } else if (action === 'export-excel') {
+      } else if (action === 'export-pdf') {
         const cur = state.editingExpenseReport;
         if (!cur) return;
         const sigUrl = cur.includeSignature ? state.userExpenseProfile?.signatureDataUrl || '' : '';
         const effectiveAuth = resolveEffectiveAuthorizationForReport(cur, state.expenseAuthorizations || []);
-        // Build Excel synchronously within user click gesture so iOS Share Sheet / download isn't blocked
-        const bundle = buildExpenseReportExcelFile(cur, sigUrl, effectiveAuth);
-        if (isIosDevice() && canShareFilesWithNavigator([bundle.file])) {
-          try {
-            await navigator.share({
-              files: [bundle.file],
-              title: bundle.fileName,
-            });
-          } catch (err) {
-            if (err?.name !== 'AbortError') {
-              triggerFileDownload(bundle.blob, bundle.fileName);
-              showToast('Planilla Excel descargada');
-            }
-          }
-        } else {
-          triggerFileDownload(bundle.blob, bundle.fileName);
-          showToast('Planilla Excel descargada');
-        }
+        const photos = getReportPhotos(state, cur).map(materializeStoredPhoto).filter(Boolean);
+        const bundles = await buildRendicionPdfPackage({
+          report: cur,
+          authorization: effectiveAuth,
+          photos,
+          signatureDataUrl: sigUrl,
+          supervisorSignatureDataUrl: effectiveAuth?.approverSignatureDataUrl || '',
+          financeSignatureDataUrl: effectiveAuth?.financeSignatureDataUrl || '',
+        });
+        await shareOrDownloadPdfBundles(bundles);
+        showToast(`${bundles.length} PDF(s) oficiales generados`);
         persistDraftWithProfile(state, setState, cur, { silent: true }).catch(() => {});
       } else if (action === 'send-email') {
         const cur = state.editingExpenseReport;
         if (!cur) return;
         const snapshot = normalizeExpenseReport(cur, cur.id);
-        openDirectSendRendicionModal(state, setState, snapshot);
+        await openDirectSendRendicionModal(state, setState, snapshot);
       }
     });
   });

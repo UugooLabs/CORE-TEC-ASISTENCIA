@@ -47,9 +47,11 @@ import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -95,9 +97,10 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import com.example.export.ExpenseAdvanceExcelExporter
+import com.example.export.ExpensePdfExporter
 import com.example.export.ExpensePhotoHelper
-import com.example.export.ExpenseReportExcelExporter
+import com.example.export.GeneratedPdfFile
+import com.example.model.AdvanceEligibilityResult
 import com.example.model.EmailDispatchDisplay
 import com.example.model.EmailDispatchServerRecord
 import com.example.model.EmailDispatchStatus
@@ -121,11 +124,13 @@ import com.example.model.buildAdvanceToAccountingEmailBody
 import com.example.model.buildAdvanceToAccountingEmailSubject
 import com.example.model.buildAdvanceToFinanceEmailBody
 import com.example.model.buildAdvanceToFinanceEmailSubject
+import com.example.model.checkAdvanceEligibility
 import com.example.model.computeWalletApplication
 import com.example.model.currentTodayDateKey
 import com.example.model.deduplicateExpenseAuthorizations
 import com.example.model.formatClpCurrency
 import com.example.model.formatIsoDateToDashDdMmYyyy
+import com.example.model.isExpenseItemOutOfCycle
 import com.example.model.resolveEffectiveAuthorizationForReport
 import com.example.model.resolveEffectiveDispatchDisplay
 import com.example.model.resolveExpenseSuperiorCandidates
@@ -134,8 +139,8 @@ import com.example.ui.components.DirectSendAdvanceEmailDialog
 import com.example.ui.components.DirectSendExpenseEmailDialog
 import com.example.ui.components.EmailDispatchStatusBar
 import com.example.ui.components.ExpenseAuthorizationReviewDialog
-import com.example.ui.components.ExpenseExcelReadyDialog
 import com.example.ui.components.ExpenseItemEditorDialog
+import com.example.ui.components.ExpensePdfReadyDialog
 import com.example.ui.components.ManualDateMillisPickerDialog
 import com.example.ui.components.PlatinumExpenseSettingsDialog
 import com.example.ui.components.SignaturePadDialog
@@ -172,7 +177,13 @@ private enum class AdvanceEmailStage {
 private data class AdvanceEmailLaunchTarget(
   val stage: AdvanceEmailStage,
   val advance: ExpenseAdvanceRequest,
-  val excelFile: File,
+  val pdfFile: File,
+)
+
+private data class RendicionArchiveEmailLaunchTarget(
+  val report: ExpenseReport,
+  val authorization: ExpenseAuthorizationRequest,
+  val pdfFiles: List<GeneratedPdfFile>,
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -242,6 +253,30 @@ fun ExpenseReportsScreen(
   val incomingSupervisorAdvances = remember(expenseAdvances, cleanUserEmail) {
     expenseAdvances.filter { it.approverEmail.equals(cleanUserEmail, ignoreCase = true) }
   }
+  val advanceEligibility = remember(
+    cleanUserEmail,
+    userId,
+    expenseAdvances,
+    authorizations,
+    expenseWallet.balanceClp,
+  ) {
+    checkAdvanceEligibility(
+      userEmail = cleanUserEmail,
+      userUid = userId,
+      advances = expenseAdvances,
+      authorizations = authorizations,
+      walletBalance = expenseWallet.balanceClp,
+    )
+  }
+  val myPendingReturns = remember(authorizations, cleanUserEmail, userId) {
+    deduplicateExpenseAuthorizations(authorizations).filter { auth ->
+      val isMine = (userId.isNotBlank() && auth.requesterUid == userId) ||
+        (cleanUserEmail.isNotBlank() && auth.requesterEmail.equals(cleanUserEmail, ignoreCase = true))
+      isMine &&
+        auth.settlementType.equals("DEVOLUCION", ignoreCase = true) &&
+        auth.returnStatus.equals("PENDIENTE_TRABAJADOR", ignoreCase = true)
+    }
+  }
   val financeTrayAdvances = remember(expenseAdvances, isFinanceHead, capabilities.isPlatinumEffective) {
     if (!isFinanceHead && !capabilities.isPlatinumEffective) emptyList()
     else expenseAdvances.filter { adv ->
@@ -253,6 +288,21 @@ fun ExpenseReportsScreen(
         adv.resolvedStatus == ExpenseAdvanceStatus.RECHAZADA_CONTABILIDAD
     }
   }
+  val financeTrayRendiciones = remember(authorizations, isFinanceHead, capabilities.isPlatinumEffective) {
+    if (!isFinanceHead && !capabilities.isPlatinumEffective) emptyList()
+    else deduplicateExpenseAuthorizations(authorizations)
+      .filter { it.isAccountingApproved }
+      .sortedWith(
+        compareBy<ExpenseAuthorizationRequest> { auth ->
+          when {
+            !auth.isFinanceApproved && !auth.financeStatus.contains("RECHAZ", ignoreCase = true) -> 0
+            auth.returnStatus.equals("DEVOLUCION_ENVIADA", ignoreCase = true) -> 1
+            auth.isFinanceApproved && !auth.isArchivedClosed -> 2
+            else -> 3
+          }
+        }.thenByDescending { maxOf(it.financeApprovedAtMillis, it.accountingApprovedAtMillis, it.resolvedAtMillis) },
+      )
+  }
   val accountingTrayAdvances = remember(expenseAdvances, isAccountingHead, capabilities.isPlatinumEffective) {
     if (!isAccountingHead && !capabilities.isPlatinumEffective) emptyList()
     else expenseAdvances.filter { adv ->
@@ -260,6 +310,28 @@ fun ExpenseReportsScreen(
         adv.resolvedStatus == ExpenseAdvanceStatus.CONTABILIZADA_APROBADA ||
         adv.resolvedStatus == ExpenseAdvanceStatus.RECHAZADA_CONTABILIDAD
     }
+  }
+  val accountingTrayRendiciones = remember(authorizations, isAccountingHead, capabilities.isPlatinumEffective) {
+    if (!isAccountingHead && !capabilities.isPlatinumEffective) emptyList()
+    else deduplicateExpenseAuthorizations(authorizations)
+      .filter { it.resolvedStatus == ExpenseAuthorizationStatus.APROBADA }
+      .sortedWith(
+        compareBy<ExpenseAuthorizationRequest> {
+          if (!it.isAccountingApproved && !it.accountingStatus.contains("RECHAZ", ignoreCase = true)) 0 else 1
+        }.thenByDescending { maxOf(it.accountingApprovedAtMillis, it.resolvedAtMillis, it.requestedAtMillis) },
+      )
+  }
+  val accountingArchiveRendiciones = remember(authorizations, isAccountingHead, capabilities.isPlatinumEffective) {
+    if (!isAccountingHead && !capabilities.isPlatinumEffective) emptyList()
+    else deduplicateExpenseAuthorizations(authorizations)
+      .filter {
+        it.isFinanceApproved &&
+          !it.returnStatus.equals("PENDIENTE_TRABAJADOR", ignoreCase = true)
+      }
+      .sortedWith(
+        compareBy<ExpenseAuthorizationRequest> { if (!it.isArchivedClosed) 0 else 1 }
+          .thenByDescending { maxOf(it.accountingArchivedAtMillis, it.financeApprovedAtMillis, it.resolvedAtMillis) },
+      )
   }
 
   var activeTab by remember { mutableStateOf(ExpenseWorkspaceTab.WALLET_AND_REPORTS) }
@@ -295,13 +367,18 @@ fun ExpenseReportsScreen(
   var reviewingSupervisorAdvance by remember { mutableStateOf<ExpenseAdvanceRequest?>(null) }
   var reviewingFinanceAdvance by remember { mutableStateOf<ExpenseAdvanceRequest?>(null) }
   var reviewingAccountingAdvance by remember { mutableStateOf<ExpenseAdvanceRequest?>(null) }
+  var reviewingAccountingRendicion by remember { mutableStateOf<ExpenseAuthorizationRequest?>(null) }
+  var reviewingFinanceRendicion by remember { mutableStateOf<ExpenseAuthorizationRequest?>(null) }
+  var archivingRendicion by remember { mutableStateOf<ExpenseAuthorizationRequest?>(null) }
+  var returningAuthorization by remember { mutableStateOf<ExpenseAuthorizationRequest?>(null) }
   var advanceEmailLaunchTarget by remember { mutableStateOf<AdvanceEmailLaunchTarget?>(null) }
+  var archiveEmailLaunchTarget by remember { mutableStateOf<RendicionArchiveEmailLaunchTarget?>(null) }
   var deleteTarget by remember { mutableStateOf<ExpenseReport?>(null) }
   var datePickerTarget by remember { mutableStateOf<ExpenseDateTarget?>(null) }
   var showItemEditor by remember { mutableStateOf(false) }
   var editingItem by remember { mutableStateOf<ExpenseReportItem?>(null) }
-  var generatedExcelForDialog by remember { mutableStateOf<File?>(null) }
-  var generatedExcelForEmail by remember { mutableStateOf<File?>(null) }
+  var generatedPdfsForDialog by remember { mutableStateOf<Pair<ExpenseReport, List<GeneratedPdfFile>>?>(null) }
+  var generatedPdfsForEmail by remember { mutableStateOf<Pair<ExpenseReport, List<GeneratedPdfFile>>?>(null) }
   var pendingSaveToDeviceBytes by remember { mutableStateOf<ByteArray?>(null) }
   var reviewingAuthorization by remember { mutableStateOf<ExpenseAuthorizationRequest?>(null) }
   var selectedSuperiorEmail by remember { mutableStateOf("") }
@@ -424,7 +501,7 @@ fun ExpenseReportsScreen(
   }
 
   val createDocumentLauncher = rememberLauncherForActivityResult(
-    contract = ActivityResultContracts.CreateDocument(ExpenseReportExcelExporter.XLSX_MIME_TYPE),
+    contract = ActivityResultContracts.CreateDocument(ExpensePdfExporter.PDF_MIME_TYPE),
   ) { uri ->
     val bytes = pendingSaveToDeviceBytes
     pendingSaveToDeviceBytes = null
@@ -435,9 +512,9 @@ fun ExpenseReportsScreen(
           out.flush()
         }
       }.onSuccess {
-        Toast.makeText(context, "Excel guardado en tu dispositivo", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "PDF guardado en tu dispositivo", Toast.LENGTH_SHORT).show()
       }.onFailure { err ->
-        Toast.makeText(context, "Error al guardar Excel: ${err.localizedMessage}", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, "Error al guardar PDF: ${err.localizedMessage}", Toast.LENGTH_LONG).show()
       }
     }
   }
@@ -462,25 +539,45 @@ fun ExpenseReportsScreen(
     editingReport = null
   }
 
-  fun exportAndShareAdvanceExcel(advance: ExpenseAdvanceRequest, launchEmailStage: AdvanceEmailStage? = null) {
+  fun shareGeneratedPdfFiles(pdfFiles: List<GeneratedPdfFile>) {
+    if (pdfFiles.isEmpty()) return
     runCatching {
-      val file = ExpenseAdvanceExcelExporter.writeWorkbookToCache(context, advance)
-      if (launchEmailStage != null) {
-        advanceEmailLaunchTarget = AdvanceEmailLaunchTarget(launchEmailStage, advance, file)
-      } else {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-          type = ExpenseAdvanceExcelExporter.XLSX_MIME_TYPE
-          putExtra(Intent.EXTRA_STREAM, uri)
-          clipData = ClipData.newUri(context.contentResolver, file.name, uri)
+      val uris = ArrayList<Uri>(pdfFiles.size)
+      pdfFiles.forEach { pdf ->
+        uris += FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdf.file)
+      }
+      val shareIntent = if (uris.size == 1) {
+        Intent(Intent.ACTION_SEND).apply {
+          type = ExpensePdfExporter.PDF_MIME_TYPE
+          putExtra(Intent.EXTRA_STREAM, uris.first())
+          clipData = ClipData.newUri(context.contentResolver, pdfFiles.first().fileName, uris.first())
           addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(shareIntent, "Compartir Excel de Anticipo"))
+      } else {
+        Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+          type = ExpensePdfExporter.PDF_MIME_TYPE
+          putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      }
+      context.startActivity(Intent.createChooser(shareIntent, "Compartir PDF(s) ADM-PR-02"))
+    }.onFailure { err ->
+      Toast.makeText(context, "No se pudo compartir: ${err.localizedMessage}", Toast.LENGTH_LONG).show()
+    }
+  }
+
+  fun exportAndShareAdvancePdf(advance: ExpenseAdvanceRequest, launchEmailStage: AdvanceEmailStage? = null) {
+    runCatching {
+      val generated = ExpensePdfExporter.writeAnticipoFirmasPdfToCache(context, advance)
+      if (launchEmailStage != null) {
+        advanceEmailLaunchTarget = AdvanceEmailLaunchTarget(launchEmailStage, advance, generated.file)
+      } else {
+        shareGeneratedPdfFiles(listOf(generated))
       }
     }.onFailure { err ->
       Toast.makeText(
         context,
-        "No se pudo generar el Excel de anticipo: ${err.localizedMessage ?: "error"}",
+        "No se pudo generar el PDF de anticipo: ${err.localizedMessage ?: "error"}",
         Toast.LENGTH_LONG,
       ).show()
     }
@@ -572,32 +669,75 @@ fun ExpenseReportsScreen(
     )
   }
 
-  fun buildExcelFileFor(report: ExpenseReport): File? {
-    val effectiveAuth = resolveEffectiveAuthorizationForReport(report, authorizations)
+  fun resolveReportForAuthorization(auth: ExpenseAuthorizationRequest): ExpenseReport {
+    val matched = savedReports.firstOrNull {
+      (auth.reportId.isNotBlank() && it.id == auth.reportId) ||
+        (auth.id.isNotBlank() && it.authorizationId == auth.id)
+    }
+    if (matched != null) {
+      return if (auth.rendicionNumber.isNotBlank() && matched.rendicionNumber.isBlank()) {
+        matched.copy(rendicionNumber = auth.rendicionNumber)
+      } else {
+        matched
+      }
+    }
+    return ExpenseReport(
+      id = auth.reportId,
+      userId = auth.requesterUid,
+      userEmail = auth.requesterEmail,
+      workerName = auth.requesterName,
+      workerRole = auth.requesterRole,
+      projectId = auth.projectId,
+      projectName = auth.projectName,
+      periodFrom = auth.periodFrom,
+      periodTo = auth.periodTo,
+      submissionDate = auth.submissionDate.ifBlank { currentTodayDateKey() },
+      advanceAmount = auth.advanceAmountSnapshot,
+      items = auth.items,
+      totalAmount = auth.totalAmount,
+      itemCount = auth.itemCount,
+      authorizationId = auth.id,
+      approverEmail = auth.approverEmail,
+      rendicionNumber = auth.rendicionNumber,
+    )
+  }
+
+  fun buildPdfPackageFor(
+    report: ExpenseReport,
+    authorizationOverride: ExpenseAuthorizationRequest? = null,
+  ): List<GeneratedPdfFile> {
+    val effectiveAuth = authorizationOverride ?: resolveEffectiveAuthorizationForReport(report, authorizations)
+    val photoKey = report.id.ifBlank { localDraftPhotoKey }
+    val photos = (receiptPhotosMap[photoKey] ?: emptyList())
+      .sortedWith(compareBy<ExpenseReceiptPhoto> { it.itemNumber }.thenBy { it.capturedAtMillis })
     return runCatching {
-      val sigBytes = if (report.includeSignature && userExpenseProfile.hasSignature) {
-        ExpenseReportExcelExporter.decodePngDataUrl(userExpenseProfile.signatureDataUrl)
+      val workerSigBytes = if (
+        report.userEmail.equals(cleanUserEmail, ignoreCase = true) &&
+        report.includeSignature &&
+        userExpenseProfile.hasSignature
+      ) {
+        ExpensePhotoHelper.decodeDataUrlImageBytes(userExpenseProfile.signatureDataUrl)
       } else {
         null
       }
-      val supSigBytes = ExpenseReportExcelExporter.decodePngDataUrl(effectiveAuth?.approverSignatureDataUrl)
-      ExpenseReportExcelExporter.writeWorkbookToCache(
+      val supSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(effectiveAuth?.approverSignatureDataUrl)
+      val finSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(effectiveAuth?.financeSignatureDataUrl)
+      ExpensePdfExporter.writeRendicionPdfPackage(
         context = context,
         report = report,
-        signaturePngBytes = sigBytes,
+        authorization = effectiveAuth,
+        photos = photos,
+        workerSignaturePngBytes = workerSigBytes,
         supervisorSignaturePngBytes = supSigBytes,
-        authorizationStatus = effectiveAuth?.status.orEmpty(),
-        authorizationDateIso = effectiveAuth?.resolvedDateIso.orEmpty(),
-        authorizationComment = effectiveAuth?.resolutionComment.orEmpty(),
-        approverName = effectiveAuth?.approverName.orEmpty(),
+        financeSignaturePngBytes = finSigBytes,
       )
     }.onFailure { err ->
       Toast.makeText(
         context,
-        "No se pudo generar el Excel: ${err.localizedMessage ?: "error"}",
+        "No se pudo generar el paquete PDF: ${err.localizedMessage ?: "error"}",
         Toast.LENGTH_LONG,
       ).show()
-    }.getOrNull()
+    }.getOrDefault(emptyList())
   }
 
   Scaffold(
@@ -702,7 +842,9 @@ fun ExpenseReportsScreen(
           ) {
             visibleTabs.forEach { tab ->
               val count = when (tab) {
-                ExpenseWorkspaceTab.WALLET_AND_REPORTS -> mySubmittedAdvances.count { it.resolvedStatus.isRejected }
+                ExpenseWorkspaceTab.WALLET_AND_REPORTS -> {
+                  mySubmittedAdvances.count { it.resolvedStatus.isRejected } + myPendingReturns.size
+                }
                 ExpenseWorkspaceTab.SUPERVISOR_TRAY -> {
                   incomingAuthorizations.count { it.resolvedStatus == ExpenseAuthorizationStatus.PENDIENTE } +
                     incomingSupervisorAdvances.count {
@@ -714,11 +856,19 @@ fun ExpenseReportsScreen(
                   financeTrayAdvances.count {
                     it.resolvedStatus == ExpenseAdvanceStatus.ENVIADA_A_FINANZAS ||
                       it.resolvedStatus == ExpenseAdvanceStatus.APROBADA_FINANZAS_POR_ENVIAR
+                  } + financeTrayRendiciones.count {
+                    (!it.isFinanceApproved && !it.financeStatus.contains("RECHAZ", ignoreCase = true)) ||
+                      it.returnStatus.equals("DEVOLUCION_ENVIADA", ignoreCase = true) ||
+                      (it.isFinanceApproved && !it.isArchivedClosed && !it.settlementType.equals("DEVOLUCION", ignoreCase = true))
                   }
                 }
                 ExpenseWorkspaceTab.ACCOUNTING_TRAY -> {
                   accountingTrayAdvances.count {
                     it.resolvedStatus == ExpenseAdvanceStatus.ENVIADA_A_CONTABILIDAD
+                  } + accountingTrayRendiciones.count {
+                    !it.isAccountingApproved && !it.accountingStatus.contains("RECHAZ", ignoreCase = true)
+                  } + accountingArchiveRendiciones.count {
+                    !it.isArchivedClosed
                   }
                 }
                 ExpenseWorkspaceTab.DEMO_SANDBOX -> 0
@@ -738,6 +888,8 @@ fun ExpenseReportsScreen(
           ExpenseWorkspaceTab.WALLET_AND_REPORTS -> {
             ExpenseReportsListContent(
               wallet = expenseWallet,
+              advanceEligibility = advanceEligibility,
+              myPendingReturns = myPendingReturns,
               myAdvances = mySubmittedAdvances,
               allVisibleAdvances = expenseAdvances,
               currentUserEmail = cleanUserEmail,
@@ -756,12 +908,13 @@ fun ExpenseReportsScreen(
                 showAdvanceFormDialog = true
               },
               onOpenWalletLedger = { showWalletLedgerDialog = true },
+              onOpenReturnDialog = { returningAuthorization = it },
               onAcknowledgeRejection = { viewModel.acknowledgeAdvanceRejection(it) },
               onEditResubmitAdvance = { adv ->
                 editingAdvanceTarget = adv
                 showAdvanceFormDialog = true
               },
-              onExportAdvanceExcel = { adv -> exportAndShareAdvanceExcel(adv) },
+              onExportAdvancePdf = { adv -> exportAndShareAdvancePdf(adv) },
               onRetryDispatch = { viewModel.retryEmailOutboxDispatch(context.applicationContext) },
               onOpenSignatureDialog = { showSignatureDialog = true },
               onOpenPlatinumSettings = { showPlatinumSettingsDialog = true },
@@ -812,10 +965,10 @@ fun ExpenseReportsScreen(
                     isMutating = isMutating,
                     onReviewClick = { reviewingSupervisorAdvance = it },
                     onSendEmailToFinance = { target ->
-                      exportAndShareAdvanceExcel(target, AdvanceEmailStage.TO_FINANCE)
+                      exportAndShareAdvancePdf(target, AdvanceEmailStage.TO_FINANCE)
                     },
                     onRetryDispatch = { viewModel.retryEmailOutboxDispatch(context.applicationContext) },
-                    onExportExcel = { exportAndShareAdvanceExcel(it) },
+                    onExportPdf = { exportAndShareAdvancePdf(it) },
                   )
                 }
               }
@@ -904,10 +1057,58 @@ fun ExpenseReportsScreen(
                   onAcknowledge = { viewModel.acknowledgeAdvanceRejection(it) },
                 )
               }
+              item {
+                Text(
+                  text = "Rendiciones por aprobar / liquidar (Etapas 6-7 · ${financeTrayRendiciones.size})",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                )
+              }
+              if (financeTrayRendiciones.isEmpty()) {
+                item {
+                  Text(
+                    text = "No hay rendiciones pendientes de aprobación de Finanzas.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              } else {
+                items(financeTrayRendiciones, key = { "fin_rend_${it.id}" }) { auth ->
+                  FinanceTrayRendicionCard(
+                    authorization = auth,
+                    isMutating = isMutating,
+                    onReviewClick = { reviewingFinanceRendicion = it },
+                    onValidateReturnClick = { target ->
+                      viewModel.validateAuthorizationReturnAndSendToArchive(target.id)
+                    },
+                    onSendArchiveEmailClick = { target ->
+                      val rep = resolveReportForAuthorization(target)
+                      val pdfs = buildPdfPackageFor(rep, target)
+                      if (pdfs.isNotEmpty()) {
+                        archiveEmailLaunchTarget = RendicionArchiveEmailLaunchTarget(rep, target, pdfs)
+                      }
+                    },
+                    onExportPdf = { target ->
+                      val rep = resolveReportForAuthorization(target)
+                      val pdfs = buildPdfPackageFor(rep, target)
+                      if (pdfs.isNotEmpty()) {
+                        generatedPdfsForDialog = rep to pdfs
+                      }
+                    },
+                  )
+                }
+              }
+
+              item {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                  text = "Anticipos por autorizar (${financeTrayAdvances.size})",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                )
+              }
               if (financeTrayAdvances.isEmpty()) {
                 item {
                   Text(
-                    text = "Bandeja de Finanzas vacía. Aquí aparecerán los anticipos firmados por Supervisor y enviados a Finanzas.",
+                    text = "No hay anticipos firmados por Supervisor pendientes en Finanzas.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )
@@ -929,10 +1130,10 @@ fun ExpenseReportsScreen(
                     isMutating = isMutating,
                     onReviewClick = { reviewingFinanceAdvance = it },
                     onSendEmailToAccounting = { target ->
-                      exportAndShareAdvanceExcel(target, AdvanceEmailStage.TO_ACCOUNTING)
+                      exportAndShareAdvancePdf(target, AdvanceEmailStage.TO_ACCOUNTING)
                     },
                     onRetryDispatch = { viewModel.retryEmailOutboxDispatch(context.applicationContext) },
-                    onExportExcel = { exportAndShareAdvanceExcel(it) },
+                    onExportPdf = { exportAndShareAdvancePdf(it) },
                   )
                 }
               }
@@ -953,10 +1154,16 @@ fun ExpenseReportsScreen(
                   onAcknowledge = { viewModel.acknowledgeAdvanceRejection(it) },
                 )
               }
+              item {
+                Text(
+                  text = "Anticipos por acreditar (${accountingTrayAdvances.size})",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                )
+              }
               if (accountingTrayAdvances.isEmpty()) {
                 item {
                   Text(
-                    text = "Bandeja de Contabilidad vacía. Aquí aparecerán los anticipos con 3 firmas enviados por Finanzas para abonar en billetera.",
+                    text = "No hay anticipos pendientes en Contabilidad.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )
@@ -967,7 +1174,69 @@ fun ExpenseReportsScreen(
                     advance = adv,
                     isMutating = isMutating,
                     onReviewClick = { reviewingAccountingAdvance = it },
-                    onExportExcel = { exportAndShareAdvanceExcel(it) },
+                    onExportPdf = { exportAndShareAdvancePdf(it) },
+                  )
+                }
+              }
+              item {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                  text = "Rendiciones Etapa 5 · Revisión y N° REN (${accountingTrayRendiciones.size})",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                )
+              }
+              if (accountingTrayRendiciones.isEmpty()) {
+                item {
+                  Text(
+                    text = "No hay rendiciones con V°B° de Supervisor pendientes de revisión.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              } else {
+                items(accountingTrayRendiciones, key = { "acc_rend_${it.id}" }) { auth ->
+                  AccountingTrayRendicionCard(
+                    authorization = auth,
+                    isMutating = isMutating,
+                    onReviewClick = { reviewingAccountingRendicion = it },
+                    onExportPdf = { target ->
+                      val rep = resolveReportForAuthorization(target)
+                      val pdfs = buildPdfPackageFor(rep, target)
+                      if (pdfs.isNotEmpty()) {
+                        generatedPdfsForDialog = rep to pdfs
+                      }
+                    },
+                  )
+                }
+              }
+              item {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                  text = "Archivo y Cierre · Etapa 8 (${accountingArchiveRendiciones.size})",
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                )
+              }
+              if (accountingArchiveRendiciones.isEmpty()) {
+                item {
+                  Text(
+                    text = "No hay rendiciones aprobadas por Finanzas listas para archivar.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              } else {
+                items(accountingArchiveRendiciones, key = { "acc_arch_${it.id}" }) { auth ->
+                  AccountingArchiveRendicionCard(
+                    authorization = auth,
+                    isMutating = isMutating,
+                    onArchiveClick = { archivingRendicion = it },
+                    onExportPdf = { target ->
+                      val rep = resolveReportForAuthorization(target)
+                      val pdfs = buildPdfPackageFor(rep, target)
+                      if (pdfs.isNotEmpty()) {
+                        generatedPdfsForDialog = rep to pdfs
+                      }
+                    },
                   )
                 }
               }
@@ -1005,6 +1274,7 @@ fun ExpenseReportsScreen(
         activeProjects,
         workerProfiles,
         workspaceAdminsConfig,
+        expenseSettings,
       ) {
         resolveExpenseSuperiorCandidates(
           currentUserEmail = userEmail,
@@ -1016,6 +1286,7 @@ fun ExpenseReportsScreen(
           allProjects = activeProjects,
           workerProfiles = workerProfiles,
           workspaceAdminsConfig = workspaceAdminsConfig,
+          expenseSettings = expenseSettings,
         )
       }
       val effectiveAuth = remember(currentReport, authorizations) {
@@ -1069,6 +1340,19 @@ fun ExpenseReportsScreen(
         },
         onSelectSuperior = { selectedSuperiorEmail = it.email },
         onRequestAuthorization = { candidate ->
+          if (currentReport.items.isEmpty()) {
+            Toast.makeText(context, "Agrega al menos un gasto antes de enviar.", Toast.LENGTH_SHORT).show()
+            return@ExpenseReportEditorContent
+          }
+          if (activeReportPhotos.size < currentReport.items.size) {
+            val missing = currentReport.items.size - activeReportPhotos.size
+            Toast.makeText(
+              context,
+              "Falta adjuntar respaldo en $missing gasto(s) (mínimo 1 foto por cada gasto).",
+              Toast.LENGTH_LONG,
+            ).show()
+            return@ExpenseReportEditorContent
+          }
           persistCurrentReport(currentReport, showFeedback = false) { saved ->
             viewModel.sendExpenseAuthorizationRequest(
               report = saved,
@@ -1126,19 +1410,32 @@ fun ExpenseReportsScreen(
         onSaveDraft = {
           persistCurrentReport(currentReport, showFeedback = true)
         },
-        onGenerateExcel = {
+        onGeneratePdf = {
           persistCurrentReport(currentReport, showFeedback = false) { saved ->
-            val file = buildExcelFileFor(saved)
-            if (file != null) {
-              generatedExcelForDialog = file
+            val pdfs = buildPdfPackageFor(saved)
+            if (pdfs.isNotEmpty()) {
+              generatedPdfsForDialog = saved to pdfs
             }
           }
         },
         onSendEmail = {
+          if (currentReport.items.isEmpty()) {
+            Toast.makeText(context, "Agrega al menos un gasto antes de enviar.", Toast.LENGTH_SHORT).show()
+            return@ExpenseReportEditorContent
+          }
+          if (activeReportPhotos.size < currentReport.items.size) {
+            val missing = currentReport.items.size - activeReportPhotos.size
+            Toast.makeText(
+              context,
+              "Falta adjuntar respaldo en $missing gasto(s) (mínimo 1 foto por cada gasto).",
+              Toast.LENGTH_LONG,
+            ).show()
+            return@ExpenseReportEditorContent
+          }
           persistCurrentReport(currentReport, showFeedback = false) { saved ->
-            val file = buildExcelFileFor(saved)
-            if (file != null) {
-              generatedExcelForEmail = file
+            val pdfs = buildPdfPackageFor(saved)
+            if (pdfs.isNotEmpty()) {
+              generatedPdfsForEmail = saved to pdfs
             }
           }
         },
@@ -1178,7 +1475,7 @@ fun ExpenseReportsScreen(
       workerProfiles = workerProfiles,
       isSaving = isMutating,
       onDismiss = { showPlatinumSettingsDialog = false },
-      onSave = { recipient, cc, prefix, showDocNumber, financeHeadEmail, accountingHeadEmail ->
+      onSave = { recipient, cc, prefix, showDocNumber, financeHeadEmail, accountingHeadEmail, ownerHeadEmail ->
         viewModel.saveWorkspaceExpenseSettings(
           defaultRecipientEmail = recipient,
           defaultCcEmails = cc,
@@ -1186,6 +1483,7 @@ fun ExpenseReportsScreen(
           showDocNumberInForm = showDocNumber,
           financeHeadEmail = financeHeadEmail,
           accountingHeadEmail = accountingHeadEmail,
+          ownerHeadEmail = ownerHeadEmail,
           onSuccess = { showPlatinumSettingsDialog = false },
         )
       },
@@ -1206,6 +1504,8 @@ fun ExpenseReportsScreen(
       activeProjects = activeProjects,
       workerProfiles = workerProfiles,
       workspaceAdminsConfig = workspaceAdminsConfig,
+      expenseSettings = expenseSettings,
+      advanceEligibility = advanceEligibility,
       userExpenseProfile = userExpenseProfile,
       userEmail = cleanUserEmail,
       userUid = userId,
@@ -1236,6 +1536,25 @@ fun ExpenseReportsScreen(
             showAdvanceFormDialog = false
             editingAdvanceTarget = null
           },
+        )
+      },
+    )
+  }
+
+  val retAuthToSubmit = returningAuthorization
+  if (retAuthToSubmit != null) {
+    WorkerReturnProofDialog(
+      authorization = retAuthToSubmit,
+      savedSignatureDataUrl = userExpenseProfile.signatureDataUrl,
+      isSaving = isMutating,
+      onDismiss = { returningAuthorization = null },
+      onSubmit = { sigUrl, receiptUrl, comment ->
+        viewModel.submitAuthorizationReturnProof(
+          authorizationId = retAuthToSubmit.id,
+          workerSignatureDataUrl = sigUrl,
+          returnReceiptDataUrl = receiptUrl,
+          comment = comment,
+          onSuccess = { returningAuthorization = null },
         )
       },
     )
@@ -1287,20 +1606,76 @@ fun ExpenseReportsScreen(
 
   val accAdvToReview = reviewingAccountingAdvance
   if (accAdvToReview != null) {
-    AdvanceReviewSignatureDialog(
-      titleText = "Contabilidad · Aprobar y acreditar",
-      approveActionLabel = "Aprobar y abonar saldo",
-      requireSignature = false,
-      savedSignatureDataUrl = "",
+    AccountingAdvanceCreditDialog(
       advance = accAdvToReview,
       isSaving = isMutating,
       onDismiss = { reviewingAccountingAdvance = null },
-      onSubmit = { approve, _, comment ->
+      onSubmit = { approve, transferReceiptDataUrl, transferDateIso, transferNote, comment ->
         viewModel.finalizeAdvanceAsAccounting(
           advanceId = accAdvToReview.id,
           approve = approve,
           comment = comment,
+          transferReceiptDataUrl = transferReceiptDataUrl,
+          transferDateIso = transferDateIso,
+          transferNote = transferNote,
           onSuccess = { reviewingAccountingAdvance = null },
+        )
+      },
+    )
+  }
+
+  val accRendToReview = reviewingAccountingRendicion
+  if (accRendToReview != null) {
+    AccountingRendicionReviewDialog(
+      authorization = accRendToReview,
+      isSaving = isMutating,
+      onDismiss = { reviewingAccountingRendicion = null },
+      onSubmit = { approve, rejectMode, comment ->
+        viewModel.finalizeExpenseAuthorizationAsAccounting(
+          authorizationId = accRendToReview.id,
+          approve = approve,
+          comment = comment,
+          observeOnly = rejectMode == "OBSERVADA",
+          onSuccess = { reviewingAccountingRendicion = null },
+        )
+      },
+    )
+  }
+
+  val finRendToReview = reviewingFinanceRendicion
+  if (finRendToReview != null) {
+    FinanceRendicionReviewDialog(
+      authorization = finRendToReview,
+      savedSignatureDataUrl = userExpenseProfile.signatureDataUrl,
+      isSaving = isMutating,
+      onDismiss = { reviewingFinanceRendicion = null },
+      onSubmit = { decision, settlementType, reimbReceiptUrl, reimbAmount, reimbDateIso, comment, sigUrl ->
+        viewModel.resolveExpenseAuthorizationAsFinance(
+          authorizationId = finRendToReview.id,
+          decision = decision,
+          settlementType = settlementType,
+          reimbursementReceiptDataUrl = reimbReceiptUrl,
+          reimbursementAmount = reimbAmount,
+          reimbursementDateIso = reimbDateIso,
+          comment = comment,
+          financeSignatureDataUrl = sigUrl,
+          onSuccess = { reviewingFinanceRendicion = null },
+        )
+      },
+    )
+  }
+
+  val archiveTarget = archivingRendicion
+  if (archiveTarget != null) {
+    AccountingArchiveDialog(
+      authorization = archiveTarget,
+      isSaving = isMutating,
+      onDismiss = { archivingRendicion = null },
+      onConfirmArchive = { comment ->
+        viewModel.archiveAndCloseExpenseAuthorization(
+          authorizationId = archiveTarget.id,
+          comment = comment,
+          onSuccess = { archivingRendicion = null },
         )
       },
     )
@@ -1314,7 +1689,7 @@ fun ExpenseReportsScreen(
       if (isToFinance) emailLaunch.advance.approverEmail else emailLaunch.advance.financeHeadEmail
     }
     DirectSendAdvanceEmailDialog(
-      titleText = if (isToFinance) "Enviar anticipo a Finanzas" else "Enviar anticipo a Contabilidad",
+      titleText = if (isToFinance) "Enviar anticipo PDF a Finanzas" else "Enviar anticipo PDF a Contabilidad",
       recipientRoleLabel = if (isToFinance) "Jefa de Finanzas" else "Jefa de Contabilidad",
       defaultToEmail = if (isToFinance) {
         expenseSettings.financeHeadEmail.ifBlank { emailLaunch.advance.financeHeadEmail }
@@ -1333,7 +1708,7 @@ fun ExpenseReportsScreen(
       } else {
         buildAdvanceToAccountingEmailBody(emailLaunch.advance)
       },
-      excelFile = emailLaunch.excelFile,
+      pdfFile = emailLaunch.pdfFile,
       advance = emailLaunch.advance,
       isBusy = isMutating,
       onDismiss = { advanceEmailLaunchTarget = null },
@@ -1342,7 +1717,7 @@ fun ExpenseReportsScreen(
           context = context.applicationContext,
           advance = emailLaunch.advance,
           stage = advStageStr,
-          excelFile = emailLaunch.excelFile,
+          pdfFiles = listOf(emailLaunch.pdfFile),
           toEmail = toEmail,
           ccEmails = ccEmails,
           subject = subject,
@@ -1438,6 +1813,8 @@ fun ExpenseReportsScreen(
       initialItem = editingItem,
       defaultDateIso = active.submissionDate.ifBlank { currentTodayDateKey() },
       showDocNumberField = expenseSettings.showDocNumberInForm,
+      periodFrom = active.periodFrom,
+      periodTo = active.periodTo,
       onDismiss = {
         showItemEditor = false
         editingItem = null
@@ -1455,65 +1832,63 @@ fun ExpenseReportsScreen(
     )
   }
 
-  val readyFile = generatedExcelForDialog
-  val activeForReady = editingReport
-  if (readyFile != null && activeForReady != null) {
-    ExpenseExcelReadyDialog(
-      excelFile = readyFile,
-      report = activeForReady,
-      hasEmbeddedSignature = activeForReady.includeSignature && userExpenseProfile.hasSignature,
-      onDismiss = { generatedExcelForDialog = null },
-      onSaveToDevice = {
-        pendingSaveToDeviceBytes = runCatching { readyFile.readBytes() }.getOrNull()
-        generatedExcelForDialog = null
-        createDocumentLauncher.launch(readyFile.name)
+  val readyPdfsPair = generatedPdfsForDialog
+  if (readyPdfsPair != null) {
+    val (readyReport, readyPdfs) = readyPdfsPair
+    ExpensePdfReadyDialog(
+      pdfFiles = readyPdfs,
+      report = readyReport,
+      hasEmbeddedSignature = readyReport.includeSignature && userExpenseProfile.hasSignature,
+      onDismiss = { generatedPdfsForDialog = null },
+      onSavePdfToDevice = { pdf ->
+        pendingSaveToDeviceBytes = runCatching { pdf.file.readBytes() }.getOrNull()
+        generatedPdfsForDialog = null
+        createDocumentLauncher.launch(pdf.fileName)
       },
-      onShareFile = {
-        runCatching {
-          val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            readyFile,
-          )
-          val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = ExpenseReportExcelExporter.XLSX_MIME_TYPE
-            putExtra(Intent.EXTRA_STREAM, uri)
-            clipData = ClipData.newUri(context.contentResolver, readyFile.name, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-          }
-          context.startActivity(Intent.createChooser(shareIntent, "Compartir planilla Excel"))
-        }.onFailure { err ->
-          Toast.makeText(context, "No se pudo compartir: ${err.localizedMessage}", Toast.LENGTH_LONG).show()
-        }
-        generatedExcelForDialog = null
+      onShareAllPdfs = { allPdfs ->
+        shareGeneratedPdfFiles(allPdfs)
+        generatedPdfsForDialog = null
       },
     )
   }
 
-  val emailFile = generatedExcelForEmail
-  val activeForEmail = editingReport
-  if (emailFile != null && activeForEmail != null) {
+  val emailPdfsPair = generatedPdfsForEmail
+  if (emailPdfsPair != null) {
+    val (activeForEmail, emailPdfs) = emailPdfsPair
     val attachedPhotoFiles = remember(activeReportPhotos) {
       ExpensePhotoHelper.existingPhotoFiles(activeReportPhotos)
     }
     val workerCopyEmail = remember(cleanUserEmail, activeForEmail.userEmail) {
       cleanUserEmail.ifBlank { activeForEmail.userEmail }
     }
+    val effectiveAuthForEmail = remember(activeForEmail, authorizations) {
+      resolveEffectiveAuthorizationForReport(activeForEmail, authorizations)
+    }
+    val reportForEmail = remember(activeForEmail, effectiveAuthForEmail) {
+      val ren = effectiveAuthForEmail?.rendicionNumber?.ifBlank { activeForEmail.rendicionNumber }
+        ?: activeForEmail.rendicionNumber
+      if (ren.isNotBlank() && ren != activeForEmail.rendicionNumber) {
+        activeForEmail.copy(rendicionNumber = ren)
+      } else {
+        activeForEmail
+      }
+    }
     DirectSendExpenseEmailDialog(
-      report = activeForEmail,
+      report = reportForEmail,
       settings = expenseSettings,
       workerCopyEmail = workerCopyEmail,
-      excelFile = emailFile,
+      pdfFiles = emailPdfs.map { it.file },
       photoFiles = attachedPhotoFiles,
-      hasEmbeddedSignature = activeForEmail.includeSignature && userExpenseProfile.hasSignature,
+      hasEmbeddedSignature = reportForEmail.includeSignature && userExpenseProfile.hasSignature,
       isBusy = isMutating,
-      onDismiss = { generatedExcelForEmail = null },
+      onDismiss = { generatedPdfsForEmail = null },
       onConfirmSend = { toEmail, ccEmails, subject, customMessage ->
         viewModel.enqueueExpenseReportEmail(
           context = context.applicationContext,
-          report = activeForEmail,
-          excelFile = emailFile,
+          report = reportForEmail,
+          pdfFiles = emailPdfs.map { it.file },
           photoFiles = attachedPhotoFiles,
+          rendicionStage = "supervisor",
           toEmail = toEmail,
           ccEmails = ccEmails,
           subject = subject,
@@ -1523,7 +1898,46 @@ fun ExpenseReportsScreen(
             if (activeForEmail.id != savedId) {
               editingReport = activeForEmail.copy(id = savedId)
             }
-            generatedExcelForEmail = null
+            generatedPdfsForEmail = null
+          },
+        )
+      },
+    )
+  }
+
+  val archiveEmailTarget = archiveEmailLaunchTarget
+  if (archiveEmailTarget != null) {
+    val workerCopyEmail = remember(cleanUserEmail, archiveEmailTarget.report.userEmail) {
+      cleanUserEmail.ifBlank { archiveEmailTarget.report.userEmail }
+    }
+    DirectSendExpenseEmailDialog(
+      report = archiveEmailTarget.report,
+      settings = expenseSettings,
+      workerCopyEmail = workerCopyEmail,
+      pdfFiles = archiveEmailTarget.pdfFiles.map { it.file },
+      photoFiles = emptyList(),
+      hasEmbeddedSignature = true,
+      titleText = "Enviar expediente PDF a Contabilidad (Etapa 8)",
+      defaultToEmailOverride = expenseSettings.accountingHeadEmail.ifBlank {
+        archiveEmailTarget.authorization.accountingHeadEmail
+      },
+      stageTag = "ARCHIVO CONTABILIDAD",
+      isBusy = isMutating,
+      onDismiss = { archiveEmailLaunchTarget = null },
+      onConfirmSend = { toEmail, ccEmails, subject, customMessage ->
+        viewModel.enqueueExpenseReportEmail(
+          context = context.applicationContext,
+          report = archiveEmailTarget.report,
+          pdfFiles = archiveEmailTarget.pdfFiles.map { it.file },
+          photoFiles = emptyList(),
+          rendicionStage = "archive",
+          toEmail = toEmail,
+          ccEmails = ccEmails,
+          subject = subject,
+          customMessage = customMessage,
+          workerCopyEmail = workerCopyEmail,
+          onEnqueued = { _, _ ->
+            archiveEmailLaunchTarget = null
           },
         )
       },
@@ -1534,6 +1948,8 @@ fun ExpenseReportsScreen(
 @Composable
 private fun ExpenseReportsListContent(
   wallet: ExpenseWallet,
+  advanceEligibility: AdvanceEligibilityResult,
+  myPendingReturns: List<ExpenseAuthorizationRequest>,
   myAdvances: List<ExpenseAdvanceRequest>,
   allVisibleAdvances: List<ExpenseAdvanceRequest>,
   currentUserEmail: String,
@@ -1549,9 +1965,10 @@ private fun ExpenseReportsListContent(
   isPlatinum: Boolean,
   onRequestAdvance: () -> Unit,
   onOpenWalletLedger: () -> Unit,
+  onOpenReturnDialog: (ExpenseAuthorizationRequest) -> Unit,
   onAcknowledgeRejection: (String) -> Unit,
   onEditResubmitAdvance: (ExpenseAdvanceRequest) -> Unit,
-  onExportAdvanceExcel: (ExpenseAdvanceRequest) -> Unit,
+  onExportAdvancePdf: (ExpenseAdvanceRequest) -> Unit,
   onRetryDispatch: () -> Unit,
   onOpenSignatureDialog: () -> Unit,
   onOpenPlatinumSettings: () -> Unit,
@@ -1581,9 +1998,19 @@ private fun ExpenseReportsListContent(
       ExpenseWalletHeroCard(
         wallet = wallet,
         inTransitCount = inTransitCount,
+        advanceEligibility = advanceEligibility,
         onRequestAdvance = onRequestAdvance,
         onOpenLedger = onOpenWalletLedger,
       )
+    }
+
+    if (myPendingReturns.isNotEmpty()) {
+      item {
+        WorkerPendingReturnsSection(
+          pendingReturns = myPendingReturns,
+          onOpenReturnDialog = onOpenReturnDialog,
+        )
+      }
     }
 
     if (myAdvances.isNotEmpty()) {
@@ -1598,7 +2025,7 @@ private fun ExpenseReportsListContent(
         WorkerAdvanceCard(
           advance = adv,
           onEditResubmit = onEditResubmitAdvance,
-          onExportExcel = onExportAdvanceExcel,
+          onExportPdf = onExportAdvancePdf,
         )
       }
     }
@@ -1638,7 +2065,7 @@ private fun ExpenseReportsListContent(
                 )
                 Text(
                   text = if (userExpenseProfile.hasSignature) {
-                    "Lista para incrustarse automáticamente en el Excel"
+                    "Lista para incrustarse automáticamente en el PDF ADM-FO-04"
                   } else {
                     "Dibuja tu firma una vez para tus rendiciones"
                   },
@@ -1864,7 +2291,7 @@ private fun ExpenseReportsListContent(
               style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
             )
             Text(
-              text = "Crea una nueva rendición de boletas y documentos, genera el Excel corporativo exacto con tu firma y envíalo directo desde la app (con copia automática a tu correo, incluso sin señal).",
+              text = "Crea una nueva rendición de boletas y documentos, genera el paquete oficial PDF ADM-FO-04 con tu firma y comprobantes y envíalo directo desde la app (con copia automática a tu correo, incluso sin señal).",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1955,6 +2382,21 @@ private fun ExpenseReportsListContent(
                       },
                       modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                     )
+                  }
+                  val assignedRenNumber = linkedAuth?.rendicionNumber?.ifBlank { report.rendicionNumber }
+                    ?: report.rendicionNumber
+                  if (assignedRenNumber.isNotBlank()) {
+                    Surface(
+                      shape = RoundedCornerShape(999.dp),
+                      color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
+                      Text(
+                        text = "N° $assignedRenNumber",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                      )
+                    }
                   }
                   if (linkedAuth != null) {
                     ExpenseAuthStatusPill(linkedAuth.resolvedStatus)
@@ -2055,7 +2497,7 @@ private fun ExpenseReportEditorContent(
   onOpenSignatureDialog: () -> Unit,
   onClearSavedSignature: () -> Unit,
   onSaveDraft: () -> Unit,
-  onGenerateExcel: () -> Unit,
+  onGeneratePdf: () -> Unit,
   onSendEmail: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -2302,7 +2744,7 @@ private fun ExpenseReportEditorContent(
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
               )
               Text(
-                text = "N° de documento se guarda en columna oculta D",
+                text = "N° de documento se registra en la planilla PDF ADM-FO-04",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -2334,10 +2776,16 @@ private fun ExpenseReportEditorContent(
             }
           } else {
             report.items.forEachIndexed { idx, item ->
+              val isOutOfCycle = isExpenseItemOutOfCycle(item.date, report.periodFrom, report.periodTo)
+              val isSworn = item.effectiveSwornDeclaration
               Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                border = BorderStroke(
+                  1.dp,
+                  if (isOutOfCycle) MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
+                  else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                ),
                 modifier = Modifier
                   .fillMaxWidth()
                   .testTag("expense_item_row_$idx"),
@@ -2373,10 +2821,37 @@ private fun ExpenseReportEditorContent(
                         item.resolvedCategory.label,
                       ).joinToString(" · "),
                       style = MaterialTheme.typography.bodySmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      color = if (isOutOfCycle) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                       maxLines = 2,
                       overflow = TextOverflow.Ellipsis,
                     )
+                    if (isOutOfCycle || isSworn) {
+                      FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                      ) {
+                        if (isOutOfCycle) {
+                          Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.errorContainer) {
+                            Text(
+                              text = "Fecha fuera de ciclo",
+                              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                              color = MaterialTheme.colorScheme.onErrorContainer,
+                              modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                          }
+                        }
+                        if (isSworn) {
+                          Surface(shape = RoundedCornerShape(999.dp), color = Color(0xFFFEF3C7)) {
+                            Text(
+                              text = "Sin boleta · Decl. Jurada",
+                              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                              color = Color(0xFF92400E),
+                              modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                          }
+                        }
+                      }
+                    }
                     if (item.description.isNotBlank()) {
                       Text(
                         text = item.description,
@@ -2395,7 +2870,7 @@ private fun ExpenseReportEditorContent(
                         color = MaterialTheme.colorScheme.primary,
                       )
                       Text(
-                        text = if (item.hasReceipt) "Respaldo: Sí" else "Respaldo: No",
+                        text = if (item.hasReceipt) "Boleta: Sí" else "Sin boleta (DJ)",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                       )
@@ -2523,7 +2998,7 @@ private fun ExpenseReportEditorContent(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
               ) {
                 Text(
-                  text = "Incluir en Excel",
+                  text = "Incluir en PDF",
                   style = MaterialTheme.typography.labelSmall,
                 )
                 Switch(
@@ -2588,7 +3063,7 @@ private fun ExpenseReportEditorContent(
             }
           } else {
             Text(
-              text = "Dibuja y guarda tu firma para completarla automáticamente sobre la línea \"Firma del trabajador\" en el Excel.",
+              text = "Dibuja y guarda tu firma para incrustarla automáticamente en el PDF oficial ADM-FO-04.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2681,6 +3156,7 @@ private fun ExpenseReportEditorContent(
                     color = MaterialTheme.colorScheme.error,
                   )
                 }
+                RendicionLifecycleChips(effectiveAuthorization)
                 if (authSigBitmap != null) {
                   Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -2795,32 +3271,31 @@ private fun ExpenseReportEditorContent(
           ) {
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "Fotos de respaldo (boletas / comprobantes)",
+                text = "Fotos de respaldo obligatorias (boletas / DJ)",
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
               )
               Text(
-                text = "Se numeran en la esquina superior (#N), se guardan en tu galería y se adjuntan al correo (NO van dentro del Excel).",
+                text = "Se numeran (#N) y se compilan ordenadas en el PDF de documentos ADM-PR-02 (mín. 1 foto por gasto).",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
-            if (reportPhotos.isNotEmpty()) {
-              Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-              ) {
-                Text(
-                  text = "${reportPhotos.size} foto(s)",
-                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                  color = MaterialTheme.colorScheme.onPrimaryContainer,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                )
-              }
+            val missingPhotos = (report.items.size - reportPhotos.size).coerceAtLeast(0)
+            Surface(
+              shape = RoundedCornerShape(999.dp),
+              color = if (missingPhotos > 0) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+            ) {
+              Text(
+                text = "${reportPhotos.size}/${report.items.size} foto(s)",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = if (missingPhotos > 0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+              )
             }
           }
 
           Text(
-            text = "Número correlativo en el Excel para la próxima foto:",
+            text = "Número correlativo del documento para la próxima foto:",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -3008,16 +3483,16 @@ private fun ExpenseReportEditorContent(
               Text("Guardar")
             }
             FilledTonalButton(
-              onClick = onGenerateExcel,
+              onClick = onGeneratePdf,
               enabled = !isMutating,
               modifier = Modifier
                 .weight(1f)
                 .height(48.dp)
-                .testTag("expense_generate_excel_button"),
+                .testTag("expense_generate_pdf_button"),
             ) {
-              Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+              Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text("Generar Excel")
+              Text("Generar PDFs")
             }
           }
           Button(

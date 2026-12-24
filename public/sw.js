@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avance-wtg-pwa-v65';
+const CACHE_NAME = 'avance-wtg-pwa-v69';
 const MAP_TILE_CACHE_NAME = 'avance-map-tiles-v1';
 const APP_SHELL = [
   '/',
@@ -20,8 +20,8 @@ const APP_SHELL = [
   '/js/repair-excel.js',
   '/js/inventory-excel.js',
   '/js/inventory-excel-export.js',
-  '/js/expense-report-excel.js',
-  '/js/expense-advance-excel.js',
+  '/js/coretec-logo-png.js',
+  '/js/expense-pdf.js',
   '/js/expense-demo.js',
   '/js/outbox-dispatch.js',
   '/js/gps-zone-map.js',

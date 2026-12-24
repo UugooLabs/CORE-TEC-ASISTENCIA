@@ -153,7 +153,11 @@ class ExpenseWalletAndAdvanceTest {
       requestedAtMillis = 1_766_200_000_000L,
     )
 
-    assertEquals("Solicitud_Anticipo_Juan_P_rez_adv_998877.xlsx", ExpenseAdvanceExcelExporter.defaultExportFileName(adv))
+    assertEquals("ADM-FO-06_Anticipo_Juan_P_rez_adv998877.xlsx", ExpenseAdvanceExcelExporter.defaultExportFileName(adv))
+    assertEquals(
+      "Anticipo_Juan_Perez_2026-12_firmas.pdf",
+      com.example.export.ExpensePdfExporter.buildAnticipoPdfFileName(adv),
+    )
     assertTrue(buildAdvanceToFinanceEmailSubject(adv).contains("Solicitud de Anticipo"))
     assertTrue(buildAdvanceToFinanceEmailBody(adv).contains("Combustible y peajes"))
     assertTrue(buildAdvanceToAccountingEmailSubject(adv).contains("Anticipo Autorizado Finanzas"))

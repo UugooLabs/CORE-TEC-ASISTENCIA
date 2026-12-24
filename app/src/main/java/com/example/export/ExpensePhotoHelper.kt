@@ -36,8 +36,7 @@ data class StampedReceiptPhotoResult(
 
 object ExpensePhotoHelper {
 
-  private const val MAX_WIDTH_PX = 1200
-  private const val MAX_HEIGHT_PX = 2200
+  private const val MAX_LONG_EDGE_PX = 1600
   private const val JPEG_QUALITY = 72
   private const val GALLERY_SUBDIR = "AvanceWTG_Rendiciones"
   private const val PERMANENT_PHOTOS_DIR = "expense_photos"
@@ -125,11 +124,12 @@ object ExpensePhotoHelper {
     val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return@runCatching null
     try {
       var targetBmp = bmp
-      if (bmp.width > MAX_WIDTH_PX) {
-        val ratio = MAX_WIDTH_PX.toFloat() / bmp.width.toFloat()
+      val longest = max(bmp.width, bmp.height)
+      if (longest > MAX_LONG_EDGE_PX) {
+        val ratio = MAX_LONG_EDGE_PX.toFloat() / longest.toFloat()
         targetBmp = Bitmap.createScaledBitmap(
           bmp,
-          MAX_WIDTH_PX,
+          max(1, (bmp.width * ratio).roundToInt()),
           max(1, (bmp.height * ratio).roundToInt()),
           true,
         )
@@ -184,46 +184,123 @@ object ExpensePhotoHelper {
     )
   }.getOrNull()
 
+  fun encodeProofUriToDataUrl(
+    context: Context,
+    sourceUri: Uri,
+    maxLongEdge: Int = 1000,
+    maxChars: Int = 350_000,
+  ): Result<String> = runCatching {
+    val decoded = decodeScaledAndOrientedBitmap(context, sourceUri)
+      ?: error("No se pudo leer la imagen del comprobante.")
+    try {
+      var candidateEdge = maxLongEdge.coerceIn(480, 1400)
+      for (attempt in 0 until 4) {
+        val longest = max(decoded.width, decoded.height).coerceAtLeast(1)
+        val scaled = if (longest > candidateEdge) {
+          val ratio = candidateEdge.toFloat() / longest.toFloat()
+          Bitmap.createScaledBitmap(
+            decoded,
+            max(1, (decoded.width * ratio).roundToInt()),
+            max(1, (decoded.height * ratio).roundToInt()),
+            true,
+          )
+        } else {
+          decoded
+        }
+        try {
+          for (q in listOf(72, 62, 50)) {
+            val baos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, q, baos)
+            val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            val dataUrl = "data:image/jpeg;base64,$b64"
+            if (dataUrl.length <= maxChars || (attempt == 3 && q == 50)) {
+              return@runCatching dataUrl
+            }
+          }
+        } finally {
+          if (scaled !== decoded) scaled.recycle()
+        }
+        candidateEdge = (candidateEdge * 0.78f).roundToInt().coerceAtLeast(360)
+      }
+      error("No se pudo comprimir el comprobante por debajo del límite de Firestore.")
+    } finally {
+      decoded.recycle()
+    }
+  }
+
+  fun decodeDataUrlImageBytes(dataUrl: String?): ByteArray? {
+    val raw = dataUrl?.trim().orEmpty()
+    if (!raw.startsWith("data:image/", ignoreCase = true)) return null
+    val b64 = raw.substringAfter("base64,", "").trim()
+    if (b64.isEmpty()) return null
+    return runCatching { Base64.decode(b64, Base64.DEFAULT) }
+      .getOrNull()
+      ?.takeIf { it.size > 16 }
+  }
+
   fun stampCorrelativeCornerBadge(source: Bitmap, number: Int): Bitmap {
+    val safeNumber = number.coerceIn(1, 999)
     val mutable = if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
       source
     } else {
-      source.copy(Bitmap.Config.ARGB_8888, true)
+      source.copy(Bitmap.Config.ARGB_8888, true) ?: Bitmap.createBitmap(
+        max(1, source.width),
+        max(1, source.height),
+        Bitmap.Config.ARGB_8888,
+      ).also { fallback ->
+        Canvas(fallback).drawBitmap(source, 0f, 0f, null)
+      }
     }
     val canvas = Canvas(mutable)
-    val w = mutable.width.toFloat()
-    val h = mutable.height.toFloat()
-    val minDim = min(w, h).coerceAtLeast(240f)
+    val w = mutable.width.toFloat().coerceAtLeast(1f)
+    val h = mutable.height.toFloat().coerceAtLeast(1f)
+    val minDim = min(w, h)
 
-    val label = "#$number"
-    val textSize = (minDim * 0.072f).coerceIn(32f, 110f)
+    val label = "#$safeNumber"
+    var textSize = (minDim * 0.082f).coerceIn(16f, 104f)
+    textSize = min(textSize, max(14f, h * 0.28f))
+    textSize = min(textSize, max(14f, w * 0.22f))
+
     val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.WHITE
       this.textSize = textSize
       typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
-    val textWidth = textPaint.measureText(label)
-    val fm = textPaint.fontMetrics
-    val textHeight = fm.descent - fm.ascent
 
-    val padX = textSize * 0.55f
-    val padY = textSize * 0.30f
-    val margin = (minDim * 0.03f).coerceIn(14f, 44f)
+    var textWidth = textPaint.measureText(label)
+    var fm = textPaint.fontMetrics
+    var textHeight = fm.descent - fm.ascent
+    var padX = textSize * 0.52f
+    var padY = textSize * 0.28f
+    val rawMargin = (minDim * 0.03f).coerceIn(8f, 40f)
+    val margin = min(rawMargin, min(w * 0.06f, h * 0.08f))
 
-    val badgeWidth = textWidth + padX * 2f
+    var badgeWidth = textWidth + padX * 2f
+    if (badgeWidth + margin * 2f > w * 0.45f && textSize > 14f) {
+      val shrink = (w * 0.42f) / badgeWidth.coerceAtLeast(1f)
+      textSize = (textSize * shrink).coerceAtLeast(12f)
+      textPaint.textSize = textSize
+      textWidth = textPaint.measureText(label)
+      fm = textPaint.fontMetrics
+      textHeight = fm.descent - fm.ascent
+      padX = textSize * 0.52f
+      padY = textSize * 0.28f
+      badgeWidth = textWidth + padX * 2f
+    }
     val badgeHeight = textHeight + padY * 2f
+
     val left = (w - margin - badgeWidth).coerceAtLeast(margin)
-    val top = margin
-    val right = left + badgeWidth
-    val bottom = top + badgeHeight
+    val top = min(margin, (h - badgeHeight - 4f).coerceAtLeast(4f))
+    val right = (left + badgeWidth).coerceAtMost(w - 2f)
+    val bottom = (top + badgeHeight).coerceAtMost(h - 2f)
     val rect = RectF(left, top, right, bottom)
-    val radius = badgeHeight * 0.32f
+    val radius = (badgeHeight * 0.32f).coerceAtMost(min(rect.width(), rect.height()) / 2f)
 
     val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.argb(95, 0, 0, 0)
       style = Paint.Style.FILL
     }
-    val offset = max(3f, textSize * 0.08f)
+    val offset = max(2f, textSize * 0.08f)
     canvas.drawRoundRect(
       RectF(left + offset, top + offset, right + offset, bottom + offset),
       radius,
@@ -240,7 +317,7 @@ object ExpensePhotoHelper {
     val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.WHITE
       style = Paint.Style.STROKE
-      strokeWidth = max(3f, textSize * 0.075f)
+      strokeWidth = max(2f, textSize * 0.075f)
     }
     canvas.drawRoundRect(rect, radius, radius, borderPaint)
 
@@ -262,14 +339,9 @@ object ExpensePhotoHelper {
           val srcW = info.size.width
           val srcH = info.size.height
           if (srcW > 0 && srcH > 0) {
-            val widthScale = if (srcW > MAX_WIDTH_PX) MAX_WIDTH_PX.toFloat() / srcW.toFloat() else 1f
-            val heightScale = if ((srcH * widthScale) > MAX_HEIGHT_PX) {
-              MAX_HEIGHT_PX.toFloat() / srcH.toFloat()
-            } else {
-              widthScale
-            }
-            val scale = min(widthScale, heightScale)
-            if (scale < 1f) {
+            val longest = max(srcW, srcH)
+            if (longest > MAX_LONG_EDGE_PX) {
+              val scale = MAX_LONG_EDGE_PX.toFloat() / longest.toFloat()
               decoder.setTargetSize(
                 max(1, (srcW * scale).roundToInt()),
                 max(1, (srcH * scale).roundToInt()),
@@ -302,10 +374,7 @@ object ExpensePhotoHelper {
       if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
       var sampleSize = 1
-      while (
-        (bounds.outWidth / sampleSize) > MAX_WIDTH_PX * 2 ||
-        (bounds.outHeight / sampleSize) > MAX_HEIGHT_PX * 2
-      ) {
+      while (max(bounds.outWidth, bounds.outHeight) / sampleSize > MAX_LONG_EDGE_PX * 2) {
         sampleSize *= 2
       }
 
@@ -369,10 +438,9 @@ object ExpensePhotoHelper {
     val w = bitmap.width
     val h = bitmap.height
     if (w <= 0 || h <= 0) return bitmap
-    val widthScale = if (w > MAX_WIDTH_PX) MAX_WIDTH_PX.toFloat() / w.toFloat() else 1f
-    val heightScale = if ((h * widthScale) > MAX_HEIGHT_PX) MAX_HEIGHT_PX.toFloat() / h.toFloat() else widthScale
-    val scale = min(widthScale, heightScale)
-    if (scale >= 1f) return bitmap
+    val longest = max(w, h)
+    if (longest <= MAX_LONG_EDGE_PX) return bitmap
+    val scale = MAX_LONG_EDGE_PX.toFloat() / longest.toFloat()
     val targetW = max(1, (w * scale).roundToInt())
     val targetH = max(1, (h * scale).roundToInt())
     val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)

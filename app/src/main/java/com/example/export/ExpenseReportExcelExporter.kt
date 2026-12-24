@@ -18,45 +18,56 @@ object ExpenseReportExcelExporter {
 
   const val XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
-  // Style indices matching buildStylesXml()
+  // Style indices matching buildStylesXml() — ADM-FO-04 v02 CORE-TEC Corporate Green
   private const val S_DEFAULT = 0
-  private const val S_TITLE_BANNER = 1
-  private const val S_INSTRUCTION = 2
-  private const val S_HEADER_LABEL = 3
-  private const val S_INPUT_TEXT = 4
-  private const val S_INPUT_CENTER = 5
-  private const val S_INPUT_CLP = 6
-  private const val S_SECTION_TITLE = 7
-  private const val S_TABLE_HEADER = 8
-  private const val S_EXAMPLE_CENTER = 9
-  private const val S_EXAMPLE_TEXT = 10
-  private const val S_EXAMPLE_CLP = 11
-  private const val S_ROW_INDEX = 12
-  private const val S_TOTAL_LABEL = 13
-  private const val S_TOTAL_CLP = 14
-  private const val S_SUBTOTAL_LABEL = 15
-  private const val S_SUBTOTAL_CLP = 16
-  private const val S_SUBTOTAL_INT = 17
-  private const val S_CAT_HEADER_LEFT = 18
-  private const val S_CAT_HEADER_RIGHT = 19
-  private const val S_CAT_LABEL = 20
-  private const val S_CAT_CLP = 21
-  private const val S_CHECK_OK = 22
-  private const val S_SIGN_LINE = 23
-  private const val S_FOOTER = 24
-  private const val S_PLAIN_WHITE = 25
+  private const val S_LOGO_BOX = 1
+  private const val S_TITLE_GREEN = 2
+  private const val S_DOC_META_BOX = 3
+  private const val S_INSTRUCTION = 4
+  private const val S_HEADER_LABEL = 5
+  private const val S_INPUT_TEXT = 6
+  private const val S_INPUT_CENTER = 7
+  private const val S_INPUT_CLP = 8
+  private const val S_RENDICION_NUM = 9
+  private const val S_RENDICION_NOTE = 10
+  private const val S_SECTION_TITLE = 11
+  private const val S_TABLE_HEADER = 12
+  private const val S_EXAMPLE_CENTER = 13
+  private const val S_EXAMPLE_TEXT = 14
+  private const val S_EXAMPLE_CLP = 15
+  private const val S_ROW_INDEX = 16
+  private const val S_TOTAL_LABEL = 17
+  private const val S_TOTAL_CLP = 18
+  private const val S_SUBTOTAL_LABEL = 19
+  private const val S_SUBTOTAL_CLP = 20
+  private const val S_SUBTOTAL_INT = 21
+  private const val S_CAT_HEADER_LEFT = 22
+  private const val S_CAT_HEADER_RIGHT = 23
+  private const val S_CAT_LABEL = 24
+  private const val S_CAT_CLP = 25
+  private const val S_CHECK_OK = 26
+  private const val S_SIGN_LINE = 27
+  private const val S_FOOTER = 28
+  private const val S_PLAIN_WHITE = 29
 
-  fun defaultExportFileName(report: ExpenseReport): String {
+  fun defaultExportFileName(report: ExpenseReport, rendicionNumberOverride: String = ""): String {
+    val renNum = rendicionNumberOverride.trim()
+      .ifBlank { report.rendicionNumber.trim() }
+      .replace(Regex("[^A-Za-z0-9-]+"), "")
+      .take(24)
     val workerSlug = report.workerName.trim()
       .replace(Regex("[^A-Za-z0-9]+"), "_")
       .trim('_')
       .take(24)
       .ifBlank { "Trabajador" }
+    if (renNum.isNotBlank()) {
+      return "ADM-FO-04_${renNum}_$workerSlug.xlsx"
+    }
     val dateSlug = report.submissionDate.trim()
       .replace(Regex("[^0-9]+"), "")
       .take(8)
       .ifBlank { SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) }
-    return "Rendicion_Gastos_${workerSlug}_$dateSlug.xlsx"
+    return "ADM-FO-04_Rendicion_${workerSlug}_$dateSlug.xlsx"
   }
 
   fun writeWorkbookToCache(
@@ -64,18 +75,26 @@ object ExpenseReportExcelExporter {
     report: ExpenseReport,
     signaturePngBytes: ByteArray? = null,
     supervisorSignaturePngBytes: ByteArray? = null,
+    financeSignaturePngBytes: ByteArray? = null,
     authorizationStatus: String = "",
     authorizationDateIso: String = "",
     authorizationComment: String = "",
     approverName: String = "",
-    fileName: String = defaultExportFileName(report),
+    rendicionNumberOverride: String = "",
+    fileName: String = defaultExportFileName(report, rendicionNumberOverride),
   ): File {
     val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
     val outFile = File(exportsDir, fileName)
+    val effectiveReport = if (rendicionNumberOverride.isNotBlank()) {
+      report.copy(rendicionNumber = rendicionNumberOverride.trim())
+    } else {
+      report
+    }
     val bytes = buildWorkbookBytes(
-      report = report,
-      signaturePngBytes = if (report.includeSignature) signaturePngBytes else null,
+      report = effectiveReport,
+      signaturePngBytes = if (effectiveReport.includeSignature) signaturePngBytes else null,
       supervisorSignaturePngBytes = supervisorSignaturePngBytes,
+      financeSignaturePngBytes = financeSignaturePngBytes,
       authorizationStatus = authorizationStatus,
       authorizationDateIso = authorizationDateIso,
       authorizationComment = authorizationComment,
@@ -91,7 +110,6 @@ object ExpenseReportExcelExporter {
     val b64 = raw.substringAfter("base64,", "").trim()
     if (b64.isEmpty()) return null
     val bytes = decodeBase64Pure(b64) ?: return null
-    // Verify PNG header bytes: 89 50 4E 47 0D 0A 1A 0A
     if (bytes.size < 8 ||
       bytes[0] != 0x89.toByte() ||
       bytes[1] != 0x50.toByte() ||
@@ -111,13 +129,21 @@ object ExpenseReportExcelExporter {
       bytes[2] == 0x4E.toByte() &&
       bytes[3] == 0x47.toByte()
 
-  private data class EmbeddedSignaturePic(
+  private data class EmbeddedPic(
     val rId: String,
     val mediaFileName: String,
     val picId: Int,
     val picName: String,
     val fromCol0: Int,
+    val fromColOff: Long,
+    val fromRow0: Int,
+    val fromRowOff: Long,
     val toCol0: Int,
+    val toColOff: Long,
+    val toRow0: Int,
+    val toRowOff: Long,
+    val extCx: Long,
+    val extCy: Long,
     val pngBytes: ByteArray,
   )
 
@@ -125,13 +151,20 @@ object ExpenseReportExcelExporter {
     report: ExpenseReport,
     signaturePngBytes: ByteArray? = null,
     supervisorSignaturePngBytes: ByteArray? = null,
+    financeSignaturePngBytes: ByteArray? = null,
     authorizationStatus: String = "",
     authorizationDateIso: String = "",
     authorizationComment: String = "",
     approverName: String = "",
+    rendicionNumberOverride: String = "",
   ): ByteArray {
+    val logoBytes = CoreTecLogoAsset.LOGO_PNG_BYTES?.takeIf { isValidPng(it) }
     val validWorkerSigBytes = signaturePngBytes?.takeIf { isValidPng(it) }
     val validSupSigBytes = supervisorSignaturePngBytes?.takeIf { isValidPng(it) }
+    val validFinSigBytes = financeSignaturePngBytes?.takeIf { isValidPng(it) }
+
+    val effectiveRendicionNumber = rendicionNumberOverride.trim()
+      .ifBlank { report.rendicionNumber.trim() }
 
     val rowCount = maxOf(25, report.items.size)
     val firstItemRow = 12
@@ -153,15 +186,45 @@ object ExpenseReportExcelExporter {
 
     val embeddedPics = buildList {
       var idx = 1
+      if (logoBytes != null) {
+        add(
+          EmbeddedPic(
+            rId = "rId$idx",
+            mediaFileName = "image$idx.png",
+            picId = idx + 1,
+            picName = "LogoCoreTec",
+            fromCol0 = 0,
+            fromColOff = 260000L,
+            fromRow0 = 0,
+            fromRowOff = 38100L,
+            toCol0 = 2,
+            toColOff = 0L,
+            toRow0 = 1,
+            toRowOff = 0L,
+            extCx = 660000L,
+            extCy = 610000L,
+            pngBytes = logoBytes,
+          )
+        )
+        idx += 1
+      }
       if (report.includeSignature && validWorkerSigBytes != null) {
         add(
-          EmbeddedSignaturePic(
+          EmbeddedPic(
             rId = "rId$idx",
             mediaFileName = "image$idx.png",
             picId = idx + 1,
             picName = "FirmaTrabajador",
             fromCol0 = 0,
+            fromColOff = 95250L,
+            fromRow0 = rowSigStart - 1,
+            fromRowOff = 19050L,
             toCol0 = 3,
+            toColOff = 0L,
+            toRow0 = rowSignLine - 1,
+            toRowOff = 0L,
+            extCx = 1905000L,
+            extCy = 685800L,
             pngBytes = validWorkerSigBytes,
           )
         )
@@ -169,22 +232,54 @@ object ExpenseReportExcelExporter {
       }
       if (validSupSigBytes != null) {
         add(
-          EmbeddedSignaturePic(
+          EmbeddedPic(
             rId = "rId$idx",
             mediaFileName = "image$idx.png",
             picId = idx + 1,
             picName = "FirmaSupervisor",
             fromCol0 = 4,
+            fromColOff = 95250L,
+            fromRow0 = rowSigStart - 1,
+            fromRowOff = 19050L,
             toCol0 = 6,
+            toColOff = 0L,
+            toRow0 = rowSignLine - 1,
+            toRowOff = 0L,
+            extCx = 1905000L,
+            extCy = 685800L,
             pngBytes = validSupSigBytes,
+          )
+        )
+        idx += 1
+      }
+      if (validFinSigBytes != null) {
+        add(
+          EmbeddedPic(
+            rId = "rId$idx",
+            mediaFileName = "image$idx.png",
+            picId = idx + 1,
+            picName = "FirmaFinanzas",
+            fromCol0 = 7,
+            fromColOff = 95250L,
+            fromRow0 = rowSigStart - 1,
+            fromRowOff = 19050L,
+            toCol0 = 9,
+            toColOff = 0L,
+            toRow0 = rowSignLine - 1,
+            toRowOff = 0L,
+            extCx = 1905000L,
+            extCy = 685800L,
+            pngBytes = validFinSigBytes,
           )
         )
       }
     }
-    val hasSignatureImage = embeddedPics.isNotEmpty()
+    val hasDrawing = embeddedPics.isNotEmpty()
 
     val sheetXml = buildWorksheetXml(
       report = report,
+      effectiveRendicionNumber = effectiveRendicionNumber,
+      hasLogo = logoBytes != null,
       rowCount = rowCount,
       firstItemRow = firstItemRow,
       lastItemRow = lastItemRow,
@@ -202,7 +297,8 @@ object ExpenseReportExcelExporter {
       rowSigEnd = rowSigEnd,
       rowSignLine = rowSignLine,
       rowFooter = rowFooter,
-      hasSignatureImage = hasSignatureImage,
+      hasDrawing = hasDrawing,
+      hasFinanceSignature = validFinSigBytes != null,
       authorizationStatus = authorizationStatus,
       authorizationDateIso = authorizationDateIso,
       authorizationComment = authorizationComment,
@@ -211,7 +307,7 @@ object ExpenseReportExcelExporter {
 
     val out = ByteArrayOutputStream()
     ZipOutputStream(out).use { zip ->
-      writeZipEntry(zip, "[Content_Types].xml", buildContentTypesXml(hasSignatureImage))
+      writeZipEntry(zip, "[Content_Types].xml", buildContentTypesXml(hasDrawing))
       writeZipEntry(zip, "_rels/.rels", buildRootRelsXml())
       writeZipEntry(zip, "docProps/core.xml", buildCorePropsXml())
       writeZipEntry(zip, "docProps/app.xml", buildAppPropsXml())
@@ -221,15 +317,7 @@ object ExpenseReportExcelExporter {
       writeZipEntry(zip, "xl/worksheets/sheet1.xml", sheetXml)
       if (embeddedPics.isNotEmpty()) {
         writeZipEntry(zip, "xl/worksheets/_rels/sheet1.xml.rels", buildSheetRelsXml())
-        writeZipEntry(
-          zip,
-          "xl/drawings/drawing1.xml",
-          buildSignatureDrawingXml(
-            pics = embeddedPics,
-            sigStartRow0 = rowSigStart - 1,
-            sigEndRow0 = rowSignLine - 1,
-          ),
-        )
+        writeZipEntry(zip, "xl/drawings/drawing1.xml", buildDrawingXml(embeddedPics))
         writeZipEntry(zip, "xl/drawings/_rels/drawing1.xml.rels", buildDrawingRelsXml(embeddedPics))
         embeddedPics.forEach { pic ->
           writeZipBytes(zip, "xl/media/${pic.mediaFileName}", pic.pngBytes)
@@ -241,6 +329,8 @@ object ExpenseReportExcelExporter {
 
   private fun buildWorksheetXml(
     report: ExpenseReport,
+    effectiveRendicionNumber: String,
+    hasLogo: Boolean,
     rowCount: Int,
     firstItemRow: Int,
     lastItemRow: Int,
@@ -258,7 +348,8 @@ object ExpenseReportExcelExporter {
     rowSigEnd: Int,
     rowSignLine: Int,
     rowFooter: Int,
-    hasSignatureImage: Boolean,
+    hasDrawing: Boolean,
+    hasFinanceSignature: Boolean = false,
     authorizationStatus: String = "",
     authorizationDateIso: String = "",
     authorizationComment: String = "",
@@ -267,29 +358,60 @@ object ExpenseReportExcelExporter {
     val merges = mutableListOf<String>()
     val rows = StringBuilder()
 
-    // Row 1: Title banner
-    merges += "A1:I1"
-    rows.append("""<row r="1" ht="30" customHeight="1">""")
-    rows.append(inlineStrCell(1, 1, "RENDICIÓN DE GASTOS – BOLETAS Y DOCUMENTOS", S_TITLE_BANNER))
-    for (c in 2..9) rows.append(emptyStyledCell(c, 1, S_TITLE_BANNER))
+    // Row 1: Official 3-column CORE-TEC ADM-FO-04 v02 header block
+    merges += "A1:B1"
+    merges += "C1:G1"
+    merges += "H1:I1"
+    rows.append("""<row r="1" ht="52" customHeight="1">""")
+    rows.append(inlineStrCell(1, 1, if (hasLogo) "" else "CORE-TEC", S_LOGO_BOX))
+    rows.append(emptyStyledCell(2, 1, S_LOGO_BOX))
+    rows.append(inlineStrCell(3, 1, "PLANILLA DE RENDICIÓN DE BOLETAS", S_TITLE_GREEN))
+    for (c in 4..7) rows.append(emptyStyledCell(c, 1, S_TITLE_GREEN))
+    rows.append(inlineStrCell(8, 1, "Versión: 02\nCódigo: ADM-FO-04\nClasificación: Reservado", S_DOC_META_BOX))
+    rows.append(emptyStyledCell(9, 1, S_DOC_META_BOX))
     rows.append("</row>")
 
-    // Row 2: Instructions
+    // Row 2: Official ADM-PR-02 instructions
     merges += "A2:I2"
-    rows.append("""<row r="2" ht="28" customHeight="1">""")
+    rows.append("""<row r="2" ht="30" customHeight="1">""")
     rows.append(
       inlineStrCell(
         1,
         2,
-        "Complete solo las celdas con fondo amarillo (texto azul). Los totales se calculan solos. Adjunte o pegue la boleta/factura original en la hoja de respaldo y entregue este formulario firmado.",
+        "Complete solo las celdas con fondo amarillo (texto azul). Los totales se calculan solos. Un documento tributario por fila. Firme la planilla, guárdela en PDF y envíela al supervisor del proyecto junto con un PDF con todos los documentos tributarios, en el orden de las filas, a más tardar el día 03 del mes siguiente (ADM-PR-02).",
         S_INSTRUCTION,
       )
     )
     for (c in 2..9) rows.append(emptyStyledCell(c, 2, S_INSTRUCTION))
     rows.append("</row>")
 
-    // Row 3: Blank spacer
-    rows.append("""<row r="3" ht="8" customHeight="1"/>""")
+    // Row 3: N° de rendición (correlative REN-AAAA-NNN assigned by Contabilidad)
+    merges += "A3:B3"
+    merges += "C3:E3"
+    merges += "F3:I3"
+    rows.append("""<row r="3" ht="22" customHeight="1">""")
+    rows.append(inlineStrCell(1, 3, "N° de rendición", S_HEADER_LABEL))
+    rows.append(emptyStyledCell(2, 3, S_HEADER_LABEL))
+    rows.append(
+      inlineStrCell(
+        3,
+        3,
+        effectiveRendicionNumber.ifBlank { "Pendiente (asigna Contabilidad)" },
+        S_RENDICION_NUM,
+      )
+    )
+    rows.append(emptyStyledCell(4, 3, S_RENDICION_NUM))
+    rows.append(emptyStyledCell(5, 3, S_RENDICION_NUM))
+    rows.append(
+      inlineStrCell(
+        6,
+        3,
+        "Formato REN-AAAA-NNN. Lo asigna Contabilidad al recibir la rendición y lo registra en ADM-FO-05.",
+        S_RENDICION_NOTE,
+      )
+    )
+    for (c in 7..9) rows.append(emptyStyledCell(c, 3, S_RENDICION_NOTE))
+    rows.append("</row>")
 
     // Header info rows 4..7
     fun appendHeaderPairRow(
@@ -304,7 +426,7 @@ object ExpenseReportExcelExporter {
       merges += "A$rowNum:B$rowNum"
       merges += "C$rowNum:E$rowNum"
       merges += "G$rowNum:I$rowNum"
-      rows.append("""<row r="$rowNum" ht="24" customHeight="1">""")
+      rows.append("""<row r="$rowNum" ht="23" customHeight="1">""")
       rows.append(inlineStrCell(1, rowNum, leftLabel, S_HEADER_LABEL))
       rows.append(emptyStyledCell(2, rowNum, S_HEADER_LABEL))
       rows.append(inlineStrCell(3, rowNum, leftValue, S_INPUT_TEXT))
@@ -370,7 +492,7 @@ object ExpenseReportExcelExporter {
     )
     rows.append("</row>")
 
-    // Row 10: Detail table header
+    // Row 10: Forest-green detail table header
     val headers = listOf(
       "N°",
       "Fecha",
@@ -438,22 +560,27 @@ object ExpenseReportExcelExporter {
 
     // Row: TOTAL RENDIDO
     merges += "A$rowTotal:G$rowTotal"
+    merges += "H$rowTotal:I$rowTotal"
     rows.append("""<row r="$rowTotal" ht="22" customHeight="1">""")
     rows.append(inlineStrCell(1, rowTotal, "TOTAL RENDIDO", S_TOTAL_LABEL))
     for (c in 2..7) rows.append(emptyStyledCell(c, rowTotal, S_TOTAL_LABEL))
     rows.append(formulaNumberCell(8, rowTotal, "SUM(H$firstItemRow:H$lastItemRow)", totalAmount, S_TOTAL_CLP))
+    rows.append(emptyStyledCell(9, rowTotal, S_TOTAL_CLP))
     rows.append("</row>")
 
     // Row: Anticipo / fondo recibido
     merges += "A$rowAdvance:G$rowAdvance"
+    merges += "H$rowAdvance:I$rowAdvance"
     rows.append("""<row r="$rowAdvance" ht="20" customHeight="1">""")
     rows.append(inlineStrCell(1, rowAdvance, "Anticipo / fondo recibido", S_SUBTOTAL_LABEL))
     for (c in 2..7) rows.append(emptyStyledCell(c, rowAdvance, S_SUBTOTAL_LABEL))
     rows.append(formulaNumberCell(8, rowAdvance, "G7", advanceAmount, S_SUBTOTAL_CLP))
+    rows.append(emptyStyledCell(9, rowAdvance, S_SUBTOTAL_CLP))
     rows.append("</row>")
 
-    // Row: Diferencia (Sin diferencia / Saldo a reembolsar / Saldo a devolver)
+    // Row: Diferencia
     merges += "A$rowDiff:G$rowDiff"
+    merges += "H$rowDiff:I$rowDiff"
     rows.append("""<row r="$rowDiff" ht="22" customHeight="1">""")
     rows.append(
       formulaStringCell(
@@ -466,14 +593,17 @@ object ExpenseReportExcelExporter {
     )
     for (c in 2..7) rows.append(emptyStyledCell(c, rowDiff, S_TOTAL_LABEL))
     rows.append(formulaNumberCell(8, rowDiff, "H$rowTotal-H$rowAdvance", diffAmount, S_TOTAL_CLP))
+    rows.append(emptyStyledCell(9, rowDiff, S_TOTAL_CLP))
     rows.append("</row>")
 
     // Row: N° de documentos rendidos
     merges += "A$rowDocCount:G$rowDocCount"
+    merges += "H$rowDocCount:I$rowDocCount"
     rows.append("""<row r="$rowDocCount" ht="20" customHeight="1">""")
     rows.append(inlineStrCell(1, rowDocCount, "N° de documentos rendidos", S_SUBTOTAL_LABEL))
     for (c in 2..7) rows.append(emptyStyledCell(c, rowDocCount, S_SUBTOTAL_LABEL))
     rows.append(formulaIntCell(8, rowDocCount, "COUNT(H$firstItemRow:H$lastItemRow)", docCount, S_SUBTOTAL_INT))
+    rows.append(emptyStyledCell(9, rowDocCount, S_SUBTOTAL_INT))
     rows.append("</row>")
 
     // Spacer
@@ -481,16 +611,19 @@ object ExpenseReportExcelExporter {
 
     // Row: RESUMEN POR CATEGORÍA header
     merges += "A$rowCatHeader:G$rowCatHeader"
+    merges += "H$rowCatHeader:I$rowCatHeader"
     rows.append("""<row r="$rowCatHeader" ht="22" customHeight="1">""")
     rows.append(inlineStrCell(1, rowCatHeader, "RESUMEN POR CATEGORÍA", S_CAT_HEADER_LEFT))
     for (c in 2..7) rows.append(emptyStyledCell(c, rowCatHeader, S_CAT_HEADER_LEFT))
     rows.append(inlineStrCell(8, rowCatHeader, "Monto ($)", S_CAT_HEADER_RIGHT))
+    rows.append(emptyStyledCell(9, rowCatHeader, S_CAT_HEADER_RIGHT))
     rows.append("</row>")
 
     // 8 Category rows
     ExpenseCategory.entries.forEachIndexed { idx, category ->
       val r = rowCatFirst + idx
       merges += "A$r:G$r"
+      merges += "H$r:I$r"
       val catSum = catTotals[category] ?: 0.0
       rows.append("""<row r="$r" ht="20" customHeight="1">""")
       rows.append(inlineStrCell(1, r, category.label, S_CAT_LABEL))
@@ -504,15 +637,18 @@ object ExpenseReportExcelExporter {
           style = S_CAT_CLP,
         )
       )
+      rows.append(emptyStyledCell(9, r, S_CAT_CLP))
       rows.append("</row>")
     }
 
     // Row: Total por categorías
     merges += "A$rowCatTotal:G$rowCatTotal"
+    merges += "H$rowCatTotal:I$rowCatTotal"
     rows.append("""<row r="$rowCatTotal" ht="22" customHeight="1">""")
     rows.append(inlineStrCell(1, rowCatTotal, "Total por categorías (debe coincidir con el total rendido)", S_TOTAL_LABEL))
     for (c in 2..7) rows.append(emptyStyledCell(c, rowCatTotal, S_TOTAL_LABEL))
     rows.append(formulaNumberCell(8, rowCatTotal, "SUM(H$rowCatFirst:H$rowCatLast)", sumCatTotals, S_TOTAL_CLP))
+    rows.append(emptyStyledCell(9, rowCatTotal, S_TOTAL_CLP))
     rows.append("</row>")
 
     // Row: Cuadratura check
@@ -545,18 +681,33 @@ object ExpenseReportExcelExporter {
     rows.append(emptyStyledCell(2, rowSignLine, S_SIGN_LINE))
     rows.append(emptyStyledCell(3, rowSignLine, S_SIGN_LINE))
     rows.append(emptyStyledCell(4, rowSignLine, S_PLAIN_WHITE))
-    rows.append(inlineStrCell(5, rowSignLine, "V°B°  Supervisor", S_SIGN_LINE))
+    rows.append(inlineStrCell(5, rowSignLine, "V°B° Supervisor del proyecto", S_SIGN_LINE))
     rows.append(emptyStyledCell(6, rowSignLine, S_SIGN_LINE))
     rows.append(emptyStyledCell(7, rowSignLine, S_PLAIN_WHITE))
-    rows.append(inlineStrCell(8, rowSignLine, "Contabilidad", S_SIGN_LINE))
+    rows.append(
+      inlineStrCell(
+        8,
+        rowSignLine,
+        if (hasFinanceSignature) "Finanzas / Contabilidad" else "Recepción Contabilidad",
+        S_SIGN_LINE,
+      )
+    )
     rows.append(emptyStyledCell(9, rowSignLine, S_SIGN_LINE))
     rows.append("</row>")
 
     // Row: Reception date & status checkboxes
     val normAuthStatus = authorizationStatus.trim().uppercase(Locale.ROOT)
-    val boxAprobada = if (normAuthStatus == "APROBADA") "☑" else "☐"
-    val boxObservada = if (normAuthStatus == "OBSERVADA") "☑" else "☐"
-    val boxRechazada = if (normAuthStatus == "RECHAZADA") "☑" else "☐"
+    val isObservedStatus = normAuthStatus == "OBSERVADA" || normAuthStatus == "OBSERVADA_CONTABILIDAD"
+    val isRejectedStatus = normAuthStatus == "RECHAZADA" || normAuthStatus.startsWith("RECHAZADA_")
+    val isApprovedStatus = effectiveRendicionNumber.isNotBlank() ||
+      normAuthStatus == "APROBADA" ||
+      normAuthStatus.startsWith("APROBADA_") ||
+      normAuthStatus == "CONTABILIZADA_APROBADA" ||
+      normAuthStatus == "ENVIADA_A_FINANZAS" ||
+      normAuthStatus == "ENVIADA_A_CONTABILIDAD"
+    val boxAprobada = if (isApprovedStatus && !isObservedStatus && !isRejectedStatus) "☑" else "☐"
+    val boxObservada = if (isObservedStatus) "☑" else "☐"
+    val boxRechazada = if (isRejectedStatus) "☑" else "☐"
     val rawFormattedAuthDate = formatIsoDateToDashDdMmYyyy(authorizationDateIso)
     val authDateText = if (rawFormattedAuthDate.contains("-")) {
       rawFormattedAuthDate.replace("-", " / ")
@@ -576,7 +727,7 @@ object ExpenseReportExcelExporter {
     rows.append("</row>")
 
     val cleanComment = authorizationComment.trim()
-    if ((normAuthStatus == "OBSERVADA" || normAuthStatus == "RECHAZADA") && cleanComment.isNotEmpty()) {
+    if ((isObservedStatus || isRejectedStatus) && cleanComment.isNotEmpty()) {
       val rowComment = rowFooter + 1
       val reviewerSuffix = approverName.trim().takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
       merges += "A$rowComment:I$rowComment"
@@ -602,11 +753,10 @@ object ExpenseReportExcelExporter {
       append("""<sheetViews><sheetView workbookViewId="0"/></sheetViews>""")
       append("""<sheetFormatPr defaultRowHeight="20"/>""")
       append("<cols>")
-      append("""<col min="1" max="1" width="5.5" customWidth="1"/>""")
+      append("""<col min="1" max="1" width="6" customWidth="1"/>""")
       append("""<col min="2" max="2" width="13" customWidth="1"/>""")
       append("""<col min="3" max="3" width="16" customWidth="1"/>""")
-      // Column D (N° de documento) intentionally hidden just like the official template
-      append("""<col min="4" max="4" width="14" hidden="1" customWidth="1"/>""")
+      append("""<col min="4" max="4" width="14" customWidth="1"/>""")
       append("""<col min="5" max="5" width="24" customWidth="1"/>""")
       append("""<col min="6" max="6" width="24" customWidth="1"/>""")
       append("""<col min="7" max="7" width="34" customWidth="1"/>""")
@@ -624,21 +774,25 @@ object ExpenseReportExcelExporter {
       append("""<dataValidation type="list" allowBlank="1" showDropDown="0" sqref="F$firstItemRow:F$lastItemRow"><formula1>&quot;${escapeXml(categoriesList)}&quot;</formula1></dataValidation>""")
       append("""<dataValidation type="list" allowBlank="1" showDropDown="0" sqref="I$firstItemRow:I$lastItemRow"><formula1>&quot;Sí,No&quot;</formula1></dataValidation>""")
       append("</dataValidations>")
-      append("""<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.2" footer="0.2"/>""")
+      append("""<pageMargins left="0.4" right="0.4" top="0.55" bottom="0.55" header="0.25" footer="0.25"/>""")
       append("""<pageSetup paperSize="9" orientation="portrait" fitToWidth="1" fitToHeight="0"/>""")
-      if (hasSignatureImage) {
+      append("<headerFooter>")
+      append("<oddHeader>&amp;LADM-FO-04 Planilla de Rendición de Boletas · Versión 02&amp;RClasificación: Reservado</oddHeader>")
+      append("<oddFooter>&amp;LCORE-TEC: Precision. Safety. Wind Performance.&amp;Cwww.core-tec.cl&amp;RPágina &amp;P de &amp;N</oddFooter>")
+      append("</headerFooter>")
+      if (hasDrawing) {
         append("""<drawing r:id="rId1"/>""")
       }
       append("</worksheet>")
     }
   }
 
-  private fun buildContentTypesXml(hasSignatureImage: Boolean): String = buildString {
+  private fun buildContentTypesXml(hasDrawing: Boolean): String = buildString {
     append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
     append("""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">""")
     append("""<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>""")
     append("""<Default Extension="xml" ContentType="application/xml"/>""")
-    if (hasSignatureImage) {
+    if (hasDrawing) {
       append("""<Default Extension="png" ContentType="image/png"/>""")
     }
     append("""<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>""")
@@ -646,7 +800,7 @@ object ExpenseReportExcelExporter {
     append("""<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>""")
     append("""<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>""")
     append("""<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>""")
-    if (hasSignatureImage) {
+    if (hasDrawing) {
       append("""<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>""")
     }
     append("</Types>")
@@ -664,8 +818,8 @@ object ExpenseReportExcelExporter {
     val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).format(Date())
     return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
       """<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">""" +
-      """<dc:creator>Avance WTG</dc:creator>""" +
-      """<cp:lastModifiedBy>Avance WTG</cp:lastModifiedBy>""" +
+      """<dc:creator>CORE-TEC · Avance WTG</dc:creator>""" +
+      """<cp:lastModifiedBy>CORE-TEC · Avance WTG</cp:lastModifiedBy>""" +
       """<dcterms:created xsi:type="dcterms:W3CDTF">$isoNow</dcterms:created>""" +
       """<dcterms:modified xsi:type="dcterms:W3CDTF">$isoNow</dcterms:modified>""" +
       """</cp:coreProperties>"""
@@ -701,7 +855,7 @@ object ExpenseReportExcelExporter {
       """<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>""" +
       """</Relationships>"""
 
-  private fun buildDrawingRelsXml(pics: List<EmbeddedSignaturePic>): String = buildString {
+  private fun buildDrawingRelsXml(pics: List<EmbeddedPic>): String = buildString {
     append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
     append("""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""")
     pics.forEach { pic ->
@@ -710,21 +864,17 @@ object ExpenseReportExcelExporter {
     append("</Relationships>")
   }
 
-  private fun buildSignatureDrawingXml(
-    pics: List<EmbeddedSignaturePic>,
-    sigStartRow0: Int,
-    sigEndRow0: Int,
-  ): String = buildString {
+  private fun buildDrawingXml(pics: List<EmbeddedPic>): String = buildString {
     append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
     append("""<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""")
     pics.forEach { pic ->
       append("""<xdr:twoCellAnchor editAs="oneCell">""")
-      append("""<xdr:from><xdr:col>${pic.fromCol0}</xdr:col><xdr:colOff>95250</xdr:colOff><xdr:row>$sigStartRow0</xdr:row><xdr:rowOff>19050</xdr:rowOff></xdr:from>""")
-      append("""<xdr:to><xdr:col>${pic.toCol0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>$sigEndRow0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>""")
+      append("""<xdr:from><xdr:col>${pic.fromCol0}</xdr:col><xdr:colOff>${pic.fromColOff}</xdr:colOff><xdr:row>${pic.fromRow0}</xdr:row><xdr:rowOff>${pic.fromRowOff}</xdr:rowOff></xdr:from>""")
+      append("""<xdr:to><xdr:col>${pic.toCol0}</xdr:col><xdr:colOff>${pic.toColOff}</xdr:colOff><xdr:row>${pic.toRow0}</xdr:row><xdr:rowOff>${pic.toRowOff}</xdr:rowOff></xdr:to>""")
       append("""<xdr:pic>""")
       append("""<xdr:nvPicPr><xdr:cNvPr id="${pic.picId}" name="${pic.picName}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>""")
       append("""<xdr:blipFill><a:blip r:embed="${pic.rId}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>""")
-      append("""<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="685800"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>""")
+      append("""<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${pic.extCx}" cy="${pic.extCy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>""")
       append("""</xdr:pic>""")
       append("""<xdr:clientData/>""")
       append("""</xdr:twoCellAnchor>""")
@@ -739,94 +889,63 @@ object ExpenseReportExcelExporter {
       """<numFmt numFmtId="164" formatCode="&quot;$&quot;#,##0;-&quot;$&quot;#,##0;&quot;-&quot;"/>""" +
       """<numFmt numFmtId="165" formatCode="0"/>""" +
       """</numFmts>""" +
-      """<fonts count="8">""" +
-      // 0: normal dark
+      """<fonts count="10">""" +
       """<font><sz val="10"/><color rgb="FF1F2937"/><name val="Calibri"/></font>""" +
-      // 1: title white bold 14
-      """<font><b/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>""" +
-      // 2: header white bold 10
+      """<font><b/><sz val="14"/><color rgb="FF2E6B3E"/><name val="Calibri"/></font>""" +
       """<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>""" +
-      // 3: instruction / footer italic 9
-      """<font><i/><sz val="9"/><color rgb="FF374151"/><name val="Calibri"/></font>""" +
-      // 4: bold dark 10
+      """<font><i/><sz val="8.5"/><color rgb="FF374151"/><name val="Calibri"/></font>""" +
       """<font><b/><sz val="10"/><color rgb="FF111827"/><name val="Calibri"/></font>""" +
-      // 5: blue input 10
       """<font><sz val="10"/><color rgb="FF0B3D91"/><name val="Calibri"/></font>""" +
-      // 6: example italic muted 10
       """<font><i/><sz val="10"/><color rgb="FF4B5563"/><name val="Calibri"/></font>""" +
-      // 7: green check bold 10
-      """<font><b/><sz val="10"/><color rgb="FF1B5E20"/><name val="Calibri"/></font>""" +
+      """<font><b/><sz val="9.5"/><color rgb="FF2E6B3E"/><name val="Calibri"/></font>""" +
+      """<font><sz val="8.5"/><color rgb="FF1F2937"/><name val="Calibri"/></font>""" +
+      """<font><b/><sz val="10.5"/><color rgb="FF0B3D91"/><name val="Calibri"/></font>""" +
       """</fonts>""" +
       """<fills count="6">""" +
       """<fill><patternFill patternType="none"/></fill>""" +
       """<fill><patternFill patternType="gray125"/></fill>""" +
-      // 2: Navy banner/header
-      """<fill><patternFill patternType="solid"><fgColor rgb="FF1B365D"/><bgColor indexed="64"/></patternFill></fill>""" +
-      // 3: Light blue-gray labels & totals
-      """<fill><patternFill patternType="solid"><fgColor rgb="FFD9E2EC"/><bgColor indexed="64"/></patternFill></fill>""" +
-      // 4: Soft yellow editable inputs
+      """<fill><patternFill patternType="solid"><fgColor rgb="FF2E6B3E"/><bgColor indexed="64"/></patternFill></fill>""" +
+      """<fill><patternFill patternType="solid"><fgColor rgb="FFE2EFDA"/><bgColor indexed="64"/></patternFill></fill>""" +
       """<fill><patternFill patternType="solid"><fgColor rgb="FFFFF9C4"/><bgColor indexed="64"/></patternFill></fill>""" +
-      // 5: Light gray example row
       """<fill><patternFill patternType="solid"><fgColor rgb="FFEAECEF"/><bgColor indexed="64"/></patternFill></fill>""" +
       """</fills>""" +
-      """<borders count="3">""" +
+      """<borders count="4">""" +
       """<border><left/><right/><top/><bottom/><diagonal/></border>""" +
-      """<border><left style="thin"><color rgb="FF94A3B8"/></left><right style="thin"><color rgb="FF94A3B8"/></right><top style="thin"><color rgb="FF94A3B8"/></top><bottom style="thin"><color rgb="FF94A3B8"/></bottom><diagonal/></border>""" +
-      """<border><left/><right/><top style="medium"><color rgb="FF1B365D"/></top><bottom/><diagonal/></border>""" +
+      """<border><left style="thin"><color rgb="FF9CA3AF"/></left><right style="thin"><color rgb="FF9CA3AF"/></right><top style="thin"><color rgb="FF9CA3AF"/></top><bottom style="thin"><color rgb="FF9CA3AF"/></bottom><diagonal/></border>""" +
+      """<border><left/><right/><top style="medium"><color rgb="FF2E6B3E"/></top><bottom/><diagonal/></border>""" +
+      """<border><left style="thin"><color rgb="FF6B7280"/></left><right style="thin"><color rgb="FF6B7280"/></right><top style="thin"><color rgb="FF6B7280"/></top><bottom style="thin"><color rgb="FF6B7280"/></bottom><diagonal/></border>""" +
       """</borders>""" +
       """<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>""" +
-      """<cellXfs count="26">""" +
-      // 0: S_DEFAULT
+      """<cellXfs count="30">""" +
       """<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>""" +
-      // 1: S_TITLE_BANNER
-      """<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>""" +
-      // 2: S_INSTRUCTION
+      """<xf numFmtId="0" fontId="7" fillId="0" borderId="3" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="bottom"/></xf>""" +
+      """<xf numFmtId="0" fontId="1" fillId="0" borderId="3" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>""" +
+      """<xf numFmtId="0" fontId="8" fillId="0" borderId="3" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>""" +
       """<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>""" +
-      // 3: S_HEADER_LABEL
       """<xf numFmtId="0" fontId="4" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>""" +
-      // 4: S_INPUT_TEXT
       """<xf numFmtId="0" fontId="5" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>""" +
-      // 5: S_INPUT_CENTER
       """<xf numFmtId="0" fontId="5" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>""" +
-      // 6: S_INPUT_CLP
       """<xf numFmtId="164" fontId="5" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
-      // 7: S_SECTION_TITLE
+      """<xf numFmtId="0" fontId="9" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>""" +
+      """<xf numFmtId="0" fontId="3" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>""" +
       """<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>""" +
-      // 8: S_TABLE_HEADER
       """<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>""" +
-      // 9: S_EXAMPLE_CENTER
       """<xf numFmtId="0" fontId="6" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>""" +
-      // 10: S_EXAMPLE_TEXT
       """<xf numFmtId="0" fontId="6" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>""" +
-      // 11: S_EXAMPLE_CLP
       """<xf numFmtId="164" fontId="6" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
-      // 12: S_ROW_INDEX
       """<xf numFmtId="165" fontId="0" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>""" +
-      // 13: S_TOTAL_LABEL
       """<xf numFmtId="0" fontId="4" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
-      // 14: S_TOTAL_CLP
       """<xf numFmtId="164" fontId="4" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
-      // 15: S_SUBTOTAL_LABEL
       """<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
-      // 16: S_SUBTOTAL_CLP
       """<xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
-      // 17: S_SUBTOTAL_INT
       """<xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
-      // 18: S_CAT_HEADER_LEFT
       """<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>""" +
-      // 19: S_CAT_HEADER_RIGHT
       """<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
-      // 20: S_CAT_LABEL
       """<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>""" +
-      // 21: S_CAT_CLP
       """<xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
-      // 22: S_CHECK_OK
-      """<xf numFmtId="0" fontId="7" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>""" +
-      // 23: S_SIGN_LINE
+      """<xf numFmtId="0" fontId="7" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>""" +
       """<xf numFmtId="0" fontId="4" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>""" +
-      // 24: S_FOOTER
       """<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>""" +
-      // 25: S_PLAIN_WHITE
       """<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>""" +
       """</cellXfs>""" +
       """<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>""" +

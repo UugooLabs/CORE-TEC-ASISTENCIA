@@ -4,29 +4,38 @@ import {
   buildAdvanceToAccountingEmailSubject,
   buildAdvanceToFinanceEmailBody,
   buildAdvanceToFinanceEmailSubject,
+  checkAdvanceEligibility,
   currentTodayDateKey,
   formatClpCurrency,
   formatIsoDateToDashDdMmYyyy,
+  isAccountingConformingStatus,
   isAdvanceRejectedStatus,
+  isExpenseItemOutOfCycle,
   normalizeEmail,
   resolveExpenseSuperiorCandidates,
   resolveWorkerProfileForIdentity,
 } from './models.js';
 import {
   acknowledgeAdvanceRejection,
+  archiveAndCloseExpenseAuthorization,
   finalizeAdvanceAsAccounting,
+  finalizeExpenseAuthorizationAsAccounting,
   isDeviceOnline,
   resolveAdvanceAsFinance,
   resolveAdvanceAsSupervisor,
+  resolveExpenseAuthorizationAsFinance,
   saveUserExpenseProfile,
   submitOrResubmitExpenseAdvance,
+  validateAuthorizationReturnAndSendToArchive,
 } from './repository.js';
 import {
-  buildExpenseAdvanceExcelFile,
-  defaultExpenseAdvanceFileName,
-} from './expense-advance-excel.js';
+  buildAnticipoFirmasPdfBlob,
+  buildAnticipoPdfFileName,
+  buildRendicionPdfPackage,
+} from './expense-pdf.js';
 import {
   OFFLINE_SAVED_NOTICE,
+  compressProofFileToDataUrl,
   enqueueDispatchItem,
   generateUniqueDispatchId,
   idbGetAllOutboxItems,
@@ -53,12 +62,12 @@ function parseClpAmount(raw) {
   return Number.isFinite(n) ? Math.max(0, Math.min(1_000_000_000, n)) : 0;
 }
 
-function triggerFileDownload(blobOrFile, fileName) {
+export function triggerPdfDownload(blobOrFile, fileName) {
   if (typeof document === 'undefined' || !blobOrFile) return;
   const url = URL.createObjectURL(blobOrFile);
   const a = document.createElement('a');
   a.href = url;
-  a.download = fileName || blobOrFile.name || 'archivo';
+  a.download = fileName || blobOrFile.name || 'documento.pdf';
   a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
@@ -78,7 +87,34 @@ function canShareFilesWithNavigator(files) {
   }
 }
 
-function attachAdvanceSignaturePad(canvas, { onStrokeStart, onStrokesChange }) {
+export async function shareOrDownloadPdfBundles(pdfBundles = []) {
+  const valid = (Array.isArray(pdfBundles) ? pdfBundles : []).filter((b) => b && b.blob);
+  if (valid.length === 0) return false;
+  const files = valid.map((b) =>
+    typeof File !== 'undefined'
+      ? new File([b.blob], b.fileName || 'Documento.pdf', { type: 'application/pdf' })
+      : b.blob
+  );
+  if (isIosDevice() && canShareFilesWithNavigator(files)) {
+    try {
+      await navigator.share({
+        files,
+        title: valid[0].fileName || 'Documentos PDF',
+      });
+      return true;
+    } catch (err) {
+      if (err?.name === 'AbortError') return false;
+    }
+  }
+  valid.forEach((b, idx) => {
+    setTimeout(() => {
+      triggerPdfDownload(b.blob, b.fileName || `Documento_${idx + 1}.pdf`);
+    }, idx * 220);
+  });
+  return true;
+}
+
+function attachAdvanceSignaturePad(canvas, { onStrokeStart, onStrokesChange } = {}) {
   const ctx = canvas.getContext('2d');
   const strokes = [];
   let active = null;
@@ -193,18 +229,21 @@ function advanceStepProgressHtml(adv) {
   const st = String(adv?.status || '').toUpperCase();
   const rej = isAdvanceRejectedStatus(st);
   const done1 = true;
-  const done2 = [
-    'APROBADA_SUPERVISOR_POR_ENVIAR',
-    'ENVIADA_A_FINANZAS',
-    'APROBADA_FINANZAS_POR_ENVIAR',
-    'ENVIADA_A_CONTABILIDAD',
-    'CONTABILIZADA_APROBADA',
-  ].includes(st) || (rej && st !== 'RECHAZADA_SUPERVISOR');
-  const done3 = [
-    'APROBADA_FINANZAS_POR_ENVIAR',
-    'ENVIADA_A_CONTABILIDAD',
-    'CONTABILIZADA_APROBADA',
-  ].includes(st) || st === 'RECHAZADA_CONTABILIDAD';
+  const done2 =
+    [
+      'APROBADA_SUPERVISOR_POR_ENVIAR',
+      'ENVIADA_A_FINANZAS',
+      'APROBADA_FINANZAS_POR_ENVIAR',
+      'ENVIADA_A_CONTABILIDAD',
+      'CONTABILIZADA_APROBADA',
+    ].includes(st) ||
+    (rej && st !== 'RECHAZADA_SUPERVISOR');
+  const done3 =
+    [
+      'APROBADA_FINANZAS_POR_ENVIAR',
+      'ENVIADA_A_CONTABILIDAD',
+      'CONTABILIZADA_APROBADA',
+    ].includes(st) || st === 'RECHAZADA_CONTABILIDAD';
   const done4 = st === 'CONTABILIZADA_APROBADA';
 
   const failStep =
@@ -238,11 +277,12 @@ function advanceStepProgressHtml(adv) {
   `;
 }
 
-export function renderWalletHeroCardHtml(wallet = null, inTransitCount = 0) {
+export function renderWalletHeroCardHtml(wallet = null, inTransitCount = 0, eligibility = null) {
   const w = wallet || {};
   const balance = Math.max(0, Number(w.balanceClp) || 0);
   const credited = Math.max(0, Number(w.totalCreditedClp) || 0);
   const debited = Math.max(0, Number(w.totalDebitedClp) || 0);
+  const blocked = eligibility && eligibility.allowed === false;
 
   return `
     <div class="wallet-hero-card">
@@ -267,8 +307,15 @@ export function renderWalletHeroCardHtml(wallet = null, inTransitCount = 0) {
           <strong>${esc(formatClpCurrency(debited))}</strong>
         </div>
       </div>
+      ${
+        blocked
+          ? `<div style="margin-top:10px;padding:8px 10px;border-radius:10px;background:rgba(220,38,38,0.22);border:1px solid rgba(254,202,202,0.55);font-size:11.5px;color:#fff;font-weight:700;">
+              🔒 Bloqueo Sección 12 ADM-PR-02: ${esc(eligibility.reasonText)}
+            </div>`
+          : ''
+      }
       <div class="wallet-hero-actions">
-        <button type="button" class="btn btn-primary btn-sm" style="flex:1;background:#ffffff;color:#0f3a25;" data-adv-action="open-new-advance">+ Solicitar anticipo</button>
+        <button type="button" class="btn btn-primary btn-sm" style="flex:1;background:#ffffff;color:#0f3a25;${blocked ? 'opacity:0.65;' : ''}" data-adv-action="open-new-advance">${blocked ? '🔒 Anticipo bloqueado' : '+ Solicitar anticipo'}</button>
         <button type="button" class="btn btn-secondary btn-sm" style="background:rgba(255,255,255,0.16);color:#ffffff;border-color:rgba(255,255,255,0.28);" data-adv-action="open-wallet-ledger">Historial</button>
       </div>
     </div>
@@ -323,7 +370,7 @@ export function renderMyAdvancesListHtml(advances = []) {
           <span class="exp-step-icon">💳</span>
           <div>
             <div class="section-title">Mis solicitudes de anticipo (${advances.length})</div>
-            <div class="muted" style="font-size:11.5px;">Seguimiento: Supervisor → Finanzas → Contabilidad → Billetera</div>
+            <div class="muted" style="font-size:11.5px;">Seguimiento: Supervisor → Finanzas → Contabilidad (comprobante) → Billetera</div>
           </div>
         </div>
       </div>
@@ -341,6 +388,11 @@ export function renderMyAdvancesListHtml(advances = []) {
                     <div style="font-weight:800;font-size:15px;color:var(--primary);">${esc(formatClpCurrency(adv.amount))}</div>
                     <div style="font-weight:700;font-size:13px;margin-top:1px;">${esc(adv.projectName || 'General / Operacional')}</div>
                     <div class="muted" style="font-size:12px;margin-top:2px;">${esc(adv.reason)}${dt ? ` · ${esc(dt)}` : ''}</div>
+                    ${
+                      adv.transferReceiptDataUrl
+                        ? `<div style="font-size:11px;color:var(--primary);font-weight:700;margin-top:3px;">✓ Transferido el ${esc(formatIsoDateToDashDdMmYyyy(adv.transferDateIso || adv.accountingResolvedDateIso))} · Comprobante adjunto</div>`
+                        : ''
+                    }
                   </div>
                   ${advanceStatusPillHtml(adv.status)}
                 </div>
@@ -358,7 +410,7 @@ export function renderMyAdvancesListHtml(advances = []) {
                       ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-adv-action="resubmit-advance" data-adv-id="${esc(adv.id)}">✏️ Corregir y reenviar</button>`
                       : ''
                   }
-                  <button type="button" class="btn btn-secondary btn-sm" data-adv-action="export-advance-excel" data-adv-id="${esc(adv.id)}">📊 Excel</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-adv-action="export-advance-pdf" data-adv-id="${esc(adv.id)}">📄 PDF ADM-FO-06</button>
                 </div>
               </div>`;
           })
@@ -387,6 +439,59 @@ function authBadgeHtml(status) {
   return `<span class="badge ${cls}">V°B° ${esc(lbl)}</span>`;
 }
 
+export function renderRendicionLifecycleChipsHtml(auth) {
+  if (!auth) return '';
+  const badges = [];
+  if (auth.rendicionNumber) {
+    badges.push(`<span class="badge badge-green">N° ${esc(auth.rendicionNumber)}</span>`);
+  }
+  const accSt = String(auth.accountingStatus || '').toUpperCase();
+  if (isAccountingConformingStatus(accSt)) {
+    badges.push(`<span class="badge badge-green">Contabilidad: Conforme</span>`);
+  } else if (accSt === 'OBSERVADA_CONTABILIDAD') {
+    badges.push(`<span class="badge badge-amber">Contabilidad: Observada</span>`);
+  } else if (accSt === 'RECHAZADA_CONTABILIDAD') {
+    badges.push(`<span class="badge badge-red">Contabilidad: Rechazada</span>`);
+  } else if (accSt === 'PENDIENTE_CONTABILIDAD') {
+    badges.push(`<span class="badge badge-amber">En Contabilidad (Et. 5)</span>`);
+  }
+
+  const finSt = String(auth.financeStatus || '').toUpperCase();
+  if (finSt === 'APROBADA_FINANZAS') {
+    badges.push(`<span class="badge badge-green">Finanzas: Aprobada</span>`);
+  } else if (finSt === 'OBSERVADA_FINANZAS') {
+    badges.push(`<span class="badge badge-amber">Finanzas: Observada</span>`);
+  } else if (finSt === 'RECHAZADA_FINANZAS') {
+    badges.push(`<span class="badge badge-red">Finanzas: Rechazada</span>`);
+  } else if (finSt === 'PENDIENTE_FINANZAS') {
+    badges.push(`<span class="badge badge-amber">En Finanzas (Et. 6)</span>`);
+  }
+
+  const sett = String(auth.settlementType || '').toUpperCase();
+  const retSt = String(auth.returnStatus || '').toUpperCase();
+  if (sett === 'REEMBOLSO') {
+    badges.push(`<span class="badge badge-green">Reembolso: ${esc(formatClpCurrency(auth.reimbursementAmount || auth.settlementAmount || 0))}</span>`);
+  } else if (sett === 'DEVOLUCION') {
+    const retLbl =
+      retSt === 'DEVOLUCION_VALIDADA'
+        ? 'Devolución validada'
+        : retSt === 'DEVOLUCION_ENVIADA'
+          ? 'Devolución enviada'
+          : 'Devolución pendiente';
+    badges.push(`<span class="badge ${retSt === 'DEVOLUCION_VALIDADA' ? 'badge-green' : 'badge-red'}">${esc(retLbl)}</span>`);
+  } else if (sett === 'MANTENER_EN_BILLETERA') {
+    badges.push(`<span class="badge badge-oficina">Saldo en billetera</span>`);
+  }
+
+  const archSt = String(auth.accountingArchiveStatus || '').toUpperCase();
+  if (archSt === 'ARCHIVADA_CERRADA') {
+    badges.push(`<span class="badge badge-green">Archivada y cerrada</span>`);
+  } else if (archSt === 'PENDIENTE_ARCHIVO') {
+    badges.push(`<span class="badge badge-amber">Pendiente archivo</span>`);
+  }
+  return badges.join('');
+}
+
 export function renderSupervisorAdvanceTrayHtml(advances = [], incomingAuths = [], state = {}) {
   const hasAdv = advances.length > 0;
   const hasAuth = incomingAuths.length > 0;
@@ -403,7 +508,7 @@ export function renderSupervisorAdvanceTrayHtml(advances = [], incomingAuths = [
             <span class="exp-step-icon">💸</span>
             <div>
               <div class="section-title">Solicitudes de anticipo por revisar</div>
-              <div class="muted" style="font-size:11.5px;">Firma el V°B° y envía directo a Jefatura de Finanzas desde la app</div>
+              <div class="muted" style="font-size:11.5px;">Firma el V°B° y envía PDF ADM-FO-06 directo a Jefatura de Finanzas</div>
             </div>
           </div>
           <span class="badge ${pendAdvCount > 0 ? 'badge-amber' : 'badge-green'}">${pendAdvCount} pend.</span>
@@ -442,10 +547,10 @@ export function renderSupervisorAdvanceTrayHtml(advances = [], incomingAuths = [
                           }
                           ${
                             st === 'APROBADA_SUPERVISOR_POR_ENVIAR' && disp.status !== 'ENVIANDO' && disp.status !== 'EN_COLA'
-                              ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-adv-action="send-to-finance" data-adv-id="${esc(adv.id)}">✉️ Enviar Excel a Finanzas</button>`
+                              ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-adv-action="send-to-finance" data-adv-id="${esc(adv.id)}">✉️ Enviar PDF a Finanzas</button>`
                               : ''
                           }
-                          <button type="button" class="btn btn-secondary btn-sm" data-adv-action="export-advance-excel" data-adv-id="${esc(adv.id)}">📊 Excel</button>
+                          <button type="button" class="btn btn-secondary btn-sm" data-adv-action="export-advance-pdf" data-adv-id="${esc(adv.id)}">📄 PDF</button>
                         </div>
                       </div>`;
                   })
@@ -459,8 +564,8 @@ export function renderSupervisorAdvanceTrayHtml(advances = [], incomingAuths = [
           <div class="exp-section-title-group">
             <span class="exp-step-icon">🛡️</span>
             <div>
-              <div class="section-title">Rendiciones de gastos por autorizar</div>
-              <div class="muted" style="font-size:11.5px;">Al aprobar, el gasto se descuenta de la billetera del trabajador</div>
+              <div class="section-title">Rendiciones de gastos por autorizar (Etapa 2)</div>
+              <div class="muted" style="font-size:11.5px;">Tu V°B° pasa a revisión documental de Contabilidad (no descuenta la billetera aún)</div>
             </div>
           </div>
           <span class="badge ${pendAuthCount > 0 ? 'badge-amber' : 'badge-green'}">${pendAuthCount} pend.</span>
@@ -470,9 +575,12 @@ export function renderSupervisorAdvanceTrayHtml(advances = [], incomingAuths = [
             ? `<div class="muted" style="font-size:13px;padding:12px;text-align:center;">Sin rendiciones pendientes de revisión.</div>`
             : `<div class="list-stack">
                 ${incomingAuths
-                  .slice(0, 20)
+                  .slice(0, 25)
                   .map((auth) => {
                     const isPend = auth.status === 'PENDIENTE';
+                    const djCount = (auth.items || []).filter(
+                      (it) => it.isSwornDeclaration || it.hasReceipt === false
+                    ).length;
                     const sub = [
                       auth.projectName,
                       `${auth.itemCount} doc(s)`,
@@ -481,20 +589,19 @@ export function renderSupervisorAdvanceTrayHtml(advances = [], incomingAuths = [
                       .filter(Boolean)
                       .join(' · ');
                     return `
-                      <div class="exp-auth-row-card">
-                        <div style="min-width:0;flex:1;">
-                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                            <strong style="font-size:13.5px;">${esc(auth.requesterName || auth.requesterEmail)}</strong>
-                            ${authBadgeHtml(auth.status)}
+                      <div class="exp-auth-row-card" style="flex-direction:column;align-items:stretch;gap:6px;">
+                        <div class="row-between" style="gap:8px;align-items:center;">
+                          <div style="min-width:0;flex:1;">
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                              <strong style="font-size:13.5px;">${esc(auth.requesterName || auth.requesterEmail)}</strong>
+                              ${authBadgeHtml(auth.status)}
+                              ${renderRendicionLifecycleChipsHtml(auth)}
+                              ${djCount > 0 ? `<span class="badge badge-amber">${djCount} Decl. Jurada</span>` : ''}
+                            </div>
+                            <div class="muted" style="font-size:12px;margin-top:2px;">${esc(sub)}</div>
                           </div>
-                          <div class="muted" style="font-size:12px;margin-top:2px;">${esc(sub)}</div>
-                          ${
-                            auth.walletDebited
-                              ? `<div style="font-size:11px;color:var(--primary);font-weight:700;margin-top:2px;">Billetera descontada: ${esc(formatClpCurrency(auth.debitedAmount))}</div>`
-                              : ''
-                          }
+                          <button type="button" class="btn ${isPend ? 'btn-primary' : 'btn-secondary'} btn-sm" data-exp-action="review-auth" data-auth-id="${esc(auth.id)}">${isPend ? 'Revisar' : 'Ver'}</button>
                         </div>
-                        <button type="button" class="btn ${isPend ? 'btn-primary' : 'btn-secondary'} btn-sm" data-exp-action="review-auth" data-auth-id="${esc(auth.id)}">${isPend ? 'Revisar' : 'Ver'}</button>
                       </div>`;
                   })
                   .join('')}
@@ -505,121 +612,744 @@ export function renderSupervisorAdvanceTrayHtml(advances = [], incomingAuths = [
   `;
 }
 
-export function renderFinanceTrayHtml(advances = [], state = {}) {
-  const pendCount = advances.filter(
+export function renderFinanceTrayHtml(advances = [], rendicionAuthorizations = [], state = {}) {
+  const pendAdvCount = advances.filter(
     (a) => a.status === 'ENVIADA_A_FINANZAS' || a.status === 'APROBADA_FINANZAS_POR_ENVIAR'
+  ).length;
+  const finRendiciones = (Array.isArray(rendicionAuthorizations) ? rendicionAuthorizations : []).filter(
+    (r) =>
+      r.status === 'APROBADA' &&
+      (isAccountingConformingStatus(r.accountingStatus) ||
+        Boolean(r.financeStatus) ||
+        r.returnStatus === 'DEVOLUCION_ENVIADA')
+  );
+  const pendRendCount = finRendiciones.filter(
+    (r) =>
+      !r.financeStatus ||
+      r.financeStatus === 'PENDIENTE_FINANZAS' ||
+      r.returnStatus === 'DEVOLUCION_ENVIADA'
   ).length;
 
   return `
-    <div class="card exp-inbox-card ${pendCount > 0 ? 'has-pending' : ''}">
-      <div class="exp-section-head" style="margin-bottom:10px;">
-        <div class="exp-section-title-group">
-          <span class="exp-step-icon">🏛️</span>
-          <div>
-            <div class="section-title">Bandeja Especial · Jefatura de Finanzas</div>
-            <div class="muted" style="font-size:11.5px;">Revisa solicitudes con firma Trabajador + Supervisor, firma y deriva directo a Contabilidad</div>
+    <div class="list-stack">
+      <div class="card exp-inbox-card ${pendRendCount > 0 ? 'has-pending' : ''}">
+        <div class="exp-section-head" style="margin-bottom:10px;">
+          <div class="exp-section-title-group">
+            <span class="exp-step-icon">🏛️</span>
+            <div>
+              <div class="section-title">Rendiciones · Aprobación Final Finanzas (Etapas 6 y 7)</div>
+              <div class="muted" style="font-size:11.5px;">Descuenta billetera al aprobar · Define Reembolso / Devolución / Mantener saldo y envía paquete PDF a Contabilidad</div>
+            </div>
           </div>
+          <span class="badge ${pendRendCount > 0 ? 'badge-amber' : 'badge-green'}">${pendRendCount} pend.</span>
         </div>
-        <span class="badge ${pendCount > 0 ? 'badge-amber' : 'badge-green'}">${pendCount} pend.</span>
-      </div>
-      ${
-        advances.length === 0
-          ? `<div class="muted" style="font-size:13px;padding:16px;text-align:center;">No hay solicitudes de anticipo en tu bandeja de Finanzas.</div>`
-          : `<div class="list-stack">
-              ${advances
-                .map((adv) => {
-                  const st = adv.status;
-                  const disp = resolveEffectiveDispatchDisplay({
-                    sourceRecordId: adv.id,
-                    docType: 'ANTICIPO',
-                    advanceStage: 'accounting',
-                    outboxItems: state?.outboxDispatches || [],
-                    serverDispatches: state?.serverEmailDispatches || [],
-                  });
-                  return `
-                    <div class="exp-auth-row-card" style="flex-direction:column;align-items:stretch;gap:8px;">
-                      <div class="row-between" style="gap:8px;align-items:flex-start;">
-                        <div style="min-width:0;flex:1;">
-                          <div style="font-weight:800;font-size:14px;">${esc(adv.requesterName || adv.requesterEmail)}</div>
-                          <div style="font-weight:800;font-size:15px;color:var(--primary);margin-top:2px;">${esc(formatClpCurrency(adv.amount))} · ${esc(adv.projectName || 'General')}</div>
-                          <div class="muted" style="font-size:12px;margin-top:2px;">${esc(adv.reason)}</div>
-                          <div class="muted" style="font-size:11.5px;margin-top:3px;">V°B° Sup.: ${esc(adv.approverName || adv.approverEmail)} (${esc(formatIsoDateToDashDdMmYyyy(adv.supervisorResolvedDateIso))})</div>
+        ${
+          finRendiciones.length === 0
+            ? `<div class="muted" style="font-size:13px;padding:14px;text-align:center;">No hay rendiciones conformes de Contabilidad pendientes en Finanzas.</div>`
+            : `<div class="list-stack">
+                ${finRendiciones
+                  .map((auth) => {
+                    const diff = (Number(auth.totalAmount) || 0) - (Number(auth.advanceAmountSnapshot) || 0);
+                    const canResolve = !auth.financeStatus || auth.financeStatus === 'PENDIENTE_FINANZAS';
+                    const canValidateReturn = auth.returnStatus === 'DEVOLUCION_ENVIADA';
+                    const canSendToAcc =
+                      auth.financeStatus === 'APROBADA_FINANZAS' &&
+                      auth.returnStatus !== 'PENDIENTE_TRABAJADOR' &&
+                      auth.returnStatus !== 'DEVOLUCION_ENVIADA';
+                    const diffLabel =
+                      diff > 0.5
+                        ? `Reembolso al trabajador: ${formatClpCurrency(diff)}`
+                        : diff < -0.5
+                          ? `Saldo a favor empresa: ${formatClpCurrency(Math.abs(diff))}`
+                          : 'Sin diferencia ($0)';
+                    return `
+                      <div class="exp-auth-row-card" style="flex-direction:column;align-items:stretch;gap:8px;">
+                        <div class="row-between" style="gap:8px;align-items:flex-start;">
+                          <div style="min-width:0;flex:1;">
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                              <strong style="font-size:14px;">${esc(auth.requesterName || auth.requesterEmail)}</strong>
+                              ${renderRendicionLifecycleChipsHtml(auth)}
+                            </div>
+                            <div style="font-weight:800;font-size:15px;color:var(--primary);margin-top:2px;">
+                              Rendido: ${esc(formatClpCurrency(auth.totalAmount))} · Anticipo: ${esc(formatClpCurrency(auth.advanceAmountSnapshot))}
+                            </div>
+                            <div class="muted" style="font-size:12px;margin-top:2px;">
+                              ${esc(auth.projectName || 'General')} · ${esc(diffLabel)}
+                            </div>
+                            ${
+                              auth.financeComment
+                                ? `<div class="muted" style="font-size:11.5px;margin-top:2px;">Obs. Finanzas: ${esc(auth.financeComment)}</div>`
+                                : ''
+                            }
+                          </div>
                         </div>
-                        ${advanceStatusPillHtml(st)}
-                      </div>
-                      ${advanceStepProgressHtml(adv)}
-                      ${renderDispatchStatusHtml(disp)}
-                      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                        ${
-                          st === 'ENVIADA_A_FINANZAS'
-                            ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-adv-action="review-fin-advance" data-adv-id="${esc(adv.id)}">✍️ Firmar y aprobar Finanzas</button>`
-                            : ''
-                        }
-                        ${
-                          st === 'APROBADA_FINANZAS_POR_ENVIAR' && disp.status !== 'ENVIANDO' && disp.status !== 'EN_COLA'
-                            ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-adv-action="send-to-accounting" data-adv-id="${esc(adv.id)}">✉️ Enviar a Contabilidad</button>`
-                            : ''
-                        }
-                        <button type="button" class="btn btn-secondary btn-sm" data-adv-action="export-advance-excel" data-adv-id="${esc(adv.id)}">📊 Excel</button>
-                      </div>
-                    </div>`;
-                })
-                .join('')}
-            </div>`
-      }
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                          ${
+                            canResolve
+                              ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-exp-action="review-fin-rendicion" data-auth-id="${esc(auth.id)}">✍️ Aprobar / Liquidar (Et. 6-7)</button>`
+                              : ''
+                          }
+                          ${
+                            canValidateReturn
+                              ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-exp-action="validate-fin-return" data-auth-id="${esc(auth.id)}">✅ Validar devolución y enviar PDFs</button>`
+                              : ''
+                          }
+                          ${
+                            canSendToAcc
+                              ? `<button type="button" class="btn btn-tonal btn-sm" style="flex:1;" data-exp-action="send-rendicion-archive-email" data-auth-id="${esc(auth.id)}">✉️ Enviar paquete PDF a Contabilidad</button>`
+                              : ''
+                          }
+                          <button type="button" class="btn btn-secondary btn-sm" data-exp-action="download-auth-pdfs" data-auth-id="${esc(auth.id)}">📄 PDFs</button>
+                        </div>
+                      </div>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>
+
+      <div class="card exp-inbox-card ${pendAdvCount > 0 ? 'has-pending' : ''}">
+        <div class="exp-section-head" style="margin-bottom:10px;">
+          <div class="exp-section-title-group">
+            <span class="exp-step-icon">💸</span>
+            <div>
+              <div class="section-title">Anticipos · Jefatura de Finanzas (ADM-FO-06)</div>
+              <div class="muted" style="font-size:11.5px;">Revisa solicitudes con firma Trabajador + Supervisor, firma y deriva PDF a Contabilidad</div>
+            </div>
+          </div>
+          <span class="badge ${pendAdvCount > 0 ? 'badge-amber' : 'badge-green'}">${pendAdvCount} pend.</span>
+        </div>
+        ${
+          advances.length === 0
+            ? `<div class="muted" style="font-size:13px;padding:16px;text-align:center;">No hay solicitudes de anticipo en tu bandeja de Finanzas.</div>`
+            : `<div class="list-stack">
+                ${advances
+                  .map((adv) => {
+                    const st = adv.status;
+                    const disp = resolveEffectiveDispatchDisplay({
+                      sourceRecordId: adv.id,
+                      docType: 'ANTICIPO',
+                      advanceStage: 'accounting',
+                      outboxItems: state?.outboxDispatches || [],
+                      serverDispatches: state?.serverEmailDispatches || [],
+                    });
+                    return `
+                      <div class="exp-auth-row-card" style="flex-direction:column;align-items:stretch;gap:8px;">
+                        <div class="row-between" style="gap:8px;align-items:flex-start;">
+                          <div style="min-width:0;flex:1;">
+                            <div style="font-weight:800;font-size:14px;">${esc(adv.requesterName || adv.requesterEmail)}</div>
+                            <div style="font-weight:800;font-size:15px;color:var(--primary);margin-top:2px;">${esc(formatClpCurrency(adv.amount))} · ${esc(adv.projectName || 'General')}</div>
+                            <div class="muted" style="font-size:12px;margin-top:2px;">${esc(adv.reason)}</div>
+                            <div class="muted" style="font-size:11.5px;margin-top:3px;">V°B° Sup.: ${esc(adv.approverName || adv.approverEmail)} (${esc(formatIsoDateToDashDdMmYyyy(adv.supervisorResolvedDateIso))})</div>
+                          </div>
+                          ${advanceStatusPillHtml(st)}
+                        </div>
+                        ${advanceStepProgressHtml(adv)}
+                        ${renderDispatchStatusHtml(disp)}
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                          ${
+                            st === 'ENVIADA_A_FINANZAS'
+                              ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-adv-action="review-fin-advance" data-adv-id="${esc(adv.id)}">✍️ Firmar y aprobar Finanzas</button>`
+                              : ''
+                          }
+                          ${
+                            st === 'APROBADA_FINANZAS_POR_ENVIAR' && disp.status !== 'ENVIANDO' && disp.status !== 'EN_COLA'
+                              ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-adv-action="send-to-accounting" data-adv-id="${esc(adv.id)}">✉️ Enviar PDF a Contabilidad</button>`
+                              : ''
+                          }
+                          <button type="button" class="btn btn-secondary btn-sm" data-adv-action="export-advance-pdf" data-adv-id="${esc(adv.id)}">📄 PDF</button>
+                        </div>
+                      </div>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>
     </div>
   `;
 }
 
-export function renderAccountingTrayHtml(advances = []) {
-  const pendCount = advances.filter((a) => a.status === 'ENVIADA_A_CONTABILIDAD').length;
+export function renderAccountingTrayHtml(advances = [], rendicionAuthorizations = []) {
+  const pendAdvCount = advances.filter((a) => a.status === 'ENVIADA_A_CONTABILIDAD').length;
+  const approvedRendiciones = Array.isArray(rendicionAuthorizations) ? rendicionAuthorizations : [];
+  const stage5Pending = approvedRendiciones.filter(
+    (r) =>
+      r.status === 'APROBADA' &&
+      !r.rendicionNumber &&
+      !isAccountingConformingStatus(r.accountingStatus) &&
+      r.accountingStatus !== 'RECHAZADA_CONTABILIDAD' &&
+      r.accountingStatus !== 'OBSERVADA_CONTABILIDAD'
+  ).length;
+  const stage8Items = approvedRendiciones.filter(
+    (r) => r.financeStatus === 'APROBADA_FINANZAS' && (r.accountingArchiveStatus === 'PENDIENTE_ARCHIVO' || r.accountingArchiveStatus === 'ARCHIVADA_CERRADA')
+  );
+  const stage8Pending = stage8Items.filter((r) => r.accountingArchiveStatus !== 'ARCHIVADA_CERRADA').length;
 
   return `
-    <div class="card exp-inbox-card ${pendCount > 0 ? 'has-pending' : ''}">
-      <div class="exp-section-head" style="margin-bottom:10px;">
-        <div class="exp-section-title-group">
-          <span class="exp-step-icon">📒</span>
-          <div>
-            <div class="section-title">Bandeja Especial · Jefatura de Contabilidad</div>
-            <div class="muted" style="font-size:11.5px;">Acredita el saldo en la billetera del trabajador tras validar las 3 firmas</div>
+    <div class="list-stack">
+      <div class="card exp-inbox-card ${pendAdvCount > 0 ? 'has-pending' : ''}">
+        <div class="exp-section-head" style="margin-bottom:10px;">
+          <div class="exp-section-title-group">
+            <span class="exp-step-icon">📒</span>
+            <div>
+              <div class="section-title">Anticipos · Jefatura de Contabilidad (ADM-FO-06)</div>
+              <div class="muted" style="font-size:11.5px;">Adjunta comprobante de transferencia bancaria y acredita el saldo en la billetera</div>
+            </div>
           </div>
+          <span class="badge ${pendAdvCount > 0 ? 'badge-amber' : 'badge-green'}">${pendAdvCount} pend.</span>
         </div>
-        <span class="badge ${pendCount > 0 ? 'badge-amber' : 'badge-green'}">${pendCount} pend.</span>
-      </div>
-      ${
-        advances.length === 0
-          ? `<div class="muted" style="font-size:13px;padding:16px;text-align:center;">No hay solicitudes pendientes en Contabilidad.</div>`
-          : `<div class="list-stack">
-              ${advances
-                .map((adv) => {
-                  const st = adv.status;
-                  return `
-                    <div class="exp-auth-row-card" style="flex-direction:column;align-items:stretch;gap:8px;">
-                      <div class="row-between" style="gap:8px;align-items:flex-start;">
-                        <div style="min-width:0;flex:1;">
-                          <div style="font-weight:800;font-size:14px;">${esc(adv.requesterName || adv.requesterEmail)}</div>
-                          <div style="font-weight:800;font-size:15px;color:var(--primary);margin-top:2px;">${esc(formatClpCurrency(adv.amount))} · ${esc(adv.projectName || 'General')}</div>
-                          <div class="muted" style="font-size:12px;margin-top:2px;">${esc(adv.reason)}</div>
-                          <div class="muted" style="font-size:11.5px;margin-top:3px;">Finanzas: ${esc(adv.financeHeadName || adv.financeHeadEmail)} (${esc(formatIsoDateToDashDdMmYyyy(adv.financeResolvedDateIso))})</div>
+        ${
+          advances.length === 0
+            ? `<div class="muted" style="font-size:13px;padding:14px;text-align:center;">No hay solicitudes de anticipo en Contabilidad.</div>`
+            : `<div class="list-stack">
+                ${advances
+                  .map((adv) => {
+                    const st = adv.status;
+                    return `
+                      <div class="exp-auth-row-card" style="flex-direction:column;align-items:stretch;gap:8px;">
+                        <div class="row-between" style="gap:8px;align-items:flex-start;">
+                          <div style="min-width:0;flex:1;">
+                            <div style="font-weight:800;font-size:14px;">${esc(adv.requesterName || adv.requesterEmail)}</div>
+                            <div style="font-weight:800;font-size:15px;color:var(--primary);margin-top:2px;">${esc(formatClpCurrency(adv.amount))} · ${esc(adv.projectName || 'General')}</div>
+                            <div class="muted" style="font-size:12px;margin-top:2px;">${esc(adv.reason)}</div>
+                            <div class="muted" style="font-size:11.5px;margin-top:3px;">Finanzas: ${esc(adv.financeHeadName || adv.financeHeadEmail)} (${esc(formatIsoDateToDashDdMmYyyy(adv.financeResolvedDateIso))})</div>
+                          </div>
+                          ${advanceStatusPillHtml(st)}
                         </div>
-                        ${advanceStatusPillHtml(st)}
-                      </div>
-                      ${advanceStepProgressHtml(adv)}
-                      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                        ${
-                          st === 'ENVIADA_A_CONTABILIDAD'
-                            ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-adv-action="review-acc-advance" data-adv-id="${esc(adv.id)}">💰 Aprobar y abonar saldo</button>`
-                            : ''
-                        }
-                        <button type="button" class="btn btn-secondary btn-sm" data-adv-action="export-advance-excel" data-adv-id="${esc(adv.id)}">📊 Excel</button>
-                      </div>
-                    </div>`;
-                })
-                .join('')}
-            </div>`
-      }
+                        ${advanceStepProgressHtml(adv)}
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                          ${
+                            st === 'ENVIADA_A_CONTABILIDAD'
+                              ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-adv-action="review-acc-advance" data-adv-id="${esc(adv.id)}">💰 Adjuntar transferencia y abonar</button>`
+                              : ''
+                          }
+                          <button type="button" class="btn btn-secondary btn-sm" data-adv-action="export-advance-pdf" data-adv-id="${esc(adv.id)}">📄 PDF</button>
+                        </div>
+                      </div>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>
+
+      <div class="card exp-inbox-card ${stage5Pending > 0 ? 'has-pending' : ''}">
+        <div class="exp-section-head" style="margin-bottom:10px;">
+          <div class="exp-section-title-group">
+            <span class="exp-step-icon">🧾</span>
+            <div>
+              <div class="section-title">Etapa 5 · Control Contable y N° REN-AAAA-NNN</div>
+              <div class="muted" style="font-size:11.5px;">Valida boletas y Declaraciones Juradas, asigna N° REN y deriva a Finanzas</div>
+            </div>
+          </div>
+          <span class="badge ${stage5Pending > 0 ? 'badge-amber' : 'badge-green'}">${stage5Pending} pend.</span>
+        </div>
+        ${
+          approvedRendiciones.length === 0
+            ? `<div class="muted" style="font-size:13px;padding:14px;text-align:center;">No hay rendiciones con V°B° de Supervisor para revisión contable.</div>`
+            : `<div class="list-stack">
+                ${approvedRendiciones
+                  .map((auth) => {
+                    const accSt = String(auth.accountingStatus || '').toUpperCase();
+                    const hasNumber = Boolean(auth.rendicionNumber);
+                    const isDone = isAccountingConformingStatus(accSt) || hasNumber;
+                    const djCount = (auth.items || []).filter(
+                      (it) => it.isSwornDeclaration || it.hasReceipt === false
+                    ).length;
+                    const canReview = !isDone && accSt !== 'RECHAZADA_CONTABILIDAD' && accSt !== 'OBSERVADA_CONTABILIDAD';
+                    return `
+                      <div class="exp-auth-row-card" style="flex-direction:column;align-items:stretch;gap:8px;">
+                        <div class="row-between" style="gap:8px;align-items:flex-start;">
+                          <div style="min-width:0;flex:1;">
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                              <strong style="font-size:14px;">${esc(auth.requesterName || auth.requesterEmail)}</strong>
+                              ${renderRendicionLifecycleChipsHtml(auth)}
+                              ${djCount > 0 ? `<span class="badge badge-amber">⚠️ ${djCount} Decl. Jurada</span>` : ''}
+                            </div>
+                            <div style="font-weight:800;font-size:15px;color:var(--primary);margin-top:2px;">${esc(formatClpCurrency(auth.totalAmount))} · ${esc(auth.projectName || 'General')}</div>
+                            <div class="muted" style="font-size:11.5px;margin-top:2px;">
+                              ${Number(auth.itemCount) || 0} doc(s) · V°B° Sup.: ${esc(auth.approverName || auth.approverEmail)} (${esc(formatIsoDateToDashDdMmYyyy(auth.resolvedDateIso))})
+                            </div>
+                            ${
+                              auth.accountingComment
+                                ? `<div class="muted" style="font-size:11.5px;margin-top:3px;">Obs. Contabilidad: ${esc(auth.accountingComment)}</div>`
+                                : ''
+                            }
+                          </div>
+                        </div>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                          ${
+                            canReview
+                              ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-exp-action="review-acc-rendicion" data-auth-id="${esc(auth.id)}">✅ Validar y asignar N° REN</button>`
+                              : ''
+                          }
+                          <button type="button" class="btn btn-secondary btn-sm" data-exp-action="download-auth-pdfs" data-auth-id="${esc(auth.id)}">📄 PDFs</button>
+                        </div>
+                      </div>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>
+
+      <div class="card exp-inbox-card ${stage8Pending > 0 ? 'has-pending' : ''}">
+        <div class="exp-section-head" style="margin-bottom:10px;">
+          <div class="exp-section-title-group">
+            <span class="exp-step-icon">🗂️</span>
+            <div>
+              <div class="section-title">Etapa 8 · Archivo y Cierre Final</div>
+              <div class="muted" style="font-size:11.5px;">Rendiciones aprobadas y liquidadas por Finanzas listas para archivar y cerrar</div>
+            </div>
+          </div>
+          <span class="badge ${stage8Pending > 0 ? 'badge-amber' : 'badge-green'}">${stage8Pending} pend.</span>
+        </div>
+        ${
+          stage8Items.length === 0
+            ? `<div class="muted" style="font-size:13px;padding:14px;text-align:center;">No hay rendiciones en etapa de archivo y cierre aún.</div>`
+            : `<div class="list-stack">
+                ${stage8Items
+                  .map((auth) => {
+                    const archived = auth.accountingArchiveStatus === 'ARCHIVADA_CERRADA';
+                    return `
+                      <div class="exp-auth-row-card" style="flex-direction:column;align-items:stretch;gap:8px;">
+                        <div class="row-between" style="gap:8px;align-items:flex-start;">
+                          <div style="min-width:0;flex:1;">
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                              <strong style="font-size:14px;">${esc(auth.rendicionNumber || 'Rendición')} · ${esc(auth.requesterName || auth.requesterEmail)}</strong>
+                              ${renderRendicionLifecycleChipsHtml(auth)}
+                            </div>
+                            <div class="muted" style="font-size:12px;margin-top:2px;">
+                              ${esc(formatClpCurrency(auth.totalAmount))} · ${esc(auth.projectName || 'General')} · Finanzas: ${esc(auth.financeHeadName || auth.financeHeadEmail || '-')}
+                            </div>
+                          </div>
+                        </div>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                          ${
+                            !archived
+                              ? `<button type="button" class="btn btn-primary btn-sm" style="flex:1;" data-exp-action="archive-acc-rendicion" data-auth-id="${esc(auth.id)}">🗂️ Archivar y cerrar (Etapa 8)</button>`
+                              : `<span class="muted" style="font-size:11.5px;flex:1;">✓ ${esc(auth.accountingArchiveComment || 'Archivada y cerrada')}</span>`
+                          }
+                          <button type="button" class="btn btn-secondary btn-sm" data-exp-action="download-auth-pdfs" data-auth-id="${esc(auth.id)}">📄 PDFs</button>
+                        </div>
+                      </div>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>
     </div>
   `;
+}
+
+export function openAccountingRendicionReviewModal(state, authorization) {
+  if (!authorization) return;
+  const items = Array.isArray(authorization.items) ? authorization.items : [];
+  const djItems = items.filter((it) => it.isSwornDeclaration || it.hasReceipt === false);
+  const outCycleItems = items.filter((it) =>
+    isExpenseItemOutOfCycle(it.date, authorization.periodFrom, authorization.periodTo)
+  );
+
+  const bodyHtml = `
+    <div class="list-stack exp-modal-form">
+      <div class="card-subtle">
+        <div style="font-weight:800;font-size:14px;">${esc(authorization.requesterName || authorization.requesterEmail)}</div>
+        <div style="font-weight:800;font-size:16px;color:var(--primary);margin-top:2px;">${esc(formatClpCurrency(authorization.totalAmount))}</div>
+        <div class="muted" style="font-size:12px;margin-top:3px;">${esc(authorization.projectName || 'General')} · ${Number(authorization.itemCount) || items.length} documento(s)</div>
+        <div class="muted" style="font-size:11.5px;margin-top:3px;">V°B° Supervisor: ${esc(authorization.approverName || authorization.approverEmail)} (${esc(formatIsoDateToDashDdMmYyyy(authorization.resolvedDateIso))})</div>
+      </div>
+
+      ${
+        djItems.length > 0
+          ? `<div class="banner" style="font-size:12px;background:rgba(245,158,11,0.14);border-color:rgba(217,119,6,0.45);">
+              <strong>⚠️ ${djItems.length} ítem(s) "Sin boleta" con Declaración Jurada:</strong>
+              ${djItems
+                .map(
+                  (d) =>
+                    `<div style="margin-top:3px;">• ${esc(d.vendor || d.description || 'Gasto')} — ${esc(formatClpCurrency(d.amount))} (${esc(formatIsoDateToDashDdMmYyyy(d.date))})</div>`
+                )
+                .join('')}
+              <div style="margin-top:4px;opacity:0.9;">Contabilidad decide si aprueba, observa o rechaza la Declaración Jurada adjunta.</div>
+            </div>`
+          : ''
+      }
+
+      ${
+        outCycleItems.length > 0
+          ? `<div class="banner banner-rejected" style="font-size:12px;">
+              <strong>📅 ${outCycleItems.length} documento(s) fuera de período (${esc(formatIsoDateToDashDdMmYyyy(authorization.periodFrom))} a ${esc(formatIsoDateToDashDdMmYyyy(authorization.periodTo))})</strong>
+            </div>`
+          : ''
+      }
+
+      <div class="banner" style="font-size:12px;background:rgba(46,107,62,0.1);border-color:rgba(46,107,62,0.35);">
+        Al dar <strong>Conforme Contabilidad</strong>, se asignará automáticamente el correlativo <strong>REN-AAAA-NNN</strong> y pasará a <strong>Jefa de Finanzas (Etapa 6)</strong>.
+      </div>
+
+      <div class="field" style="margin-bottom:0;">
+        <label for="acc-rend-decision">Resolución Contabilidad (Etapa 5)</label>
+        <select class="select" id="acc-rend-decision">
+          <option value="APPROVE" selected>✅ Conforme Contabilidad · Asignar N° REN y pasar a Finanzas</option>
+          <option value="OBSERVE">⚠️ Observar rendición / Declaración Jurada (sin N°)</option>
+          <option value="REJECT">✕ Rechazar rendición (sin N°)</option>
+        </select>
+      </div>
+
+      <div class="field" style="margin-bottom:0;">
+        <label for="acc-rend-comment">Observación / comentario</label>
+        <textarea class="textarea" id="acc-rend-comment" rows="2" maxlength="300" placeholder="Opcional si está conforme; obligatorio al observar o rechazar">${esc(authorization.accountingComment || '')}</textarea>
+      </div>
+
+      <div class="modal-sticky-actions">
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="acc-rend-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="acc-rend-submit">Confirmar</button>
+      </div>
+    </div>
+  `;
+
+  openModal('🧾 Revisión Contabilidad · Etapa 5', bodyHtml, (body, close) => {
+    body.querySelector('#acc-rend-cancel')?.addEventListener('click', close);
+    const submitBtn = body.querySelector('#acc-rend-submit');
+    submitBtn?.addEventListener('click', async () => {
+      const mode = body.querySelector('#acc-rend-decision')?.value || 'APPROVE';
+      const comment = body.querySelector('#acc-rend-comment')?.value.trim() || '';
+      const approve = mode === 'APPROVE';
+      if (!approve && !comment) {
+        return showToast('Ingresa el motivo de la observación o rechazo');
+      }
+      const prof = state.userExpenseProfile || {};
+      const actorName = prof.workerName || state.userDisplayName || state.userEmail;
+      submitBtn.disabled = true;
+      try {
+        const res = await finalizeExpenseAuthorizationAsAccounting(authorization.id, {
+          approve,
+          rejectMode: mode === 'OBSERVE' ? 'OBSERVADA_CONTABILIDAD' : 'RECHAZADA_CONTABILIDAD',
+          accountingHeadName: actorName,
+          comment,
+        });
+        if (approve) {
+          showToast(`Conforme · N° ${res.rendicionNumber} asignado y enviado a Finanzas`);
+        } else {
+          showToast(
+            mode === 'OBSERVE'
+              ? 'Rendición observada por Contabilidad'
+              : 'Rendición rechazada por Contabilidad'
+          );
+        }
+        close();
+      } catch (err) {
+        submitBtn.disabled = false;
+        showToast(err?.message || 'No se pudo procesar la recepción contable');
+      }
+    });
+  });
+}
+
+export function openFinanceRendicionReviewModal(state, setState, authorization, { onSuccessSendEmail = null } = {}) {
+  if (!authorization) return;
+  const totalAmt = Math.max(0, Number(authorization.totalAmount) || 0);
+  const advAmt = Math.max(0, Number(authorization.advanceAmountSnapshot) || 0);
+  const diff = totalAmt - advAmt;
+  const isReimbursement = diff > 0.5;
+  const isSurplusCompany = diff < -0.5;
+  const absDiff = Math.round(Math.abs(diff));
+  const savedSig = state.userExpenseProfile?.signatureDataUrl || '';
+  let currentSig = authorization.financeSignatureDataUrl || savedSig || '';
+  let proofDataUrl = authorization.reimbursementReceiptDataUrl || '';
+
+  const bodyHtml = `
+    <div class="list-stack exp-modal-form">
+      <div class="card-subtle">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong style="font-size:14.5px;">${esc(authorization.requesterName || authorization.requesterEmail)}</strong>
+          ${authorization.rendicionNumber ? `<span class="badge badge-green">N° ${esc(authorization.rendicionNumber)}</span>` : ''}
+        </div>
+        <div style="font-weight:800;font-size:15.5px;color:var(--primary);margin-top:3px;">
+          Total rendido: ${esc(formatClpCurrency(totalAmt))} · Anticipo: ${esc(formatClpCurrency(advAmt))}
+        </div>
+        <div class="muted" style="font-size:12px;margin-top:2px;">
+          ${esc(authorization.projectName || 'General')} · ${
+            isReimbursement
+              ? `Favor trabajador (Reembolso): ${esc(formatClpCurrency(absDiff))}`
+              : isSurplusCompany
+                ? `Favor empresa (Saldo remanente): ${esc(formatClpCurrency(absDiff))}`
+                : 'Sin diferencia ($0)'
+          }
+        </div>
+      </div>
+
+      <div class="field" style="margin-bottom:0;">
+        <label for="fin-rend-decision">Decisión Jefa de Finanzas (Etapa 6)</label>
+        <select class="select" id="fin-rend-decision">
+          <option value="APROBADA_FINANZAS" selected>✅ Aprobar rendición y descontar de billetera</option>
+          <option value="OBSERVADA_FINANZAS">⚠️ Observar rendición (no descuenta billetera)</option>
+          <option value="RECHAZADA_FINANZAS">✕ Rechazar rendición (no descuenta billetera)</option>
+        </select>
+      </div>
+
+      <div id="fin-stage7-box" class="list-stack">
+        ${
+          isReimbursement
+            ? `<div class="card-subtle" style="border:1px solid rgba(46,107,62,0.4);">
+                <div style="font-weight:800;font-size:13px;color:var(--primary);">💸 Etapa 7 · Reembolso al trabajador (${esc(formatClpCurrency(absDiff))})</div>
+                <div class="muted" style="font-size:11.5px;margin-top:2px;">Debes adjuntar el comprobante bancario de transferencia para generar el PDF de reembolso.</div>
+                <div class="exp-grid-2" style="margin-top:8px;">
+                  <div class="field" style="margin-bottom:0;">
+                    <label for="fin-reimb-amt">Monto transferido ($)</label>
+                    <input type="number" class="input" id="fin-reimb-amt" value="${absDiff}" />
+                  </div>
+                  <div class="field" style="margin-bottom:0;">
+                    <label for="fin-reimb-date">Fecha transferencia</label>
+                    <input type="date" class="input" id="fin-reimb-date" value="${esc(currentTodayDateKey())}" />
+                  </div>
+                </div>
+                <div style="margin-top:8px;">
+                  <label class="exp-photo-trigger-btn secondary" style="width:100%;">
+                    🖼️ Adjuntar comprobante de reembolso *
+                    <input type="file" accept="image/*" id="fin-reimb-file" class="exp-sr-file-input" />
+                  </label>
+                  <div id="fin-reimb-preview" class="muted" style="font-size:11.5px;margin-top:6px;">
+                    ${proofDataUrl ? '✓ Comprobante adjunto listo' : 'Sin comprobante adjunto aún (obligatorio)'}
+                  </div>
+                </div>
+              </div>`
+            : isSurplusCompany
+              ? `<div class="card-subtle" style="border:1px solid rgba(217,119,6,0.45);">
+                  <div style="font-weight:800;font-size:13px;">💼 Etapa 7 · Saldo a favor empresa (${esc(formatClpCurrency(absDiff))})</div>
+                  <div class="field" style="margin-top:8px;margin-bottom:0;">
+                    <label for="fin-settlement-choice">Acción sobre saldo no rendido</label>
+                    <select class="select" id="fin-settlement-choice">
+                      <option value="DEVOLUCION" selected>🏦 Exigir devolución de saldo al trabajador (${esc(formatClpCurrency(absDiff))})</option>
+                      <option value="MANTENER_EN_BILLETERA">💼 Mantener saldo en billetera para próxima rendición</option>
+                    </select>
+                  </div>
+                </div>`
+              : `<div class="banner" style="font-size:12px;">Sin diferencia entre gasto y anticipo. Al aprobar pasa directo a Archivo Contabilidad (Etapa 8).</div>`
+        }
+      </div>
+
+      <div id="fin-sig-block">
+        <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:6px;">Firma Jefa de Finanzas</div>
+        <div class="exp-sig-canvas-wrap">
+          <canvas id="fin-rend-sig-canvas" width="560" height="160"></canvas>
+        </div>
+        <div class="exp-grid-2" style="margin-top:8px;">
+          <button type="button" class="btn btn-secondary btn-sm" id="fin-rend-sig-clear">🗑️ Limpiar</button>
+          ${
+            savedSig
+              ? `<button type="button" class="btn btn-tonal btn-sm" id="fin-rend-sig-saved">✍️ Usar mi firma</button>`
+              : `<span></span>`
+          }
+        </div>
+      </div>
+
+      <div class="field" style="margin-bottom:0;">
+        <label for="fin-rend-comment">Observación / comentario</label>
+        <textarea class="textarea" id="fin-rend-comment" rows="2" maxlength="350" placeholder="Opcional al aprobar; obligatorio si observas o rechazas">${esc(authorization.financeComment || '')}</textarea>
+      </div>
+
+      <div class="modal-sticky-actions">
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="fin-rend-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="fin-rend-submit">Confirmar Finanzas</button>
+      </div>
+    </div>
+  `;
+
+  openModal('🏛️ Finanzas · Etapas 6 y 7 ADM-PR-02', bodyHtml, (body, close) => {
+    const decisionEl = body.querySelector('#fin-rend-decision');
+    const stage7El = body.querySelector('#fin-stage7-box');
+    const sigBlockEl = body.querySelector('#fin-sig-block');
+    decisionEl?.addEventListener('change', () => {
+      const isApp = decisionEl.value === 'APROBADA_FINANZAS';
+      if (stage7El) stage7El.style.display = isApp ? '' : 'none';
+      if (sigBlockEl) sigBlockEl.style.display = isApp ? '' : 'none';
+    });
+
+    const proofFileEl = body.querySelector('#fin-reimb-file');
+    const proofPrevEl = body.querySelector('#fin-reimb-preview');
+    proofFileEl?.addEventListener('change', async () => {
+      const f = proofFileEl.files?.[0];
+      proofFileEl.value = '';
+      if (!f) return;
+      try {
+        const res = await compressProofFileToDataUrl(f);
+        proofDataUrl = res.dataUrl;
+        if (proofPrevEl) {
+          proofPrevEl.innerHTML = `<div style="color:var(--primary);font-weight:700;">✓ Comprobante adjunto (${Math.round(res.sizeBytes / 1024)} KB)</div><img src="${esc(proofDataUrl)}" alt="Comprobante reembolso" style="max-height:90px;border-radius:8px;margin-top:4px;" />`;
+        }
+      } catch (err) {
+        showToast(err?.message || 'No se pudo procesar el comprobante');
+      }
+    });
+
+    const canvas = body.querySelector('#fin-rend-sig-canvas');
+    const ctx = canvas.getContext('2d');
+    let hasDrawnNew = false;
+    const pad = attachAdvanceSignaturePad(canvas, {
+      onStrokeStart: () => {
+        hasDrawnNew = true;
+      },
+    });
+    const drawCur = () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (!currentSig) return;
+      const img = new Image();
+      img.onload = () => {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
+        const dw = img.width * scale;
+        const dh = img.height * scale;
+        ctx.drawImage(img, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
+      };
+      img.src = currentSig;
+    };
+    if (currentSig) drawCur();
+    body.querySelector('#fin-rend-sig-clear')?.addEventListener('click', () => {
+      hasDrawnNew = false;
+      currentSig = '';
+      pad.clear();
+    });
+    body.querySelector('#fin-rend-sig-saved')?.addEventListener('click', () => {
+      pad.strokes.length = 0;
+      hasDrawnNew = false;
+      currentSig = savedSig;
+      drawCur();
+    });
+
+    body.querySelector('#fin-rend-cancel')?.addEventListener('click', close);
+    const submitBtn = body.querySelector('#fin-rend-submit');
+    submitBtn?.addEventListener('click', async () => {
+      const dec = decisionEl.value;
+      const comment = body.querySelector('#fin-rend-comment')?.value.trim() || '';
+      const approve = dec === 'APROBADA_FINANZAS';
+      if (!approve && !comment) {
+        return showToast('Ingresa el motivo de la observación o rechazo');
+      }
+      const finalSig =
+        hasDrawnNew && pad.strokes.length > 0 ? canvas.toDataURL('image/png') : currentSig;
+      if (approve && (!finalSig || !finalSig.startsWith('data:image/png;base64,'))) {
+        return showToast('Dibuja o usa tu firma de Finanzas para aprobar');
+      }
+      if (approve && isReimbursement && !proofDataUrl) {
+        return showToast('Debes adjuntar el comprobante bancario del reembolso');
+      }
+
+      const settChoice = isSurplusCompany
+        ? body.querySelector('#fin-settlement-choice')?.value || 'DEVOLUCION'
+        : '';
+      const reimbAmt = isReimbursement
+        ? parseClpAmount(body.querySelector('#fin-reimb-amt')?.value) || absDiff
+        : 0;
+      const reimbDate = isReimbursement
+        ? body.querySelector('#fin-reimb-date')?.value || currentTodayDateKey()
+        : '';
+      const prof = state.userExpenseProfile || {};
+      const actorName = prof.workerName || state.userDisplayName || state.userEmail;
+
+      submitBtn.disabled = true;
+      try {
+        const res = await resolveExpenseAuthorizationAsFinance(authorization.id, {
+          decision: dec,
+          settlementType: settChoice,
+          reimbursementReceiptDataUrl: proofDataUrl,
+          reimbursementAmount: reimbAmt,
+          reimbursementDateIso: reimbDate,
+          comment,
+          financeHeadName: actorName,
+          financeSignatureDataUrl: finalSig,
+        });
+        close();
+        if (approve) {
+          showToast(
+            res.settlementType === 'DEVOLUCION'
+              ? `Aprobado · Descontado ${formatClpCurrency(res.debitedAmount)}. Solicitud de devolución enviada al trabajador.`
+              : `Aprobado · Descontado ${formatClpCurrency(res.debitedAmount)}. Listo para envío PDF a Contabilidad.`
+          );
+          if (res.settlementType !== 'DEVOLUCION' && typeof onSuccessSendEmail === 'function') {
+            const updatedAuth = {
+              ...authorization,
+              financeStatus: 'APROBADA_FINANZAS',
+              financeHeadEmail: state.userEmail,
+              financeHeadName: actorName,
+              financeSignatureDataUrl: finalSig,
+              financeResolvedDateIso: currentTodayDateKey(),
+              financeComment: comment,
+              walletDebited: true,
+              debitedAmount: res.debitedAmount,
+              settlementType: res.settlementType,
+              settlementAmount: res.settlementAmount,
+              reimbursementReceiptDataUrl: proofDataUrl,
+              reimbursementAmount: reimbAmt,
+              reimbursementDateIso: reimbDate,
+              returnStatus: res.returnStatus,
+              accountingArchiveStatus: res.accountingArchiveStatus,
+            };
+            onSuccessSendEmail(updatedAuth);
+          }
+        } else {
+          showToast(dec === 'OBSERVADA_FINANZAS' ? 'Rendición observada por Finanzas' : 'Rendición rechazada por Finanzas');
+        }
+      } catch (err) {
+        submitBtn.disabled = false;
+        showToast(err?.message || 'No se pudo resolver en Finanzas');
+      }
+    });
+  });
+}
+
+export function openAccountingArchiveModal(state, authorization, { onDownloadPdfs = null } = {}) {
+  if (!authorization) return;
+  const bodyHtml = `
+    <div class="list-stack exp-modal-form">
+      <div class="card-subtle">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong style="font-size:14.5px;">${esc(authorization.rendicionNumber || 'Rendición')} · ${esc(authorization.requesterName || authorization.requesterEmail)}</strong>
+          ${renderRendicionLifecycleChipsHtml(authorization)}
+        </div>
+        <div style="font-weight:800;font-size:15px;color:var(--primary);margin-top:4px;">
+          Total: ${esc(formatClpCurrency(authorization.totalAmount))} · Anticipo: ${esc(formatClpCurrency(authorization.advanceAmountSnapshot))}
+        </div>
+        <div class="muted" style="font-size:12px;margin-top:2px;">
+          Proyecto: ${esc(authorization.projectName || 'General')} · Aprobado Finanzas: ${esc(authorization.financeHeadName || authorization.financeHeadEmail || '-')}
+        </div>
+      </div>
+
+      <button type="button" class="btn btn-tonal btn-block" id="arch-download-pdfs">📄 Descargar paquete completo de PDFs</button>
+
+      <div class="field" style="margin-bottom:0;">
+        <label for="arch-comment">Nota de archivo / cierre (Etapa 8 ADM-PR-02)</label>
+        <textarea class="textarea" id="arch-comment" rows="2" maxlength="300" placeholder="Ej. Documentos PDF verificados y archivados en ADM-FO-05">${esc(authorization.accountingArchiveComment || '')}</textarea>
+      </div>
+
+      <div class="modal-sticky-actions">
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="arch-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="arch-confirm">🗂️ Archivar y cerrar rendición</button>
+      </div>
+    </div>
+  `;
+
+  openModal('🗂️ Archivo y Cierre · Etapa 8', bodyHtml, (body, close) => {
+    body.querySelector('#arch-cancel')?.addEventListener('click', close);
+    body.querySelector('#arch-download-pdfs')?.addEventListener('click', () => {
+      onDownloadPdfs?.(authorization);
+    });
+    const submitBtn = body.querySelector('#arch-confirm');
+    submitBtn?.addEventListener('click', async () => {
+      const comment = body.querySelector('#arch-comment')?.value.trim() || '';
+      const prof = state.userExpenseProfile || {};
+      const actorName = prof.workerName || state.userDisplayName || state.userEmail;
+      submitBtn.disabled = true;
+      try {
+        await archiveAndCloseExpenseAuthorization(authorization.id, {
+          comment,
+          accountingHeadName: actorName,
+        });
+        showToast('Rendición archivada y cerrada (Etapa 8 ADM-PR-02)');
+        close();
+      } catch (err) {
+        submitBtn.disabled = false;
+        showToast(err?.message || 'No se pudo archivar y cerrar la rendición');
+      }
+    });
+  });
 }
 
 export function openWalletLedgerModal(wallet = null, transactions = []) {
@@ -643,7 +1373,7 @@ export function openWalletLedgerModal(wallet = null, transactions = []) {
                   return `
                     <div class="exp-auth-row-card">
                       <div style="min-width:0;flex:1;">
-                        <div style="font-weight:800;font-size:13px;">${isCredit ? '➕ Anticipo abonado' : '➖ Rendición aprobada'}</div>
+                        <div style="font-weight:800;font-size:13px;">${isCredit ? '➕ Anticipo abonado' : '➖ Rendición aprobada Finanzas'}</div>
                         <div class="muted" style="font-size:11.5px;margin-top:2px;">${esc([tx.projectName, tx.note, dt].filter(Boolean).join(' · '))}</div>
                         <div class="muted" style="font-size:11px;margin-top:2px;">Saldo posterior: ${esc(formatClpCurrency(tx.balanceAfterClp))}</div>
                       </div>
@@ -666,6 +1396,17 @@ export function openWalletLedgerModal(wallet = null, transactions = []) {
 }
 
 export function openAdvanceRequestModal(state, setState, initialAdvance = null) {
+  const eligibility = checkAdvanceEligibility({
+    userEmail: state.userEmail,
+    userUid: state.userUid,
+    advances: state.expenseAdvances || [],
+    authorizations: state.expenseAuthorizations || [],
+    walletBalance: state.expenseWallet?.balanceClp ?? null,
+  });
+  if (!initialAdvance && !eligibility.allowed) {
+    showToast(eligibility.reasonText);
+  }
+
   const activeProjects = activeProjectsOf(state);
   const initProj = initialAdvance?.projectId
     ? activeProjects.find((p) => p.id === initialAdvance.projectId) || null
@@ -688,6 +1429,7 @@ export function openAdvanceRequestModal(state, setState, initialAdvance = null) 
       allProjects: activeProjects,
       workerProfiles: state.workerProfiles || [],
       workspaceAdminsConfig: state.workspaceAdmins || null,
+      expenseSettings: state.workspaceExpenseSettings || null,
     });
 
   const initSupRes = getSuperiors(initProj);
@@ -695,8 +1437,17 @@ export function openAdvanceRequestModal(state, setState, initialAdvance = null) 
     selectedSupEmail = initSupRes.candidates[0]?.email || '';
   }
 
+  const blockedNew = !initialAdvance && !eligibility.allowed;
+
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
+      ${
+        blockedNew
+          ? `<div class="banner banner-rejected" style="font-size:12px;">
+              <strong>🔒 Solicitud bloqueada (Sección 12 ADM-PR-02):</strong> ${esc(eligibility.reasonText)}
+            </div>`
+          : ''
+      }
       ${
         initialAdvance
           ? `<div class="banner banner-rejected" style="font-size:12px;">
@@ -726,9 +1477,9 @@ export function openAdvanceRequestModal(state, setState, initialAdvance = null) 
         <input type="text" class="input" style="margin-top:6px;" id="adv-req-projname" value="${esc(selectedProjName)}" maxlength="120" placeholder="Nombre del proyecto o centro de costo" />
       </div>
       <div>
-        <div class="muted" style="font-size:11.5px;font-weight:700;margin-bottom:6px;">Supervisor o superior que autoriza (excluye tu cuenta)</div>
+        <div class="muted" style="font-size:11.5px;font-weight:700;margin-bottom:6px;">Jefatura que autoriza (Sección 5 · excluye tu cuenta)</div>
         <div class="chips-row" id="adv-sup-chips"></div>
-        <div class="muted" id="adv-sup-note" style="font-size:11.5px;margin-top:4px;"></div>
+        <div class="muted" id="adv-sup-note" style="font-size:11px;margin-top:4px;"></div>
       </div>
       <div>
         <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:6px;">Tu firma de solicitante</div>
@@ -746,12 +1497,12 @@ export function openAdvanceRequestModal(state, setState, initialAdvance = null) 
       </div>
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary" style="flex:1;" id="adv-req-cancel">Cancelar</button>
-        <button type="button" class="btn btn-primary" style="flex:1;" id="adv-req-submit">${initialAdvance ? 'Reenviar solicitud' : 'Enviar solicitud'}</button>
+        <button type="button" class="btn btn-primary" style="flex:1;" id="adv-req-submit" ${blockedNew ? 'disabled' : ''}>${initialAdvance ? 'Reenviar solicitud' : 'Enviar solicitud'}</button>
       </div>
     </div>
   `;
 
-  openModal(initialAdvance ? '✏️ Corregir solicitud de anticipo' : '💸 Solicitar anticipo', bodyHtml, (body, close) => {
+  openModal(initialAdvance ? '✏️ Corregir solicitud de anticipo' : '💸 Solicitar anticipo ADM-FO-06', bodyHtml, (body, close) => {
     const supChipsEl = body.querySelector('#adv-sup-chips');
     const supNoteEl = body.querySelector('#adv-sup-note');
     const projInputEl = body.querySelector('#adv-req-projname');
@@ -765,14 +1516,14 @@ export function openAdvanceRequestModal(state, setState, initialAdvance = null) 
       if (supRes.candidates.length === 0) {
         selectedSupEmail = '';
         supChipsEl.innerHTML = '';
-        supNoteEl.textContent = 'No hay otro supervisor o administrativo disponible para autorizar.';
+        supNoteEl.textContent = 'No hay otro supervisor o superior disponible para autorizar.';
         return;
       }
       if (!supRes.candidates.some((c) => normalizeEmail(c.email) === selectedSupEmail)) {
         selectedSupEmail = supRes.candidates[0].email;
       }
       supNoteEl.textContent = supRes.usedAdminFallback
-        ? 'Proyecto sin supervisor asignado: se muestran Administrativos de respaldo.'
+        ? 'Proyecto sin supervisor asignado: se muestran Encargados de Operaciones disponibles.'
         : '';
       supChipsEl.innerHTML = supRes.candidates
         .map(
@@ -848,6 +1599,7 @@ export function openAdvanceRequestModal(state, setState, initialAdvance = null) 
 
     const submitBtn = body.querySelector('#adv-req-submit');
     submitBtn?.addEventListener('click', async () => {
+      if (blockedNew) return showToast(eligibility.reasonText);
       const amt = parseClpAmount(body.querySelector('#adv-req-amount').value);
       const reason = body.querySelector('#adv-req-reason').value.trim();
       const finalProjName = projInputEl.value.trim();
@@ -913,6 +1665,7 @@ export function openAdvanceReviewModal(mode, state, advance, setState = null) {
   const isFinance = mode === 'finance';
   const savedSig = state.userExpenseProfile?.signatureDataUrl || '';
   let currentSig = savedSig || '';
+  let transferProofDataUrl = advance.transferReceiptDataUrl || '';
   const todayFormatted = formatIsoDateToDashDdMmYyyy(currentTodayDateKey());
 
   const title = isAccounting
@@ -952,14 +1705,29 @@ export function openAdvanceReviewModal(mode, state, advance, setState = null) {
         </select>
       </div>
 
-      <div class="field" style="margin-bottom:0;">
-        <label id="adv-rev-comment-lbl" for="adv-rev-comment">Comentario (opcional al aprobar / obligatorio al rechazar)</label>
-        <textarea class="textarea" id="adv-rev-comment" rows="2" maxlength="400" placeholder="Observaciones o motivo del rechazo"></textarea>
-      </div>
-
       ${
         isAccounting
-          ? ''
+          ? `<div id="adv-acc-proof-block" class="card-subtle" style="border:1px solid rgba(46,107,62,0.4);">
+              <div style="font-weight:800;font-size:13px;color:var(--primary);">🧾 Comprobante obligatorio de transferencia</div>
+              <div class="muted" style="font-size:11.5px;margin-top:2px;">Adjunta la captura o comprobante del depósito antes de acreditar la billetera.</div>
+              <div class="field" style="margin-top:8px;margin-bottom:0;">
+                <label for="adv-acc-transfer-date">Fecha transferencia</label>
+                <input type="date" class="input" id="adv-acc-transfer-date" value="${esc(currentTodayDateKey())}" />
+              </div>
+              <div class="field" style="margin-top:8px;margin-bottom:0;">
+                <label for="adv-acc-transfer-note">Nota de transferencia (opcional)</label>
+                <input type="text" class="input" id="adv-acc-transfer-note" maxlength="200" placeholder="Ej. Transferencia BCI #4821" />
+              </div>
+              <div style="margin-top:8px;">
+                <label class="exp-photo-trigger-btn secondary" style="width:100%;">
+                  🖼️ Adjuntar comprobante de transferencia *
+                  <input type="file" accept="image/*" id="adv-acc-proof-file" class="exp-sr-file-input" />
+                </label>
+                <div id="adv-acc-proof-preview" class="muted" style="font-size:11.5px;margin-top:6px;">
+                  ${transferProofDataUrl ? '✓ Comprobante adjunto listo' : 'Sin comprobante adjunto aún (obligatorio)'}
+                </div>
+              </div>
+            </div>`
           : `<div id="adv-rev-sig-block">
               <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:6px;">${
                 isFinance ? 'Firma Jefatura de Finanzas' : 'Firma V°B° Supervisor / Superior'
@@ -978,6 +1746,11 @@ export function openAdvanceReviewModal(mode, state, advance, setState = null) {
             </div>`
       }
 
+      <div class="field" style="margin-bottom:0;">
+        <label id="adv-rev-comment-lbl" for="adv-rev-comment">Comentario (opcional al aprobar / obligatorio al rechazar)</label>
+        <textarea class="textarea" id="adv-rev-comment" rows="2" maxlength="400" placeholder="Observaciones o motivo del rechazo"></textarea>
+      </div>
+
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary" style="flex:1;" id="adv-rev-cancel">Cancelar</button>
         <button type="button" class="btn btn-primary" style="flex:1;" id="adv-rev-submit">Confirmar</button>
@@ -990,6 +1763,7 @@ export function openAdvanceReviewModal(mode, state, advance, setState = null) {
     const commentEl = body.querySelector('#adv-rev-comment');
     const commentLbl = body.querySelector('#adv-rev-comment-lbl');
     const sigBlock = body.querySelector('#adv-rev-sig-block');
+    const proofBlock = body.querySelector('#adv-acc-proof-block');
 
     decisionEl?.addEventListener('change', () => {
       const rej = decisionEl.value === 'REJECT';
@@ -997,6 +1771,24 @@ export function openAdvanceReviewModal(mode, state, advance, setState = null) {
         ? 'Motivo del rechazo (obligatorio — notifica a toda la cadena)'
         : 'Comentario (opcional)';
       if (sigBlock) sigBlock.style.display = rej ? 'none' : '';
+      if (proofBlock) proofBlock.style.display = rej ? 'none' : '';
+    });
+
+    const proofFileEl = body.querySelector('#adv-acc-proof-file');
+    const proofPrevEl = body.querySelector('#adv-acc-proof-preview');
+    proofFileEl?.addEventListener('change', async () => {
+      const f = proofFileEl.files?.[0];
+      proofFileEl.value = '';
+      if (!f) return;
+      try {
+        const res = await compressProofFileToDataUrl(f);
+        transferProofDataUrl = res.dataUrl;
+        if (proofPrevEl) {
+          proofPrevEl.innerHTML = `<div style="color:var(--primary);font-weight:700;">✓ Comprobante adjunto (${Math.round(res.sizeBytes / 1024)} KB)</div><img src="${esc(transferProofDataUrl)}" alt="Comprobante transferencia" style="max-height:90px;border-radius:8px;margin-top:4px;" />`;
+        }
+      } catch (err) {
+        showToast(err?.message || 'No se pudo procesar el comprobante');
+      }
     });
 
     let pad = null;
@@ -1044,6 +1836,9 @@ export function openAdvanceReviewModal(mode, state, advance, setState = null) {
       if (!approve && !comment) {
         return showToast('Ingresa el motivo del rechazo');
       }
+      if (isAccounting && approve && !transferProofDataUrl) {
+        return showToast('Debes adjuntar el comprobante de transferencia bancaria');
+      }
       const prof = state.userExpenseProfile || {};
       const actorName = prof.workerName || state.userDisplayName || state.userEmail;
       const actorRole = prof.workerRole || state.capabilities?.statusLabel || 'Superior';
@@ -1061,12 +1856,17 @@ export function openAdvanceReviewModal(mode, state, advance, setState = null) {
       submitBtn.disabled = true;
       try {
         if (isAccounting) {
+          const transferDateIso = body.querySelector('#adv-acc-transfer-date')?.value || currentTodayDateKey();
+          const transferNote = body.querySelector('#adv-acc-transfer-note')?.value.trim() || '';
           await finalizeAdvanceAsAccounting(advance.id, {
             approve,
             comment,
             accountingHeadName: actorName,
+            transferReceiptDataUrl: transferProofDataUrl,
+            transferDateIso,
+            transferNote,
           });
-          showToast(approve ? 'Anticipo aprobado y acreditado en Billetera' : 'Anticipo rechazado y cadena notificada');
+          showToast(approve ? 'Anticipo aprobado, comprobante guardado y saldo abonado en Billetera' : 'Anticipo rechazado y cadena notificada');
           close();
         } else if (isFinance) {
           await resolveAdvanceAsFinance(advance.id, {
@@ -1125,7 +1925,7 @@ export function openAdvanceReviewModal(mode, state, advance, setState = null) {
   });
 }
 
-export function openDirectSendAdvanceModal(stage, state, setState, advance) {
+export async function openDirectSendAdvanceModal(stage, state, setState, advance) {
   if (!advance) return;
   const isToFinance = stage === 'finance';
   const settings = state.workspaceExpenseSettings || {};
@@ -1141,16 +1941,17 @@ export function openDirectSendAdvanceModal(stage, state, setState, advance) {
   const workerCopyEmail = normalizeEmail(state.userEmail || advance.approverEmail || '');
   const idRendicion = generateUniqueDispatchId('ANTICIPO');
 
-  const prebuilt = buildExpenseAdvanceExcelFile(advance);
-  const excelKb = Math.max(1, Math.round((prebuilt.blob?.size || 0) / 1024));
+  const prebuilt = await buildAnticipoFirmasPdfBlob({ advance });
+  const pdfName = prebuilt.fileName || buildAnticipoPdfFileName(advance);
+  const pdfKb = Math.max(1, Math.round((prebuilt.sizeBytes || prebuilt.blob?.size || 0) / 1024));
   const stageTargetLabel = isToFinance ? 'Jefa de Finanzas' : 'Jefa de Contabilidad';
 
   const bodyHtml = `
     <div class="list-stack exp-modal-form">
       <div class="exp-ios-share-banner">
-        <div style="font-weight:800;font-size:13px;">📎 ${esc(defaultExpenseAdvanceFileName(advance))} (${excelKb} KB)</div>
+        <div style="font-weight:800;font-size:13px;">📄 ${esc(pdfName)} (${pdfKb} KB)</div>
         <div style="font-size:12px;margin-top:2px;">${esc(formatClpCurrency(advance.amount))} · ${esc(advance.requesterName || advance.requesterEmail)}</div>
-        <div style="font-size:11.5px;opacity:0.9;margin-top:4px;">El envío automático adjuntará el Excel con las firmas y dejará disponible la solicitud en la bandeja de ${esc(stageTargetLabel)}, con copia CC a <strong>${esc(workerCopyEmail)}</strong>.</div>
+        <div style="font-size:11.5px;opacity:0.9;margin-top:4px;">El envío automático adjuntará el PDF oficial ADM-FO-06 con las firmas y dejará la solicitud en bandeja de ${esc(stageTargetLabel)}, con copia CC a <strong>${esc(workerCopyEmail)}</strong>.</div>
       </div>
 
       <div class="field" style="margin-bottom:0;">
@@ -1168,12 +1969,12 @@ export function openDirectSendAdvanceModal(stage, state, setState, advance) {
 
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary" style="flex:1;" id="adv-mail-cancel">Cancelar</button>
-        <button type="button" class="btn btn-primary" style="flex:1.4;" id="adv-mail-send-direct">✉️ Enviar a ${esc(stageTargetLabel)}</button>
+        <button type="button" class="btn btn-primary" style="flex:1.4;" id="adv-mail-send-direct">✉️ Enviar PDF a ${esc(stageTargetLabel)}</button>
       </div>
     </div>
   `;
 
-  openModal(`✉️ Enviar anticipo a ${stageTargetLabel}`, bodyHtml, (body, close) => {
+  openModal(`✉️ Enviar anticipo PDF a ${stageTargetLabel}`, bodyHtml, (body, close) => {
     body.querySelector('#adv-mail-cancel')?.addEventListener('click', close);
     const sendBtn = body.querySelector('#adv-mail-send-direct');
     sendBtn?.addEventListener('click', async () => {
@@ -1207,8 +2008,7 @@ export function openDirectSendAdvanceModal(stage, state, setState, advance) {
             workerRole: advance.requesterRole || '',
             customMessage: msgBody,
           },
-          excelFileName: prebuilt.fileName,
-          excelBlob: prebuilt.blob,
+          pdfs: [{ fileName: pdfName, blob: prebuilt.blob }],
           fotos: [],
         });
         const items = await idbGetAllOutboxItems();
@@ -1217,7 +2017,7 @@ export function openDirectSendAdvanceModal(stage, state, setState, advance) {
         if (!isDeviceOnline()) {
           showToast(OFFLINE_SAVED_NOTICE);
         } else {
-          showToast(`Enviando anticipo (${idRendicion}) a ${stageTargetLabel}…`);
+          showToast(`Enviando anticipo PDF (${idRendicion}) a ${stageTargetLabel}…`);
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('avance:process-email-outbox'));
           }
@@ -1227,5 +2027,33 @@ export function openDirectSendAdvanceModal(stage, state, setState, advance) {
         showToast(err?.message || 'No se pudo encolar el envío');
       }
     });
+  });
+}
+
+export async function exportAdvancePdfBundle(advance) {
+  const res = await buildAnticipoFirmasPdfBlob({ advance });
+  await shareOrDownloadPdfBundles([res]);
+  return res;
+}
+
+export async function buildAuthPdfPackage(auth, { workerSig = '', reportOverride = null, photos = [] } = {}) {
+  const rep = reportOverride || {
+    workerName: auth.requesterName || auth.requesterEmail,
+    workerRole: auth.requesterRole || '',
+    projectName: auth.projectName || '',
+    periodFrom: auth.periodFrom || '',
+    periodTo: auth.periodTo || '',
+    submissionDate: auth.submissionDate || '',
+    advanceAmount: auth.advanceAmountSnapshot || 0,
+    rendicionNumber: auth.rendicionNumber || '',
+    items: auth.items || [],
+  };
+  return buildRendicionPdfPackage({
+    report: rep,
+    authorization: auth,
+    photos,
+    signatureDataUrl: workerSig,
+    supervisorSignatureDataUrl: auth.approverSignatureDataUrl || '',
+    financeSignatureDataUrl: auth.financeSignatureDataUrl || '',
   });
 }

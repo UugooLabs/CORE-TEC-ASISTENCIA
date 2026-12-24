@@ -11,32 +11,38 @@ import {
   inlineStrCell,
   integerCell,
 } from './xlsx-exporter.js';
+import { CORETEC_LOGO_PNG_DATA_URL } from './coretec-logo-png.js';
 
-const S_TITLE_BANNER = 1;
-const S_INSTRUCTION = 2;
-const S_HEADER_LABEL = 3;
-const S_INPUT_TEXT = 4;
-const S_INPUT_CENTER = 5;
-const S_INPUT_CLP = 6;
-const S_SECTION_TITLE = 7;
-const S_TABLE_HEADER = 8;
-const S_EXAMPLE_CENTER = 9;
-const S_EXAMPLE_TEXT = 10;
-const S_EXAMPLE_CLP = 11;
-const S_ROW_INDEX = 12;
-const S_TOTAL_LABEL = 13;
-const S_TOTAL_CLP = 14;
-const S_SUBTOTAL_LABEL = 15;
-const S_SUBTOTAL_CLP = 16;
-const S_SUBTOTAL_INT = 17;
-const S_CAT_HEADER_LEFT = 18;
-const S_CAT_HEADER_RIGHT = 19;
-const S_CAT_LABEL = 20;
-const S_CAT_CLP = 21;
-const S_CHECK_OK = 22;
-const S_SIGN_LINE = 23;
-const S_FOOTER = 24;
-const S_PLAIN_WHITE = 25;
+// Style indices matching buildExpenseStylesXml() — ADM-FO-04 v02 CORE-TEC Corporate Green
+const S_LOGO_BOX = 1;
+const S_TITLE_GREEN = 2;
+const S_DOC_META_BOX = 3;
+const S_INSTRUCTION = 4;
+const S_HEADER_LABEL = 5;
+const S_INPUT_TEXT = 6;
+const S_INPUT_CENTER = 7;
+const S_INPUT_CLP = 8;
+const S_RENDICION_NUM = 9;
+const S_RENDICION_NOTE = 10;
+const S_SECTION_TITLE = 11;
+const S_TABLE_HEADER = 12;
+const S_EXAMPLE_CENTER = 13;
+const S_EXAMPLE_TEXT = 14;
+const S_EXAMPLE_CLP = 15;
+const S_ROW_INDEX = 16;
+const S_TOTAL_LABEL = 17;
+const S_TOTAL_CLP = 18;
+const S_SUBTOTAL_LABEL = 19;
+const S_SUBTOTAL_CLP = 20;
+const S_SUBTOTAL_INT = 21;
+const S_CAT_HEADER_LEFT = 22;
+const S_CAT_HEADER_RIGHT = 23;
+const S_CAT_LABEL = 24;
+const S_CAT_CLP = 25;
+const S_CHECK_OK = 26;
+const S_SIGN_LINE = 27;
+const S_FOOTER = 28;
+const S_PLAIN_WHITE = 29;
 
 function emptyStyledCell(col, row, style) {
   return `<c r="${cellRef(col, row)}" s="${style}"/>`;
@@ -95,16 +101,23 @@ export function decodePngDataUrlToBytes(dataUrl) {
   }
 }
 
-export function defaultExpenseReportFileName(report = {}) {
+export function defaultExpenseReportFileName(report = {}, authorization = null) {
+  const renNum = String(authorization?.rendicionNumber || report.rendicionNumber || '')
+    .trim()
+    .replace(/[^A-Za-z0-9-]+/g, '')
+    .slice(0, 24);
   const workerSlug = String(report.workerName || 'Trabajador')
     .trim()
     .replace(/[^A-Za-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 24) || 'Trabajador';
+  if (renNum) {
+    return `ADM-FO-04_${renNum}_${workerSlug}.xlsx`;
+  }
   const dateSlug = String(report.submissionDate || '')
     .replace(/[^0-9]+/g, '')
     .slice(0, 8) || new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  return `Rendicion_Gastos_${workerSlug}_${dateSlug}.xlsx`;
+  return `ADM-FO-04_Rendicion_${workerSlug}_${dateSlug}.xlsx`;
 }
 
 function buildExpenseStylesXml() {
@@ -115,56 +128,110 @@ function buildExpenseStylesXml() {
     '<numFmt numFmtId="164" formatCode="&quot;$&quot;#,##0;-&quot;$&quot;#,##0;&quot;-&quot;"/>' +
     '<numFmt numFmtId="165" formatCode="0"/>' +
     '</numFmts>' +
-    '<fonts count="8">' +
+    '<fonts count="10">' +
+    // 0: normal dark
     '<font><sz val="10"/><color rgb="FF1F2937"/><name val="Calibri"/></font>' +
-    '<font><b/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>' +
+    // 1: corporate green title bold 14
+    '<font><b/><sz val="14"/><color rgb="FF2E6B3E"/><name val="Calibri"/></font>' +
+    // 2: header white bold 10
     '<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>' +
-    '<font><i/><sz val="9"/><color rgb="FF374151"/><name val="Calibri"/></font>' +
+    // 3: instruction / footer italic 8.5
+    '<font><i/><sz val="8.5"/><color rgb="FF374151"/><name val="Calibri"/></font>' +
+    // 4: bold dark 10
     '<font><b/><sz val="10"/><color rgb="FF111827"/><name val="Calibri"/></font>' +
+    // 5: blue input 10
     '<font><sz val="10"/><color rgb="FF0B3D91"/><name val="Calibri"/></font>' +
+    // 6: example italic muted 10
     '<font><i/><sz val="10"/><color rgb="FF4B5563"/><name val="Calibri"/></font>' +
-    '<font><b/><sz val="10"/><color rgb="FF1B5E20"/><name val="Calibri"/></font>' +
+    // 7: green check bold 9.5
+    '<font><b/><sz val="9.5"/><color rgb="FF2E6B3E"/><name val="Calibri"/></font>' +
+    // 8: metadata box dark 8.5
+    '<font><sz val="8.5"/><color rgb="FF1F2937"/><name val="Calibri"/></font>' +
+    // 9: bold blue correlative N° de rendición 10.5
+    '<font><b/><sz val="10.5"/><color rgb="FF0B3D91"/><name val="Calibri"/></font>' +
     '</fonts>' +
     '<fills count="6">' +
     '<fill><patternFill patternType="none"/></fill>' +
     '<fill><patternFill patternType="gray125"/></fill>' +
-    '<fill><patternFill patternType="solid"><fgColor rgb="FF1B365D"/><bgColor indexed="64"/></patternFill></fill>' +
-    '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E2EC"/><bgColor indexed="64"/></patternFill></fill>' +
+    // 2: CORE-TEC Corporate Forest Green header
+    '<fill><patternFill patternType="solid"><fgColor rgb="FF2E6B3E"/><bgColor indexed="64"/></patternFill></fill>' +
+    // 3: Soft Mint Green labels, row index & totals
+    '<fill><patternFill patternType="solid"><fgColor rgb="FFE2EFDA"/><bgColor indexed="64"/></patternFill></fill>' +
+    // 4: Soft Yellow editable inputs
     '<fill><patternFill patternType="solid"><fgColor rgb="FFFFF9C4"/><bgColor indexed="64"/></patternFill></fill>' +
+    // 5: Light Gray example row
     '<fill><patternFill patternType="solid"><fgColor rgb="FFEAECEF"/><bgColor indexed="64"/></patternFill></fill>' +
     '</fills>' +
-    '<borders count="3">' +
+    '<borders count="4">' +
     '<border><left/><right/><top/><bottom/><diagonal/></border>' +
-    '<border><left style="thin"><color rgb="FF94A3B8"/></left><right style="thin"><color rgb="FF94A3B8"/></right><top style="thin"><color rgb="FF94A3B8"/></top><bottom style="thin"><color rgb="FF94A3B8"/></bottom><diagonal/></border>' +
-    '<border><left/><right/><top style="medium"><color rgb="FF1B365D"/></top><bottom/><diagonal/></border>' +
+    // 1: thin slate/gray table gridline
+    '<border><left style="thin"><color rgb="FF9CA3AF"/></left><right style="thin"><color rgb="FF9CA3AF"/></right><top style="thin"><color rgb="FF9CA3AF"/></top><bottom style="thin"><color rgb="FF9CA3AF"/></bottom><diagonal/></border>' +
+    // 2: signature medium top green line
+    '<border><left/><right/><top style="medium"><color rgb="FF2E6B3E"/></top><bottom/><diagonal/></border>' +
+    // 3: header corporate box thin dark border
+    '<border><left style="thin"><color rgb="FF6B7280"/></left><right style="thin"><color rgb="FF6B7280"/></right><top style="thin"><color rgb="FF6B7280"/></top><bottom style="thin"><color rgb="FF6B7280"/></bottom><diagonal/></border>' +
     '</borders>' +
     '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
-    '<cellXfs count="26">' +
+    '<cellXfs count="30">' +
+    // 0: default
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
-    '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+    // 1: S_LOGO_BOX
+    '<xf numFmtId="0" fontId="7" fillId="0" borderId="3" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="bottom"/></xf>' +
+    // 2: S_TITLE_GREEN
+    '<xf numFmtId="0" fontId="1" fillId="0" borderId="3" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>' +
+    // 3: S_DOC_META_BOX
+    '<xf numFmtId="0" fontId="8" fillId="0" borderId="3" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+    // 4: S_INSTRUCTION
     '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+    // 5: S_HEADER_LABEL
     '<xf numFmtId="0" fontId="4" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+    // 6: S_INPUT_TEXT
     '<xf numFmtId="0" fontId="5" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+    // 7: S_INPUT_CENTER
     '<xf numFmtId="0" fontId="5" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>' +
+    // 8: S_INPUT_CLP
     '<xf numFmtId="164" fontId="5" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+    // 9: S_RENDICION_NUM
+    '<xf numFmtId="0" fontId="9" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+    // 10: S_RENDICION_NOTE
+    '<xf numFmtId="0" fontId="3" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+    // 11: S_SECTION_TITLE
     '<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+    // 12: S_TABLE_HEADER
     '<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>' +
+    // 13: S_EXAMPLE_CENTER
     '<xf numFmtId="0" fontId="6" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>' +
+    // 14: S_EXAMPLE_TEXT
     '<xf numFmtId="0" fontId="6" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+    // 15: S_EXAMPLE_CLP
     '<xf numFmtId="164" fontId="6" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+    // 16: S_ROW_INDEX
     '<xf numFmtId="165" fontId="0" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+    // 17: S_TOTAL_LABEL
     '<xf numFmtId="0" fontId="4" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+    // 18: S_TOTAL_CLP
     '<xf numFmtId="164" fontId="4" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+    // 19: S_SUBTOTAL_LABEL
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+    // 20: S_SUBTOTAL_CLP
     '<xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+    // 21: S_SUBTOTAL_INT
     '<xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+    // 22: S_CAT_HEADER_LEFT
     '<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+    // 23: S_CAT_HEADER_RIGHT
     '<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+    // 24: S_CAT_LABEL
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+    // 25: S_CAT_CLP
     '<xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
-    '<xf numFmtId="0" fontId="7" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+    // 26: S_CHECK_OK
+    '<xf numFmtId="0" fontId="7" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+    // 27: S_SIGN_LINE
     '<xf numFmtId="0" fontId="4" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+    // 28: S_FOOTER
     '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+    // 29: S_PLAIN_WHITE
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
     '</cellXfs>' +
     '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
@@ -178,35 +245,29 @@ export function buildExpenseReportWorkbookUint8Array(
   signatureDataUrl = '',
   authorization = null
 ) {
-  const workerSigBytes = report.includeSignature !== false ? decodePngDataUrlToBytes(signatureDataUrl) : null;
-  const supSigBytes = authorization?.approverSignatureDataUrl
-    ? decodePngDataUrlToBytes(authorization.approverSignatureDataUrl)
-    : null;
-  const embeddedPics = [];
-  if (workerSigBytes) {
-    embeddedPics.push({
-      rId: 'rId1',
-      mediaFileName: 'image1.png',
-      picId: 2,
-      picName: 'FirmaTrabajador',
-      fromCol0: 0,
-      toCol0: 3,
-      bytes: workerSigBytes,
-    });
+  let effectiveSigUrl = signatureDataUrl;
+  let effectiveAuth = authorization;
+  if (signatureDataUrl && typeof signatureDataUrl === 'object') {
+    const opts = signatureDataUrl;
+    effectiveSigUrl = opts.signatureDataUrl || opts.workerSignatureDataUrl || '';
+    effectiveAuth = effectiveAuth || {
+      status: opts.authorizationStatus || opts.status || '',
+      accountingStatus: opts.accountingStatus || '',
+      rendicionNumber: opts.rendicionNumber || '',
+      approverName: opts.approverName || '',
+      approverSignatureDataUrl: opts.supervisorSignatureDataUrl || opts.approverSignatureDataUrl || '',
+      financeSignatureDataUrl: opts.financeSignatureDataUrl || '',
+      resolvedDateIso: opts.authorizationDateIso || opts.resolvedDateIso || '',
+      accountingResolvedDateIso: opts.accountingResolvedDateIso || '',
+      resolutionComment: opts.authorizationComment || opts.resolutionComment || '',
+      accountingComment: opts.accountingComment || '',
+    };
   }
-  if (supSigBytes) {
-    const idx = embeddedPics.length + 1;
-    embeddedPics.push({
-      rId: `rId${idx}`,
-      mediaFileName: `image${idx}.png`,
-      picId: idx + 1,
-      picName: 'FirmaSupervisor',
-      fromCol0: 4,
-      toCol0: 6,
-      bytes: supSigBytes,
-    });
-  }
-  const hasSig = embeddedPics.length > 0;
+
+  const effectiveRendicionNumber = String(
+    effectiveAuth?.rendicionNumber || report.rendicionNumber || ''
+  ).trim();
+
   const items = Array.isArray(report.items) ? report.items : [];
   const rowCount = Math.max(25, items.length);
   const firstItemRow = 12;
@@ -226,36 +287,162 @@ export function buildExpenseReportWorkbookUint8Array(
   const rowSignLine = rowCatCheck + 4;
   const rowFooter = rowCatCheck + 5;
 
+  const logoBytes = decodePngDataUrlToBytes(CORETEC_LOGO_PNG_DATA_URL);
+  const workerSigBytes = report.includeSignature !== false ? decodePngDataUrlToBytes(effectiveSigUrl) : null;
+  const supSigBytes = effectiveAuth?.approverSignatureDataUrl
+    ? decodePngDataUrlToBytes(effectiveAuth.approverSignatureDataUrl)
+    : null;
+  const finSigBytes = effectiveAuth?.financeSignatureDataUrl
+    ? decodePngDataUrlToBytes(effectiveAuth.financeSignatureDataUrl)
+    : null;
+
+  const embeddedPics = [];
+  if (logoBytes) {
+    const idx = embeddedPics.length + 1;
+    embeddedPics.push({
+      rId: `rId${idx}`,
+      mediaFileName: `image${idx}.png`,
+      picId: idx + 1,
+      picName: 'LogoCoreTec',
+      fromCol0: 0,
+      fromColOff: 260000,
+      fromRow0: 0,
+      fromRowOff: 38100,
+      toCol0: 2,
+      toColOff: 0,
+      toRow0: 1,
+      toRowOff: 0,
+      extCx: 660000,
+      extCy: 610000,
+      bytes: logoBytes,
+    });
+  }
+  if (workerSigBytes) {
+    const idx = embeddedPics.length + 1;
+    embeddedPics.push({
+      rId: `rId${idx}`,
+      mediaFileName: `image${idx}.png`,
+      picId: idx + 1,
+      picName: 'FirmaTrabajador',
+      fromCol0: 0,
+      fromColOff: 95250,
+      fromRow0: rowSigStart - 1,
+      fromRowOff: 19050,
+      toCol0: 3,
+      toColOff: 0,
+      toRow0: rowSignLine - 1,
+      toRowOff: 0,
+      extCx: 1905000,
+      extCy: 685800,
+      bytes: workerSigBytes,
+    });
+  }
+  if (supSigBytes) {
+    const idx = embeddedPics.length + 1;
+    embeddedPics.push({
+      rId: `rId${idx}`,
+      mediaFileName: `image${idx}.png`,
+      picId: idx + 1,
+      picName: 'FirmaSupervisor',
+      fromCol0: 4,
+      fromColOff: 95250,
+      fromRow0: rowSigStart - 1,
+      fromRowOff: 19050,
+      toCol0: 6,
+      toColOff: 0,
+      toRow0: rowSignLine - 1,
+      toRowOff: 0,
+      extCx: 1905000,
+      extCy: 685800,
+      bytes: supSigBytes,
+    });
+  }
+  if (finSigBytes) {
+    const idx = embeddedPics.length + 1;
+    embeddedPics.push({
+      rId: `rId${idx}`,
+      mediaFileName: `image${idx}.png`,
+      picId: idx + 1,
+      picName: 'FirmaFinanzas',
+      fromCol0: 7,
+      fromColOff: 95250,
+      fromRow0: rowSigStart - 1,
+      fromRowOff: 19050,
+      toCol0: 9,
+      toColOff: 0,
+      toRow0: rowSignLine - 1,
+      toRowOff: 0,
+      extCx: 1905000,
+      extCy: 685800,
+      bytes: finSigBytes,
+    });
+  }
+  const hasDrawing = embeddedPics.length > 0;
+
   const summary = computeExpenseReportTotals(report);
   const merges = [];
   const rows = [];
 
-  merges.push('A1:I1');
+  // Row 1: Official 3-column CORE-TEC ADM-FO-04 v02 header block
+  merges.push('A1:B1', 'C1:G1', 'H1:I1');
   rows.push(
-    `<row r="1" ht="30" customHeight="1">` +
-      inlineStrCell(1, 1, 'RENDICIÓN DE GASTOS – BOLETAS Y DOCUMENTOS', S_TITLE_BANNER) +
-      Array.from({ length: 8 }, (_, i) => emptyStyledCell(i + 2, 1, S_TITLE_BANNER)).join('') +
+    `<row r="1" ht="52" customHeight="1">` +
+      inlineStrCell(1, 1, logoBytes ? '' : 'CORE-TEC', S_LOGO_BOX) +
+      emptyStyledCell(2, 1, S_LOGO_BOX) +
+      inlineStrCell(3, 1, 'PLANILLA DE RENDICIÓN DE BOLETAS', S_TITLE_GREEN) +
+      emptyStyledCell(4, 1, S_TITLE_GREEN) +
+      emptyStyledCell(5, 1, S_TITLE_GREEN) +
+      emptyStyledCell(6, 1, S_TITLE_GREEN) +
+      emptyStyledCell(7, 1, S_TITLE_GREEN) +
+      inlineStrCell(8, 1, 'Versión: 02\nCódigo: ADM-FO-04\nClasificación: Reservado', S_DOC_META_BOX) +
+      emptyStyledCell(9, 1, S_DOC_META_BOX) +
       '</row>'
   );
 
+  // Row 2: Official ADM-PR-02 instruction bar
   merges.push('A2:I2');
   rows.push(
-    `<row r="2" ht="28" customHeight="1">` +
+    `<row r="2" ht="30" customHeight="1">` +
       inlineStrCell(
         1,
         2,
-        'Complete solo las celdas con fondo amarillo (texto azul). Los totales se calculan solos. Adjunte o pegue la boleta/factura original en la hoja de respaldo y entregue este formulario firmado.',
+        'Complete solo las celdas con fondo amarillo (texto azul). Los totales se calculan solos. Un documento tributario por fila. Firme la planilla, guárdela en PDF y envíela al supervisor del proyecto junto con un PDF con todos los documentos tributarios, en el orden de las filas, a más tardar el día 03 del mes siguiente (ADM-PR-02).',
         S_INSTRUCTION
       ) +
       Array.from({ length: 8 }, (_, i) => emptyStyledCell(i + 2, 2, S_INSTRUCTION)).join('') +
       '</row>'
   );
-  rows.push('<row r="3" ht="8" customHeight="1"/>');
+
+  // Row 3: N° de rendición (assigned correlatively by Contabilidad: REN-AAAA-NNN / Demo: DEMO-REN-AAAA-NNN)
+  merges.push('A3:B3', 'C3:E3', 'F3:I3');
+  rows.push(
+    `<row r="3" ht="22" customHeight="1">` +
+      inlineStrCell(1, 3, 'N° de rendición', S_HEADER_LABEL) +
+      emptyStyledCell(2, 3, S_HEADER_LABEL) +
+      inlineStrCell(
+        3,
+        3,
+        effectiveRendicionNumber || 'Pendiente (asigna Contabilidad)',
+        S_RENDICION_NUM
+      ) +
+      emptyStyledCell(4, 3, S_RENDICION_NUM) +
+      emptyStyledCell(5, 3, S_RENDICION_NUM) +
+      inlineStrCell(
+        6,
+        3,
+        'Formato REN-AAAA-NNN. Lo asigna Contabilidad al recibir la rendición y lo registra en ADM-FO-05.',
+        S_RENDICION_NOTE
+      ) +
+      emptyStyledCell(7, 3, S_RENDICION_NOTE) +
+      emptyStyledCell(8, 3, S_RENDICION_NOTE) +
+      emptyStyledCell(9, 3, S_RENDICION_NOTE) +
+      '</row>'
+  );
 
   const pushHeaderPair = (rowNum, lLbl, lVal, rLbl, rVal, isCur = false, curAmt = 0) => {
     merges.push(`A${rowNum}:B${rowNum}`, `C${rowNum}:E${rowNum}`, `G${rowNum}:I${rowNum}`);
     rows.push(
-      `<row r="${rowNum}" ht="24" customHeight="1">` +
+      `<row r="${rowNum}" ht="23" customHeight="1">` +
         inlineStrCell(1, rowNum, lLbl, S_HEADER_LABEL) +
         emptyStyledCell(2, rowNum, S_HEADER_LABEL) +
         inlineStrCell(3, rowNum, lVal, S_INPUT_TEXT) +
@@ -353,25 +540,27 @@ export function buildExpenseReportWorkbookUint8Array(
     }
   }
 
-  merges.push(`A${rowTotal}:G${rowTotal}`);
+  merges.push(`A${rowTotal}:G${rowTotal}`, `H${rowTotal}:I${rowTotal}`);
   rows.push(
     `<row r="${rowTotal}" ht="22" customHeight="1">` +
       inlineStrCell(1, rowTotal, 'TOTAL RENDIDO', S_TOTAL_LABEL) +
       Array.from({ length: 6 }, (_, i) => emptyStyledCell(i + 2, rowTotal, S_TOTAL_LABEL)).join('') +
       formulaClpCell(8, rowTotal, `SUM(H${firstItemRow}:H${lastItemRow})`, summary.totalAmount, S_TOTAL_CLP) +
+      emptyStyledCell(9, rowTotal, S_TOTAL_CLP) +
       '</row>'
   );
 
-  merges.push(`A${rowAdvance}:G${rowAdvance}`);
+  merges.push(`A${rowAdvance}:G${rowAdvance}`, `H${rowAdvance}:I${rowAdvance}`);
   rows.push(
     `<row r="${rowAdvance}" ht="20" customHeight="1">` +
       inlineStrCell(1, rowAdvance, 'Anticipo / fondo recibido', S_SUBTOTAL_LABEL) +
       Array.from({ length: 6 }, (_, i) => emptyStyledCell(i + 2, rowAdvance, S_SUBTOTAL_LABEL)).join('') +
       formulaClpCell(8, rowAdvance, 'G7', summary.advanceAmount, S_SUBTOTAL_CLP) +
+      emptyStyledCell(9, rowAdvance, S_SUBTOTAL_CLP) +
       '</row>'
   );
 
-  merges.push(`A${rowDiff}:G${rowDiff}`);
+  merges.push(`A${rowDiff}:G${rowDiff}`, `H${rowDiff}:I${rowDiff}`);
   rows.push(
     `<row r="${rowDiff}" ht="22" customHeight="1">` +
       formulaStrCell(
@@ -383,32 +572,35 @@ export function buildExpenseReportWorkbookUint8Array(
       ) +
       Array.from({ length: 6 }, (_, i) => emptyStyledCell(i + 2, rowDiff, S_TOTAL_LABEL)).join('') +
       formulaClpCell(8, rowDiff, `H${rowTotal}-H${rowAdvance}`, summary.differenceAmount, S_TOTAL_CLP) +
+      emptyStyledCell(9, rowDiff, S_TOTAL_CLP) +
       '</row>'
   );
 
-  merges.push(`A${rowDocCount}:G${rowDocCount}`);
+  merges.push(`A${rowDocCount}:G${rowDocCount}`, `H${rowDocCount}:I${rowDocCount}`);
   rows.push(
     `<row r="${rowDocCount}" ht="20" customHeight="1">` +
       inlineStrCell(1, rowDocCount, 'N° de documentos rendidos', S_SUBTOTAL_LABEL) +
       Array.from({ length: 6 }, (_, i) => emptyStyledCell(i + 2, rowDocCount, S_SUBTOTAL_LABEL)).join('') +
       formulaIntCellLocal(8, rowDocCount, `COUNT(H${firstItemRow}:H${lastItemRow})`, items.length, S_SUBTOTAL_INT) +
+      emptyStyledCell(9, rowDocCount, S_SUBTOTAL_INT) +
       '</row>'
   );
 
   rows.push(`<row r="${rowSpacerCat}" ht="10" customHeight="1"/>`);
 
-  merges.push(`A${rowCatHeader}:G${rowCatHeader}`);
+  merges.push(`A${rowCatHeader}:G${rowCatHeader}`, `H${rowCatHeader}:I${rowCatHeader}`);
   rows.push(
     `<row r="${rowCatHeader}" ht="22" customHeight="1">` +
       inlineStrCell(1, rowCatHeader, 'RESUMEN POR CATEGORÍA', S_CAT_HEADER_LEFT) +
       Array.from({ length: 6 }, (_, i) => emptyStyledCell(i + 2, rowCatHeader, S_CAT_HEADER_LEFT)).join('') +
       inlineStrCell(8, rowCatHeader, 'Monto ($)', S_CAT_HEADER_RIGHT) +
+      emptyStyledCell(9, rowCatHeader, S_CAT_HEADER_RIGHT) +
       '</row>'
   );
 
   EXPENSE_CATEGORIES.forEach((cat, idx) => {
     const r = rowCatFirst + idx;
-    merges.push(`A${r}:G${r}`);
+    merges.push(`A${r}:G${r}`, `H${r}:I${r}`);
     const catSum = summary.categoryTotals[cat] || 0;
     rows.push(
       `<row r="${r}" ht="20" customHeight="1">` +
@@ -421,16 +613,18 @@ export function buildExpenseReportWorkbookUint8Array(
           catSum,
           S_CAT_CLP
         ) +
+        emptyStyledCell(9, r, S_CAT_CLP) +
         '</row>'
     );
   });
 
-  merges.push(`A${rowCatTotal}:G${rowCatTotal}`);
+  merges.push(`A${rowCatTotal}:G${rowCatTotal}`, `H${rowCatTotal}:I${rowCatTotal}`);
   rows.push(
     `<row r="${rowCatTotal}" ht="22" customHeight="1">` +
       inlineStrCell(1, rowCatTotal, 'Total por categorías (debe coincidir con el total rendido)', S_TOTAL_LABEL) +
       Array.from({ length: 6 }, (_, i) => emptyStyledCell(i + 2, rowCatTotal, S_TOTAL_LABEL)).join('') +
       formulaClpCell(8, rowCatTotal, `SUM(H${rowCatFirst}:H${rowCatLast})`, summary.categorySum, S_TOTAL_CLP) +
+      emptyStyledCell(9, rowCatTotal, S_TOTAL_CLP) +
       '</row>'
   );
 
@@ -457,19 +651,35 @@ export function buildExpenseReportWorkbookUint8Array(
       emptyStyledCell(2, rowSignLine, S_SIGN_LINE) +
       emptyStyledCell(3, rowSignLine, S_SIGN_LINE) +
       emptyStyledCell(4, rowSignLine, S_PLAIN_WHITE) +
-      inlineStrCell(5, rowSignLine, 'V°B°  Supervisor', S_SIGN_LINE) +
+      inlineStrCell(5, rowSignLine, 'V°B° Supervisor del proyecto', S_SIGN_LINE) +
       emptyStyledCell(6, rowSignLine, S_SIGN_LINE) +
       emptyStyledCell(7, rowSignLine, S_PLAIN_WHITE) +
-      inlineStrCell(8, rowSignLine, 'Contabilidad', S_SIGN_LINE) +
+      inlineStrCell(8, rowSignLine, finSigBytes ? 'Finanzas / Contabilidad' : 'Recepción Contabilidad', S_SIGN_LINE) +
       emptyStyledCell(9, rowSignLine, S_SIGN_LINE) +
       '</row>'
   );
 
-  const normAuthStatus = String(authorization?.status || '').trim().toUpperCase();
-  const boxAprobada = normAuthStatus === 'APROBADA' ? '☑' : '☐';
-  const boxObservada = normAuthStatus === 'OBSERVADA' ? '☑' : '☐';
-  const boxRechazada = normAuthStatus === 'RECHAZADA' ? '☑' : '☐';
-  const rawFormattedAuthDate = formatIsoDateToDashDdMmYyyy(authorization?.resolvedDateIso || '');
+  const normAccStatus = String(effectiveAuth?.accountingStatus || '').trim().toUpperCase();
+  const normAuthStatus = String(effectiveAuth?.status || '').trim().toUpperCase();
+  const isApprovedStatus =
+    normAccStatus === 'APROBADA_CONTABILIDAD' ||
+    Boolean(effectiveRendicionNumber) ||
+    normAuthStatus === 'APROBADA' ||
+    normAuthStatus.startsWith('APROBADA_') ||
+    normAuthStatus === 'CONTABILIZADA_APROBADA' ||
+    normAuthStatus === 'ENVIADA_A_FINANZAS' ||
+    normAuthStatus === 'ENVIADA_A_CONTABILIDAD';
+  const isObservedStatus = normAccStatus === 'OBSERVADA_CONTABILIDAD' || normAuthStatus === 'OBSERVADA';
+  const isRejectedStatus =
+    normAccStatus === 'RECHAZADA_CONTABILIDAD' ||
+    normAuthStatus === 'RECHAZADA' ||
+    normAuthStatus.startsWith('RECHAZADA_');
+  const boxAprobada = isApprovedStatus && !isObservedStatus && !isRejectedStatus ? '☑' : '☐';
+  const boxObservada = isObservedStatus ? '☑' : '☐';
+  const boxRechazada = isRejectedStatus ? '☑' : '☐';
+  const rawFormattedAuthDate = formatIsoDateToDashDdMmYyyy(
+    effectiveAuth?.accountingResolvedDateIso || effectiveAuth?.resolvedDateIso || ''
+  );
   const authDateText = rawFormattedAuthDate.includes('-')
     ? rawFormattedAuthDate.replace(/-/g, ' / ')
     : '____ / ____ / ________';
@@ -484,10 +694,12 @@ export function buildExpenseReportWorkbookUint8Array(
     )}</row>`
   );
 
-  const cleanComment = String(authorization?.resolutionComment || '').trim();
-  if ((normAuthStatus === 'OBSERVADA' || normAuthStatus === 'RECHAZADA') && cleanComment) {
+  const cleanComment = String(
+    effectiveAuth?.accountingComment || effectiveAuth?.resolutionComment || ''
+  ).trim();
+  if ((isObservedStatus || isRejectedStatus) && cleanComment) {
     const rowComment = rowFooter + 1;
-    const reviewerSuffix = authorization?.approverName ? ` (${String(authorization.approverName).trim()})` : '';
+    const reviewerSuffix = effectiveAuth?.approverName ? ` (${String(effectiveAuth.approverName).trim()})` : '';
     merges.push(`A${rowComment}:I${rowComment}`);
     rows.push(
       `<row r="${rowComment}" ht="26" customHeight="1">${inlineStrCell(
@@ -506,10 +718,10 @@ export function buildExpenseReportWorkbookUint8Array(
     '<sheetViews><sheetView workbookViewId="0"/></sheetViews>' +
     '<sheetFormatPr defaultRowHeight="20"/>' +
     '<cols>' +
-    '<col min="1" max="1" width="5.5" customWidth="1"/>' +
+    '<col min="1" max="1" width="6" customWidth="1"/>' +
     '<col min="2" max="2" width="13" customWidth="1"/>' +
     '<col min="3" max="3" width="16" customWidth="1"/>' +
-    '<col min="4" max="4" width="14" hidden="1" customWidth="1"/>' +
+    '<col min="4" max="4" width="14" customWidth="1"/>' +
     '<col min="5" max="5" width="24" customWidth="1"/>' +
     '<col min="6" max="6" width="24" customWidth="1"/>' +
     '<col min="7" max="7" width="34" customWidth="1"/>' +
@@ -523,9 +735,13 @@ export function buildExpenseReportWorkbookUint8Array(
     `<dataValidation type="list" allowBlank="1" showDropDown="0" sqref="F${firstItemRow}:F${lastItemRow}"><formula1>&quot;${escapeXml(EXPENSE_CATEGORIES.join(','))}&quot;</formula1></dataValidation>` +
     `<dataValidation type="list" allowBlank="1" showDropDown="0" sqref="I${firstItemRow}:I${lastItemRow}"><formula1>&quot;Sí,No&quot;</formula1></dataValidation>` +
     '</dataValidations>' +
-    '<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.2" footer="0.2"/>' +
+    '<pageMargins left="0.4" right="0.4" top="0.55" bottom="0.55" header="0.25" footer="0.25"/>' +
     '<pageSetup paperSize="9" orientation="portrait" fitToWidth="1" fitToHeight="0"/>' +
-    (hasSig ? '<drawing r:id="rId1"/>' : '') +
+    '<headerFooter>' +
+    '<oddHeader>&amp;LADM-FO-04 Planilla de Rendición de Boletas · Versión 02&amp;RClasificación: Reservado</oddHeader>' +
+    '<oddFooter>&amp;LCORE-TEC: Precision. Safety. Wind Performance.&amp;Cwww.core-tec.cl&amp;RPágina &amp;P de &amp;N</oddFooter>' +
+    '</headerFooter>' +
+    (hasDrawing ? '<drawing r:id="rId1"/>' : '') +
     '</worksheet>';
 
   const isoNow = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -534,13 +750,13 @@ export function buildExpenseReportWorkbookUint8Array(
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
     '<Default Extension="xml" ContentType="application/xml"/>' +
-    (hasSig ? '<Default Extension="png" ContentType="image/png"/>' : '') +
+    (hasDrawing ? '<Default Extension="png" ContentType="image/png"/>' : '') +
     '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>' +
     '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>' +
     '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
     '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
     '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
-    (hasSig ? '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>' : '') +
+    (hasDrawing ? '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>' : '') +
     '</Types>';
 
   const rootRelsXml =
@@ -554,7 +770,7 @@ export function buildExpenseReportWorkbookUint8Array(
   const corePropsXml =
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">' +
-    '<dc:creator>Avance WTG</dc:creator><cp:lastModifiedBy>Avance WTG</cp:lastModifiedBy>' +
+    '<dc:creator>CORE-TEC · Avance WTG</dc:creator><cp:lastModifiedBy>CORE-TEC · Avance WTG</cp:lastModifiedBy>' +
     `<dcterms:created xsi:type="dcterms:W3CDTF">${isoNow}</dcterms:created>` +
     `<dcterms:modified xsi:type="dcterms:W3CDTF">${isoNow}</dcterms:modified>` +
     '</cp:coreProperties>';
@@ -594,7 +810,7 @@ export function buildExpenseReportWorkbookUint8Array(
     { name: 'xl/worksheets/sheet1.xml', content: sheetXml },
   ];
 
-  if (hasSig) {
+  if (hasDrawing) {
     entries.push(
       {
         name: 'xl/worksheets/_rels/sheet1.xml.rels',
@@ -613,12 +829,12 @@ export function buildExpenseReportWorkbookUint8Array(
             .map(
               (pic) =>
                 '<xdr:twoCellAnchor editAs="oneCell">' +
-                `<xdr:from><xdr:col>${pic.fromCol0}</xdr:col><xdr:colOff>95250</xdr:colOff><xdr:row>${rowSigStart - 1}</xdr:row><xdr:rowOff>19050</xdr:rowOff></xdr:from>` +
-                `<xdr:to><xdr:col>${pic.toCol0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${rowSignLine - 1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>` +
+                `<xdr:from><xdr:col>${pic.fromCol0}</xdr:col><xdr:colOff>${pic.fromColOff}</xdr:colOff><xdr:row>${pic.fromRow0}</xdr:row><xdr:rowOff>${pic.fromRowOff}</xdr:rowOff></xdr:from>` +
+                `<xdr:to><xdr:col>${pic.toCol0}</xdr:col><xdr:colOff>${pic.toColOff}</xdr:colOff><xdr:row>${pic.toRow0}</xdr:row><xdr:rowOff>${pic.toRowOff}</xdr:rowOff></xdr:to>` +
                 '<xdr:pic>' +
                 `<xdr:nvPicPr><xdr:cNvPr id="${pic.picId}" name="${pic.picName}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>` +
                 `<xdr:blipFill><a:blip r:embed="${pic.rId}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>` +
-                '<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="685800"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>' +
+                `<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${pic.extCx}" cy="${pic.extCy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>` +
                 '</xdr:pic><xdr:clientData/></xdr:twoCellAnchor>'
             )
             .join('') +
@@ -653,7 +869,9 @@ export function buildExpenseReportExcelFile(
   authorization = null
 ) {
   const bytes = buildExpenseReportWorkbookUint8Array(report, signatureDataUrl, authorization);
-  const fileName = defaultExpenseReportFileName(report);
+  const effectiveAuth =
+    authorization || (signatureDataUrl && typeof signatureDataUrl === 'object' ? signatureDataUrl : null);
+  const fileName = defaultExpenseReportFileName(report, effectiveAuth);
   const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   const blob = new Blob([bytes], { type: mime });
   const file = typeof File !== 'undefined' ? new File([blob], fileName, { type: mime }) : null;

@@ -4,26 +4,31 @@ import {
   computeWalletApplication,
   currentTodayDateKey,
   formatClpCurrency,
+  isExpenseItemOutOfCycle,
   normalizeEmail,
   normalizeExpenseReportItem,
 } from './models.js';
 import {
   accountingApproveAndCreditDemoAdvance,
-  accountingApproveAndDebitDemoReport,
+  accountingApproveDemoReport,
+  accountingArchiveAndCloseDemoReport,
   buildDefaultDemoExpenseItems,
   buildSampleReceiptPhotoJpeg,
   buildSampleSignatureDataUrl,
+  buildSampleTransferReceiptDataUrl,
   clearDemoSandboxState,
   computeCurrentDemoStep,
   createDemoAdvance,
+  financeApproveAndDebitDemoReport,
   financeApproveDemoAdvance,
-  financeApproveDemoReport,
+  financeValidateDemoReturn,
   generateDemoDispatchId,
   jumpToDemoStep,
   loadDemoSandboxState,
   markDemoAdvanceSentToAccounting,
   markDemoAdvanceSentToFinance,
   markDemoReportSentToAccounting,
+  markDemoReportSentToArchive,
   markDemoReportSentToFinance,
   recordDemoDispatchLog,
   rejectDemoAdvanceAtStage,
@@ -33,16 +38,18 @@ import {
   saveDemoSandboxState,
   startNewDemoReportKeepingWallet,
   submitDemoReportForApproval,
+  submitDemoReturnProof,
   supervisorApproveDemoAdvance,
   supervisorApproveDemoReport,
   upsertDemoReport,
 } from './expense-demo.js';
-import { buildExpenseAdvanceExcelFile, downloadExpenseAdvanceExcelBlob } from './expense-advance-excel.js';
-import { buildExpenseReportExcelFile, defaultExpenseReportFileName } from './expense-report-excel.js';
+import { buildAnticipoFirmasPdfBlob, buildRendicionPdfPackage } from './expense-pdf.js';
+import { shareOrDownloadPdfBundles } from './views-expense-advances.js';
 import {
   OFFLINE_SAVED_NOTICE,
   clearDemoOutboxItems,
   compressImageFileToJpeg,
+  compressProofFileToDataUrl,
   enqueueDispatchItem,
   isSimulatedOfflineMode,
   setSimulatedOfflineMode,
@@ -172,7 +179,7 @@ function openDemoRejectionReasonModal(title, placeholder, onConfirm) {
   const bodyHtml = `
     <div class="list-stack">
       <div class="field" style="margin-bottom:0;">
-        <label for="demo-rej-reason">Motivo del rechazo (se notificará a toda la cadena)</label>
+        <label for="demo-rej-reason">Motivo de rechazo / observación (se notifica en cadena)</label>
         <input type="text" class="input" id="demo-rej-reason" maxlength="200" placeholder="${esc(placeholder)}" />
       </div>
       <div class="modal-sticky-actions">
@@ -191,7 +198,96 @@ function openDemoRejectionReasonModal(title, placeholder, onConfirm) {
   });
 }
 
+function openDemoTransferProofModal({
+  title,
+  subtitle,
+  amount,
+  defaultNote,
+  onConfirm,
+}) {
+  const today = currentTodayDateKey();
+  let selectedProofDataUrl = '';
+  const bodyHtml = `
+    <div class="list-stack exp-modal-form">
+      <div class="muted" style="font-size:12.5px;">${esc(subtitle)}</div>
+      <div class="exp-grid-2">
+        <div class="field" style="margin-bottom:0;">
+          <label for="demo-tr-date">Fecha operación</label>
+          <input type="date" class="input" id="demo-tr-date" value="${esc(today)}" />
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label>Monto</label>
+          <div class="input" style="background:var(--surface-variant);font-weight:700;">${esc(formatClpCurrency(amount))}</div>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <label for="demo-tr-note">Observación / Referencia</label>
+        <input type="text" class="input" id="demo-tr-note" value="${esc(defaultNote)}" maxlength="160" />
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <label class="btn btn-tonal btn-sm" style="cursor:pointer;">
+          📷 Adjuntar comprobante real
+          <input type="file" id="demo-tr-file" accept="image/*" style="display:none;" />
+        </label>
+        <button type="button" class="btn btn-secondary btn-sm" id="demo-tr-sample">⚡ Generar comprobante demo</button>
+      </div>
+      <div id="demo-tr-preview" class="muted" style="font-size:12px;">Sin imagen cargada aún (puedes usar el comprobante demo automático).</div>
+      <div class="modal-sticky-actions">
+        <button type="button" class="btn btn-secondary" style="flex:1;" id="demo-tr-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" style="flex:1;" id="demo-tr-save">Confirmar y adjuntar PDF</button>
+      </div>
+    </div>
+  `;
+  openModal(title, bodyHtml, (body, close) => {
+    const previewEl = body.querySelector('#demo-tr-preview');
+    const fileInput = body.querySelector('#demo-tr-file');
+
+    const showPreview = (url, label) => {
+      selectedProofDataUrl = url;
+      if (previewEl) {
+        previewEl.innerHTML = `
+          <div style="display:flex;align-items:center;gap:8px;">
+            <img src="${esc(url)}" alt="Comprobante" style="width:76px;height:52px;object-fit:cover;border-radius:8px;border:1px solid var(--outline);" />
+            <span style="color:var(--primary);font-weight:700;">✅ ${esc(label)}</span>
+          </div>
+        `;
+      }
+    };
+
+    fileInput?.addEventListener('change', async () => {
+      const f = fileInput.files?.[0];
+      if (!f) return;
+      try {
+        const res = await compressProofFileToDataUrl(f);
+        if (res.dataUrl) showPreview(res.dataUrl, `Comprobante real comprimido (${Math.max(1, Math.round(res.sizeBytes / 1024))} KB)`);
+      } catch (err) {
+        showToast(err?.message || 'Error al comprimir imagen');
+      }
+    });
+
+    body.querySelector('#demo-tr-sample')?.addEventListener('click', () => {
+      const dateIso = body.querySelector('#demo-tr-date')?.value || today;
+      const note = body.querySelector('#demo-tr-note')?.value.trim() || defaultNote;
+      const sample = buildSampleTransferReceiptDataUrl({ title, amount, dateIso, note });
+      showPreview(sample, 'Comprobante bancario demo generado');
+    });
+
+    body.querySelector('#demo-tr-cancel')?.addEventListener('click', close);
+    body.querySelector('#demo-tr-save')?.addEventListener('click', () => {
+      const dateIso = body.querySelector('#demo-tr-date')?.value || today;
+      const note = body.querySelector('#demo-tr-note')?.value.trim() || defaultNote;
+      const finalUrl =
+        selectedProofDataUrl || buildSampleTransferReceiptDataUrl({ title, amount, dateIso, note });
+      close();
+      onConfirm({ dataUrl: finalUrl, dateIso, note });
+    });
+  });
+}
+
 function openDemoRealisticItemModal(state, setState, existingItem = null) {
+  const demo = ensureDemoStateLoaded(state);
+  const pFrom = demo.report?.periodFrom || currentTodayDateKey();
+  const pTo = demo.report?.periodTo || currentTodayDateKey();
   const init = existingItem || normalizeExpenseReportItem({
     date: currentTodayDateKey(),
     docType: 'Boleta',
@@ -201,6 +297,7 @@ function openDemoRealisticItemModal(state, setState, existingItem = null) {
     description: '',
     amount: 0,
     hasReceipt: true,
+    isSwornDeclaration: false,
   });
 
   const bodyHtml = `
@@ -219,8 +316,11 @@ function openDemoRealisticItemModal(state, setState, existingItem = null) {
           </select>
         </div>
       </div>
+      <div id="demo-it-cycle-warn" class="badge badge-red" style="display:none;width:fit-content;">
+        ⚠️ Fecha fuera del período rendido (${esc(pFrom)} a ${esc(pTo)})
+      </div>
       <div class="field" style="margin-bottom:0;">
-        <label for="demo-it-docnum">N° de documento (opcional · columna oculta D en Excel)</label>
+        <label for="demo-it-docnum">N° de documento</label>
         <input type="text" class="input" id="demo-it-docnum" value="${esc(init.docNumber)}" maxlength="40" placeholder="Ej. 123456" />
       </div>
       <div class="field" style="margin-bottom:0;">
@@ -247,8 +347,16 @@ function openDemoRealisticItemModal(state, setState, existingItem = null) {
       </div>
       <label class="exp-toggle-card">
         <input type="checkbox" id="demo-it-receipt" ${init.hasReceipt ? 'checked' : ''} />
-        <span>¿Adjunta respaldo? (boleta o factura)</span>
+        <span>¿Adjunta boleta o factura tributaria?</span>
       </label>
+      <div id="demo-it-dj-box" class="exp-demo-stage-callout" style="display:${init.hasReceipt ? 'none' : 'block'};border-color:#d97706;background:rgba(245,158,11,0.12);">
+        <strong style="color:#b45309;">⚠️ Sin boleta = Requiere Declaración Jurada (DJ)</strong>
+        <div class="muted" style="font-size:11.5px;">Deberás adjuntar igualmente la foto de la Declaración Jurada firmada. Contabilidad aprobará o rechazará la DJ en Etapa 5.</div>
+        <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;font-weight:700;">
+          <input type="checkbox" id="demo-it-dj-confirm" ${init.isSwornDeclaration || !init.hasReceipt ? 'checked' : ''} />
+          <span>Marcar ítem con Declaración Jurada (DJ)</span>
+        </label>
+      </div>
       <div class="modal-sticky-actions">
         <button type="button" class="btn btn-secondary" style="flex:1;" id="demo-it-cancel">Cancelar</button>
         <button type="button" class="btn btn-primary" style="flex:1;" id="demo-it-save">${existingItem ? 'Guardar cambios' : 'Agregar documento'}</button>
@@ -257,6 +365,27 @@ function openDemoRealisticItemModal(state, setState, existingItem = null) {
   `;
 
   openModal(existingItem ? 'Editar documento (Demo)' : 'Agregar documento (Demo)', bodyHtml, (body, close) => {
+    const dateInput = body.querySelector('#demo-it-date');
+    const warnEl = body.querySelector('#demo-it-cycle-warn');
+    const receiptChk = body.querySelector('#demo-it-receipt');
+    const djBox = body.querySelector('#demo-it-dj-box');
+    const djConfirm = body.querySelector('#demo-it-dj-confirm');
+
+    const updateWarn = () => {
+      const out = isExpenseItemOutOfCycle(dateInput?.value || '', pFrom, pTo);
+      if (warnEl) warnEl.style.display = out ? 'inline-flex' : 'none';
+    };
+    updateWarn();
+    dateInput?.addEventListener('change', updateWarn);
+
+    receiptChk?.addEventListener('change', () => {
+      const hasR = Boolean(receiptChk.checked);
+      if (djBox) djBox.style.display = hasR ? 'none' : 'block';
+      if (djConfirm) djConfirm.checked = !hasR;
+      const docSel = body.querySelector('#demo-it-doctype');
+      if (!hasR && docSel) docSel.value = 'Declaración Jurada';
+    });
+
     body.querySelector('#demo-it-cancel')?.addEventListener('click', close);
     body.querySelector('#demo-it-save')?.addEventListener('click', () => {
       const amount = Number(String(body.querySelector('#demo-it-amount')?.value || '').replace(/[^0-9]/g, '')) || 0;
@@ -265,16 +394,19 @@ function openDemoRealisticItemModal(state, setState, existingItem = null) {
       if (amount <= 0 && !vendor && !description) {
         return showToast('Ingresa un monto o detalle del gasto');
       }
+      const hasReceipt = Boolean(receiptChk?.checked);
+      const isSwornDeclaration = !hasReceipt || Boolean(djConfirm?.checked);
       const nextItem = normalizeExpenseReportItem({
         id: existingItem ? existingItem.id : `demo_manual_${Date.now()}`,
-        date: body.querySelector('#demo-it-date')?.value || currentTodayDateKey(),
-        docType: body.querySelector('#demo-it-doctype')?.value || 'Boleta',
+        date: dateInput?.value || currentTodayDateKey(),
+        docType: body.querySelector('#demo-it-doctype')?.value || (hasReceipt ? 'Boleta' : 'Declaración Jurada'),
         docNumber: body.querySelector('#demo-it-docnum')?.value.trim() || '',
         vendor: vendor || 'Comercio Demo',
         category: body.querySelector('#demo-it-cat')?.value || 'Otros',
         description,
         amount,
-        hasReceipt: Boolean(body.querySelector('#demo-it-receipt')?.checked),
+        hasReceipt,
+        isSwornDeclaration,
       });
       updateDemoState(state, setState, (d) => {
         const prevItems = d.report?.items || [];
@@ -292,10 +424,10 @@ function openDemoRealisticItemModal(state, setState, existingItem = null) {
 function buildDemoAdvanceStatusBadge(status) {
   const map = {
     PENDIENTE_SUPERVISOR: { label: 'Paso 2 · Pendiente Supervisor', cls: 'badge-amber' },
-    APROBADA_SUPERVISOR_POR_ENVIAR: { label: 'Paso 3 · Listo p/ enviar a Finanzas', cls: 'badge-blue' },
+    APROBADA_SUPERVISOR_POR_ENVIAR: { label: 'Paso 3 · Listo p/ enviar PDF a Finanzas', cls: 'badge-blue' },
     ENVIADA_A_FINANZAS: { label: 'Paso 4 · En Bandeja Finanzas', cls: 'badge-blue' },
-    APROBADA_FINANZAS_POR_ENVIAR: { label: 'Paso 4b · Listo p/ enviar a Contabilidad', cls: 'badge-blue' },
-    ENVIADA_A_CONTABILIDAD: { label: 'Paso 5 · En Bandeja Contabilidad', cls: 'badge-blue' },
+    APROBADA_FINANZAS_POR_ENVIAR: { label: 'Paso 4b · Listo p/ enviar PDF a Contabilidad', cls: 'badge-blue' },
+    ENVIADA_A_CONTABILIDAD: { label: 'Paso 5 · Contabilidad (Comprobante + Abono)', cls: 'badge-blue' },
     CONTABILIZADA_APROBADA: { label: '✅ Contabilizado y Abonado', cls: 'badge-green' },
     RECHAZADA_SUPERVISOR: { label: '❌ Rechazado por Supervisor', cls: 'badge-red' },
     RECHAZADA_FINANZAS: { label: '❌ Rechazado por Finanzas', cls: 'badge-red' },
@@ -307,16 +439,20 @@ function buildDemoAdvanceStatusBadge(status) {
 
 function buildDemoReportStatusBadge(status) {
   const map = {
-    BORRADOR: { label: 'Paso 6 · Borrador (editable)', cls: 'badge-gray' },
-    PENDIENTE_SUPERVISOR: { label: 'Paso 7 · Revisión Supervisor', cls: 'badge-amber' },
-    APROBADA_SUPERVISOR_POR_ENVIAR: { label: 'Paso 7b · Enviar a Finanzas', cls: 'badge-blue' },
-    ENVIADA_A_FINANZAS: { label: 'Paso 8 · Revisión Finanzas', cls: 'badge-blue' },
-    APROBADA_FINANZAS_POR_ENVIAR: { label: 'Paso 8b · Enviar a Contabilidad', cls: 'badge-blue' },
-    ENVIADA_A_CONTABILIDAD: { label: 'Paso 9 · Revisión Contabilidad', cls: 'badge-blue' },
-    CONTABILIZADA_APROBADA: { label: '✅ Contabilizada y Descontada', cls: 'badge-green' },
+    BORRADOR: { label: 'Paso 6 · Borrador (Etapa 1)', cls: 'badge-gray' },
+    PENDIENTE_SUPERVISOR: { label: 'Paso 7 · Revisión Supervisor (Etapa 2)', cls: 'badge-amber' },
+    APROBADA_SUPERVISOR_POR_ENVIAR: { label: 'Paso 7b · Enviar PDF a Contabilidad', cls: 'badge-blue' },
+    PENDIENTE_CONTABILIDAD: { label: 'Paso 8 · Revisión Contabilidad (Etapa 5)', cls: 'badge-blue' },
+    CONFORME_CONTABILIDAD_POR_ENVIAR: { label: 'Paso 8b · Enviar a Finanzas', cls: 'badge-blue' },
+    PENDIENTE_FINANZAS: { label: 'Paso 9 · Revisión Jefa Finanzas (Etapa 6)', cls: 'badge-blue' },
+    PENDIENTE_DEVOLUCION_TRABAJADOR: { label: 'Paso 9b · Devolución Trabajador (Etapa 7)', cls: 'badge-amber' },
+    DEVOLUCION_ENVIADA_A_FINANZAS: { label: 'Paso 9c · Validar Devolución (Finanzas)', cls: 'badge-blue' },
+    APROBADA_FINANZAS_POR_ENVIAR: { label: 'Paso 9d · Enviar Paquete PDF a Contab.', cls: 'badge-blue' },
+    PENDIENTE_ARCHIVO: { label: 'Paso 10 · Archivo Contabilidad (Etapa 8)', cls: 'badge-blue' },
+    ARCHIVADA_CERRADA: { label: '✅ Archivada y Cerrada (Etapa 8)', cls: 'badge-green' },
     RECHAZADA_SUPERVISOR: { label: '❌ Rechazada por Supervisor', cls: 'badge-red' },
-    RECHAZADA_FINANZAS: { label: '❌ Rechazada por Finanzas', cls: 'badge-red' },
     RECHAZADA_CONTABILIDAD: { label: '❌ Rechazada por Contabilidad', cls: 'badge-red' },
+    RECHAZADA_FINANZAS: { label: '❌ Rechazada por Finanzas', cls: 'badge-red' },
   };
   const info = map[status] || { label: 'Sin rendición', cls: 'badge-gray' };
   return `<span class="badge ${info.cls}">${esc(info.label)}</span>`;
@@ -343,25 +479,32 @@ export function renderExpenseDemoSandboxHtml(state) {
     { n: 4, label: '4. Fin. Ant.' },
     { n: 5, label: '5. Cont. (+$)' },
     { n: 6, label: '6. Boletas' },
-    { n: 7, label: '7. Sup. Rend.' },
-    { n: 8, label: '8. Fin. Rend.' },
-    { n: 9, label: '9. Cont. (-$)' },
+    { n: 7, label: '7. Sup. V°B°' },
+    { n: 8, label: '8. Contab. N°' },
+    { n: 9, label: '9. Fin. (-$)' },
+    { n: 10, label: '10. Archivo' },
   ];
 
   const repTotal = rep ? (rep.items || []).reduce((acc, it) => acc + (Number(it.amount) || 0), 0) : 0;
   const liveWalletApp = computeWalletApplication(wallet.balanceClp || 0, repTotal);
-  const repIsFinal = rep?.authStatus === 'CONTABILIZADA_APROBADA';
+  const repIsFinal = rep?.authStatus === 'ARCHIVADA_CERRADA';
   const repCanEditItems = !rep || rep.authStatus === 'BORRADOR' || String(rep.authStatus || '').startsWith('RECHAZADA_');
+  const repItemCount = rep?.items?.length || 0;
+  const hasRequiredPhotos = repItemCount > 0 && photos.length >= repItemCount;
+  const swornCount = (rep?.items || []).filter((it) => it.isSwornDeclaration || !it.hasReceipt).length;
+  const outOfCycleCount = (rep?.items || []).filter((it) =>
+    isExpenseItemOutOfCycle(it.date, rep?.periodFrom, rep?.periodTo)
+  ).length;
 
   return `
     <div class="exp-demo-wrap" data-demo-root="1">
       <div class="exp-demo-banner">
         <div class="exp-demo-banner-head">
-          <span class="exp-demo-pill">🧪 MODO TEST · SOLO PLATINUM</span>
+          <span class="exp-demo-pill">🧪 MODO TEST ADM-PR-02 · 100% PDF</span>
           <button type="button" class="btn btn-danger btn-sm" data-demo-action="reset-sandbox">↺ Reiniciar Demo ($0)</button>
         </div>
         <p class="exp-demo-banner-desc">
-          Simulador integral en 1 usuario con <strong>cadena completa (Trabajador → Supervisor → Finanzas → Contabilidad)</strong>, retroceso libre de pasos y opción de saltar correos. Los correos reales van SOLO a tu correo de prueba con prefijo <code>[PRUEBA DEMO]</code>.
+          Simulador completo según <strong>ADM-PR-02 (Trabajador → Supervisor → Contabilidad REN → Finanzas Descuento/Liquidación → Contabilidad Archivo)</strong>, con PDFs nativos CORE-TEC (<code>DEMO_*.pdf</code>), retroceso libre de pasos y opción de saltar correos.
         </p>
         <div class="exp-demo-config-row">
           <div class="exp-demo-field">
@@ -378,21 +521,20 @@ export function renderExpenseDemoSandboxHtml(state) {
         </div>
       </div>
 
-      <!-- 9-step clickable tracker (tap completed steps to jump back) -->
-      <div class="exp-demo-stepper" role="navigation" aria-label="Progreso de prueba (toca un paso anterior para volver)">
+      <!-- 10-step clickable tracker (tap completed steps to jump back) -->
+      <div class="exp-demo-stepper" role="navigation" aria-label="Progreso ADM-PR-02 (toca un paso anterior para volver)">
         ${steps
           .map((s) => {
-            const done = s.n < currentStep || (s.n === 9 && repIsFinal);
+            const done = s.n < currentStep || (s.n === 10 && repIsFinal);
             const active = s.n === currentStep && !done;
-            const clickable = done;
             return `<button type="button" class="exp-demo-step-pill ${done ? 'is-done' : active ? 'is-active' : ''}" ${
-              clickable ? `data-demo-jump-step="${s.n}" title="Volver al paso ${s.n}"` : 'disabled'
+              done ? `data-demo-jump-step="${s.n}" title="Volver al paso ${s.n}"` : 'disabled'
             }>${done ? '↩ ' : ''}${esc(s.label)}</button>`;
           })
           .join('')}
       </div>
       <div class="muted" style="font-size:11.5px;margin-top:-6px;padding:0 4px;">
-        💡 Toca cualquier paso completado (verde) arriba o usa <strong>↩️ Paso anterior</strong> para regresar y probar rechazos u otras variables sin perder tu sesión.
+        💡 Toca cualquier paso completado (verde) o usa <strong>↩️ Paso anterior</strong> para revertir saldos/correlativo y probar rechazos, DJ o devoluciones.
       </div>
 
       <!-- Isolated Demo Wallet -->
@@ -425,7 +567,7 @@ export function renderExpenseDemoSandboxHtml(state) {
                   )
                   .join('')}
               </div>`
-            : `<div class="muted" style="font-size:12px;color:rgba(255,255,255,0.82);margin-top:6px;">Saldo inicial $0. Completa el Bloque A hasta Contabilidad (Paso 5) para abonar fondos demo.</div>`
+            : `<div class="muted" style="font-size:12px;color:rgba(255,255,255,0.82);margin-top:6px;">Saldo inicial $0. Completa el Bloque A hasta Contabilidad (Paso 5) con comprobante para abonar fondos demo.</div>`
         }
       </div>
 
@@ -450,17 +592,13 @@ export function renderExpenseDemoSandboxHtml(state) {
           : ''
       }
 
-      <!-- BLOQUE A: ANTICIPO 4 ETAPAS (Pasos 1-5) -->
+      <!-- BLOQUE A: ANTICIPO ADM-FO-06 v02 (Pasos 1-5) -->
       <div class="exp-demo-card">
         <div class="exp-demo-card-head">
-          <h3>Bloque A · Ruta de Anticipo (Pasos 1 al 5)</h3>
+          <h3>Bloque A · Anticipo ADM-FO-06 v02 (Pasos 1 al 5)</h3>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             ${adv ? buildDemoAdvanceStatusBadge(adv.status) : '<span class="badge badge-gray">Paso 1 · Crear solicitud</span>'}
-            ${
-              adv
-                ? `<button type="button" class="btn btn-secondary btn-sm" data-demo-action="adv-rewind">↩️ Paso anterior</button>`
-                : ''
-            }
+            ${adv ? `<button type="button" class="btn btn-secondary btn-sm" data-demo-action="adv-rewind">↩️ Paso anterior</button>` : ''}
           </div>
         </div>
 
@@ -491,7 +629,7 @@ export function renderExpenseDemoSandboxHtml(state) {
                 <div><strong>${esc(formatClpCurrency(adv.amount))}</strong> · ${esc(adv.projectName)}</div>
                 <div class="muted">${esc(adv.reason)}</div>
                 <div class="muted" style="font-size:11.5px;">
-                  Firmas: Trabajador ✅ · Supervisor ${adv.approverSignatureDataUrl ? '✅' : '⏳'} · Finanzas ${adv.financeSignatureDataUrl ? '✅' : '⏳'} · Contabilidad ${adv.walletCredited ? '✅' : '⏳'}
+                  Firmas: Trabajador ✅ · Supervisor ${adv.approverSignatureDataUrl ? '✅' : '⏳'} · Finanzas ${adv.financeSignatureDataUrl ? '✅' : '⏳'} · Comprobante Contab. ${adv.transferReceiptDataUrl ? '✅' : '⏳'}
                 </div>
               </div>
               <div class="exp-demo-actions">
@@ -507,9 +645,9 @@ export function renderExpenseDemoSandboxHtml(state) {
                 ${
                   adv.status === 'APROBADA_SUPERVISOR_POR_ENVIAR'
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="adv-send-finance">📧 3. Enviar correo a Finanzas (Excel 2 firmas)</button>
+                      <button type="button" class="btn btn-primary" data-demo-action="adv-send-finance">📧 3. Enviar PDF a Finanzas</button>
                       <button type="button" class="btn btn-secondary" data-demo-action="adv-skip-finance-email">⏭️ Saltar correo y avanzar</button>
-                      <button type="button" class="btn btn-tonal" data-demo-action="adv-download-excel">📄 Ver Excel</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="adv-download-pdf">📄 Ver PDF ADM-FO-06</button>
                     `
                     : ''
                 }
@@ -525,16 +663,17 @@ export function renderExpenseDemoSandboxHtml(state) {
                 ${
                   adv.status === 'APROBADA_FINANZAS_POR_ENVIAR'
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="adv-send-accounting">📧 4b. Enviar correo a Contabilidad (Excel 3 firmas)</button>
+                      <button type="button" class="btn btn-primary" data-demo-action="adv-send-accounting">📧 4b. Enviar PDF a Contabilidad</button>
                       <button type="button" class="btn btn-secondary" data-demo-action="adv-skip-accounting-email">⏭️ Saltar correo y avanzar</button>
-                      <button type="button" class="btn btn-tonal" data-demo-action="adv-download-excel">📄 Ver Excel 3 firmas</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="adv-download-pdf">📄 Ver PDF (3 firmas)</button>
                     `
                     : ''
                 }
                 ${
                   adv.status === 'ENVIADA_A_CONTABILIDAD'
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="adv-acc-approve">💰 5. Contabilizar y Abonar +${esc(formatClpCurrency(adv.amount))}</button>
+                      <button type="button" class="btn btn-primary" data-demo-action="adv-acc-approve">💰 5. Adjuntar Comprobante y Abonar +${esc(formatClpCurrency(adv.amount))}</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="adv-acc-quick">⚡ Abonar c/ comprobante demo</button>
                       <button type="button" class="btn btn-danger" data-demo-action="adv-reject-acc">✕ Rechazar (Contabilidad)</button>
                     `
                     : ''
@@ -543,9 +682,9 @@ export function renderExpenseDemoSandboxHtml(state) {
                   adv.status === 'CONTABILIZADA_APROBADA'
                     ? `
                       <div class="muted" style="font-size:12.5px;width:100%;">
-                        ✅ Anticipo contabilizado y abonado en tu Billetera Demo. Continúa en el Bloque B (o usa <strong>↩️ Paso anterior</strong> para revertir el abono y probar otra ruta).
+                        ✅ Anticipo contabilizado con comprobante bancario incrustado en página 2 del PDF y abonado a tu Billetera Demo.
                       </div>
-                      <button type="button" class="btn btn-tonal btn-sm" data-demo-action="adv-download-excel">📄 Descargar Excel Anticipo</button>
+                      <button type="button" class="btn btn-tonal btn-sm" data-demo-action="adv-download-pdf">📄 Descargar PDF ADM-FO-06</button>
                     `
                     : ''
                 }
@@ -554,17 +693,13 @@ export function renderExpenseDemoSandboxHtml(state) {
         }
       </div>
 
-      <!-- BLOQUE B: RENDICIÓN COMPLETA 4 ROLES (Pasos 6-9) -->
+      <!-- BLOQUE B: RENDICIÓN COMPLETA ADM-PR-02 (Pasos 6-10) -->
       <div class="exp-demo-card">
         <div class="exp-demo-card-head">
-          <h3>Bloque B · Rendición Completa (Pasos 6 al 9)</h3>
+          <h3>Bloque B · Rendición ADM-PR-02 (Pasos 6 al 10)</h3>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             ${rep ? buildDemoReportStatusBadge(rep.authStatus) : '<span class="badge badge-gray">Paso 6 · Sin boletas</span>'}
-            ${
-              rep && rep.authStatus !== 'BORRADOR'
-                ? `<button type="button" class="btn btn-secondary btn-sm" data-demo-action="rep-rewind">↩️ Paso anterior</button>`
-                : ''
-            }
+            ${rep && rep.authStatus !== 'BORRADOR' ? `<button type="button" class="btn btn-secondary btn-sm" data-demo-action="rep-rewind">↩️ Paso anterior</button>` : ''}
           </div>
         </div>
 
@@ -573,7 +708,7 @@ export function renderExpenseDemoSandboxHtml(state) {
             ? `<div class="exp-demo-stage-callout" style="border-color:var(--error);background:rgba(220,38,38,0.08);">
                 <strong style="color:var(--error);">❌ Rendición rechazada (${esc(rep.authStatus.replace('RECHAZADA_', ''))})</strong>
                 <div style="font-size:12px;">Motivo: ${esc(rep.rejectionComment || 'Sin detalle')}</div>
-                <div class="muted" style="font-size:11.5px;">No se aplicó ningún descuento a tu Billetera Demo. Edita los documentos abajo y vuelve a enviar a Supervisor.</div>
+                <div class="muted" style="font-size:11.5px;">No se aplicó ningún descuento en tu Billetera Demo. Edita los documentos y vuelve a enviar.</div>
               </div>`
             : ''
         }
@@ -582,9 +717,9 @@ export function renderExpenseDemoSandboxHtml(state) {
           repCanEditItems
             ? `<div class="exp-demo-actions">
                 <button type="button" class="btn btn-primary" data-demo-action="rep-load-sample">🧾 6. Cargar 2 boletas + 2 fotos ejemplo</button>
-                <button type="button" class="btn btn-secondary" data-demo-action="rep-add-manual">+ Documento realista</button>
+                <button type="button" class="btn btn-secondary" data-demo-action="rep-add-manual">+ Documento realista / DJ</button>
                 <label class="btn btn-tonal" style="cursor:pointer;">
-                  📷 Foto real (1200px 0.72)
+                  📷 Foto real (JPEG 0.72)
                   <input type="file" id="demo-real-photo-input" accept="image/*" multiple style="display:none;" />
                 </label>
               </div>`
@@ -596,12 +731,16 @@ export function renderExpenseDemoSandboxHtml(state) {
             ? `
               <div class="exp-demo-items-list">
                 ${rep.items
-                  .map(
-                    (it, idx) => `
-                  <div class="exp-demo-item-row">
+                  .map((it, idx) => {
+                    const outOfCycle = isExpenseItemOutOfCycle(it.date, rep.periodFrom, rep.periodTo);
+                    const isDj = Boolean(it.isSwornDeclaration) || !it.hasReceipt;
+                    return `
+                  <div class="exp-demo-item-row" style="${outOfCycle ? 'border-color:var(--error);background:rgba(220,38,38,0.04);' : ''}">
                     <div style="min-width:0;flex:1;">
                       <strong>#${idx + 1} ${esc(it.vendor)}</strong> · ${esc(it.docType)} ${esc(it.docNumber || 'S/N')}
-                      <div class="muted" style="font-size:11.5px;">${esc(it.date)} · ${esc(it.category)} · ${esc(it.description || 'Sin descripción')} ${it.hasReceipt ? '· 📎 Respaldo' : '· Sin respaldo'}</div>
+                      ${isDj ? '<span class="badge badge-amber" style="margin-left:4px;">DJ Sin Boleta</span>' : ''}
+                      ${outOfCycle ? '<span class="badge badge-red" style="margin-left:4px;">Fuera de fecha</span>' : ''}
+                      <div class="muted" style="font-size:11.5px;">${esc(it.date)} · ${esc(it.category)} · ${esc(it.description || 'Sin descripción')}</div>
                     </div>
                     <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
                       <strong>${esc(formatClpCurrency(it.amount))}</strong>
@@ -612,28 +751,46 @@ export function renderExpenseDemoSandboxHtml(state) {
                           : ''
                       }
                     </div>
-                  </div>`
-                  )
+                  </div>`;
+                  })
                   .join('')}
               </div>
 
+              ${
+                repCanEditItems && !hasRequiredPhotos
+                  ? `<div class="exp-demo-stage-callout" style="border-color:#d97706;background:rgba(245,158,11,0.12);">
+                      <strong style="color:#b45309;">📷 Fotos obligatorias (${photos.length}/${repItemCount})</strong>
+                      <div class="muted" style="font-size:11.5px;">Todo ítem o Declaración Jurada exige comprobante fotográfico adjunto antes de enviar.</div>
+                      <button type="button" class="btn btn-tonal btn-sm" style="margin-top:6px;" data-demo-action="rep-autofill-photos">⚡ Completar fotos ejemplo faltantes</button>
+                    </div>`
+                  : ''
+              }
+
               <div class="exp-demo-wallet-preview">
-                <div><strong>Total rendido:</strong> ${esc(formatClpCurrency(repTotal))} · <strong>Saldo Billetera Demo actual:</strong> ${esc(formatClpCurrency(wallet.balanceClp || 0))}</div>
+                <div><strong>Total rendido:</strong> ${esc(formatClpCurrency(repTotal))} · <strong>Saldo Billetera Demo:</strong> ${esc(formatClpCurrency(wallet.balanceClp || 0))}</div>
+                ${
+                  swornCount > 0 || outOfCycleCount > 0
+                    ? `<div style="font-size:11.5px;color:#b45309;">Alertas para Contabilidad: ${swornCount} Declaración(es) Jurada(s) · ${outOfCycleCount} documento(s) fuera de fecha</div>`
+                    : ''
+                }
+                ${
+                  rep.rendicionNumber
+                    ? `<div>🏷️ <strong>N° Rendición Demo (Contabilidad Etapa 5):</strong> <span class="badge badge-green">${esc(rep.rendicionNumber)}</span> <span class="muted" style="font-size:11px;">(aislado, no consume REN-AAAA-NNN real)</span></div>`
+                    : `<div>⏳ <em>El N° correlativo <code>DEMO-REN-AAAA-NNN</code> lo asigna Contabilidad en Paso 8 (Etapa 5).</em></div>`
+                }
                 ${
                   rep.walletDebited
-                    ? `<div>✅ Descuento aplicado por Contabilidad: <strong>-${esc(formatClpCurrency(rep.debitedAmount))}</strong> · Remanente en billetera: <strong>${esc(formatClpCurrency(rep.remainingWalletBalance))}</strong>${
-                        rep.reimbursableDifference > 0
-                          ? ` · A reembolsar al trabajador: <strong>${esc(formatClpCurrency(rep.reimbursableDifference))}</strong>`
-                          : ''
-                      }</div>`
-                    : `<div>⏳ <em>El descuento NO se aplica hasta aprobación de Contabilidad (Paso 9).</em> Proyección: se descontarán <strong>${esc(formatClpCurrency(liveWalletApp.appliedFromWallet))}</strong>, quedarán <strong>${esc(formatClpCurrency(liveWalletApp.remainingWalletBalance))}</strong>${
+                    ? `<div>✅ Descuento aplicado por Finanzas (Etapa 6): <strong>-${esc(formatClpCurrency(rep.debitedAmount))}</strong> · Remanente: <strong>${esc(formatClpCurrency(rep.remainingWalletBalance))}</strong>${
+                        rep.settlementType ? ` · Liquidación: <strong>${esc(rep.settlementType)}</strong>` : ''
+                      }${rep.returnStatus ? ` (${esc(rep.returnStatus)})` : ''}</div>`
+                    : `<div>⏳ <em>El descuento en billetera lo ejecuta Jefa de Finanzas en Paso 9 (Etapa 6).</em> Proyección: descuento <strong>${esc(formatClpCurrency(liveWalletApp.appliedFromWallet))}</strong>, remanente <strong>${esc(formatClpCurrency(liveWalletApp.remainingWalletBalance))}</strong>${
                         liveWalletApp.reimbursableDifference > 0
-                          ? ` y faltará reembolsar <strong>${esc(formatClpCurrency(liveWalletApp.reimbursableDifference))}</strong>`
+                          ? `, a reembolsar <strong>${esc(formatClpCurrency(liveWalletApp.reimbursableDifference))}</strong>`
                           : ''
                       }.</div>`
                 }
                 <div class="muted" style="font-size:11.5px;">
-                  Firmas rendición: Trabajador ${rep.workerSignatureDataUrl ? '✅' : '⏳'} · Supervisor ${rep.approverSignatureDataUrl ? '✅' : '⏳'} · Finanzas ${rep.financeSignatureDataUrl ? '✅' : '⏳'} · Contabilidad ${rep.walletDebited ? '✅' : '⏳'}
+                  Cadena ADM-PR-02: Trabajador ${rep.workerSignatureDataUrl ? '✅' : '⏳'} → Sup. V°B° ${rep.approverSignatureDataUrl ? '✅' : '⏳'} → Contab. ${rep.accountingStatus === 'CONFORME_CONTABILIDAD' ? '✅' : '⏳'} → Finanzas ${rep.financeSignatureDataUrl ? '✅' : '⏳'} → Archivo ${rep.accountingArchiveStatus === 'ARCHIVADA_CERRADA' ? '✅' : '⏳'}
                 </div>
               </div>
             `
@@ -669,15 +826,15 @@ export function renderExpenseDemoSandboxHtml(state) {
                 ${
                   repCanEditItems
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="rep-submit-sign">✍️ 6b. Firmar y Enviar a Supervisor</button>
-                      <button type="button" class="btn btn-tonal" data-demo-action="rep-submit-quick">⚡ Enviar con firma rápida</button>
+                      <button type="button" class="btn btn-primary" ${hasRequiredPhotos ? '' : 'disabled'} data-demo-action="rep-submit-sign">✍️ 6b. Firmar y Enviar a Supervisor</button>
+                      <button type="button" class="btn btn-tonal" ${hasRequiredPhotos ? '' : 'disabled'} data-demo-action="rep-submit-quick">⚡ Enviar con firma rápida</button>
                     `
                     : ''
                 }
                 ${
                   rep.authStatus === 'PENDIENTE_SUPERVISOR'
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="rep-sup-approve">✍️ 7a. Aprobar y Firmar (Supervisor · sin descontar aún)</button>
+                      <button type="button" class="btn btn-primary" data-demo-action="rep-sup-approve">✍️ 7a. Firmar V°B° Supervisor (sin descontar)</button>
                       <button type="button" class="btn btn-tonal" data-demo-action="rep-sup-quick">⚡ Aprobar rápido</button>
                       <button type="button" class="btn btn-danger" data-demo-action="rep-reject-sup">✕ Rechazar (Supervisor)</button>
                     `
@@ -686,44 +843,90 @@ export function renderExpenseDemoSandboxHtml(state) {
                 ${
                   rep.authStatus === 'APROBADA_SUPERVISOR_POR_ENVIAR'
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="rep-send-finance">📧 7b. Enviar correo a Finanzas (Excel + ${photos.length} foto/s)</button>
-                      <button type="button" class="btn btn-secondary" data-demo-action="rep-skip-finance-email">⏭️ Saltar correo y avanzar</button>
-                      <button type="button" class="btn btn-tonal" data-demo-action="rep-download-excel">📄 Ver Excel</button>
+                      <button type="button" class="btn btn-primary" data-demo-action="rep-send-accounting">📧 7b. Enviar PDFs a Contabilidad</button>
+                      <button type="button" class="btn btn-secondary" data-demo-action="rep-skip-accounting-email">⏭️ Saltar correo y avanzar</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="rep-download-pdf">📄 Ver PDFs</button>
                     `
                     : ''
                 }
                 ${
-                  rep.authStatus === 'ENVIADA_A_FINANZAS'
+                  rep.authStatus === 'PENDIENTE_CONTABILIDAD'
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="rep-fin-approve">✍️ 8a. Firmar Finanzas (3ª firma · sin descontar aún)</button>
-                      <button type="button" class="btn btn-tonal" data-demo-action="rep-fin-quick">⚡ Firmar rápido</button>
+                      <button type="button" class="btn btn-primary" data-demo-action="rep-acc-approve">🏷️ 8a. Contabilidad Conforme + Asignar DEMO-REN</button>
+                      <button type="button" class="btn btn-danger" data-demo-action="rep-reject-acc">✕ Rechazar (Contabilidad)</button>
+                    `
+                    : ''
+                }
+                ${
+                  rep.authStatus === 'CONFORME_CONTABILIDAD_POR_ENVIAR'
+                    ? `
+                      <button type="button" class="btn btn-primary" data-demo-action="rep-send-finance">📧 8b. Enviar PDFs a Finanzas</button>
+                      <button type="button" class="btn btn-secondary" data-demo-action="rep-skip-finance-email">⏭️ Saltar correo y avanzar</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="rep-download-pdf">📄 Ver PDFs (${esc(rep.rendicionNumber)})</button>
+                    `
+                    : ''
+                }
+                ${
+                  rep.authStatus === 'PENDIENTE_FINANZAS'
+                    ? `
+                      ${
+                        liveWalletApp.reimbursableDifference > 0
+                          ? `
+                            <button type="button" class="btn btn-primary" data-demo-action="rep-fin-approve-reimb">💳 9. Firmar Finanzas + Adjuntar Reembolso (-${esc(formatClpCurrency(liveWalletApp.appliedFromWallet))})</button>
+                            <button type="button" class="btn btn-tonal" data-demo-action="rep-fin-quick-reimb">⚡ Aprobar c/ comprobante demo</button>
+                          `
+                          : liveWalletApp.remainingWalletBalance > 0
+                            ? `
+                              <button type="button" class="btn btn-primary" data-demo-action="rep-fin-approve-keep">💰 9a. Aprobar y Mantener Saldo en Billetera (-${esc(formatClpCurrency(liveWalletApp.appliedFromWallet))})</button>
+                              <button type="button" class="btn btn-tonal" data-demo-action="rep-fin-approve-return">🔁 9b. Aprobar y Exigir Devolución (${esc(formatClpCurrency(liveWalletApp.remainingWalletBalance))})</button>
+                            `
+                            : `
+                              <button type="button" class="btn btn-primary" data-demo-action="rep-fin-approve-exact">💰 9. Firmar Finanzas y Descontar (-${esc(formatClpCurrency(liveWalletApp.appliedFromWallet))})</button>
+                            `
+                      }
                       <button type="button" class="btn btn-danger" data-demo-action="rep-reject-fin">✕ Rechazar (Finanzas)</button>
+                    `
+                    : ''
+                }
+                ${
+                  rep.authStatus === 'PENDIENTE_DEVOLUCION_TRABAJADOR'
+                    ? `
+                      <button type="button" class="btn btn-primary" data-demo-action="rep-worker-return-proof">✍️ 9c. Firmar Devolución Trabajador + Comprobante</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="rep-worker-return-quick">⚡ Devolución rápida demo</button>
+                    `
+                    : ''
+                }
+                ${
+                  rep.authStatus === 'DEVOLUCION_ENVIADA_A_FINANZAS'
+                    ? `
+                      <button type="button" class="btn btn-primary" data-demo-action="rep-fin-validate-return">✅ 9d. Validar Comprobante Devolución (Finanzas)</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="rep-download-pdf">📄 Ver PDF Devolución</button>
                     `
                     : ''
                 }
                 ${
                   rep.authStatus === 'APROBADA_FINANZAS_POR_ENVIAR'
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="rep-send-accounting">📧 8b. Enviar correo a Contabilidad (Excel + ${photos.length} foto/s)</button>
-                      <button type="button" class="btn btn-secondary" data-demo-action="rep-skip-accounting-email">⏭️ Saltar correo y avanzar</button>
-                      <button type="button" class="btn btn-tonal" data-demo-action="rep-download-excel">📄 Ver Excel</button>
+                      <button type="button" class="btn btn-primary" data-demo-action="rep-send-archive">📧 9e. Enviar Paquete PDF Completo a Contabilidad Archivo</button>
+                      <button type="button" class="btn btn-secondary" data-demo-action="rep-skip-archive-email">⏭️ Saltar correo y avanzar</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="rep-download-pdf">📄 Descargar Paquete PDF</button>
                     `
                     : ''
                 }
                 ${
-                  rep.authStatus === 'ENVIADA_A_CONTABILIDAD'
+                  rep.authStatus === 'PENDIENTE_ARCHIVO'
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="rep-acc-approve">💰 9. Contabilizar y Aplicar Descuento (-${esc(formatClpCurrency(liveWalletApp.appliedFromWallet))})</button>
-                      <button type="button" class="btn btn-danger" data-demo-action="rep-reject-acc">✕ Rechazar (Contabilidad)</button>
+                      <button type="button" class="btn btn-primary" data-demo-action="rep-acc-archive">🗂️ 10. Archivar y Cerrar Rendición (Contabilidad Etapa 8)</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="rep-download-pdf">📄 Ver Paquete PDF</button>
                     `
                     : ''
                 }
                 ${
-                  rep.authStatus === 'CONTABILIZADA_APROBADA'
+                  rep.authStatus === 'ARCHIVADA_CERRADA'
                     ? `
-                      <button type="button" class="btn btn-primary" data-demo-action="rep-send-final">📧 Reenviar correo final (Excel + ${photos.length} foto/s)</button>
-                      <button type="button" class="btn btn-tonal" data-demo-action="rep-download-excel">📄 Descargar Excel</button>
-                      <button type="button" class="btn btn-secondary" data-demo-action="rep-start-another">➕ Nueva rendición con saldo restante (${esc(formatClpCurrency(wallet.balanceClp || 0))})</button>
+                      <button type="button" class="btn btn-primary" data-demo-action="rep-send-final">📧 Reenviar paquete PDF final</button>
+                      <button type="button" class="btn btn-tonal" data-demo-action="rep-download-pdf">📄 Descargar Paquete PDF</button>
+                      <button type="button" class="btn btn-secondary" data-demo-action="rep-start-another">➕ Nueva rendición con saldo (${esc(formatClpCurrency(wallet.balanceClp || 0))})</button>
                     `
                     : ''
                 }
@@ -742,7 +945,7 @@ export function renderExpenseDemoSandboxHtml(state) {
               : ''
           }
         </div>
-        <div class="muted" style="font-size:12px;">Endpoint activo: <code>/api/send-rendicion</code></div>
+        <div class="muted" style="font-size:12px;">Endpoint activo: <code>/api/send-rendicion</code> (adjuntos 100% PDF)</div>
 
         ${
           outboxDemo.length > 0
@@ -808,16 +1011,14 @@ export function bindExpenseDemoEvents(root, state, setState) {
     }
   };
 
-  // Stepper click-to-rewind
   demoRoot.querySelectorAll('[data-demo-jump-step]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = Number(btn.dataset.demoJumpStep || 1);
       updateDemoState(state, setState, (d) => jumpToDemoStep(d, target));
-      showToast(`Volviste al Paso ${target} (saldos Demo sincronizados)`);
+      showToast(`Volviste al Paso ${target} (saldos Demo y correlativo sincronizados)`);
     });
   });
 
-  // Edit / Delete individual items in Bloque B
   demoRoot.querySelectorAll('[data-demo-edit-item]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const itemId = btn.dataset.demoEditItem;
@@ -860,10 +1061,10 @@ export function bindExpenseDemoEvents(root, state, setState) {
       if (files.length === 0) return;
       const cur = ensureDemoStateLoaded(state);
       const nextPhotos = [...(cur.photos || [])];
-      for (const file of files.slice(0, 6)) {
+      for (const file of files.slice(0, 8)) {
         try {
-          const compressed = await compressImageFileToJpeg(file);
           const idx = nextPhotos.length + 1;
+          const compressed = await compressImageFileToJpeg(file, { itemNumber: idx });
           const b64 = await new Promise((resolve) => {
             const reader = new FileReader();
             reader.onload = () => resolve(String(reader.result || ''));
@@ -884,7 +1085,7 @@ export function bindExpenseDemoEvents(root, state, setState) {
         }
       }
       updateDemoState(state, setState, (d) => ({ ...d, photos: nextPhotos }));
-      showToast(`${files.length} foto(s) comprimida(s) y adjuntada(s) al Demo`);
+      showToast(`${files.length} foto(s) comprimida(s) para PDF Documentos`);
     });
   }
 
@@ -898,6 +1099,46 @@ export function bindExpenseDemoEvents(root, state, setState) {
     });
   });
 
+  async function buildDemoReportPdfs(demo) {
+    const rep = demo.report;
+    if (!rep) return [];
+    const authPayload = {
+      status: rep.authStatus || '',
+      accountingStatus: rep.accountingStatus || '',
+      financeStatus: rep.financeStatus || '',
+      rendicionNumber: rep.rendicionNumber || '',
+      approverName: rep.approverName || '',
+      approverEmail: rep.approverEmail || '',
+      approverSignatureDataUrl: rep.approverSignatureDataUrl || '',
+      resolvedDateIso: rep.resolvedDateIso || '',
+      accountingHeadName: rep.accountingHeadName || '',
+      accountingResolvedDateIso: rep.accountingResolvedDateIso || '',
+      financeHeadName: rep.financeHeadName || '',
+      financeSignatureDataUrl: rep.financeSignatureDataUrl || '',
+      financeResolvedDateIso: rep.financeResolvedDateIso || rep.financeApprovedDateIso || '',
+      settlementType: rep.settlementType || '',
+      returnStatus: rep.returnStatus || '',
+      returnRequestedAmount: rep.returnRequestedAmount || 0,
+      returnWorkerSignatureDataUrl: rep.returnWorkerSignatureDataUrl || '',
+      returnReceiptDataUrl: rep.returnReceiptDataUrl || '',
+      returnDateIso: rep.returnDateIso || '',
+      reimbursementAmount: rep.reimbursementAmount || 0,
+      reimbursementReceiptDataUrl: rep.reimbursementReceiptDataUrl || '',
+      reimbursementDateIso: rep.reimbursementDateIso || '',
+      accountingArchiveStatus: rep.accountingArchiveStatus || '',
+      resolutionComment: rep.rejectionComment || '',
+    };
+    return buildRendicionPdfPackage({
+      report: rep,
+      authorization: authPayload,
+      photos: demo.photos || [],
+      signatureDataUrl: rep.workerSignatureDataUrl || '',
+      supervisorSignatureDataUrl: rep.approverSignatureDataUrl || '',
+      financeSignatureDataUrl: rep.financeSignatureDataUrl || '',
+      isDemo: true,
+    });
+  }
+
   async function sendDemoAdvanceEmail(stage, demo) {
     const recipient = normalizeEmail(demoRoot.querySelector('#demo-test-email')?.value || demo.testEmail);
     if (!recipient || !recipient.includes('@')) {
@@ -907,7 +1148,7 @@ export function bindExpenseDemoEvents(root, state, setState) {
     const adv = demo.advance;
     if (!adv) return;
     const dispatchId = generateDemoDispatchId('ANTICIPO');
-    const bundle = buildExpenseAdvanceExcelFile(adv);
+    const pdfBundle = await buildAnticipoFirmasPdfBlob({ advance: adv, isDemo: true });
     const stageLabel = stage === 'accounting' ? 'Contabilidad (3 firmas)' : 'Finanzas (2 firmas)';
     await enqueueDispatchItem({
       idRendicion: dispatchId,
@@ -921,16 +1162,22 @@ export function bindExpenseDemoEvents(root, state, setState) {
       proyecto: adv.projectName,
       correoDestino: recipient,
       ccEmails: recipient,
-      asunto: `[PRUEBA DEMO] [${dispatchId}] Solicitud de Anticipo (${stageLabel}) - ${adv.requesterName} - ${adv.projectName}`,
+      asunto: `[PRUEBA DEMO] [${dispatchId}] Solicitud de Anticipo PDF (${stageLabel}) - ${adv.requesterName} - ${adv.projectName}`,
       resumen: {
+        amount: adv.amount,
+        totalAmount: adv.amount,
+        reason: adv.reason,
+        submissionDate: adv.requestedDateIso || currentTodayDateKey(),
+        workerRut: adv.requesterRut || demo.workerRut || '',
+        workerRole: adv.requesterRole || demo.workerRole || '',
+        customMessage: `Etapa Demo ADM-FO-06: ${stageLabel} · Proyecto ${adv.projectName}`,
         montoTotal: adv.amount,
         motivo: adv.reason,
         proyecto: adv.projectName,
         etapa: stageLabel,
         isDemo: true,
       },
-      excelFileName: `DEMO_${stage}_${bundle.fileName}`,
-      excelBlob: bundle.blob,
+      pdfs: [pdfBundle],
       fotos: [],
     });
 
@@ -943,7 +1190,7 @@ export function bindExpenseDemoEvents(root, state, setState) {
     if (isSimulatedOfflineMode() || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
       showToast(OFFLINE_SAVED_NOTICE);
     } else {
-      showToast(`Enviando correo real ${dispatchId} vía Vercel + Resend…`);
+      showToast(`Enviando PDF Anticipo ${dispatchId} vía Vercel + Resend…`);
       triggerQueue();
     }
   }
@@ -957,33 +1204,42 @@ export function bindExpenseDemoEvents(root, state, setState) {
     const rep = demo.report;
     if (!rep) return;
     const dispatchId = generateDemoDispatchId('RENDICION');
-    const bundle = buildExpenseReportExcelFile(rep, {
-      signatureDataUrl: rep.workerSignatureDataUrl,
-      supervisorSignatureDataUrl: rep.approverSignatureDataUrl,
-      authorizationStatus: rep.authStatus,
-      authorizationDateIso: rep.resolvedDateIso || currentTodayDateKey(),
-      approverName: rep.approverName,
-    });
-    const photoPayloads = (demo.photos || []).map((ph) => {
-      const bin = atob(ph.base64 || '');
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      return {
-        fileName: ph.fileName,
-        blob: new Blob([bytes], { type: 'image/jpeg' }),
-        sizeBytes: bytes.length,
-      };
-    });
+    const pdfs = await buildDemoReportPdfs(demo);
     const stageLabel =
-      stage === 'finance'
-        ? 'Finanzas'
-        : stage === 'accounting'
-          ? 'Contabilidad'
-          : 'Comprobante Final';
+      stage === 'accounting'
+        ? 'Contabilidad (Etapa 5)'
+        : stage === 'finance'
+          ? 'Finanzas (Etapa 6)'
+          : stage === 'archive'
+            ? 'Archivo Contabilidad (Etapa 8)'
+            : 'Comprobante Final ADM-PR-02';
+    const repTotal = (rep.items || []).reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+    const effectiveAdvance =
+      Number(rep.advanceAmount) > 0
+        ? Number(rep.advanceAmount)
+        : Number(rep.appliedFromWallet) > 0
+          ? Number(rep.appliedFromWallet)
+          : Number(demo.wallet?.balanceClp || 0);
+    const diffAmount = repTotal - effectiveAdvance;
+    const diffLabel =
+      diffAmount > 0.5
+        ? 'Saldo a reembolsar al trabajador'
+        : diffAmount < -0.5
+          ? 'Saldo a devolver / remanente en billetera'
+          : 'Sin diferencia';
+    const canonicalItems = (rep.items || []).map((it) => ({
+      date: it.date || '',
+      docType: it.docType || 'Boleta',
+      docNumber: it.docNumber || '',
+      vendor: it.vendor || '',
+      category: it.category || '',
+      description: it.description || '',
+      amount: Number(it.amount) || 0,
+    }));
     await enqueueDispatchItem({
       idRendicion: dispatchId,
       docType: 'RENDICION',
-      advanceStage: stage === 'final' ? '' : stage,
+      rendicionStage: stage,
       sourceRecordId: rep.id,
       isDemo: true,
       requesterUid: state.userUid || 'demo',
@@ -992,34 +1248,38 @@ export function bindExpenseDemoEvents(root, state, setState) {
       proyecto: rep.projectName,
       correoDestino: recipient,
       ccEmails: recipient,
-      asunto: `[PRUEBA DEMO] [${dispatchId}] Rendición de cuentas (${stageLabel}) - ${rep.workerName} - ${rep.projectName}`,
+      asunto: `[PRUEBA DEMO] [${dispatchId}] Rendición PDF (${stageLabel}) - ${rep.workerName} - ${rep.projectName}`,
       resumen: {
-        montoTotal: (rep.items || []).reduce((acc, it) => acc + (Number(it.amount) || 0), 0),
-        anticipoAplicado: rep.appliedFromWallet || 0,
+        rendicionNumber: rep.rendicionNumber || '',
+        workerRut: rep.workerRut || demo.workerRut || '',
+        workerRole: rep.workerRole || demo.workerRole || '',
+        periodFrom: rep.periodFrom || currentTodayDateKey(),
+        periodTo: rep.periodTo || currentTodayDateKey(),
+        submissionDate: rep.submissionDate || currentTodayDateKey(),
+        totalAmount: repTotal,
+        advanceAmount: effectiveAdvance,
+        differenceAmount: diffAmount,
+        differenceLabel: diffLabel,
+        itemCount: canonicalItems.length,
+        items: canonicalItems,
+        customMessage: `Etapa Demo ADM-PR-02: ${stageLabel} · ${pdfs.length} PDF(s) adjunto(s).`,
+        montoTotal: repTotal,
+        anticipoAplicado: effectiveAdvance,
         saldoRestanteBilletera: rep.remainingWalletBalance || 0,
         montoAReembolsar: rep.reimbursableDifference || 0,
-        cantidadDocumentos: (rep.items || []).length,
-        cantidadFotos: photoPayloads.length,
+        cantidadDocumentos: canonicalItems.length,
+        cantidadFotos: (demo.photos || []).length,
         etapa: stageLabel,
-        detalle: (rep.items || []).map((it) => ({
-          fecha: it.date,
-          tipoDoc: it.docType,
-          nroDoc: it.docNumber,
-          proveedor: it.vendor,
-          categoria: it.category,
-          descripcion: it.description,
-          monto: it.amount,
-        })),
         isDemo: true,
       },
-      excelFileName: `DEMO_${stage}_${defaultExpenseReportFileName(rep)}`,
-      excelBlob: bundle.blob,
-      fotos: photoPayloads,
+      pdfs,
+      fotos: [],
     });
 
     updateDemoState(state, setState, (d) => {
-      if (stage === 'finance') return markDemoReportSentToFinance(d, dispatchId);
       if (stage === 'accounting') return markDemoReportSentToAccounting(d, dispatchId);
+      if (stage === 'finance') return markDemoReportSentToFinance(d, dispatchId);
+      if (stage === 'archive') return markDemoReportSentToArchive(d, dispatchId);
       return {
         ...d,
         report: {
@@ -1033,7 +1293,7 @@ export function bindExpenseDemoEvents(root, state, setState) {
     if (isSimulatedOfflineMode() || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
       showToast(OFFLINE_SAVED_NOTICE);
     } else {
-      showToast(`Enviando rendición real ${dispatchId} (${photoPayloads.length} foto/s)…`);
+      showToast(`Enviando rendición ${dispatchId} (${pdfs.length} PDFs)…`);
       triggerQueue();
     }
   }
@@ -1087,7 +1347,7 @@ export function bindExpenseDemoEvents(root, state, setState) {
           showToast('Anticipo creado. Continúa en Paso 2 (Supervisor).');
         };
         if (act === 'adv-create-quick') return finish(buildSampleSignatureDataUrl(demo.workerName));
-        return openDemoSignatureModal('Firma Solicitante (Demo)', 'Dibuja la firma del trabajador para el anticipo.', demo.workerName, finish);
+        return openDemoSignatureModal('Firma Solicitante (Demo)', 'Dibuja la firma del trabajador para ADM-FO-06.', demo.workerName, finish);
       }
 
       if (act === 'adv-sup-approve' || act === 'adv-sup-quick') {
@@ -1117,12 +1377,30 @@ export function bindExpenseDemoEvents(root, state, setState) {
       if (act === 'adv-send-accounting') return sendDemoAdvanceEmail('accounting', demo);
       if (act === 'adv-skip-accounting-email') {
         updateDemoState(state, setState, (d) => markDemoAdvanceSentToAccounting(d, 'SKIP-EMAIL'));
-        return showToast('Correo omitido: avanzaste a Bandeja de Contabilidad (Paso 5)');
+        return showToast('Correo omitido: avanzaste a Contabilidad (Paso 5)');
       }
 
-      if (act === 'adv-acc-approve') {
+      if (act === 'adv-acc-quick') {
         updateDemoState(state, setState, (d) => accountingApproveAndCreditDemoAdvance(d));
-        return showToast(`Anticipo contabilizado: +${formatClpCurrency(demo.advance?.amount || 0)} en Billetera Demo`);
+        return showToast(`Anticipo abonado c/ comprobante demo: +${formatClpCurrency(demo.advance?.amount || 0)}`);
+      }
+      if (act === 'adv-acc-approve' && demo.advance) {
+        return openDemoTransferProofModal({
+          title: 'Comprobante de Abono Contabilidad (Demo)',
+          subtitle: 'Adjunta la imagen de transferencia bancaria para el PDF ADM-FO-06 y abonar la billetera.',
+          amount: demo.advance.amount,
+          defaultNote: `Transferencia anticipo ${demo.advance.projectName}`,
+          onConfirm: ({ dataUrl, dateIso, note }) => {
+            updateDemoState(state, setState, (d) =>
+              accountingApproveAndCreditDemoAdvance(d, {
+                transferReceiptDataUrl: dataUrl,
+                transferDateIso: dateIso,
+                transferNote: note,
+              })
+            );
+            showToast(`Anticipo contabilizado: +${formatClpCurrency(demo.advance.amount)} en Billetera Demo`);
+          },
+        });
       }
 
       if (act === 'adv-reject-sup' || act === 'adv-reject-fin' || act === 'adv-reject-acc') {
@@ -1137,12 +1415,12 @@ export function bindExpenseDemoEvents(root, state, setState) {
         );
       }
 
-      if (act === 'adv-download-excel' && demo.advance) {
-        const bundle = buildExpenseAdvanceExcelFile(demo.advance);
-        return downloadExpenseAdvanceExcelBlob(bundle.blob, `DEMO_${bundle.fileName}`);
+      if (act === 'adv-download-pdf' && demo.advance) {
+        const pdfBundle = await buildAnticipoFirmasPdfBlob({ advance: demo.advance, isDemo: true });
+        return shareOrDownloadPdfBundles([pdfBundle]);
       }
 
-      // --- BLOQUE B ---
+      // --- BLOQUE B (ADM-PR-02) ---
       if (act === 'rep-rewind') {
         updateDemoState(state, setState, (d) => rewindDemoReportStep(d));
         return showToast('Retrocediste 1 paso en Bloque B');
@@ -1171,64 +1449,164 @@ export function bindExpenseDemoEvents(root, state, setState) {
         return showToast('2 boletas + 2 fotos JPEG (0.72) cargadas');
       }
 
+      if (act === 'rep-autofill-photos' && demo.report) {
+        const items = demo.report.items || [];
+        const existing = [...(demo.photos || [])];
+        for (let i = existing.length; i < items.length; i++) {
+          const it = items[i];
+          existing.push(
+            await buildSampleReceiptPhotoJpeg({
+              itemNumber: i + 1,
+              vendor: it.vendor,
+              category: it.category,
+              amount: it.amount,
+              dateIso: it.date,
+              docNumber: it.docNumber,
+            })
+          );
+        }
+        updateDemoState(state, setState, (d) => ({ ...d, photos: existing }));
+        return showToast('Fotos faltantes generadas para cumplir requisito ADM-PR-02');
+      }
+
       if (act === 'rep-add-manual') {
         return openDemoRealisticItemModal(state, setState, null);
       }
 
       if (act === 'rep-submit-sign' || act === 'rep-submit-quick') {
+        const itemsCount = demo.report?.items?.length || 0;
+        const photosCount = demo.photos?.length || 0;
+        if (itemsCount === 0 || photosCount < itemsCount) {
+          return showToast('Adjunta al menos 1 fotografía por documento antes de enviar');
+        }
         const finish = (sigUrl) => {
           updateDemoState(state, setState, (d) => {
             const upserted = upsertDemoReport(d, { items: d.report?.items || [], workerSignatureDataUrl: sigUrl });
             return submitDemoReportForApproval(upserted);
           });
-          showToast('Rendición enviada a revisión del Supervisor (Paso 7)');
+          showToast('Rendición enviada a V°B° Supervisor (Paso 7)');
         };
         if (act === 'rep-submit-quick') return finish(buildSampleSignatureDataUrl(demo.workerName));
-        return openDemoSignatureModal('Firma Trabajador (Rendición)', 'Dibuja tu firma para la planilla de rendición.', demo.workerName, finish);
+        return openDemoSignatureModal('Firma Trabajador (Rendición)', 'Dibuja tu firma para ADM-FO-04 v02.', demo.workerName, finish);
       }
 
       if (act === 'rep-sup-approve' || act === 'rep-sup-quick') {
         const finish = (sigUrl) => {
           updateDemoState(state, setState, (d) => supervisorApproveDemoReport(d, { approverSignatureDataUrl: sigUrl }));
-          showToast('Supervisor aprobó (sin descontar aún). Sigue Finanzas.');
+          showToast('Supervisor V°B° firmado (sin descontar aún). Sigue Contabilidad.');
         };
         if (act === 'rep-sup-quick') return finish(buildSampleSignatureDataUrl('Supervisor Demo'));
-        return openDemoSignatureModal('Firma Supervisor (Rendición)', 'Dibuja la firma del supervisor.', 'Supervisor Demo', finish);
-      }
-
-      if (act === 'rep-send-finance') return sendDemoReportEmail('finance', demo);
-      if (act === 'rep-skip-finance-email') {
-        updateDemoState(state, setState, (d) => markDemoReportSentToFinance(d, 'SKIP-EMAIL'));
-        return showToast('Correo omitido: rendición pasada a Finanzas (Paso 8)');
-      }
-
-      if (act === 'rep-fin-approve' || act === 'rep-fin-quick') {
-        const finish = (sigUrl) => {
-          updateDemoState(state, setState, (d) => financeApproveDemoReport(d, { financeSignatureDataUrl: sigUrl }));
-          showToast('Finanzas firmó (3ª firma, sin descontar aún). Sigue Contabilidad.');
-        };
-        if (act === 'rep-fin-quick') return finish(buildSampleSignatureDataUrl('Jefa Finanzas Demo'));
-        return openDemoSignatureModal('Firma Jefa de Finanzas (Rendición)', 'Dibuja la firma de Finanzas.', 'Jefa Finanzas Demo', finish);
+        return openDemoSignatureModal('Firma Supervisor V°B°', 'Dibuja la firma del supervisor.', 'Supervisor Demo', finish);
       }
 
       if (act === 'rep-send-accounting') return sendDemoReportEmail('accounting', demo);
       if (act === 'rep-skip-accounting-email') {
         updateDemoState(state, setState, (d) => markDemoReportSentToAccounting(d, 'SKIP-EMAIL'));
-        return showToast('Correo omitido: rendición pasada a Contabilidad (Paso 9)');
+        return showToast('Correo omitido: pasó a Bandeja Contabilidad (Paso 8 · Etapa 5)');
       }
 
       if (act === 'rep-acc-approve') {
-        const next = updateDemoState(state, setState, (d) => accountingApproveAndDebitDemoReport(d));
+        const next = updateDemoState(state, setState, (d) => accountingApproveDemoReport(d));
         return showToast(
-          `Contabilidad aprobó: -${formatClpCurrency(next.report?.debitedAmount || 0)} descontado de tu Billetera Demo`
+          `Contabilidad Conforme · Asignado ${next.report?.rendicionNumber || 'DEMO-REN'} (sin descontar aún)`
         );
+      }
+
+      if (act === 'rep-send-finance') return sendDemoReportEmail('finance', demo);
+      if (act === 'rep-skip-finance-email') {
+        updateDemoState(state, setState, (d) => markDemoReportSentToFinance(d, 'SKIP-EMAIL'));
+        return showToast('Correo omitido: pasó a Jefa de Finanzas (Paso 9 · Etapa 6)');
+      }
+
+      if (act === 'rep-fin-quick-reimb' || act === 'rep-fin-approve-exact' || act === 'rep-fin-approve-keep' || act === 'rep-fin-approve-return') {
+        const choice = act === 'rep-fin-approve-return' ? 'DEVOLUCION' : 'MANTENER_EN_BILLETERA';
+        const sigUrl = buildSampleSignatureDataUrl('Jefa Finanzas Demo');
+        const next = updateDemoState(state, setState, (d) =>
+          financeApproveAndDebitDemoReport(d, {
+            financeSignatureDataUrl: sigUrl,
+            underSpendChoice: choice,
+          })
+        );
+        return showToast(
+          `Finanzas aprobó (-${formatClpCurrency(next.report?.debitedAmount || 0)}) · ${next.report?.settlementType || 'OK'}`
+        );
+      }
+
+      if (act === 'rep-fin-approve-reimb' && demo.report) {
+        const total = (demo.report.items || []).reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+        const diff = Math.max(0, total - (Number(demo.wallet?.balanceClp) || 0));
+        return openDemoTransferProofModal({
+          title: 'Comprobante Reembolso Finanzas (Demo)',
+          subtitle: 'Adjunta comprobante bancario del reembolso al trabajador para generar _reembolso.pdf y descontar billetera.',
+          amount: diff,
+          defaultNote: `Reembolso ${demo.report.rendicionNumber || demo.report.id}`,
+          onConfirm: ({ dataUrl, dateIso }) => {
+            openDemoSignatureModal('Firma Jefa Finanzas (Etapa 6)', 'Estampa la firma final de Finanzas.', 'Jefa Finanzas Demo', (sigUrl) => {
+              const next = updateDemoState(state, setState, (d) =>
+                financeApproveAndDebitDemoReport(d, {
+                  financeSignatureDataUrl: sigUrl,
+                  reimbursementReceiptDataUrl: dataUrl,
+                  reimbursementDateIso: dateIso,
+                })
+              );
+              showToast(`Finanzas aprobó con Reembolso (-${formatClpCurrency(next.report?.debitedAmount || 0)})`);
+            });
+          },
+        });
+      }
+
+      if (act === 'rep-worker-return-quick') {
+        updateDemoState(state, setState, (d) =>
+          submitDemoReturnProof(d, {
+            returnWorkerSignatureDataUrl: buildSampleSignatureDataUrl(demo.workerName),
+          })
+        );
+        return showToast('Devolución firmada + comprobante demo enviado a Finanzas');
+      }
+
+      if (act === 'rep-worker-return-proof' && demo.report) {
+        const retAmt = demo.report.returnRequestedAmount || demo.report.remainingWalletBalance || 0;
+        return openDemoTransferProofModal({
+          title: 'Comprobante Devolución Trabajador (Demo)',
+          subtitle: 'Adjunta comprobante de transferencia del saldo devuelto para generar _devolucion.pdf.',
+          amount: retAmt,
+          defaultNote: `Devolución saldo ${demo.report.rendicionNumber || ''}`,
+          onConfirm: ({ dataUrl, dateIso }) => {
+            openDemoSignatureModal('Firma Devolución Trabajador', 'Firma el formulario de devolución ADM-PR-02.', demo.workerName, (sigUrl) => {
+              updateDemoState(state, setState, (d) =>
+                submitDemoReturnProof(d, {
+                  returnWorkerSignatureDataUrl: sigUrl,
+                  returnReceiptDataUrl: dataUrl,
+                  returnDateIso: dateIso,
+                })
+              );
+              showToast('Devolución firmada y enviada a validación de Finanzas');
+            });
+          },
+        });
+      }
+
+      if (act === 'rep-fin-validate-return') {
+        updateDemoState(state, setState, (d) => financeValidateDemoReturn(d));
+        return showToast('Devolución validada por Finanzas. Listo para enviar a Archivo Contabilidad.');
+      }
+
+      if (act === 'rep-send-archive') return sendDemoReportEmail('archive', demo);
+      if (act === 'rep-skip-archive-email') {
+        updateDemoState(state, setState, (d) => markDemoReportSentToArchive(d, 'SKIP-EMAIL'));
+        return showToast('Correo omitido: en Bandeja Contabilidad Archivo (Paso 10 · Etapa 8)');
+      }
+
+      if (act === 'rep-acc-archive') {
+        updateDemoState(state, setState, (d) => accountingArchiveAndCloseDemoReport(d));
+        return showToast('✅ Rendición Archivada y Cerrada (Etapa 8 ADM-PR-02)');
       }
 
       if (act === 'rep-reject-sup' || act === 'rep-reject-fin' || act === 'rep-reject-acc') {
         const stage = act === 'rep-reject-acc' ? 'CONTABILIDAD' : act === 'rep-reject-fin' ? 'FINANZAS' : 'SUPERVISOR';
         return openDemoRejectionReasonModal(
           `Rechazar Rendición (${stage})`,
-          `Boleta ilegible o monto observado en ${stage}`,
+          `Boleta ilegible o DJ rechazada en ${stage}`,
           (comment) => {
             updateDemoState(state, setState, (d) => rejectDemoReportAtStage(d, { stage, comment }));
             showToast(`Rendición rechazada en ${stage} (sin descuento en billetera)`);
@@ -1240,19 +1618,12 @@ export function bindExpenseDemoEvents(root, state, setState) {
 
       if (act === 'rep-start-another') {
         updateDemoState(state, setState, (d) => startNewDemoReportKeepingWallet(d));
-        return showToast('Listo para crear una nueva rendición usando tu saldo remanente');
+        return showToast('Listo para nueva rendición usando el saldo remanente');
       }
 
-      if (act === 'rep-download-excel' && demo.report) {
-        const rep = demo.report;
-        const bundle = buildExpenseReportExcelFile(rep, {
-          signatureDataUrl: rep.workerSignatureDataUrl,
-          supervisorSignatureDataUrl: rep.approverSignatureDataUrl,
-          authorizationStatus: rep.authStatus,
-          authorizationDateIso: rep.resolvedDateIso || currentTodayDateKey(),
-          approverName: rep.approverName,
-        });
-        return downloadExpenseAdvanceExcelBlob(bundle.blob, `DEMO_${defaultExpenseReportFileName(rep)}`);
+      if (act === 'rep-download-pdf' && demo.report) {
+        const pdfs = await buildDemoReportPdfs(demo);
+        return shareOrDownloadPdfBundles(pdfs);
       }
     });
   });

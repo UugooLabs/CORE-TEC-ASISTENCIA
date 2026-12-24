@@ -4115,6 +4115,7 @@ export function normalizeWorkspaceExpenseSettings(raw = null) {
     expenseEnabledByUser: byUser,
     financeHeadEmail: normalizeEmail(src.financeHeadEmail || ''),
     accountingHeadEmail: normalizeEmail(src.accountingHeadEmail || ''),
+    ownerHeadEmail: normalizeEmail(src.ownerHeadEmail || ''),
     updatedByEmail: String(src.updatedByEmail || '').trim(),
   };
 }
@@ -4131,8 +4132,18 @@ export function isAccountingHeadUser(settings = null, userEmail = '') {
   return !!(clean && norm.accountingHeadEmail && clean === norm.accountingHeadEmail);
 }
 
+export function isOwnerHeadUser(settings = null, userEmail = '') {
+  const norm = normalizeWorkspaceExpenseSettings(settings);
+  const clean = normalizeEmail(userEmail);
+  return !!(clean && norm.ownerHeadEmail && clean === norm.ownerHeadEmail);
+}
+
 export function isSpecialExpenseTrayUser(settings = null, userEmail = '') {
-  return isFinanceHeadUser(settings, userEmail) || isAccountingHeadUser(settings, userEmail);
+  return (
+    isFinanceHeadUser(settings, userEmail) ||
+    isAccountingHeadUser(settings, userEmail) ||
+    isOwnerHeadUser(settings, userEmail)
+  );
 }
 
 export function isExpenseSectionVisibleForUser(settings = null, userEmail = '') {
@@ -4191,9 +4202,20 @@ export function normalizeUserExpenseProfile(raw = null) {
   };
 }
 
+export function isExpenseItemOutOfCycle(itemDate = '', periodFrom = '', periodTo = '') {
+  const d = sanitizeIsoDateKey(itemDate);
+  if (!d) return false;
+  const from = sanitizeIsoDateKey(periodFrom);
+  const to = sanitizeIsoDateKey(periodTo);
+  if (from && d < from) return true;
+  if (to && d > to) return true;
+  return false;
+}
+
 export function normalizeExpenseReportItem(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const amt = Number(src.amount);
+  const hasReceipt = src.hasReceipt !== false;
   return {
     id: String(src.id || '').trim().slice(0, 64) || `it_${Math.random().toString(36).slice(2, 10)}`,
     date: sanitizeIsoDateKey(src.date),
@@ -4203,7 +4225,8 @@ export function normalizeExpenseReportItem(raw = {}) {
     category: resolveExpenseCategory(src.category),
     description: String(src.description || '').trim().slice(0, 200),
     amount: Number.isFinite(amt) ? Math.max(0, Math.min(1_000_000_000, amt)) : 0,
-    hasReceipt: src.hasReceipt !== false,
+    hasReceipt,
+    isSwornDeclaration: Boolean(src.isSwornDeclaration) || !hasReceipt,
   };
 }
 
@@ -4239,8 +4262,39 @@ export function normalizeExpenseReport(raw = {}, docId = '') {
     sentAtMillis: Number(src.sentAtMillis) || 0,
     authorizationId: String(src.authorizationId || '').trim().slice(0, 128),
     approverEmail: normalizeEmail(src.approverEmail || ''),
+    rendicionNumber: String(src.rendicionNumber || '').trim().slice(0, 40),
     updatedAtMillis: Number(src.updatedAtMillis) || (src.updatedAt?.toMillis?.() ?? 0),
   };
+}
+
+export function formatRendicionNumber(year, sequence) {
+  const safeYear = Math.max(2024, Math.min(2100, Math.round(Number(year) || new Date().getFullYear())));
+  const safeSeq = Math.max(1, Math.round(Number(sequence) || 1));
+  return `REN-${safeYear}-${String(safeSeq).padStart(3, '0')}`;
+}
+
+export function formatDemoRendicionNumber(year, sequence) {
+  const safeYear = Math.max(2024, Math.min(2100, Math.round(Number(year) || new Date().getFullYear())));
+  const safeSeq = Math.max(1, Math.round(Number(sequence) || 1));
+  return `DEMO-REN-${safeYear}-${String(safeSeq).padStart(3, '0')}`;
+}
+
+export function resolveRendicionYearFromIso(isoDate = '', fallbackDate = new Date()) {
+  const clean = sanitizeIsoDateKey(isoDate);
+  if (clean.length >= 4) {
+    const parsed = Number(clean.slice(0, 4));
+    if (Number.isFinite(parsed) && parsed >= 2024 && parsed <= 2100) return parsed;
+  }
+  return fallbackDate.getFullYear();
+}
+
+function sanitizeDataImageUrl(raw, allowJpeg = true) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('data:image/png;base64,')) return s;
+  if (allowJpeg && s.startsWith('data:image/jpeg;base64,')) return s;
+  if (allowJpeg && s.startsWith('data:image/jpg;base64,')) return s;
+  return '';
 }
 
 export function normalizeExpenseAuthorization(raw = {}, docId = '') {
@@ -4249,7 +4303,7 @@ export function normalizeExpenseAuthorization(raw = {}, docId = '') {
   const status = ['PENDIENTE', 'APROBADA', 'OBSERVADA', 'RECHAZADA'].includes(statusRaw)
     ? statusRaw
     : 'PENDIENTE';
-  const sig = String(src.approverSignatureDataUrl || '').trim();
+  const sig = sanitizeDataImageUrl(src.approverSignatureDataUrl, false);
   const items = Array.isArray(src.items)
     ? src.items.slice(0, 200).map(normalizeExpenseReportItem)
     : [];
@@ -4257,6 +4311,55 @@ export function normalizeExpenseAuthorization(raw = {}, docId = '') {
   const totalAmount = Number.isFinite(totalNum)
     ? Math.max(0, Math.min(1_000_000_000, totalNum))
     : items.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+  const accStatusRaw = String(src.accountingStatus || '').trim().toUpperCase();
+  const accountingStatus = [
+    '',
+    'PENDIENTE_CONTABILIDAD',
+    'CONFORME_CONTABILIDAD',
+    'APROBADA_CONTABILIDAD',
+    'OBSERVADA_CONTABILIDAD',
+    'RECHAZADA_CONTABILIDAD',
+  ].includes(accStatusRaw)
+    ? accStatusRaw
+    : '';
+  const finStatusRaw = String(src.financeStatus || '').trim().toUpperCase();
+  const financeStatus = [
+    '',
+    'PENDIENTE_FINANZAS',
+    'APROBADA_FINANZAS',
+    'OBSERVADA_FINANZAS',
+    'RECHAZADA_FINANZAS',
+  ].includes(finStatusRaw)
+    ? finStatusRaw
+    : '';
+  const settTypeRaw = String(src.settlementType || '').trim().toUpperCase();
+  const settlementType = [
+    '',
+    'SIN_DIFERENCIA',
+    'REEMBOLSO',
+    'DEVOLUCION',
+    'MANTENER_EN_BILLETERA',
+  ].includes(settTypeRaw)
+    ? settTypeRaw
+    : '';
+  const retStatusRaw = String(src.returnStatus || '').trim().toUpperCase();
+  const returnStatus = [
+    '',
+    'PENDIENTE_TRABAJADOR',
+    'DEVOLUCION_ENVIADA',
+    'DEVOLUCION_VALIDADA',
+  ].includes(retStatusRaw)
+    ? retStatusRaw
+    : '';
+  const archiveRaw = String(src.accountingArchiveStatus || '').trim().toUpperCase();
+  const accountingArchiveStatus = [
+    '',
+    'PENDIENTE_ARCHIVO',
+    'ARCHIVADA_CERRADA',
+  ].includes(archiveRaw)
+    ? archiveRaw
+    : '';
+
   return {
     id: String(docId || src.id || '').trim(),
     reportId: String(src.reportId || '').trim().slice(0, 128),
@@ -4270,6 +4373,7 @@ export function normalizeExpenseAuthorization(raw = {}, docId = '') {
     periodTo: sanitizeIsoDateKey(src.periodTo),
     submissionDate: sanitizeIsoDateKey(src.submissionDate),
     totalAmount,
+    advanceAmountSnapshot: Math.max(0, Number(src.advanceAmountSnapshot ?? src.advanceAmount) || 0),
     itemCount: Number.isFinite(Number(src.itemCount)) ? Math.max(0, Math.round(Number(src.itemCount))) : items.length,
     items,
     approverEmail: normalizeEmail(src.approverEmail || ''),
@@ -4277,15 +4381,47 @@ export function normalizeExpenseAuthorization(raw = {}, docId = '') {
     approverName: String(src.approverName || '').trim().slice(0, 100),
     approverRole: String(src.approverRole || '').trim().slice(0, 80),
     status,
-    approverSignatureDataUrl: sig.startsWith('data:image/png;base64,') ? sig : '',
+    approverSignatureDataUrl: sig,
     resolvedDateIso: sanitizeIsoDateKey(src.resolvedDateIso),
     resolutionComment: String(src.resolutionComment || '').trim().slice(0, 400),
     requestedAtMillis: Number(src.requestedAtMillis) || 0,
     resolvedAtMillis: Number(src.resolvedAtMillis) || 0,
     walletDebited: !!src.walletDebited,
     debitedAmount: Math.max(0, Number(src.debitedAmount) || 0),
+    rendicionNumber: String(src.rendicionNumber || '').trim().slice(0, 40),
+    accountingStatus,
+    accountingHeadEmail: normalizeEmail(src.accountingHeadEmail || ''),
+    accountingHeadName: String(src.accountingHeadName || '').trim().slice(0, 100),
+    accountingResolvedDateIso: sanitizeIsoDateKey(src.accountingResolvedDateIso),
+    accountingComment: String(src.accountingComment || '').trim().slice(0, 400),
+    accountingApprovedAtMillis: Number(src.accountingApprovedAtMillis) || 0,
+    financeStatus,
+    financeHeadEmail: normalizeEmail(src.financeHeadEmail || ''),
+    financeHeadName: String(src.financeHeadName || '').trim().slice(0, 100),
+    financeSignatureDataUrl: sanitizeDataImageUrl(src.financeSignatureDataUrl, false),
+    financeResolvedDateIso: sanitizeIsoDateKey(src.financeResolvedDateIso),
+    financeComment: String(src.financeComment || '').trim().slice(0, 400),
+    financeApprovedAtMillis: Number(src.financeApprovedAtMillis) || 0,
+    settlementType,
+    settlementAmount: Math.max(0, Number(src.settlementAmount) || 0),
+    reimbursementReceiptDataUrl: sanitizeDataImageUrl(src.reimbursementReceiptDataUrl, true),
+    reimbursementAmount: Math.max(0, Number(src.reimbursementAmount) || 0),
+    reimbursementDateIso: sanitizeIsoDateKey(src.reimbursementDateIso),
+    returnStatus,
+    returnWorkerSignatureDataUrl: sanitizeDataImageUrl(src.returnWorkerSignatureDataUrl, false),
+    returnReceiptDataUrl: sanitizeDataImageUrl(src.returnReceiptDataUrl, true),
+    returnSubmittedAtMillis: Number(src.returnSubmittedAtMillis) || 0,
+    returnComment: String(src.returnComment || '').trim().slice(0, 400),
+    accountingArchiveStatus,
+    accountingArchivedAtMillis: Number(src.accountingArchivedAtMillis) || 0,
+    accountingArchiveComment: String(src.accountingArchiveComment || '').trim().slice(0, 400),
     updatedAtMillis: Number(src.updatedAtMillis) || (src.updatedAt?.toMillis?.() ?? 0),
   };
+}
+
+export function isAccountingConformingStatus(accountingStatus = '') {
+  const st = String(accountingStatus || '').trim().toUpperCase();
+  return st === 'CONFORME_CONTABILIDAD' || st === 'APROBADA_CONTABILIDAD';
 }
 
 export function resolveExpenseSuperiorCandidates({
@@ -4298,16 +4434,23 @@ export function resolveExpenseSuperiorCandidates({
   allProjects = [],
   workerProfiles = [],
   workspaceAdminsConfig = null,
+  expenseSettings = null,
 } = {}) {
   const selfEmail = normalizeEmail(currentUserEmail);
   const activeProjects = (allProjects || []).filter((p) => p && !p.deleted);
   const selfFicha = (workerProfiles || []).find((w) => normalizeEmail(w.email) === selfEmail) || null;
   const selectedProjRole = selectedProject ? roleForProject(selectedProject, selfEmail, currentUserUid) : null;
+  const normSettings = normalizeWorkspaceExpenseSettings(expenseSettings);
+  const ownerHeadEmail = normSettings.ownerHeadEmail;
+  const financeHeadEmail = normSettings.financeHeadEmail;
 
   let isWorkerOrWarehouse = false;
-  if (effectiveAdminTier) {
+  let isSupervisorRequester = effectiveRole === 'SUPERVISOR' || selectedProjRole === 'SUPERVISOR';
+  const isAdminRequester = Boolean(effectiveAdminTier) || effectiveRole === 'OWNER' || effectiveRole === 'ADMIN';
+  if (isAdminRequester) {
     isWorkerOrWarehouse = false;
-  } else if (effectiveRole === 'SUPERVISOR' || effectiveRole === 'OWNER' || effectiveRole === 'ADMIN') {
+    isSupervisorRequester = false;
+  } else if (isSupervisorRequester) {
     isWorkerOrWarehouse = false;
   } else if (effectiveRole === 'EDITOR' || effectiveRole === 'BODEGUERO' || isBodegueroEffective) {
     isWorkerOrWarehouse = true;
@@ -4370,24 +4513,31 @@ export function resolveExpenseSuperiorCandidates({
     }
   }
 
+  const operationsManagers = new Map(); // Non-corporate Admins = Encargado de Operaciones
   const adminCandidates = new Map();
   const putAdminCandidate = (email, tier) => {
     const em = normalizeEmail(email);
     if (!em.includes('@') || em === selfEmail) return;
     const roleLabel =
       tier === 'PLATINUM'
-        ? 'Administrativo Platinum'
+        ? 'Encargado Operaciones · Platinum'
         : tier === 'CORPORATE'
           ? 'Administrativo Corporativo'
-          : 'Administrativo Gold';
+          : 'Encargado Operaciones · Gold';
     const prev = adminCandidates.get(em);
     if (!prev || tier === 'PLATINUM') {
-      adminCandidates.set(em, {
+      const entry = {
         email: em,
         displayName: displayNameFor(em),
         roleLabel,
         isPrimarySupervisor: false,
-      });
+      };
+      adminCandidates.set(em, entry);
+      if (tier !== 'CORPORATE') {
+        operationsManagers.set(em, entry);
+      } else {
+        operationsManagers.delete(em);
+      }
     }
   };
 
@@ -4414,6 +4564,60 @@ export function resolveExpenseSuperiorCandidates({
   }
 
   const sortByName = (a, b) => a.displayName.localeCompare(b.displayName, 'es');
+
+  // Section 5 Rule: Jefe / Dueño -> Jefa de Finanzas
+  if (ownerHeadEmail && selfEmail === ownerHeadEmail) {
+    const ownerApprovers = [];
+    if (financeHeadEmail && financeHeadEmail !== selfEmail) {
+      ownerApprovers.push({
+        email: financeHeadEmail,
+        displayName: displayNameFor(financeHeadEmail),
+        roleLabel: 'Jefatura de Finanzas (Sección 5)',
+        isPrimarySupervisor: true,
+      });
+    }
+    for (const cand of adminCandidates.values()) {
+      if (cand.email !== financeHeadEmail) ownerApprovers.push(cand);
+    }
+    return {
+      candidates: ownerApprovers,
+      usedAdminFallback: false,
+      isWorkerOrWarehouse: false,
+    };
+  }
+
+  // Section 5 Rule: Encargado de Operaciones / Jefa de Finanzas / Admin -> Jefe / Dueño
+  if (isAdminRequester || (financeHeadEmail && selfEmail === financeHeadEmail)) {
+    const execApprovers = [];
+    if (ownerHeadEmail && ownerHeadEmail !== selfEmail) {
+      execApprovers.push({
+        email: ownerHeadEmail,
+        displayName: displayNameFor(ownerHeadEmail),
+        roleLabel: 'Jefe / Dueño (Sección 5)',
+        isPrimarySupervisor: true,
+      });
+    }
+    for (const cand of Array.from(adminCandidates.values()).sort(sortByName)) {
+      if (cand.email !== ownerHeadEmail) execApprovers.push(cand);
+    }
+    return {
+      candidates: execApprovers,
+      usedAdminFallback: execApprovers.length > 0 && !ownerHeadEmail,
+      isWorkerOrWarehouse: false,
+    };
+  }
+
+  // Section 5 Rule: Supervisor -> Encargado de Operaciones (non-Corporate Admins)
+  if (isSupervisorRequester) {
+    const opsList = Array.from(operationsManagers.values()).sort(sortByName);
+    const list = opsList.length > 0 ? opsList : Array.from(adminCandidates.values()).sort(sortByName);
+    return {
+      candidates: list,
+      usedAdminFallback: false,
+      isWorkerOrWarehouse: false,
+    };
+  }
+
   if (isWorkerOrWarehouse) {
     if (supervisorCandidates.size > 0) {
       return {
@@ -4422,15 +4626,19 @@ export function resolveExpenseSuperiorCandidates({
         isWorkerOrWarehouse: true,
       };
     }
+    const fallbackOps = Array.from(operationsManagers.values()).sort(sortByName);
     return {
-      candidates: Array.from(adminCandidates.values()).sort(sortByName),
+      candidates: fallbackOps.length > 0 ? fallbackOps : Array.from(adminCandidates.values()).sort(sortByName),
       usedAdminFallback: true,
       isWorkerOrWarehouse: true,
     };
   }
 
   const combined = new Map();
-  for (const [k, v] of adminCandidates.entries()) combined.set(k, v);
+  for (const [k, v] of operationsManagers.entries()) combined.set(k, v);
+  for (const [k, v] of adminCandidates.entries()) {
+    if (!combined.has(k)) combined.set(k, v);
+  }
   for (const [k, v] of supervisorCandidates.entries()) {
     if (!combined.has(k)) combined.set(k, v);
   }
@@ -4518,14 +4726,15 @@ export function computeExpenseReportTotals(report = {}) {
   };
 }
 
-export function buildExpenseReportEmailSubject(report = {}, subjectPrefix = 'Rendición de Gastos') {
+export function buildExpenseReportEmailSubject(report = {}, subjectPrefix = 'Rendición de Gastos', stageTag = '') {
   const prefix = String(subjectPrefix || '').trim() || 'Rendición de Gastos';
+  const renNum = String(report.rendicionNumber || '').trim();
   const worker = String(report.workerName || '').trim() || String(report.userEmail || '').split('@')[0];
   const proj = String(report.projectName || '').trim();
   const date =
     formatIsoDateToDashDdMmYyyy(report.submissionDate) ||
     formatIsoDateToDashDdMmYyyy(report.periodTo);
-  return [prefix, worker, proj, date].filter(Boolean).join(' · ');
+  return [stageTag ? `[${stageTag}]` : '', prefix, renNum, worker, proj, date].filter(Boolean).join(' · ');
 }
 
 export function buildExpenseReportEmailBody(report = {}) {
@@ -4533,10 +4742,11 @@ export function buildExpenseReportEmailBody(report = {}) {
   const lines = [
     'Estimados,',
     '',
-    'Adjunto la planilla Excel de Rendición de Gastos correspondiente al siguiente detalle:',
+    'Adjunto los documentos PDF oficiales ADM-FO-04 / ADM-PR-02 correspondientes al siguiente detalle:',
     '',
-    `• Trabajador: ${report.workerName || '—'}${report.workerRut ? ` (RUT ${report.workerRut})` : ''}`,
   ];
+  if (report.rendicionNumber) lines.push(`• N° de rendición: ${report.rendicionNumber}`);
+  lines.push(`• Trabajador: ${report.workerName || '—'}${report.workerRut ? ` (RUT ${report.workerRut})` : ''}`);
   if (report.workerRole) lines.push(`• Cargo: ${report.workerRole}`);
   if (report.projectName) lines.push(`• Proyecto / Centro de costo: ${report.projectName}`);
   const pFrom = formatIsoDateToDashDdMmYyyy(report.periodFrom);
@@ -4578,14 +4788,83 @@ export function isAdvanceRejectedStatus(status = '') {
   return String(status || '').startsWith('RECHAZADA_');
 }
 
+export function checkAdvanceEligibility({
+  userEmail = '',
+  userUid = '',
+  advances = [],
+  authorizations = [],
+  walletBalance = null,
+} = {}) {
+  const cleanEmail = normalizeEmail(userEmail);
+  const cleanUid = String(userUid || '').trim();
+  const mineAdv = (advances || []).filter((adv) => {
+    if (!adv) return false;
+    const matchUid = cleanUid && adv.requesterUid === cleanUid;
+    const matchEm = cleanEmail && normalizeEmail(adv.requesterEmail) === cleanEmail;
+    return matchUid || matchEm;
+  });
+  const mineAuth = deduplicateExpenseAuthorizations(authorizations).filter((auth) => {
+    if (!auth) return false;
+    const matchUid = cleanUid && auth.requesterUid === cleanUid;
+    const matchEm = cleanEmail && normalizeEmail(auth.requesterEmail) === cleanEmail;
+    return matchUid || matchEm;
+  });
+
+  const pendingReturns = mineAuth.filter(
+    (auth) => auth.settlementType === 'DEVOLUCION' && auth.returnStatus === 'PENDIENTE_TRABAJADOR'
+  );
+
+  const inTransitAdvances = mineAdv.filter(
+    (adv) => adv.status !== 'CONTABILIZADA_APROBADA' && !isAdvanceRejectedStatus(adv.status)
+  );
+  const creditedAdvances = mineAdv
+    .filter((adv) => adv.status === 'CONTABILIZADA_APROBADA')
+    .sort((a, b) => (Number(b.accountingApprovedAtMillis || b.requestedAtMillis) || 0) - (Number(a.accountingApprovedAtMillis || a.requestedAtMillis) || 0));
+
+  let unrendidoCreditedCount = 0;
+  if (walletBalance !== null && walletBalance !== undefined) {
+    let rem = Math.max(0, Number(walletBalance) || 0);
+    if (rem > 0) {
+      for (const adv of creditedAdvances) {
+        if (rem <= 0) break;
+        unrendidoCreditedCount += 1;
+        rem -= Math.max(0, Number(adv.amount) || 0);
+      }
+    }
+  } else {
+    const settledWithAdvanceCount = mineAuth.filter(
+      (auth) =>
+        (auth.financeStatus === 'APROBADA_FINANZAS' || auth.accountingArchiveStatus === 'ARCHIVADA_CERRADA') &&
+        (Number(auth.advanceAmountSnapshot) || 0) > 0
+    ).length;
+    unrendidoCreditedCount = Math.max(0, creditedAdvances.length - settledWithAdvanceCount);
+  }
+
+  const unsettledAdvanceCount = inTransitAdvances.length + unrendidoCreditedCount;
+  const reasons = [];
+  if (pendingReturns.length > 0) {
+    reasons.push(`Tienes ${pendingReturns.length} devolución(es) de saldo pendiente(s) por transferir a CORE-TEC.`);
+  }
+  if (unsettledAdvanceCount > 2) {
+    reasons.push(`Mantienes ${unsettledAdvanceCount} anticipos sin rendir (máximo permitido: 2 según Sección 12 ADM-PR-02).`);
+  }
+  return {
+    allowed: reasons.length === 0,
+    unsettledAdvanceCount,
+    pendingReturnCount: pendingReturns.length,
+    reasons,
+    reasonText: reasons.join(' '),
+  };
+}
+
 export function normalizeExpenseAdvance(raw = {}, docId = '') {
   const src = raw && typeof raw === 'object' ? raw : {};
   const validStatuses = Object.keys(EXPENSE_ADVANCE_STATUS_LABELS);
   const rawSt = String(src.status || 'PENDIENTE_SUPERVISOR').trim().toUpperCase();
   const status = validStatuses.includes(rawSt) ? rawSt : 'PENDIENTE_SUPERVISOR';
-  const reqSig = String(src.requesterSignatureDataUrl || '').trim();
-  const supSig = String(src.approverSignatureDataUrl || '').trim();
-  const finSig = String(src.financeSignatureDataUrl || '').trim();
+  const reqSig = sanitizeDataImageUrl(src.requesterSignatureDataUrl, false);
+  const supSig = sanitizeDataImageUrl(src.approverSignatureDataUrl, false);
+  const finSig = sanitizeDataImageUrl(src.financeSignatureDataUrl, false);
   const amtNum = Number(src.amount);
   const chainEmails = Array.isArray(src.chainEmails)
     ? Array.from(new Set(src.chainEmails.map((e) => normalizeEmail(e)).filter(Boolean))).slice(0, 20)
@@ -4606,12 +4885,12 @@ export function normalizeExpenseAdvance(raw = {}, docId = '') {
     amount: Number.isFinite(amtNum) ? Math.max(0, Math.min(1_000_000_000, amtNum)) : 0,
     reason: String(src.reason || '').trim().slice(0, 500),
     status,
-    requesterSignatureDataUrl: reqSig.startsWith('data:image/png;base64,') ? reqSig : '',
+    requesterSignatureDataUrl: reqSig,
     approverEmail: normalizeEmail(src.approverEmail || ''),
     approverUid: String(src.approverUid || '').trim(),
     approverName: String(src.approverName || '').trim().slice(0, 100),
     approverRole: String(src.approverRole || '').trim().slice(0, 80),
-    approverSignatureDataUrl: supSig.startsWith('data:image/png;base64,') ? supSig : '',
+    approverSignatureDataUrl: supSig,
     supervisorResolvedDateIso: sanitizeIsoDateKey(src.supervisorResolvedDateIso),
     supervisorComment: String(src.supervisorComment || '').trim().slice(0, 400),
     supervisorApprovedAtMillis: Number(src.supervisorApprovedAtMillis) || 0,
@@ -4619,7 +4898,7 @@ export function normalizeExpenseAdvance(raw = {}, docId = '') {
     sentToFinanceByEmail: normalizeEmail(src.sentToFinanceByEmail || ''),
     financeHeadEmail: normalizeEmail(src.financeHeadEmail || ''),
     financeHeadName: String(src.financeHeadName || '').trim().slice(0, 100),
-    financeSignatureDataUrl: finSig.startsWith('data:image/png;base64,') ? finSig : '',
+    financeSignatureDataUrl: finSig,
     financeResolvedDateIso: sanitizeIsoDateKey(src.financeResolvedDateIso),
     financeComment: String(src.financeComment || '').trim().slice(0, 400),
     financeApprovedAtMillis: Number(src.financeApprovedAtMillis) || 0,
@@ -4630,6 +4909,9 @@ export function normalizeExpenseAdvance(raw = {}, docId = '') {
     accountingResolvedDateIso: sanitizeIsoDateKey(src.accountingResolvedDateIso),
     accountingComment: String(src.accountingComment || '').trim().slice(0, 400),
     accountingApprovedAtMillis: Number(src.accountingApprovedAtMillis) || 0,
+    transferReceiptDataUrl: sanitizeDataImageUrl(src.transferReceiptDataUrl, true),
+    transferDateIso: sanitizeIsoDateKey(src.transferDateIso),
+    transferNote: String(src.transferNote || '').trim().slice(0, 300),
     rejectedByRole: String(src.rejectedByRole || '').trim(),
     rejectedByName: String(src.rejectedByName || '').trim().slice(0, 100),
     rejectionComment: String(src.rejectionComment || '').trim().slice(0, 400),
@@ -4712,7 +4994,7 @@ export function buildAdvanceToFinanceEmailBody(advance = {}) {
   const lines = [
     'Estimada Jefatura de Finanzas,',
     '',
-    'Adjunto planilla Excel de Solicitud de Anticipo con la firma del trabajador solicitante y autorización V°B° de su superior:',
+    'Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con la firma del trabajador solicitante y autorización V°B° de su superior:',
     '',
     `• Solicitante: ${advance.requesterName || advance.requesterEmail}${advance.requesterRut ? ` (RUT ${advance.requesterRut})` : ''}`,
   ];
@@ -4737,7 +5019,7 @@ export function buildAdvanceToAccountingEmailBody(advance = {}) {
   const lines = [
     'Estimada Jefatura de Contabilidad,',
     '',
-    'Adjunto planilla Excel de Solicitud de Anticipo con las 3 firmas aprobatorias (Trabajador, Supervisor y Jefatura de Finanzas):',
+    'Adjunto ficha PDF oficial ADM-FO-06 de Solicitud de Anticipo con las 3 firmas aprobatorias (Trabajador, Supervisor y Jefatura de Finanzas):',
     '',
     `• Solicitante: ${advance.requesterName || advance.requesterEmail}${advance.requesterRut ? ` (RUT ${advance.requesterRut})` : ''}`,
   ];
@@ -4747,7 +5029,7 @@ export function buildAdvanceToAccountingEmailBody(advance = {}) {
   lines.push(`• Supervisor: ${advance.approverName || advance.approverEmail} (${formatIsoDateToDashDdMmYyyy(advance.supervisorResolvedDateIso)})`);
   lines.push(`• Jefatura de Finanzas: ${advance.financeHeadName || advance.financeHeadEmail} (${formatIsoDateToDashDdMmYyyy(advance.financeResolvedDateIso)})`);
   lines.push('');
-  lines.push('Queda disponible en su bandeja de Contabilidad en Avance WTG para acreditar el saldo en la billetera del trabajador.');
+  lines.push('Queda disponible en su bandeja de Contabilidad en Avance WTG para adjuntar comprobante de transferencia y acreditar el saldo en la billetera del trabajador.');
   return lines.join('\n');
 }
 
@@ -4761,9 +5043,16 @@ export function countPendingExpenseTabBadges({
   if (!clean) return 0;
   const isFin = isFinanceHeadUser(settings, clean);
   const isAcc = isAccountingHeadUser(settings, clean);
-  const pendingAuths = deduplicateExpenseAuthorizations(authorizations).filter(
-    (a) => normalizeEmail(a.approverEmail) === clean && a.status === 'PENDIENTE'
-  ).length;
+  const dedupedAuths = deduplicateExpenseAuthorizations(authorizations);
+  const pendingAuths = dedupedAuths.filter((a) => {
+    const isSupPend = normalizeEmail(a.approverEmail) === clean && a.status === 'PENDIENTE';
+    const isAccStage5 = isAcc && a.status === 'APROBADA' && (!a.accountingStatus || a.accountingStatus === 'PENDIENTE_CONTABILIDAD');
+    const isAccArchive = isAcc && a.financeStatus === 'APROBADA_FINANZAS' && a.accountingArchiveStatus !== 'ARCHIVADA_CERRADA' && a.returnStatus !== 'PENDIENTE_TRABAJADOR';
+    const isFinStage6 = isFin && isAccountingConformingStatus(a.accountingStatus) && (!a.financeStatus || a.financeStatus === 'PENDIENTE_FINANZAS');
+    const isFinReturnVal = isFin && a.returnStatus === 'DEVOLUCION_ENVIADA';
+    const isWorkerReturn = normalizeEmail(a.requesterEmail) === clean && a.settlementType === 'DEVOLUCION' && a.returnStatus === 'PENDIENTE_TRABAJADOR';
+    return isSupPend || isAccStage5 || isAccArchive || isFinStage6 || isFinReturnVal || isWorkerReturn;
+  }).length;
   const pendingAdvances = (advances || []).filter((adv) => {
     const st = adv.status;
     const isSupAction =

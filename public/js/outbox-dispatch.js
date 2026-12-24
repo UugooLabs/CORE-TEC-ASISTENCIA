@@ -165,9 +165,126 @@ function blobToBase64(blob) {
   });
 }
 
+export function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    if (!blob) return resolve('');
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo adjunto.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function compressProofFileToDataUrl(
+  file,
+  { maxLongEdge = 1000, quality = 0.72, maxChars = 350000, itemNumber = 0 } = {}
+) {
+  if (!file) throw new Error('Archivo de comprobante inválido.');
+  let candidateQuality = quality;
+  let candidateEdge = maxLongEdge;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const compressed = await compressImageFileToJpeg(file, {
+      maxLongEdge: candidateEdge,
+      quality: candidateQuality,
+      itemNumber,
+    });
+    const dataUrl = await blobToDataUrl(compressed.blob);
+    if (dataUrl.length <= maxChars || attempt === 3) {
+      return {
+        dataUrl,
+        sizeBytes: compressed.sizeBytes,
+        width: compressed.width,
+        height: compressed.height,
+      };
+    }
+    candidateEdge = Math.round(candidateEdge * 0.78);
+    candidateQuality = Math.max(0.45, candidateQuality - 0.12);
+  }
+  return { dataUrl: '', sizeBytes: 0, width: 0, height: 0 };
+}
+
+export function stampCorrelativeCornerBadgeOnCanvas(ctx, width, height, itemNumber) {
+  if (!ctx) return null;
+  const safeNumber = Math.max(1, Math.min(999, Math.round(Number(itemNumber) || 1)));
+  const w = Math.max(1, Number(width) || 1);
+  const h = Math.max(1, Number(height) || 1);
+  const minDim = Math.min(w, h);
+  const label = `#${safeNumber}`;
+
+  // Scale font cleanly for portrait, landscape, square, panoramic, and small images
+  let fontPx = Math.round(minDim * 0.082);
+  fontPx = Math.max(16, Math.min(104, fontPx));
+  fontPx = Math.min(fontPx, Math.max(14, Math.floor(h * 0.28)), Math.max(14, Math.floor(w * 0.22)));
+
+  const measureForFont = (px) => {
+    ctx.font = `800 ${px}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
+    const tw = ctx.measureText(label).width || px * label.length * 0.62;
+    const pxPad = px * 0.52;
+    const pyPad = px * 0.28;
+    const m = Math.max(8, Math.min(40, Math.round(minDim * 0.03)));
+    return {
+      fontPx: px,
+      padX: pxPad,
+      padY: pyPad,
+      margin: Math.min(m, Math.floor(w * 0.06), Math.floor(h * 0.08)),
+      badgeW: tw + pxPad * 2,
+      badgeH: px * 1.15 + pyPad * 2,
+    };
+  };
+
+  let geom = measureForFont(fontPx);
+  if (geom.badgeW + geom.margin * 2 > w * 0.45 && fontPx > 14) {
+    const shrink = (w * 0.42) / Math.max(1, geom.badgeW);
+    geom = measureForFont(Math.max(12, Math.floor(fontPx * shrink)));
+  }
+
+  const left = Math.max(geom.margin, w - geom.margin - geom.badgeW);
+  const top = Math.max(geom.margin, Math.min(geom.margin, h - geom.badgeH - 4));
+  const radius = geom.badgeH * 0.32;
+
+  const drawRounded = (x, y, rw, rh, r) => {
+    const cr = Math.min(r, rw / 2, rh / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + cr, y);
+    ctx.lineTo(x + rw - cr, y);
+    ctx.quadraticCurveTo(x + rw, y, x + rw, y + cr);
+    ctx.lineTo(x + rw, y + rh - cr);
+    ctx.quadraticCurveTo(x + rw, y + rh, x + rw - cr, y + rh);
+    ctx.lineTo(x + cr, y + rh);
+    ctx.quadraticCurveTo(x, y + rh, x, y + rh - cr);
+    ctx.lineTo(x, y + cr);
+    ctx.quadraticCurveTo(x, y, x + cr, y);
+    ctx.closePath();
+  };
+
+  ctx.save();
+  const shadowOff = Math.max(2, geom.fontPx * 0.08);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.38)';
+  drawRounded(left + shadowOff, top + shadowOff, geom.badgeW, geom.badgeH, radius);
+  ctx.fill();
+
+  ctx.fillStyle = '#1B365D';
+  drawRounded(left, top, geom.badgeW, geom.badgeH, radius);
+  ctx.fill();
+
+  ctx.lineWidth = Math.max(2, geom.fontPx * 0.075);
+  ctx.strokeStyle = '#FFFFFF';
+  drawRounded(left, top, geom.badgeW, geom.badgeH, radius);
+  ctx.stroke();
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `800 ${geom.fontPx}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, left + geom.padX, top + geom.badgeH / 2 + geom.fontPx * 0.04);
+  ctx.restore();
+
+  return { label, left, top, width: geom.badgeW, height: geom.badgeH };
+}
+
 export async function compressImageFileToJpeg(
   file,
-  { maxWidth = 1200, maxHeight = 1600, quality = 0.72 } = {}
+  { maxLongEdge = 1600, maxWidth = 0, maxHeight = 0, quality = 0.72, itemNumber = 0 } = {}
 ) {
   if (!file) throw new Error('Archivo de imagen inválido.');
   if (typeof document === 'undefined') {
@@ -180,13 +297,21 @@ export async function compressImageFileToJpeg(
 
   if (typeof createImageBitmap === 'function') {
     try {
-      const bmp = await createImageBitmap(file);
+      const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
       imgW = bmp.width;
       imgH = bmp.height;
       drawFn = (ctx, w, h) => ctx.drawImage(bmp, 0, 0, w, h);
       cleanup = () => bmp.close?.();
     } catch {
-      drawFn = null;
+      try {
+        const bmp = await createImageBitmap(file);
+        imgW = bmp.width;
+        imgH = bmp.height;
+        drawFn = (ctx, w, h) => ctx.drawImage(bmp, 0, 0, w, h);
+        cleanup = () => bmp.close?.();
+      } catch {
+        drawFn = null;
+      }
     }
   }
   if (!drawFn) {
@@ -204,9 +329,14 @@ export async function compressImageFileToJpeg(
   }
 
   try {
-    const scale = Math.min(1, maxWidth / Math.max(1, imgW), maxHeight / Math.max(1, imgH));
-    const w = Math.max(160, Math.round(imgW * scale));
-    const h = Math.max(160, Math.round(imgH * scale));
+    const safeW = Math.max(1, imgW);
+    const safeH = Math.max(1, imgH);
+    const scale =
+      maxWidth > 0 && maxHeight > 0
+        ? Math.min(1, maxWidth / safeW, maxHeight / safeH)
+        : Math.min(1, maxLongEdge / Math.max(safeW, safeH));
+    const w = Math.max(1, Math.round(safeW * scale));
+    const h = Math.max(1, Math.round(safeH * scale));
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
@@ -214,6 +344,9 @@ export async function compressImageFileToJpeg(
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, w, h);
     drawFn(ctx, w, h);
+    if (Number(itemNumber) > 0) {
+      stampCorrelativeCornerBadgeOnCanvas(ctx, w, h, itemNumber);
+    }
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
     if (!blob) throw new Error('No se pudo comprimir la foto a JPEG.');
     return { blob, width: w, height: h, sizeBytes: blob.size };
@@ -240,6 +373,7 @@ export async function enqueueDispatchItem({
   idRendicion,
   docType = 'RENDICION',
   advanceStage = '',
+  rendicionStage = '',
   sourceRecordId = '',
   isDemo = false,
   requesterUid = '',
@@ -250,12 +384,20 @@ export async function enqueueDispatchItem({
   ccEmails = '',
   asunto = '',
   resumen = {},
-  excelFileName = 'Rendicion.xlsx',
+  pdfs = [],
+  excelFileName = '',
   excelBlob = null,
   fotos = [],
 } = {}) {
   const cleanId = String(idRendicion || '').trim() || generateUniqueDispatchId(docType);
   const nowMs = Date.now();
+  const normalizedPdfs = (Array.isArray(pdfs) ? pdfs : [])
+    .filter((p) => p && p.blob)
+    .map((p, idx) => ({
+      fileName: String(p.fileName || `Documento_${idx + 1}.pdf`).trim(),
+      blob: p.blob,
+      sizeBytes: Number(p.blob?.size) || 0,
+    }));
   const normalizedFotos = (Array.isArray(fotos) ? fotos : [])
     .filter((f) => f && f.blob)
     .map((f, idx) => ({
@@ -267,6 +409,7 @@ export async function enqueueDispatchItem({
     idRendicion: cleanId,
     docType: String(docType || 'RENDICION').toUpperCase() === 'ANTICIPO' ? 'ANTICIPO' : 'RENDICION',
     advanceStage: String(advanceStage || '').trim().toLowerCase(),
+    rendicionStage: String(rendicionStage || '').trim().toLowerCase(),
     sourceRecordId: String(sourceRecordId || '').trim(),
     isDemo: Boolean(isDemo) || cleanId.toUpperCase().startsWith('TEST-'),
     requesterUid: String(requesterUid || '').trim(),
@@ -277,7 +420,8 @@ export async function enqueueDispatchItem({
     ccEmails: String(ccEmails || '').trim(),
     asunto: String(asunto || '').trim(),
     resumen: resumen && typeof resumen === 'object' ? resumen : {},
-    excelFileName: String(excelFileName || 'Documento.xlsx').trim(),
+    pdfs: normalizedPdfs,
+    excelFileName: String(excelFileName || '').trim(),
     excelBlob,
     fotos: normalizedFotos,
     estado: 'EN_COLA',
@@ -351,47 +495,106 @@ export async function procesarColaPendiente({
       onStateChange?.(await idbGetAllOutboxItems());
 
       try {
+        const pdfsArr = Array.isArray(item.pdfs) ? item.pdfs.filter((p) => p && p.blob) : [];
+        const pdfSize = pdfsArr.reduce((acc, p) => acc + (Number(p?.blob?.size) || 0), 0);
         const excelSize = Number(item.excelBlob?.size) || 0;
         const fotosArr = Array.isArray(item.fotos) ? item.fotos : [];
         const photosSize = fotosArr.reduce((acc, f) => acc + (Number(f?.blob?.size) || 0), 0);
-        const totalRawBytes = excelSize + photosSize;
+        const totalRawBytes = pdfSize + excelSize + photosSize;
         const useStorage = shouldUseStorageFallback(totalRawBytes);
 
+        let pdfDescriptors = [];
         let excelDescriptor = null;
-        const fotoDescriptors = [];
+        let fotoDescriptors = [];
 
-        if (useStorage && typeof uploadBlob === 'function') {
-          const uploadedExcel = await uploadBlob(
-            uid,
-            item.idRendicion,
-            item.excelFileName,
-            item.excelBlob
-          );
-          excelDescriptor = uploadedExcel;
-          for (const f of fotosArr) {
-            const uploadedPhoto = await uploadBlob(
-              uid,
-              item.idRendicion,
-              f.fileName,
-              f.blob
-            );
-            fotoDescriptors.push(uploadedPhoto);
+        const buildInlineDescriptors = async () => {
+          const inlinePdfs = [];
+          let inlineExcel = null;
+          const inlineFotos = [];
+          for (const p of pdfsArr) {
+            const b64 = await blobToBase64(p.blob);
+            inlinePdfs.push({
+              fileName: p.fileName,
+              contentBase64: b64,
+              sizeBytes: Number(p.blob?.size) || 0,
+            });
           }
-        } else {
-          const excelB64 = await blobToBase64(item.excelBlob);
-          excelDescriptor = {
-            fileName: item.excelFileName,
-            contentBase64: excelB64,
-            sizeBytes: excelSize,
-          };
+          if (item.excelBlob && item.excelFileName) {
+            const excelB64 = await blobToBase64(item.excelBlob);
+            inlineExcel = {
+              fileName: item.excelFileName,
+              contentBase64: excelB64,
+              sizeBytes: excelSize,
+            };
+          }
           for (const f of fotosArr) {
             const b64 = await blobToBase64(f.blob);
-            fotoDescriptors.push({
+            inlineFotos.push({
               fileName: f.fileName,
               contentBase64: b64,
               sizeBytes: Number(f.blob?.size) || 0,
             });
           }
+          return { inlinePdfs, inlineExcel, inlineFotos };
+        };
+
+        if (useStorage && typeof uploadBlob === 'function') {
+          try {
+            for (const p of pdfsArr) {
+              const pSize = Number(p.blob?.size) || 0;
+              const keepDirect = !/_documentos\.pdf$/i.test(p.fileName) && pSize < 1200000;
+              if (keepDirect) {
+                pdfDescriptors.push({
+                  fileName: p.fileName,
+                  contentBase64: await blobToBase64(p.blob),
+                  sizeBytes: pSize,
+                });
+              } else {
+                pdfDescriptors.push(await uploadBlob(uid, item.idRendicion, p.fileName, p.blob));
+              }
+            }
+            if (item.excelBlob && item.excelFileName) {
+              excelDescriptor = await uploadBlob(
+                uid,
+                item.idRendicion,
+                item.excelFileName,
+                item.excelBlob
+              );
+            }
+            for (const f of fotosArr) {
+              const uploadedPhoto = await uploadBlob(
+                uid,
+                item.idRendicion,
+                f.fileName,
+                f.blob
+              );
+              fotoDescriptors.push(uploadedPhoto);
+            }
+          } catch (storageErr) {
+            const errCode = String(storageErr?.code || '').toLowerCase();
+            const errMsg = String(storageErr?.message || '');
+            const is404 =
+              errCode.includes('bucket-not-found') ||
+              errCode.includes('unknown') ||
+              /404|not\s*found|does\s*not\s*exist/i.test(errMsg);
+            if (is404 && totalRawBytes <= 3_000_000) {
+              const fallback = await buildInlineDescriptors();
+              pdfDescriptors = fallback.inlinePdfs;
+              excelDescriptor = fallback.inlineExcel;
+              fotoDescriptors = fallback.inlineFotos;
+            } else if (is404) {
+              throw new Error(
+                `Firebase Storage no está activado en Firebase Console (HTTP 404) y los PDFs pesan ${Math.round(totalRawBytes / 1024)} KB (supera 3 MB). Activa Storage en Firebase o reduce las fotos.`
+              );
+            } else {
+              throw storageErr;
+            }
+          }
+        } else {
+          const inline = await buildInlineDescriptors();
+          pdfDescriptors = inline.inlinePdfs;
+          excelDescriptor = inline.inlineExcel;
+          fotoDescriptors = inline.inlineFotos;
         }
 
         const resp = await fetch(endpointUrl, {
@@ -404,6 +607,7 @@ export async function procesarColaPendiente({
             idRendicion: item.idRendicion,
             docType: item.docType,
             advanceStage: item.advanceStage || '',
+            rendicionStage: item.rendicionStage || '',
             sourceRecordId: item.sourceRecordId || '',
             isDemo: Boolean(item.isDemo) || String(item.idRendicion || '').toUpperCase().startsWith('TEST-'),
             nombreTrabajador: item.nombreTrabajador,
@@ -413,7 +617,8 @@ export async function procesarColaPendiente({
             ccEmails: item.ccEmails || '',
             asunto: item.asunto || '',
             resumen: item.resumen || {},
-            excel: excelDescriptor,
+            pdfs: pdfDescriptors,
+            ...(excelDescriptor ? { excel: excelDescriptor } : {}),
             fotos: fotoDescriptors,
           }),
         });

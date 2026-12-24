@@ -604,8 +604,7 @@ service cloud.firestore {
     }
 
     function isProjectSupervisor(data) {
-      return hasVerifiedEmail() &&
-             ('supervisorEmails' in data) &&
+      return ('supervisorEmails' in data) &&
              data.supervisorEmails is list &&
              userEmail() in data.supervisorEmails;
     }
@@ -646,7 +645,7 @@ service cloud.firestore {
     match /projects/{projectId} {
       allow get: if isValidId(projectId) && (
         (resource == null && hasVerifiedEmail()) ||
-        (resource != null && (isProjectMember(existing()) || canManageCentralWarehouse()))
+        (resource != null && (isProjectMember(existing()) || (hasVerifiedEmail() && canManageCentralWarehouse())))
       );
       allow list: if hasVerifiedEmail() && (userEmail() in existing().memberEmails || canManageCentralWarehouse());
 
@@ -761,9 +760,7 @@ service cloud.firestore {
                            isValidTimestamp(incoming().updatedAt) &&
                            existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
                            existsAfter(/databases/$(database)/documents/projects/$(projectId)/tasks/$(taskId)) &&
-                           !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
-                           isProjectEditor(getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
-                           incoming().ownerId == getAfter(/databases/$(database)/documents/projects/$(projectId)).data.ownerId &&
+                           canCreateVoiceNoteForProj(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
                            userEmail() in incoming().memberEmails;
 
           allow update: if isValidId(projectId) &&
@@ -1047,7 +1044,7 @@ service cloud.firestore {
 
       match /consumableLists/{listId} {
         allow get: if isValidId(projectId) && isValidId(listId) && (
-          (resource != null && (isProjectMember(existing()) || canManageCentralWarehouse())) ||
+          (resource != null && (isProjectMember(existing()) || (hasVerifiedEmail() && canManageCentralWarehouse()))) ||
           (resource == null && hasVerifiedEmail() && (
             canManageCentralWarehouse() ||
             (exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
@@ -1066,8 +1063,7 @@ service cloud.firestore {
                          isValidTimestamp(incoming().createdAt) &&
                          isValidTimestamp(incoming().updatedAt) &&
                          existsAfter(/databases/$(database)/documents/projects/$(projectId)) &&
-                         !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(projectId)).data) &&
-                         !isProjectBodegueroOnly(getAfter(/databases/$(database)/documents/projects/$(projectId)).data, userEmail()) &&
+                         canManageConsumablesInProj(getAfter(/databases/$(database)/documents/projects/$(projectId)).data, userEmail()) &&
                          matchesParentEditor(incoming(), getAfter(/databases/$(database)/documents/projects/$(projectId)).data);
 
         allow update: if isValidId(projectId) &&
@@ -1085,8 +1081,7 @@ service cloud.firestore {
                              isProjectEditor(resource.data) &&
                              !isProjectBodegueroOnly(resource.data, userEmail()) &&
                              exists(/databases/$(database)/documents/projects/$(projectId)) &&
-                             !isProjectCorporateAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data) &&
-                             !isProjectBodegueroOnly(get(/databases/$(database)/documents/projects/$(projectId)).data, userEmail()) &&
+                             canManageConsumablesInProj(get(/databases/$(database)/documents/projects/$(projectId)).data, userEmail()) &&
                              (request.resource.data.deleted == resource.data.deleted || isProjectAdmin(resource.data) || resource.data.createdByEmail == userEmail())
                            ) ||
                            (
@@ -1099,15 +1094,12 @@ service cloud.firestore {
         allow delete: if isValidId(projectId) &&
                          isValidId(listId) &&
                          (isProjectAdmin(existing()) || (hasVerifiedEmail() && existing().createdByEmail == userEmail())) &&
-                         (!exists(/databases/$(database)/documents/projects/$(projectId)) || (
-                           !isProjectCorporateAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data) &&
-                           !isProjectBodegueroOnly(get(/databases/$(database)/documents/projects/$(projectId)).data, userEmail())
-                         ));
+                         (!exists(/databases/$(database)/documents/projects/$(projectId)) || canManageConsumablesInProj(get(/databases/$(database)/documents/projects/$(projectId)).data, userEmail()));
       }
 
       match /projectInventory/{itemId} {
         allow get: if isValidId(projectId) && isValidId(itemId) && (
-          canManageCentralWarehouse() ||
+          (hasVerifiedEmail() && canManageCentralWarehouse()) ||
           (resource != null && isProjectMember(existing())) ||
           (resource == null && hasVerifiedEmail() && exists(/databases/$(database)/documents/projects/$(projectId)) && isProjectMember(get(/databases/$(database)/documents/projects/$(projectId)).data))
         );
@@ -1195,9 +1187,7 @@ service cloud.firestore {
 
     // Admin-managed Worker Profile Fichas coupled to verified Google emails
     match /workerProfiles/{profileId} {
-      allow get: if hasVerifiedEmail() && isValidId(profileId);
-
-      allow list: if hasVerifiedEmail();
+      allow get, list: if hasVerifiedEmail();
 
       allow create: if hasVerifiedEmail() &&
                        isValidId(profileId) &&
@@ -1324,21 +1314,20 @@ service cloud.firestore {
       return (fieldName in d) && d[fieldName] is list && em in d[fieldName];
     }
 
+    function isWorkspaceApproverInDoc(d, em) {
+      return hasEmailInAdminList(d, 'approverEmails', em) ||
+             hasEmailInAdminList(d, 'platinumEmails', em);
+    }
+
     function isWorkspaceApproverAdmin() {
       let path = /databases/$(database)/documents/workspaceConfig/admins;
-      let em = userEmail();
-      return hasVerifiedEmail() &&
-             exists(path) &&
-             (
-               hasEmailInAdminList(get(path).data, 'approverEmails', em) ||
-               hasEmailInAdminList(get(path).data, 'platinumEmails', em)
-             );
+      return exists(path) &&
+             isWorkspaceApproverInDoc(get(path).data, userEmail());
     }
 
     function isWorkspacePlatinumAdmin() {
       let path = /databases/$(database)/documents/workspaceConfig/admins;
-      return hasVerifiedEmail() &&
-             exists(path) &&
+      return exists(path) &&
              hasEmailInAdminList(get(path).data, 'platinumEmails', userEmail());
     }
 
@@ -1357,8 +1346,7 @@ service cloud.firestore {
 
     function canManageCentralWarehouse() {
       let path = /databases/$(database)/documents/workspaceConfig/admins;
-      return hasVerifiedEmail() &&
-             exists(path) &&
+      return exists(path) &&
              canManageWarehouseInDoc(get(path), userEmail());
     }
 
@@ -1401,18 +1389,8 @@ service cloud.firestore {
 
     function isStandaloneAdmin(data) {
       let em = userEmail();
-      return hasVerifiedEmail() && (
-        (('adminEmails' in data) && data.adminEmails is list && em in data.adminEmails) ||
-        isWorkspaceApproverAdmin()
-      );
-    }
-
-    function isStandaloneApproverAdmin(data) {
-      let em = userEmail();
-      return hasVerifiedEmail() && (
-        isStandaloneDocApproverNotCorp(data, em) ||
-        isWorkspaceApproverAdmin()
-      );
+      return (('adminEmails' in data) && data.adminEmails is list && em in data.adminEmails) ||
+             isWorkspaceApproverAdmin();
     }
 
     function isStandaloneAttendanceApproverForEmail(data, em) {
@@ -1422,7 +1400,26 @@ service cloud.firestore {
     }
 
     function isStandaloneAttendanceApprover(data) {
-      return hasVerifiedEmail() && isStandaloneAttendanceApproverForEmail(data, userEmail());
+      return isStandaloneAttendanceApproverForEmail(data, userEmail());
+    }
+
+    function canCreateVoiceNoteForProj(inc, proj) {
+      return !isProjectCorporateAdmin(proj) &&
+             isProjectEditor(proj) &&
+             inc.ownerId == proj.ownerId;
+    }
+
+    function canManageConsumablesInProj(proj, em) {
+      return !isProjectCorporateAdmin(proj) &&
+             !isProjectBodegueroOnly(proj, em);
+    }
+
+    function canEditInventoryRequestInProj(proj) {
+      return isProjectEditor(proj) && !isProjectCorporateAdmin(proj);
+    }
+
+    function isProjectNonCorpAdmin(proj) {
+      return isProjectAdmin(proj) && !isProjectCorporateAdmin(proj);
     }
 
     function isValidTelegramDaily(data) {
@@ -1469,16 +1466,18 @@ service cloud.firestore {
              (!('expenseEnabledByUser' in data) || (data.expenseEnabledByUser is map && data.expenseEnabledByUser.size() <= 200)) &&
              (!('financeHeadEmail' in data) || (data.financeHeadEmail is string && data.financeHeadEmail.size() <= 120)) &&
              (!('accountingHeadEmail' in data) || (data.accountingHeadEmail is string && data.accountingHeadEmail.size() <= 120)) &&
+             (!('ownerHeadEmail' in data) || (data.ownerHeadEmail is string && data.ownerHeadEmail.size() <= 120)) &&
              (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120));
     }
 
     function isExpenseConfigRole(fieldName) {
       let path = /databases/$(database)/documents/workspaceConfig/expenseSettings;
-      return hasVerifiedEmail() &&
-             exists(path) &&
-             get(path).data.get(fieldName, '') is string &&
-             get(path).data.get(fieldName, '') != '' &&
-             get(path).data.get(fieldName, '').lower() == userEmail();
+      return exists(path) &&
+             isExpenseConfigEmailMatch(get(path).data.get(fieldName, ''), userEmail());
+    }
+
+    function isExpenseConfigEmailMatch(val, em) {
+      return val is string && val != '' && val.lower() == em;
     }
 
     function isFinanceHead() {
@@ -1489,147 +1488,99 @@ service cloud.firestore {
       return isExpenseConfigRole('accountingHeadEmail');
     }
 
+    function isFinanceOrAccountingHead() {
+      let path = /databases/$(database)/documents/workspaceConfig/expenseSettings;
+      let cfg = get(path).data;
+      let em = userEmail();
+      return exists(path) && (
+        isExpenseConfigEmailMatch(cfg.get('financeHeadEmail', ''), em) ||
+        isExpenseConfigEmailMatch(cfg.get('accountingHeadEmail', ''), em)
+      );
+    }
+
+    function isAccountingOrPlatinum() {
+      return isAccountingHead() || isWorkspacePlatinumAdmin();
+    }
+
+    function isOptStr(d, k, maxLen) {
+      return !(k in d) || (d[k] is string && d[k].size() <= maxLen);
+    }
+
+    function isOptNonNegInt(d, k) {
+      return !(k in d) || (d[k] is int && d[k] >= 0);
+    }
+
     // Shared Workspace Config (Schedules, Activity Codes, Daily Telegram Dispatch, App Release, Expense Settings & Approver Admins)
     match /workspaceConfig/{configId} {
       allow get: if hasVerifiedEmail() && isValidId(configId);
 
-      allow create: if hasVerifiedEmail() &&
-                       incoming().ownerId == request.auth.uid &&
-                       isValidTimestamp(incoming().createdAt) &&
-                       isValidTimestamp(incoming().updatedAt) &&
-                       existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
-                       (
-                         (
-                           isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
-                           !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data)
-                         ) ||
-                         (
-                           configId == 'attendanceSettings' &&
-                           isWorkspaceApproverAdmin()
-                         ) ||
-                         (
-                           configId == 'expenseSettings' &&
-                           isWorkspacePlatinumAdmin()
-                         )
-                       ) &&
-                       (
-                         (
-                           configId == 'schedules' &&
-                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'oficinaPolicy', 'bodegaPolicy', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceSchedules(incoming())
-                         ) ||
-                         (
-                           configId == 'codes' &&
-                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'activityCodes', 'customActivities', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceCodes(incoming())
-                         ) ||
-                         (
-                           configId == 'telegramDaily' &&
-                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'sentByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidTelegramDaily(incoming())
-                         ) ||
-                         (
-                           configId == 'admins' &&
-                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'approverEmails', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'approverEmails', 'platinumEmails', 'bodegueroEmails', 'disabledAttendanceApproverEmails', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceAdmins(incoming())
-                         ) ||
-                         (
-                           configId == 'appRelease' &&
-                           isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
-                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'notificationsEnabled', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidAppRelease(incoming())
-                         ) ||
-                         (
-                           configId == 'attendanceSettings' &&
-                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'showOficina', 'userSettings', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceAttendanceSettings(incoming())
-                         ) ||
-                         (
-                           configId == 'expenseSettings' &&
-                           (
-                             isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) ||
-                             isWorkspacePlatinumAdmin()
-                           ) &&
-                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'defaultRecipientEmail', 'defaultCcEmails', 'defaultSubjectPrefix', 'showDocNumberInForm', 'expenseSectionEnabled', 'expenseEnabledByUser', 'financeHeadEmail', 'accountingHeadEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceExpenseSettings(incoming())
-                         )
-                       );
-
-      allow update: if hasVerifiedEmail() &&
-                       incoming().ownerId == existing().ownerId &&
-                       incoming().createdAt == existing().createdAt &&
-                       isValidTimestamp(incoming().updatedAt) &&
-                       existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
-                       (
-                         (
-                           isProjectAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
-                           !isProjectCorporateAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data)
-                         ) ||
-                         (
-                           configId == 'attendanceSettings' &&
-                           isWorkspaceApproverAdmin()
-                         ) ||
-                         (
-                           configId == 'expenseSettings' &&
-                           isWorkspacePlatinumAdmin()
-                         )
-                       ) &&
-                       (
-                         (
-                           configId == 'schedules' &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'oficinaPolicy', 'bodegaPolicy', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceSchedules(incoming())
-                         ) ||
-                         (
-                           configId == 'codes' &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'activityCodes', 'customActivities', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceCodes(incoming())
-                         ) ||
-                         (
-                           configId == 'telegramDaily' &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'sentByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidTelegramDaily(incoming())
-                         ) ||
-                         (
-                           configId == 'admins' &&
-                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'approverEmails', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'approverEmails', 'platinumEmails', 'bodegueroEmails', 'disabledAttendanceApproverEmails', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceAdmins(incoming()) &&
-                           (
-                             incoming().get('disabledAttendanceApproverEmails', []) == existing().get('disabledAttendanceApproverEmails', []) ||
-                             isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) ||
-                             isWorkspacePlatinumAdmin()
-                           )
-                         ) ||
-                         (
-                           configId == 'appRelease' &&
-                           isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
-                           incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'notificationsEnabled', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidAppRelease(incoming())
-                         ) ||
-                         (
-                           configId == 'attendanceSettings' &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'showOficina', 'userSettings', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceAttendanceSettings(incoming())
-                         ) ||
-                         (
-                           configId == 'expenseSettings' &&
-                           (
-                             isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) ||
-                             isWorkspacePlatinumAdmin()
-                           ) &&
-                           incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'defaultRecipientEmail', 'defaultCcEmails', 'defaultSubjectPrefix', 'showDocNumberInForm', 'expenseSectionEnabled', 'expenseEnabledByUser', 'financeHeadEmail', 'accountingHeadEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                           isValidWorkspaceExpenseSettings(incoming())
-                         )
-                       );
+      allow create, update: if hasVerifiedEmail() &&
+                               (
+                                 (resource == null && incoming().ownerId == request.auth.uid && isValidTimestamp(incoming().createdAt)) ||
+                                 (resource != null && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt)
+                               ) &&
+                               isValidTimestamp(incoming().updatedAt) &&
+                               existsAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)) &&
+                               (
+                                 isProjectNonCorpAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) ||
+                                 (configId == 'attendanceSettings' && isWorkspaceApproverAdmin()) ||
+                                 (configId == 'expenseSettings' && isWorkspacePlatinumAdmin())
+                               ) &&
+                               (
+                                 (
+                                   configId == 'schedules' &&
+                                   (resource != null || incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt'])) &&
+                                   incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'oficinaPolicy', 'bodegaPolicy', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                                   isValidWorkspaceSchedules(incoming())
+                                 ) ||
+                                 (
+                                   configId == 'codes' &&
+                                   (resource != null || incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt'])) &&
+                                   incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'activityCodes', 'customActivities', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                                   isValidWorkspaceCodes(incoming())
+                                 ) ||
+                                 (
+                                   configId == 'telegramDaily' &&
+                                   (resource != null || incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'createdAt', 'updatedAt'])) &&
+                                   incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'lastSentDateKey', 'sentAtMillis', 'sentByEmail', 'createdAt', 'updatedAt']) &&
+                                   isValidTelegramDaily(incoming())
+                                 ) ||
+                                 (
+                                   configId == 'admins' &&
+                                   incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'approverEmails', 'createdAt', 'updatedAt']) &&
+                                   incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'approverEmails', 'platinumEmails', 'bodegueroEmails', 'disabledAttendanceApproverEmails', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                                   isValidWorkspaceAdmins(incoming()) &&
+                                   (
+                                     resource == null ||
+                                     incoming().get('disabledAttendanceApproverEmails', []) == existing().get('disabledAttendanceApproverEmails', []) ||
+                                     isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) ||
+                                     isWorkspacePlatinumAdmin()
+                                   )
+                                 ) ||
+                                 (
+                                   configId == 'appRelease' &&
+                                   isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) &&
+                                   incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
+                                   incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'latestVersionCode', 'latestVersionName', 'apkDownloadUrl', 'releaseNotes', 'mandatory', 'notificationsEnabled', 'publishedAtMillis', 'publishedByEmail', 'createdAt', 'updatedAt']) &&
+                                   isValidAppRelease(incoming())
+                                 ) ||
+                                 (
+                                   configId == 'attendanceSettings' &&
+                                   (resource != null || incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt'])) &&
+                                   incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'showViaje', 'showCongreso', 'showCurso', 'showOficina', 'userSettings', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                                   isValidWorkspaceAttendanceSettings(incoming())
+                                 ) ||
+                                 (
+                                   configId == 'expenseSettings' &&
+                                   (
+                                     isProjectPlatinumAdmin(getAfter(/databases/$(database)/documents/projects/$(incoming().sourceProjectId)).data) ||
+                                     isWorkspacePlatinumAdmin()
+                                   ) &&
+                                   (resource != null || incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'createdAt', 'updatedAt'])) &&
+                                   incoming().keys().hasOnly(['ownerId', 'sourceProjectId', 'defaultRecipientEmail', 'defaultCcEmails', 'defaultSubjectPrefix', 'showDocNumberInForm', 'expenseSectionEnabled', 'expenseEnabledByUser', 'financeHeadEmail', 'accountingHeadEmail', 'ownerHeadEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                                   isValidWorkspaceExpenseSettings(incoming())
+                                 )
+                               );
     }
 
     function isValidInventoryUnit(unit) {
@@ -1740,35 +1691,35 @@ service cloud.firestore {
     }
 
     match /consumableTemplates/{templateId} {
-      allow get: if hasVerifiedEmail() && isValidId(templateId);
-      allow list: if hasVerifiedEmail();
+      allow get, list: if hasVerifiedEmail();
 
-      allow create: if hasVerifiedEmail() &&
-                       isValidId(templateId) &&
-                       incoming().keys().hasAll(['ownerId', 'name', 'items', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['ownerId', 'name', 'description', 'categoryLabel', 'items', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                       incoming().ownerId == request.auth.uid &&
-                       incoming().createdByEmail == userEmail() &&
-                       incoming().updatedByEmail == userEmail() &&
-                       isValidConsumableTemplate(incoming()) &&
-                       isValidTimestamp(incoming().createdAt) &&
-                       isValidTimestamp(incoming().updatedAt);
-
-      allow update: if hasVerifiedEmail() &&
-                       isValidId(templateId) &&
-                       incoming().ownerId == existing().ownerId &&
-                       incoming().createdByEmail == existing().createdByEmail &&
-                       incoming().createdAt == existing().createdAt &&
-                       incoming().updatedByEmail == userEmail() &&
-                       incoming().keys().hasOnly(['ownerId', 'name', 'description', 'categoryLabel', 'items', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
-                       (
-                         existing().ownerId == request.auth.uid ||
-                         existing().createdByEmail == userEmail() ||
-                         canManageCentralWarehouse() ||
-                         isWorkspaceApproverAdmin()
-                       ) &&
-                       isValidConsumableTemplate(incoming()) &&
-                       isValidTimestamp(incoming().updatedAt);
+      allow create, update: if hasVerifiedEmail() &&
+                               isValidId(templateId) &&
+                               incoming().keys().hasOnly(['ownerId', 'name', 'description', 'categoryLabel', 'items', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                               incoming().updatedByEmail == userEmail() &&
+                               isValidConsumableTemplate(incoming()) &&
+                               isValidTimestamp(incoming().updatedAt) &&
+                               (
+                                 (
+                                   resource == null &&
+                                   incoming().keys().hasAll(['ownerId', 'name', 'items', 'createdByEmail', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+                                   incoming().ownerId == request.auth.uid &&
+                                   incoming().createdByEmail == userEmail() &&
+                                   isValidTimestamp(incoming().createdAt)
+                                 ) ||
+                                 (
+                                   resource != null &&
+                                   incoming().ownerId == existing().ownerId &&
+                                   incoming().createdByEmail == existing().createdByEmail &&
+                                   incoming().createdAt == existing().createdAt &&
+                                   (
+                                     existing().ownerId == request.auth.uid ||
+                                     existing().createdByEmail == userEmail() ||
+                                     canManageCentralWarehouse() ||
+                                     isWorkspaceApproverAdmin()
+                                   )
+                                 )
+                               );
 
       allow delete: if hasVerifiedEmail() &&
                        isValidId(templateId) &&
@@ -1805,8 +1756,7 @@ service cloud.firestore {
     }
 
     match /inventoryItems/{itemId} {
-      allow get: if hasVerifiedEmail() && isValidId(itemId);
-      allow list: if hasVerifiedEmail();
+      allow get, list: if hasVerifiedEmail();
 
       allow create: if hasVerifiedEmail() &&
                        isValidId(itemId) &&
@@ -1863,8 +1813,7 @@ service cloud.firestore {
     }
 
     match /inventoryBackups/{backupId} {
-      allow get: if hasVerifiedEmail() && isValidId(backupId) && canManageCentralWarehouse();
-      allow list: if hasVerifiedEmail() && canManageCentralWarehouse();
+      allow get, list: if hasVerifiedEmail() && canManageCentralWarehouse();
 
       allow create: if hasVerifiedEmail() &&
                        isValidId(backupId) &&
@@ -1893,8 +1842,7 @@ service cloud.firestore {
                        (canManageCentralWarehouse() || existing().ownerId == request.auth.uid);
 
       match /chunks/{chunkId} {
-        allow get: if hasVerifiedEmail() && isValidId(backupId) && isValidId(chunkId) && canManageCentralWarehouse();
-        allow list: if hasVerifiedEmail() && isValidId(backupId) && canManageCentralWarehouse();
+        allow get, list: if hasVerifiedEmail() && isValidId(backupId) && canManageCentralWarehouse();
 
         allow create: if hasVerifiedEmail() &&
                          isValidId(backupId) &&
@@ -1928,27 +1876,28 @@ service cloud.firestore {
     }
 
     match /inventoryBrands/{brandId} {
-      allow get: if hasVerifiedEmail() && isValidId(brandId);
-      allow list: if hasVerifiedEmail();
+      allow get, list: if hasVerifiedEmail();
 
-      allow create: if hasVerifiedEmail() &&
-                       isValidId(brandId) &&
-                       incoming().keys().hasAll(['ownerId', 'name', 'nameLower', 'createdByEmail', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['ownerId', 'name', 'nameLower', 'createdByEmail', 'createdAt', 'updatedAt']) &&
-                       incoming().ownerId == request.auth.uid &&
-                       incoming().createdByEmail == userEmail() &&
-                       isValidInventoryBrand(incoming()) &&
-                       isValidTimestamp(incoming().createdAt) &&
-                       isValidTimestamp(incoming().updatedAt);
-
-      allow update: if hasVerifiedEmail() &&
-                       isValidId(brandId) &&
-                       incoming().ownerId == existing().ownerId &&
-                       incoming().createdByEmail == existing().createdByEmail &&
-                       incoming().createdAt == existing().createdAt &&
-                       incoming().keys().hasOnly(['ownerId', 'name', 'nameLower', 'createdByEmail', 'createdAt', 'updatedAt']) &&
-                       isValidInventoryBrand(incoming()) &&
-                       isValidTimestamp(incoming().updatedAt);
+      allow create, update: if hasVerifiedEmail() &&
+                               isValidId(brandId) &&
+                               incoming().keys().hasOnly(['ownerId', 'name', 'nameLower', 'createdByEmail', 'createdAt', 'updatedAt']) &&
+                               isValidInventoryBrand(incoming()) &&
+                               isValidTimestamp(incoming().updatedAt) &&
+                               (
+                                 (
+                                   resource == null &&
+                                   incoming().keys().hasAll(['ownerId', 'name', 'nameLower', 'createdByEmail', 'createdAt', 'updatedAt']) &&
+                                   incoming().ownerId == request.auth.uid &&
+                                   incoming().createdByEmail == userEmail() &&
+                                   isValidTimestamp(incoming().createdAt)
+                                 ) ||
+                                 (
+                                   resource != null &&
+                                   incoming().ownerId == existing().ownerId &&
+                                   incoming().createdByEmail == existing().createdByEmail &&
+                                   incoming().createdAt == existing().createdAt
+                                 )
+                               );
 
       allow delete: if hasVerifiedEmail() &&
                        isValidId(brandId) &&
@@ -1997,8 +1946,7 @@ service cloud.firestore {
     }
 
     match /inventoryMovements/{movementId} {
-      allow get: if hasVerifiedEmail() && isValidId(movementId);
-      allow list: if hasVerifiedEmail();
+      allow get, list: if hasVerifiedEmail();
 
       allow create: if hasVerifiedEmail() &&
                        isValidId(movementId) &&
@@ -2066,10 +2014,7 @@ service cloud.firestore {
                        exists(/databases/$(database)/documents/projects/$(incoming().projectId)) &&
                        (
                          canManageCentralWarehouse() ||
-                         (
-                           isProjectEditor(get(/databases/$(database)/documents/projects/$(incoming().projectId)).data) &&
-                           !isProjectCorporateAdmin(get(/databases/$(database)/documents/projects/$(incoming().projectId)).data)
-                         )
+                         canEditInventoryRequestInProj(get(/databases/$(database)/documents/projects/$(incoming().projectId)).data)
                        ) &&
                        isValidInventoryRequest(incoming()) &&
                        isValidTimestamp(incoming().createdAt) &&
@@ -2328,8 +2273,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/backups/{backupId} {
-      allow get: if isOwner(userId) && isValidId(backupId);
-      allow list: if isOwner(userId);
+      allow get, list: if isOwner(userId);
       allow create: if isOwner(userId) &&
                        isValidId(backupId) &&
                        incoming().keys().hasAll(['userId', 'triggerType', 'createdAtMillis', 'projectCount', 'taskCount', 'label', 'createdAt', 'updatedAt']) &&
@@ -2340,8 +2284,7 @@ service cloud.firestore {
       allow delete: if isOwner(userId) && isValidId(backupId);
 
       match /snapshots/{snapshotId} {
-        allow get: if isOwner(userId) && isValidId(backupId) && isValidId(snapshotId);
-        allow list: if isOwner(userId) && isValidId(backupId);
+        allow get, list: if isOwner(userId) && isValidId(backupId);
         allow create: if isOwner(userId) &&
                          isValidId(backupId) &&
                          isValidId(snapshotId) &&
@@ -2357,22 +2300,24 @@ service cloud.firestore {
 
     // Per-user Expense Profile (saved signature, RUT, Cargo) & Expense Reports (Rendiciones de Gastos)
     function isValidUserExpenseProfile(data, userId) {
-      return data.userId is string && data.userId == userId &&
-             (!('workerName' in data) || (data.workerName is string && data.workerName.size() <= 100)) &&
-             (!('workerRut' in data) || (data.workerRut is string && data.workerRut.size() <= 30)) &&
-             (!('workerRole' in data) || (data.workerRole is string && data.workerRole.size() <= 80)) &&
+      return data.keys().hasOnly(['userId', 'workerName', 'workerRut', 'workerRole', 'signatureDataUrl', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+             data.userId is string && data.userId == userId &&
+             isOptStr(data, 'workerName', 100) &&
+             isOptStr(data, 'workerRut', 30) &&
+             isOptStr(data, 'workerRole', 80) &&
              (!('signatureDataUrl' in data) || (data.signatureDataUrl is string && data.signatureDataUrl.size() <= 450000 && (data.signatureDataUrl == '' || data.signatureDataUrl.matches('^data:image/png;base64,[A-Za-z0-9+/=]+$')))) &&
-             (!('updatedAtMillis' in data) || (data.updatedAtMillis is int && data.updatedAtMillis >= 0));
+             isOptNonNegInt(data, 'updatedAtMillis');
     }
 
     function isValidExpenseReport(data, userId) {
-      return data.userId is string && data.userId == userId &&
+      return data.keys().hasOnly(['userId', 'userEmail', 'workerName', 'workerRut', 'workerRole', 'projectId', 'projectName', 'periodFrom', 'periodTo', 'submissionDate', 'advanceAmount', 'items', 'includeSignature', 'totalAmount', 'itemCount', 'status', 'sentToEmail', 'sentAtMillis', 'authorizationId', 'approverEmail', 'rendicionNumber', 'createdAt', 'updatedAt']) &&
+             data.userId is string && data.userId == userId &&
              data.userEmail is string && data.userEmail.size() >= 1 && data.userEmail.size() <= 120 &&
-             (!('workerName' in data) || (data.workerName is string && data.workerName.size() <= 100)) &&
-             (!('workerRut' in data) || (data.workerRut is string && data.workerRut.size() <= 30)) &&
-             (!('workerRole' in data) || (data.workerRole is string && data.workerRole.size() <= 80)) &&
-             (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128)) &&
-             (!('projectName' in data) || (data.projectName is string && data.projectName.size() <= 120)) &&
+             isOptStr(data, 'workerName', 100) &&
+             isOptStr(data, 'workerRut', 30) &&
+             isOptStr(data, 'workerRole', 80) &&
+             isOptStr(data, 'projectId', 128) &&
+             isOptStr(data, 'projectName', 120) &&
              (!('periodFrom' in data) || isValidOptionalIsoDate(data.periodFrom)) &&
              (!('periodTo' in data) || isValidOptionalIsoDate(data.periodTo)) &&
              (!('submissionDate' in data) || isValidOptionalIsoDate(data.submissionDate)) &&
@@ -2382,64 +2327,88 @@ service cloud.firestore {
              (data.totalAmount is int || data.totalAmount is float) && data.totalAmount >= 0 && data.totalAmount <= 1000000000 &&
              data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 200 &&
              data.status in ['BORRADOR', 'ENVIADA'] &&
-             (!('sentToEmail' in data) || (data.sentToEmail is string && data.sentToEmail.size() <= 160)) &&
-             (!('sentAtMillis' in data) || (data.sentAtMillis is int && data.sentAtMillis >= 0)) &&
-             (!('authorizationId' in data) || (data.authorizationId is string && data.authorizationId.size() <= 128)) &&
-             (!('approverEmail' in data) || (data.approverEmail is string && data.approverEmail.size() <= 120));
+             isOptStr(data, 'sentToEmail', 160) &&
+             isOptNonNegInt(data, 'sentAtMillis') &&
+             isOptStr(data, 'authorizationId', 128) &&
+             isOptStr(data, 'approverEmail', 120) &&
+             isOptStr(data, 'rendicionNumber', 40);
+    }
+
+    function isValidPngDataUrl(val) {
+      return val is string &&
+             val.size() <= 450000 &&
+             val.matches('^data:image/png;base64,.+$');
+    }
+
+    function isValidProofDataUrl(val) {
+      return val is string &&
+             val.size() >= 30 &&
+             val.size() <= 550000 &&
+             val.matches('^data:image/(png|jpeg|jpg|webp);base64,.+$');
+    }
+
+    function isValidOptPngDataUrl(d, k) {
+      return !(k in d) || (d[k] is string && (d[k] == '' || isValidPngDataUrl(d[k])));
+    }
+
+    function isValidOptProofDataUrl(d, k) {
+      return !(k in d) || (d[k] is string && (d[k] == '' || isValidProofDataUrl(d[k])));
     }
 
     function isValidExpenseAuthorization(data) {
-      return data.keys().hasOnly(['reportId', 'requesterUid', 'requesterEmail', 'requesterName', 'requesterRole', 'projectId', 'projectName', 'periodFrom', 'periodTo', 'submissionDate', 'totalAmount', 'itemCount', 'items', 'approverEmail', 'approverUid', 'approverName', 'approverRole', 'status', 'approverSignatureDataUrl', 'resolvedDateIso', 'resolutionComment', 'requestedAtMillis', 'resolvedAtMillis', 'walletDebited', 'debitedAmount', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasOnly([
+               'reportId', 'requesterUid', 'requesterEmail', 'requesterName', 'requesterRole',
+               'projectId', 'projectName', 'periodFrom', 'periodTo', 'submissionDate',
+               'totalAmount', 'advanceAmountSnapshot', 'itemCount', 'items',
+               'approverEmail', 'approverUid', 'approverName', 'approverRole',
+               'status', 'approverSignatureDataUrl', 'resolvedDateIso', 'resolutionComment',
+               'requestedAtMillis', 'resolvedAtMillis', 'walletDebited', 'debitedAmount',
+               'rendicionNumber', 'accountingStatus', 'accountingHeadEmail', 'accountingHeadName',
+               'accountingResolvedDateIso', 'accountingComment', 'accountingApprovedAtMillis',
+               'financeStatus', 'financeHeadEmail', 'financeHeadName', 'financeSignatureDataUrl',
+               'financeResolvedDateIso', 'financeComment', 'financeApprovedAtMillis',
+               'settlementType', 'settlementAmount', 'reimbursementReceiptDataUrl', 'reimbursementAmount', 'reimbursementDateIso',
+               'returnStatus', 'returnWorkerSignatureDataUrl', 'returnReceiptDataUrl', 'returnSubmittedAtMillis', 'returnComment',
+               'accountingArchiveStatus', 'accountingArchivedAtMillis', 'accountingArchiveComment',
+               'createdAt', 'updatedAt'
+             ]) &&
              data.reportId is string && data.reportId.size() <= 128 &&
              data.requesterUid is string && data.requesterUid.size() >= 1 && data.requesterUid.size() <= 128 &&
              data.requesterEmail is string && data.requesterEmail.size() >= 3 && data.requesterEmail.size() <= 120 &&
-             (!('requesterName' in data) || (data.requesterName is string && data.requesterName.size() <= 100)) &&
-             (!('requesterRole' in data) || (data.requesterRole is string && data.requesterRole.size() <= 80)) &&
-             (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128)) &&
-             (!('projectName' in data) || (data.projectName is string && data.projectName.size() <= 120)) &&
-             (!('periodFrom' in data) || isValidOptionalIsoDate(data.periodFrom)) &&
-             (!('periodTo' in data) || isValidOptionalIsoDate(data.periodTo)) &&
-             (!('submissionDate' in data) || isValidOptionalIsoDate(data.submissionDate)) &&
              (data.totalAmount is int || data.totalAmount is float) && data.totalAmount >= 0 && data.totalAmount <= 1000000000 &&
              data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 200 &&
              (!('items' in data) || (data.items is list && data.items.size() <= 200)) &&
              data.approverEmail is string && data.approverEmail.size() >= 3 && data.approverEmail.size() <= 120 &&
              data.approverEmail != data.requesterEmail &&
-             (!('approverUid' in data) || (data.approverUid is string && data.approverUid.size() <= 128)) &&
-             (!('approverName' in data) || (data.approverName is string && data.approverName.size() <= 100)) &&
-             (!('approverRole' in data) || (data.approverRole is string && data.approverRole.size() <= 80)) &&
              data.status in ['PENDIENTE', 'APROBADA', 'OBSERVADA', 'RECHAZADA'] &&
-             (!('approverSignatureDataUrl' in data) || (data.approverSignatureDataUrl is string && data.approverSignatureDataUrl.size() <= 450000 && (data.approverSignatureDataUrl == '' || data.approverSignatureDataUrl.matches('^data:image/png;base64,[A-Za-z0-9+/=]+$')))) &&
-             (!('resolvedDateIso' in data) || isValidOptionalIsoDate(data.resolvedDateIso)) &&
-             (!('resolutionComment' in data) || (data.resolutionComment is string && data.resolutionComment.size() <= 400)) &&
              data.requestedAtMillis is int && data.requestedAtMillis >= 0 &&
-             (!('resolvedAtMillis' in data) || (data.resolvedAtMillis is int && data.resolvedAtMillis >= 0)) &&
              (!('walletDebited' in data) || data.walletDebited is bool) &&
-             (!('debitedAmount' in data) || ((data.debitedAmount is int || data.debitedAmount is float) && data.debitedAmount >= 0 && data.debitedAmount <= 1000000000));
+             (!('debitedAmount' in data) || ((data.debitedAmount is int || data.debitedAmount is float) && data.debitedAmount >= 0 && data.debitedAmount <= 1000000000)) &&
+             (!('rendicionNumber' in data) || (data.rendicionNumber is string && (data.rendicionNumber == '' || data.rendicionNumber.matches('^REN-[0-9]{4}-[0-9]{3,}$')))) &&
+             (!('accountingStatus' in data) || data.accountingStatus in ['', 'PENDIENTE_CONTABILIDAD', 'CONFORME_CONTABILIDAD', 'APROBADA_CONTABILIDAD', 'OBSERVADA_CONTABILIDAD', 'RECHAZADA_CONTABILIDAD']) &&
+             (!('financeStatus' in data) || data.financeStatus in ['', 'PENDIENTE_FINANZAS', 'APROBADA_FINANZAS', 'OBSERVADA_FINANZAS', 'RECHAZADA_FINANZAS']) &&
+             (!('settlementType' in data) || data.settlementType in ['', 'SIN_DIFERENCIA', 'REEMBOLSO', 'DEVOLUCION', 'MANTENER_EN_BILLETERA']) &&
+             (!('returnStatus' in data) || data.returnStatus in ['', 'PENDIENTE_TRABAJADOR', 'DEVOLUCION_ENVIADA', 'DEVOLUCION_VALIDADA']) &&
+             (!('accountingArchiveStatus' in data) || data.accountingArchiveStatus in ['', 'PENDIENTE_ARCHIVO', 'ARCHIVADA_CERRADA']);
     }
 
     match /users/{userId}/expenseProfile/{profileDocId} {
       allow get: if isOwner(userId) && profileDocId == 'default';
       allow list: if isOwner(userId);
-      allow create: if isOwner(userId) &&
-                       profileDocId == 'default' &&
-                       incoming().keys().hasAll(['userId', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'workerName', 'workerRut', 'workerRole', 'signatureDataUrl', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
-                       isValidUserExpenseProfile(incoming(), userId) &&
-                       isValidTimestamp(incoming().createdAt) &&
-                       isValidTimestamp(incoming().updatedAt);
-      allow update: if isOwner(userId) &&
-                       profileDocId == 'default' &&
-                       incoming().userId == existing().userId &&
-                       incoming().createdAt == existing().createdAt &&
-                       incoming().keys().hasOnly(['userId', 'workerName', 'workerRut', 'workerRole', 'signatureDataUrl', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
-                       isValidUserExpenseProfile(incoming(), userId) &&
-                       isValidTimestamp(incoming().updatedAt);
+      allow create, update: if isOwner(userId) &&
+                               profileDocId == 'default' &&
+                               isValidUserExpenseProfile(incoming(), userId) &&
+                               isValidTimestamp(incoming().updatedAt) &&
+                               (
+                                 (resource == null && incoming().keys().hasAll(['userId', 'createdAt', 'updatedAt']) && isValidTimestamp(incoming().createdAt)) ||
+                                 (resource != null && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt)
+                               );
       allow delete: if isOwner(userId) && profileDocId == 'default';
     }
 
     function isValidExpenseReceiptPhoto(data, reportId) {
-      return data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+      return data.keys().hasOnly(['id', 'reportId', 'itemNumber', 'fileName', 'imageBase64', 'capturedAtMillis', 'createdAt', 'updatedAt']) &&
+             data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
              data.reportId is string && data.reportId == reportId &&
              data.itemNumber is int && data.itemNumber >= 1 && data.itemNumber <= 999 &&
              data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 180 &&
@@ -2448,113 +2417,245 @@ service cloud.firestore {
     }
 
     match /users/{userId}/expenseReports/{reportId} {
-      allow get: if isOwner(userId) && isValidId(reportId);
-      allow list: if isOwner(userId);
-      allow create: if isOwner(userId) &&
-                       isValidId(reportId) &&
-                       incoming().keys().hasAll(['userId', 'userEmail', 'advanceAmount', 'items', 'totalAmount', 'itemCount', 'status', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'userEmail', 'workerName', 'workerRut', 'workerRole', 'projectId', 'projectName', 'periodFrom', 'periodTo', 'submissionDate', 'advanceAmount', 'items', 'includeSignature', 'totalAmount', 'itemCount', 'status', 'sentToEmail', 'sentAtMillis', 'authorizationId', 'approverEmail', 'createdAt', 'updatedAt']) &&
-                       isValidExpenseReport(incoming(), userId) &&
-                       isValidTimestamp(incoming().createdAt) &&
-                       isValidTimestamp(incoming().updatedAt);
-      allow update: if isOwner(userId) &&
-                       isValidId(reportId) &&
-                       incoming().userId == existing().userId &&
-                       incoming().createdAt == existing().createdAt &&
-                       incoming().keys().hasOnly(['userId', 'userEmail', 'workerName', 'workerRut', 'workerRole', 'projectId', 'projectName', 'periodFrom', 'periodTo', 'submissionDate', 'advanceAmount', 'items', 'includeSignature', 'totalAmount', 'itemCount', 'status', 'sentToEmail', 'sentAtMillis', 'authorizationId', 'approverEmail', 'createdAt', 'updatedAt']) &&
-                       isValidExpenseReport(incoming(), userId) &&
-                       isValidTimestamp(incoming().updatedAt);
+      allow get, list: if isOwner(userId);
+      allow create, update: if isOwner(userId) &&
+                               isValidId(reportId) &&
+                               isValidExpenseReport(incoming(), userId) &&
+                               isValidTimestamp(incoming().updatedAt) &&
+                               (
+                                 (resource == null && incoming().keys().hasAll(['userId', 'userEmail', 'advanceAmount', 'items', 'totalAmount', 'itemCount', 'status', 'createdAt', 'updatedAt']) && isValidTimestamp(incoming().createdAt)) ||
+                                 (resource != null && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt)
+                               );
       allow delete: if isOwner(userId) && isValidId(reportId);
 
       match /photos/{photoId} {
         allow get, list: if isOwner(userId);
-        allow create: if isOwner(userId) &&
-                         isValidId(reportId) &&
-                         isValidId(photoId) &&
-                         incoming().keys().hasAll(['id', 'reportId', 'itemNumber', 'fileName', 'imageBase64', 'capturedAtMillis', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['id', 'reportId', 'itemNumber', 'fileName', 'imageBase64', 'capturedAtMillis', 'createdAt', 'updatedAt']) &&
-                         isValidExpenseReceiptPhoto(incoming(), reportId) &&
-                         isValidTimestamp(incoming().createdAt) &&
-                         isValidTimestamp(incoming().updatedAt);
-        allow update: if isOwner(userId) &&
-                         isValidId(reportId) &&
-                         isValidId(photoId) &&
-                         incoming().reportId == existing().reportId &&
-                         incoming().createdAt == existing().createdAt &&
-                         incoming().keys().hasOnly(['id', 'reportId', 'itemNumber', 'fileName', 'imageBase64', 'capturedAtMillis', 'createdAt', 'updatedAt']) &&
-                         isValidExpenseReceiptPhoto(incoming(), reportId) &&
-                         isValidTimestamp(incoming().updatedAt);
+        allow create, update: if isOwner(userId) &&
+                                 isValidId(reportId) &&
+                                 isValidId(photoId) &&
+                                 isValidExpenseReceiptPhoto(incoming(), reportId) &&
+                                 isValidTimestamp(incoming().updatedAt) &&
+                                 (
+                                   (resource == null && incoming().keys().hasAll(['id', 'reportId', 'itemNumber', 'fileName', 'imageBase64', 'capturedAtMillis', 'createdAt', 'updatedAt']) && isValidTimestamp(incoming().createdAt)) ||
+                                   (resource != null && incoming().reportId == existing().reportId && incoming().createdAt == existing().createdAt)
+                                 );
         allow delete: if isOwner(userId) && isValidId(reportId) && isValidId(photoId);
       }
     }
 
-    // Cross-user Superior Authorization Requests for Rendiciones de Gastos
+    // Cross-user Superior Authorization Requests for Rendiciones de Gastos + Contabilidad + Finanzas ADM-PR-02
+    function isAnyExpenseConfigHead(cfg, em) {
+      return isExpenseConfigEmailMatch(cfg.get('accountingHeadEmail', ''), em) ||
+             isExpenseConfigEmailMatch(cfg.get('financeHeadEmail', ''), em) ||
+             isExpenseConfigEmailMatch(cfg.get('ownerHeadEmail', ''), em);
+    }
+
+    function canReadExpenseAuth(d) {
+      let em = userEmail();
+      let cfgPath = /databases/$(database)/documents/workspaceConfig/expenseSettings;
+      return d.requesterUid == request.auth.uid ||
+             d.requesterEmail == em ||
+             d.approverEmail == em ||
+             d.get('financeHeadEmail', '') == em ||
+             isWorkspacePlatinumAdmin() ||
+             (exists(cfgPath) && isAnyExpenseConfigHead(get(cfgPath).data, em));
+    }
+
     match /expenseAuthorizations/{authId} {
-      allow get: if hasVerifiedEmail() && isValidId(authId) && (
-        resource == null ||
-        existing().requesterUid == request.auth.uid ||
-        existing().requesterEmail == userEmail() ||
-        existing().approverEmail == userEmail()
-      );
-      allow list: if hasVerifiedEmail() && (
-        existing().requesterUid == request.auth.uid ||
-        existing().requesterEmail == userEmail() ||
-        existing().approverEmail == userEmail()
-      );
+      allow get: if hasVerifiedEmail() && isValidId(authId) && (resource == null || canReadExpenseAuth(existing()));
+      allow list: if hasVerifiedEmail() && canReadExpenseAuth(existing());
       allow create: if hasVerifiedEmail() &&
                        isValidId(authId) &&
                        incoming().requesterUid == request.auth.uid &&
                        incoming().requesterEmail == userEmail() &&
-                       incoming().approverEmail != userEmail() &&
                        incoming().status == 'PENDIENTE' &&
                        incoming().get('approverSignatureDataUrl', '') == '' &&
-                       incoming().get('resolvedDateIso', '') == '' &&
-                       incoming().get('resolutionComment', '') == '' &&
                        incoming().get('resolvedAtMillis', 0) == 0 &&
                        incoming().get('walletDebited', false) == false &&
                        incoming().get('debitedAmount', 0) == 0 &&
+                       incoming().get('rendicionNumber', '') == '' &&
+                       incoming().get('accountingStatus', '') == '' &&
+                       incoming().get('financeStatus', '') == '' &&
                        incoming().keys().hasAll(['reportId', 'requesterUid', 'requesterEmail', 'totalAmount', 'itemCount', 'approverEmail', 'status', 'requestedAtMillis', 'createdAt', 'updatedAt']) &&
                        isValidExpenseAuthorization(incoming()) &&
                        isValidTimestamp(incoming().createdAt) &&
                        isValidTimestamp(incoming().updatedAt);
+    function isSameAuthFrozenCore(inc, ex) {
+      return inc.approverEmail == ex.approverEmail &&
+             inc.get('approverSignatureDataUrl', '') == ex.get('approverSignatureDataUrl', '') &&
+             inc.totalAmount == ex.totalAmount &&
+             inc.get('rendicionNumber', '') == ex.get('rendicionNumber', '') &&
+             inc.get('accountingStatus', '') == ex.get('accountingStatus', '');
+    }
+
+    function canUpdateExpenseAuthByActor(inc, ex, em) {
+      let exFin = ex.get('financeStatus', '');
+      let incFin = inc.get('financeStatus', '');
+      let incAcc = inc.get('accountingStatus', '');
+      let incDeb = inc.get('walletDebited', false);
+      let incDebAmt = inc.get('debitedAmount', 0);
+      let exAcc = ex.get('accountingStatus', '');
+      let sameCore = isSameAuthFrozenCore(inc, ex);
+      return (
+        // 1. Supervisor V°B° (Stage 2) - NO wallet debit here
+        (
+          ex.approverEmail == em &&
+          inc.approverEmail == ex.approverEmail &&
+          exFin != 'APROBADA_FINANZAS' &&
+          inc.status in ['APROBADA', 'OBSERVADA', 'RECHAZADA'] &&
+          inc.get('resolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+          isValidPngDataUrl(inc.get('approverSignatureDataUrl', '')) &&
+          inc.get('rendicionNumber', '') == ex.get('rendicionNumber', '') &&
+          incAcc in ['', 'PENDIENTE_CONTABILIDAD'] &&
+          incFin == '' &&
+          !incDeb &&
+          incDebAmt == 0
+        ) ||
+        // 2. Contabilidad Stage 5 (Validate docs & DJs, assign REN-AAAA-NNN -> Stage 6 Finanzas)
+        (
+          ex.status == 'APROBADA' &&
+          inc.status == 'APROBADA' &&
+          exFin != 'APROBADA_FINANZAS' &&
+          inc.approverEmail == ex.approverEmail &&
+          inc.get('approverSignatureDataUrl', '') == ex.get('approverSignatureDataUrl', '') &&
+          inc.totalAmount == ex.totalAmount &&
+          !incDeb &&
+          incDebAmt == 0 &&
+          isAccountingOrPlatinum() &&
+          (
+            (
+              incAcc in ['CONFORME_CONTABILIDAD', 'APROBADA_CONTABILIDAD'] &&
+              inc.get('rendicionNumber', '').matches('^REN-[0-9]{4}-[0-9]{3,}$') &&
+              (ex.get('rendicionNumber', '') == '' || inc.rendicionNumber == ex.rendicionNumber) &&
+              inc.get('accountingResolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+              inc.get('accountingApprovedAtMillis', 0) > 0 &&
+              incFin in ['', 'PENDIENTE_FINANZAS']
+            ) ||
+            (
+              incAcc in ['OBSERVADA_CONTABILIDAD', 'RECHAZADA_CONTABILIDAD'] &&
+              inc.get('rendicionNumber', '') == ex.get('rendicionNumber', '') &&
+              inc.get('accountingComment', '').size() >= 1
+            )
+          )
+        ) ||
+        // 3. Jefa de Finanzas Stage 6 & 7 (Final Approval + Wallet Debit + Reembolso / Devolución / Mantener en Billetera)
+        (
+          ex.status == 'APROBADA' &&
+          inc.status == 'APROBADA' &&
+          exAcc in ['CONFORME_CONTABILIDAD', 'APROBADA_CONTABILIDAD'] &&
+          sameCore &&
+          (isFinanceHead() || isWorkspacePlatinumAdmin()) &&
+          (
+            (
+              incFin == 'APROBADA_FINANZAS' &&
+              inc.get('financeResolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+              inc.get('financeApprovedAtMillis', 0) > 0 &&
+              incDeb == true &&
+              inc.get('settlementType', '') in ['SIN_DIFERENCIA', 'REEMBOLSO', 'DEVOLUCION', 'MANTENER_EN_BILLETERA'] &&
+              (inc.get('settlementType', '') != 'REEMBOLSO' || (isValidProofDataUrl(inc.get('reimbursementReceiptDataUrl', '')) && inc.get('reimbursementAmount', 0) > 0)) &&
+              (inc.get('settlementType', '') != 'DEVOLUCION' || inc.get('returnStatus', '') in ['PENDIENTE_TRABAJADOR', 'DEVOLUCION_ENVIADA', 'DEVOLUCION_VALIDADA'])
+            ) ||
+            (
+              exFin != 'APROBADA_FINANZAS' &&
+              incFin in ['OBSERVADA_FINANZAS', 'RECHAZADA_FINANZAS'] &&
+              inc.get('financeComment', '').size() >= 1 &&
+              !incDeb &&
+              incDebAmt == 0
+            )
+          )
+        ) ||
+        // 4. Trabajador Stage 7 Devolución (Firma + Comprobante de transferencia)
+        (
+          (ex.requesterUid == request.auth.uid || ex.requesterEmail == em) &&
+          exFin == 'APROBADA_FINANZAS' &&
+          ex.get('settlementType', '') == 'DEVOLUCION' &&
+          ex.get('returnStatus', '') == 'PENDIENTE_TRABAJADOR' &&
+          inc.status == ex.status &&
+          incFin == exFin &&
+          incDeb == ex.get('walletDebited', false) &&
+          incDebAmt == ex.get('debitedAmount', 0) &&
+          inc.get('settlementType', '') == ex.get('settlementType', '') &&
+          inc.get('settlementAmount', 0) == ex.get('settlementAmount', 0) &&
+          sameCore &&
+          inc.get('returnStatus', '') == 'DEVOLUCION_ENVIADA' &&
+          isValidPngDataUrl(inc.get('returnWorkerSignatureDataUrl', '')) &&
+          isValidProofDataUrl(inc.get('returnReceiptDataUrl', '')) &&
+          inc.get('returnSubmittedAtMillis', 0) > 0
+        ) ||
+        // 5. Contabilidad Stage 8 (Archivo y Cierre)
+        (
+          exFin == 'APROBADA_FINANZAS' &&
+          inc.status == ex.status &&
+          incFin == exFin &&
+          incDeb == ex.get('walletDebited', false) &&
+          incDebAmt == ex.get('debitedAmount', 0) &&
+          sameCore &&
+          inc.get('accountingArchiveStatus', '') == 'ARCHIVADA_CERRADA' &&
+          inc.get('accountingArchivedAtMillis', 0) > 0 &&
+          isAccountingOrPlatinum()
+        ) ||
+        // 6. Trabajador Edits & Resubmits after Observation/Rejection (before Finanzas wallet debit)
+        (
+          (ex.requesterUid == request.auth.uid || ex.requesterEmail == em) &&
+          ex.get('walletDebited', false) == false &&
+          (
+            ex.status in ['PENDIENTE', 'OBSERVADA', 'RECHAZADA'] ||
+            exAcc in ['OBSERVADA_CONTABILIDAD', 'RECHAZADA_CONTABILIDAD'] ||
+            exFin in ['OBSERVADA_FINANZAS', 'RECHAZADA_FINANZAS']
+          ) &&
+          inc.status == 'PENDIENTE' &&
+          inc.approverEmail != em &&
+          inc.get('approverSignatureDataUrl', '') == '' &&
+          inc.get('resolvedAtMillis', 0) == 0 &&
+          incDeb == false &&
+          incDebAmt == 0 &&
+          inc.get('rendicionNumber', '') == '' &&
+          incAcc == '' &&
+          incFin == ''
+        )
+      );
+    }
+
+    function isValidExpenseAuthUpdate(inc, ex) {
+      return inc.requesterUid == ex.requesterUid &&
+             inc.requesterEmail == ex.requesterEmail &&
+             inc.createdAt == ex.createdAt &&
+             isValidTimestamp(inc.updatedAt) &&
+             canUpdateExpenseAuthByActor(inc, ex, userEmail()) &&
+             isValidExpenseAuthorization(inc);
+    }
+
       allow update: if hasVerifiedEmail() &&
                        isValidId(authId) &&
-                       incoming().requesterUid == existing().requesterUid &&
-                       incoming().requesterEmail == existing().requesterEmail &&
-                       incoming().createdAt == existing().createdAt &&
-                       isValidExpenseAuthorization(incoming()) &&
-                       isValidTimestamp(incoming().updatedAt) &&
-                       (
-                         (
-                           existing().approverEmail == userEmail() &&
-                           incoming().approverEmail == existing().approverEmail &&
-                           incoming().status in ['APROBADA', 'OBSERVADA', 'RECHAZADA'] &&
-                           incoming().get('resolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
-                           incoming().get('approverSignatureDataUrl', '').matches('^data:image/png;base64,[A-Za-z0-9+/=]+$') &&
-                           (incoming().status == 'APROBADA' || (!incoming().get('walletDebited', false) && incoming().get('debitedAmount', 0) == 0))
-                         ) ||
-                         (
-                           (existing().requesterUid == request.auth.uid || existing().requesterEmail == userEmail()) &&
-                           existing().status in ['PENDIENTE', 'OBSERVADA', 'RECHAZADA'] &&
-                           incoming().status == 'PENDIENTE' &&
-                           incoming().approverEmail != userEmail() &&
-                           incoming().get('approverSignatureDataUrl', '') == '' &&
-                           incoming().get('resolvedDateIso', '') == '' &&
-                           incoming().get('resolutionComment', '') == '' &&
-                           incoming().get('resolvedAtMillis', 0) == 0 &&
-                           incoming().get('walletDebited', false) == false &&
-                           incoming().get('debitedAmount', 0) == 0
-                         )
-                       );
+                       isValidExpenseAuthUpdate(incoming(), existing());
       allow delete: if hasVerifiedEmail() &&
                        isValidId(authId) &&
                        (existing().requesterUid == request.auth.uid || existing().requesterEmail == userEmail());
     }
 
-    function isValidPngDataUrl(val) {
-      return val is string &&
-             val.size() <= 450000 &&
-             val.matches('^data:image/png;base64,.+$');
+    // Annual Correlative Counters for Rendiciones de Boletas (REN-AAAA-NNN, managed exclusively by Contabilidad / Platinum)
+    function isValidExpenseCounter(data) {
+      return data.keys().hasAll(['year', 'lastSequence', 'lastRendicionNumber', 'lastAuthId', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['year', 'lastSequence', 'lastRendicionNumber', 'lastAuthId', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+             data.year is int && data.year >= 2024 && data.year <= 2100 &&
+             data.lastSequence is int && data.lastSequence >= 1 && data.lastSequence <= 999999 &&
+             data.lastRendicionNumber is string && data.lastRendicionNumber.matches('^REN-[0-9]{4}-[0-9]{3,}$') &&
+             data.lastAuthId is string && data.lastAuthId.size() >= 1 && data.lastAuthId.size() <= 128 &&
+             data.updatedByEmail is string && data.updatedByEmail == userEmail();
+    }
+
+    match /expenseCounters/{counterId} {
+      allow get, list: if hasVerifiedEmail() && counterId.matches('^rendicion_[0-9]{4}$') && isAccountingOrPlatinum();
+      allow create, update: if hasVerifiedEmail() &&
+                               counterId.matches('^rendicion_[0-9]{4}$') &&
+                               isAccountingOrPlatinum() &&
+                               isValidExpenseCounter(incoming()) &&
+                               isValidTimestamp(incoming().updatedAt) &&
+                               (
+                                 (resource == null && incoming().lastSequence == 1 && isValidTimestamp(incoming().createdAt)) ||
+                                 (resource != null && incoming().year == existing().year && incoming().createdAt == existing().createdAt && incoming().lastSequence == existing().lastSequence + 1)
+                               );
+      allow delete: if false;
     }
 
     function isValidExpenseAdvance(data) {
@@ -2567,6 +2668,7 @@ service cloud.firestore {
                'financeHeadEmail', 'financeHeadName', 'financeSignatureDataUrl', 'financeResolvedDateIso', 'financeComment', 'financeApprovedAtMillis',
                'sentToAccountingAtMillis', 'sentToAccountingByEmail',
                'accountingHeadEmail', 'accountingHeadName', 'accountingResolvedDateIso', 'accountingComment', 'accountingApprovedAtMillis',
+               'transferReceiptDataUrl', 'transferDateIso', 'transferNote',
                'rejectedByRole', 'rejectedByName', 'rejectionComment',
                'chainEmails', 'unreadRejectionForEmails',
                'walletCredited', 'walletTransactionId',
@@ -2590,6 +2692,9 @@ service cloud.firestore {
              isValidPngDataUrl(data.requesterSignatureDataUrl) &&
              data.approverEmail is string && data.approverEmail.size() >= 3 && data.approverEmail.size() <= 120 &&
              data.approverEmail != data.requesterEmail &&
+             isValidOptProofDataUrl(data, 'transferReceiptDataUrl') &&
+             (!('transferDateIso' in data) || isValidOptionalIsoDate(data.transferDateIso)) &&
+             isOptStr(data, 'transferNote', 400) &&
              (!('chainEmails' in data) || (data.chainEmails is list && data.chainEmails.size() <= 20)) &&
              (!('unreadRejectionForEmails' in data) || (data.unreadRejectionForEmails is list && data.unreadRejectionForEmails.size() <= 20)) &&
              (!('walletCredited' in data) || data.walletCredited is bool) &&
@@ -2604,8 +2709,7 @@ service cloud.firestore {
              docData.get('financeHeadEmail', '') == em ||
              docData.get('accountingHeadEmail', '') == em ||
              em in docData.get('chainEmails', []) ||
-             isFinanceHead() ||
-             isAccountingHead() ||
+             isFinanceOrAccountingHead() ||
              isWorkspacePlatinumAdmin();
     }
 
@@ -2622,7 +2726,7 @@ service cloud.firestore {
         (
           inc.diff(ex).affectedKeys().hasOnly(['unreadRejectionForEmails', 'updatedAt']) &&
           !(em in inc.get('unreadRejectionForEmails', [])) &&
-          (em in ex.get('chainEmails', []) || isFinanceHead() || isAccountingHead())
+          (em in ex.get('chainEmails', []) || isFinanceOrAccountingHead())
         ) ||
         // B. Supervisor approves/signs (#2) or rejects
         (
@@ -2682,7 +2786,7 @@ service cloud.firestore {
           notCredited &&
           (ex.get('financeHeadEmail', '') == em || isFinanceHead() || isWorkspacePlatinumAdmin())
         ) ||
-        // F. Jefa de Contabilidad final approval (credits wallet) or rejection
+        // F. Jefa de Contabilidad final approval (credits wallet + mandatory transfer proof) or rejection
         (
           curSt == 'ENVIADA_A_CONTABILIDAD' &&
           sameCore &&
@@ -2694,7 +2798,8 @@ service cloud.firestore {
               nextSt == 'CONTABILIZADA_APROBADA' &&
               inc.get('walletCredited', false) == true &&
               inc.get('accountingApprovedAtMillis', 0) > 0 &&
-              inc.get('accountingResolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+              inc.get('accountingResolvedDateIso', '').matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+              isValidProofDataUrl(inc.get('transferReceiptDataUrl', ''))
             ) ||
             (
               nextSt == 'RECHAZADA_CONTABILIDAD' &&
@@ -2782,14 +2887,25 @@ service cloud.firestore {
              data.createdAtMillis is int && data.createdAtMillis >= 0;
     }
 
+    function isApprovedAdvData(d, walletUid) {
+      return d.requesterUid == walletUid &&
+             d.status == 'CONTABILIZADA_APROBADA' &&
+             (d.get('accountingHeadEmail', '') == userEmail() || isAccountingHead());
+    }
+
     function isApprovedAdvanceCreditAfter(advId, walletUid) {
       let path = /databases/$(database)/documents/expenseAdvances/$(advId);
       return advId != '' &&
              isValidId(advId) &&
              existsAfter(path) &&
-             getAfter(path).data.requesterUid == walletUid &&
-             getAfter(path).data.status == 'CONTABILIZADA_APROBADA' &&
-             (getAfter(path).data.get('accountingHeadEmail', '') == userEmail() || isAccountingHead());
+             isApprovedAdvData(getAfter(path).data, walletUid);
+    }
+
+    function isApprovedDebitData(d, walletUid) {
+      return d.requesterUid == walletUid &&
+             d.status == 'APROBADA' &&
+             d.get('financeStatus', '') == 'APROBADA_FINANZAS' &&
+             (d.get('financeHeadEmail', '') == userEmail() || isFinanceHead() || isWorkspacePlatinumAdmin());
     }
 
     function isApprovedExpenseDebitAfter(authId, walletUid) {
@@ -2797,9 +2913,7 @@ service cloud.firestore {
       return authId != '' &&
              isValidId(authId) &&
              existsAfter(path) &&
-             getAfter(path).data.requesterUid == walletUid &&
-             getAfter(path).data.approverEmail == userEmail() &&
-             getAfter(path).data.status == 'APROBADA';
+             isApprovedDebitData(getAfter(path).data, walletUid);
     }
 
     // Per-user Expense Wallet & Immutable Ledger
@@ -2808,8 +2922,7 @@ service cloud.firestore {
       allow list: if hasVerifiedEmail() && (
         isOwner(walletUid) ||
         existing().userEmail == userEmail() ||
-        isFinanceHead() ||
-        isAccountingHead() ||
+        isFinanceOrAccountingHead() ||
         isWorkspacePlatinumAdmin()
       );
       allow create: if hasVerifiedEmail() &&
@@ -2859,8 +2972,7 @@ service cloud.firestore {
       match /transactions/{txId} {
         allow get, list: if hasVerifiedEmail() && isValidId(walletUid) && (
           isOwner(walletUid) ||
-          isFinanceHead() ||
-          isAccountingHead() ||
+          isFinanceOrAccountingHead() ||
           isWorkspacePlatinumAdmin()
         );
         allow create: if hasVerifiedEmail() &&
@@ -2905,30 +3017,30 @@ service cloud.firestore {
              data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 120 &&
              data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
-             (!('userCode' in data) || (data.userCode is string && data.userCode.size() <= 30)) &&
+             isOptStr(data, 'userCode', 30) &&
              data.dateKey is string && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
              data.displayDate is string && data.displayDate.size() >= 1 && data.displayDate.size() <= 20 &&
              data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
-             (!('primaryProjectId' in data) || (data.primaryProjectId is string && data.primaryProjectId.size() <= 128)) &&
-             (!('primaryProjectName' in data) || (data.primaryProjectName is string && data.primaryProjectName.size() <= 120)) &&
-             (!('primaryCostCenter' in data) || (data.primaryCostCenter is string && data.primaryCostCenter.size() <= 120)) &&
+             isOptStr(data, 'primaryProjectId', 128) &&
+             isOptStr(data, 'primaryProjectName', 120) &&
+             isOptStr(data, 'primaryCostCenter', 120) &&
              data.entryTime is string && (data.entryTime == '' || data.entryTime.matches('^[0-2][0-9]:[0-5][0-9]$')) &&
              data.lunchTime is string && (data.lunchTime == '' || data.lunchTime.matches('^[0-2][0-9]:[0-5][0-9]$')) &&
              data.exitTime is string && (data.exitTime == '' || data.exitTime.matches('^[0-2][0-9]:[0-5][0-9]$')) &&
              data.totalEffectiveMinutes is int && data.totalEffectiveMinutes >= 0 && data.totalEffectiveMinutes <= 1440 &&
-             (!('deviationMinutes' in data) || (data.deviationMinutes is int && data.deviationMinutes >= 0 && data.deviationMinutes <= 1440)) &&
-             (!('standbyMinutes' in data) || (data.standbyMinutes is int && data.standbyMinutes >= 0 && data.standbyMinutes <= 1440)) &&
-             (!('overtime50Minutes' in data) || (data.overtime50Minutes is int && data.overtime50Minutes >= 0 && data.overtime50Minutes <= 1440)) &&
-             (!('overtime100Minutes' in data) || (data.overtime100Minutes is int && data.overtime100Minutes >= 0 && data.overtime100Minutes <= 1440)) &&
+             isOptNonNegInt(data, 'deviationMinutes') &&
+             isOptNonNegInt(data, 'standbyMinutes') &&
+             isOptNonNegInt(data, 'overtime50Minutes') &&
+             isOptNonNegInt(data, 'overtime100Minutes') &&
              (!('isFullDayAbsence' in data) || data.isFullDayAbsence is bool) &&
-             (!('absenceCode' in data) || (data.absenceCode is string && data.absenceCode.size() <= 10)) &&
+             isOptStr(data, 'absenceCode', 10) &&
              (!('syncedWorkType' in data) || (data.syncedWorkType is string && data.syncedWorkType in ['PROYECTO', 'OFICINA', 'BODEGA', 'VIAJE', 'CURSO', 'CONGRESO', 'CASA', 'CUSTOM'])) &&
              (!('syncedModality' in data) || (data.syncedModality is string && data.syncedModality in ['NORMAL', 'STANDBY'])) &&
-             (!('markedByEmail' in data) || (data.markedByEmail is string && data.markedByEmail.size() <= 120)) &&
-             (!('markedByName' in data) || (data.markedByName is string && data.markedByName.size() <= 100)) &&
-             (!('approvedByEmail' in data) || (data.approvedByEmail is string && data.approvedByEmail.size() <= 120)) &&
-             (!('approvedByName' in data) || (data.approvedByName is string && data.approvedByName.size() <= 100)) &&
-             (!('updatedAtMillis' in data) || (data.updatedAtMillis is int && data.updatedAtMillis >= 0)) &&
+             isOptStr(data, 'markedByEmail', 120) &&
+             isOptStr(data, 'markedByName', 100) &&
+             isOptStr(data, 'approvedByEmail', 120) &&
+             isOptStr(data, 'approvedByName', 100) &&
+             isOptNonNegInt(data, 'updatedAtMillis') &&
              data.entries is list && data.entries.size() <= 40;
     }
 
@@ -2945,23 +3057,26 @@ service cloud.firestore {
         existing().ownerId == request.auth.uid ||
         existing().userEmail == userEmail()
       );
-      allow create: if hasVerifiedEmail() &&
-                       isValidId(bitacoraId) &&
-                       incoming().ownerId == request.auth.uid &&
-                       isBitacoraPlatinumActor(incoming()) &&
-                       incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'userId', 'userEmail', 'userName', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'totalEffectiveMinutes', 'entries', 'createdAt', 'updatedAt']) &&
-                       isValidAttendanceBitacora(incoming()) &&
-                       isValidTimestamp(incoming().createdAt) &&
-                       isValidTimestamp(incoming().updatedAt);
-      allow update: if hasVerifiedEmail() &&
-                       isValidId(bitacoraId) &&
-                       incoming().ownerId == existing().ownerId &&
-                       incoming().userEmail == existing().userEmail &&
-                       incoming().dateKey == existing().dateKey &&
-                       incoming().createdAt == existing().createdAt &&
-                       isBitacoraPlatinumActor(incoming()) &&
-                       isValidAttendanceBitacora(incoming()) &&
-                       isValidTimestamp(incoming().updatedAt);
+      allow create, update: if hasVerifiedEmail() &&
+                               isValidId(bitacoraId) &&
+                               isBitacoraPlatinumActor(incoming()) &&
+                               isValidAttendanceBitacora(incoming()) &&
+                               isValidTimestamp(incoming().updatedAt) &&
+                               (
+                                 (
+                                   resource == null &&
+                                   incoming().ownerId == request.auth.uid &&
+                                   incoming().keys().hasAll(['ownerId', 'sourceProjectId', 'userId', 'userEmail', 'userName', 'dateKey', 'displayDate', 'monthKey', 'entryTime', 'lunchTime', 'exitTime', 'totalEffectiveMinutes', 'entries', 'createdAt', 'updatedAt']) &&
+                                   isValidTimestamp(incoming().createdAt)
+                                 ) ||
+                                 (
+                                   resource != null &&
+                                   incoming().ownerId == existing().ownerId &&
+                                   incoming().userEmail == existing().userEmail &&
+                                   incoming().dateKey == existing().dateKey &&
+                                   incoming().createdAt == existing().createdAt
+                                 )
+                               );
       allow delete: if hasVerifiedEmail() &&
                        isValidId(bitacoraId) &&
                        isBitacoraPlatinumActor(resource.data);

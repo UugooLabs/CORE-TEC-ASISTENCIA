@@ -792,7 +792,10 @@
       "description": "Rendiciones de gastos por usuario con boletas/facturas, totales, vínculo de autorización superior y estado de envío."
     },
     "/expenseAuthorizations/{authId}": {
-      "description": "Solicitudes de V°B° y firma de superior inmediato para rendiciones de gastos (aprobada, observada o rechazada con fecha y firma)."
+      "description": "Ciclo completo ADM-PR-02 de rendiciones de gastos: V°B° Supervisor, recepción Contabilidad (REN-AAAA-NNN), aprobación y descuento de billetera por Finanzas (Reembolso/Devolución/Mantener saldo), devolución del trabajador y archivo/cierre Contabilidad."
+    },
+    "/expenseCounters/{counterId}": {
+      "description": "Contadores anuales atómicos de correlativo de rendición (rendicion_AAAA -> REN-AAAA-NNN), gestionados exclusivamente por Contabilidad/Platinum con reinicio automático al cambiar de año."
     },
     "/attendanceBitacoras/{bitacoraId}": {
       "description": "Bitácora diaria de horas por tramos (Manual CT-MAN-002) en modo avanzado de prueba para Platinum, con sincronización directa de Ingreso, Almuerzo y Salida hacia Asistencia."

@@ -46,6 +46,10 @@ class ExpenseOutboxDispatchTest {
     assertFalse(shouldUseStorageFallback(0L))
     assertFalse(shouldUseStorageFallback(2_300_000L))
     assertTrue(shouldUseStorageFallback(2_300_001L))
+    assertEquals(3_000_000L, ExpenseDispatchOutbox.INLINE_STORAGE_404_FALLBACK_MAX_BYTES)
+    assertTrue(ExpenseDispatchOutbox.canInlineFallbackOnStorage404(2_500_000L))
+    assertTrue(ExpenseDispatchOutbox.canInlineFallbackOnStorage404(3_000_000L))
+    assertFalse(ExpenseDispatchOutbox.canInlineFallbackOnStorage404(3_000_001L))
 
     val fixedCal = java.util.Calendar.getInstance().apply {
       set(2026, java.util.Calendar.DECEMBER, 20, 9, 7, 0)

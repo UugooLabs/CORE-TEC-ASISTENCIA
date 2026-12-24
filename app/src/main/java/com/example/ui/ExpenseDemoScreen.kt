@@ -1,5 +1,8 @@
 package com.example.ui
 
+import android.content.ClipData
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -20,6 +23,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material3.AlertDialog
@@ -50,17 +56,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.ExpenseDispatchOutbox
-import com.example.export.ExpenseAdvanceExcelExporter
+import com.example.export.ExpensePdfExporter
 import com.example.export.ExpensePhotoHelper
-import com.example.export.ExpenseReportExcelExporter
+import com.example.export.GeneratedPdfFile
 import com.example.model.DemoReceiptPhoto
 import com.example.model.ExpenseDemoAssets
 import com.example.model.ExpenseDemoReducer
 import com.example.model.ExpenseDemoState
 import com.example.model.ExpenseDemoStorage
 import com.example.model.ExpenseReportItem
+import com.example.model.computeWalletApplication
 import com.example.model.currentTodayDateKey
 import com.example.model.formatClpCurrency
 import com.example.ui.components.ExpenseItemEditorDialog
@@ -80,7 +88,21 @@ private enum class DemoSigTarget {
   REPORT_WORKER,
   REPORT_SUPERVISOR,
   REPORT_FINANCE,
+  REPORT_RETURN_WORKER,
 }
+
+private enum class DemoProofKind {
+  ADVANCE_CREDIT,
+  REIMBURSEMENT_PROOF,
+  WORKER_RETURN_PROOF,
+}
+
+private data class DemoProofPrompt(
+  val kind: DemoProofKind,
+  val title: String,
+  val amount: Double,
+  val defaultNote: String,
+)
 
 private data class DemoRejectPrompt(
   val isAdvance: Boolean,
@@ -117,6 +139,12 @@ fun ExpenseDemoSandboxTab(
   var advReasonDraft by remember { mutableStateOf("Peajes, combustible y alimentación en terreno (Demo)") }
   var sigTarget by remember { mutableStateOf<DemoSigTarget?>(null) }
   var rejectPrompt by remember { mutableStateOf<DemoRejectPrompt?>(null) }
+  var proofPrompt by remember { mutableStateOf<DemoProofPrompt?>(null) }
+  var proofReceiptDraft by remember { mutableStateOf("") }
+  var proofDateDraft by remember { mutableStateOf(currentTodayDateKey()) }
+  var proofNoteDraft by remember { mutableStateOf("") }
+  var pendingReimbProof by remember { mutableStateOf<Pair<String, String>?>(null) }
+  var pendingReturnProof by remember { mutableStateOf<Pair<String, String>?>(null) }
   var showItemEditor by remember { mutableStateOf(false) }
   var editingDemoItem by remember { mutableStateOf<ExpenseReportItem?>(null) }
   var isSending by remember { mutableStateOf(false) }
@@ -138,6 +166,88 @@ fun ExpenseDemoSandboxTab(
 
   fun toast(msg: String) {
     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+  }
+
+  fun openOrSharePdfFiles(pdfFiles: List<GeneratedPdfFile>, chooserTitle: String) {
+    if (pdfFiles.isEmpty()) {
+      toast("No hay PDFs generados para visualizar.")
+      return
+    }
+    runCatching {
+      val uris = ArrayList<Uri>(pdfFiles.size)
+      pdfFiles.forEach { pdf ->
+        uris += FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdf.file)
+      }
+      if (uris.size == 1) {
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+          type = ExpensePdfExporter.PDF_MIME_TYPE
+          putExtra(Intent.EXTRA_STREAM, uris.first())
+          clipData = ClipData.newUri(context.contentResolver, pdfFiles.first().fileName, uris.first())
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, chooserTitle))
+      } else {
+        val shareIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+          type = ExpensePdfExporter.PDF_MIME_TYPE
+          putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, chooserTitle))
+      }
+    }.onFailure { err ->
+      toast("No se pudo abrir/compartir PDF: ${err.localizedMessage ?: "error"}")
+    }
+  }
+
+  fun previewDemoAdvancePdf() {
+    val adv = demo.advance ?: return
+    val recipient = demo.testEmail.trim().lowercase(Locale.ROOT).ifBlank { "demo@core-tec.cl" }
+    scope.launch {
+      runCatching {
+        val generated = withContext(Dispatchers.IO) {
+          ExpensePdfExporter.writeAnticipoFirmasPdfToCache(
+            context = context.applicationContext,
+            advance = adv.toExpenseAdvanceRequest(recipient),
+            isDemo = true,
+          )
+        }
+        openOrSharePdfFiles(listOf(generated), "PDF Anticipo ADM-FO-06 v02 (Demo)")
+      }.onFailure { err ->
+        toast("Error al generar PDF de anticipo: ${err.localizedMessage ?: "error"}")
+      }
+    }
+  }
+
+  fun buildDemoReportPdfFiles(): List<GeneratedPdfFile> {
+    val rep = demo.report ?: return emptyList()
+    val asModel = rep.toExpenseReport()
+    val asAuth = rep.toExpenseAuthorizationRequest()
+    val photosModel = demo.photos.map { it.toExpenseReceiptPhoto() }
+    val workerSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(rep.workerSignatureDataUrl)
+    val supSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(rep.approverSignatureDataUrl)
+    val finSigBytes = ExpensePhotoHelper.decodeDataUrlImageBytes(rep.financeSignatureDataUrl)
+    return ExpensePdfExporter.writeRendicionPdfPackage(
+      context = context.applicationContext,
+      report = asModel,
+      authorization = asAuth,
+      photos = photosModel,
+      workerSignaturePngBytes = workerSigBytes,
+      supervisorSignaturePngBytes = supSigBytes,
+      financeSignaturePngBytes = finSigBytes,
+      isDemo = true,
+    )
+  }
+
+  fun previewDemoReportPdfPackage() {
+    if (demo.report == null) return
+    scope.launch {
+      runCatching {
+        val pdfs = withContext(Dispatchers.IO) { buildDemoReportPdfFiles() }
+        openOrSharePdfFiles(pdfs, "Paquete PDF Rendición ADM-PR-02 (Demo)")
+      }.onFailure { err ->
+        toast("Error al generar paquete PDF: ${err.localizedMessage ?: "error"}")
+      }
+    }
   }
 
   val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -165,10 +275,72 @@ fun ExpenseDemoSandboxTab(
           isSample = false,
         )
         commitDemo(demo.copy(photos = demo.photos + demoPhoto))
-        toast("Foto real #$nextIdx comprimida (1200px JPEG 0.72)")
+        toast("Foto real #$nextIdx comprimida (JPEG 0.72)")
       }.onFailure { err ->
         toast("No se pudo comprimir foto: ${err.localizedMessage ?: "error"}")
       }
+    }
+  }
+
+  val proofImagePickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri == null) return@rememberLauncherForActivityResult
+    scope.launch {
+      val result = withContext(Dispatchers.IO) {
+        ExpensePhotoHelper.encodeProofUriToDataUrl(
+          context = context.applicationContext,
+          sourceUri = uri,
+        )
+      }
+      result.onSuccess { dataUrl ->
+        proofReceiptDraft = dataUrl
+        toast("Comprobante comprimido y adjuntado (${dataUrl.length / 1024} KB)")
+      }.onFailure { err ->
+        toast("No se pudo leer comprobante: ${err.localizedMessage ?: "error"}")
+      }
+    }
+  }
+
+  fun openProofDialog(kind: DemoProofKind, title: String, amount: Double, defaultNote: String) {
+    proofReceiptDraft = ""
+    proofDateDraft = currentTodayDateKey()
+    proofNoteDraft = defaultNote
+    proofPrompt = DemoProofPrompt(kind = kind, title = title, amount = amount, defaultNote = defaultNote)
+  }
+
+  fun autofillMissingDemoPhotos() {
+    val rep = demo.report ?: return
+    if (rep.items.isEmpty()) {
+      toast("Agrega al menos 1 ítem antes de generar respaldos")
+      return
+    }
+    if (demo.photos.size >= rep.items.size) {
+      toast("Todos los ítems ya tienen su respaldo fotográfico")
+      return
+    }
+    scope.launch {
+      val missingStart = demo.photos.size
+      val generated = withContext(Dispatchers.IO) {
+        rep.items.drop(missingStart).mapIndexed { offset, item ->
+          val num = missingStart + offset + 1
+          ExpenseDemoAssets.createSampleReceiptJpegFile(
+            context = context.applicationContext,
+            itemNumber = num,
+            vendor = if (item.isSwornDeclaration || !item.hasReceipt) {
+              "DECLARACIÓN JURADA · ${item.vendor.ifBlank { item.category }}"
+            } else {
+              item.vendor
+            },
+            category = item.category,
+            amount = item.amount,
+            dateIso = item.date,
+            docNumber = if (item.isSwornDeclaration || !item.hasReceipt) "DJ-$num" else item.docNumber,
+          )
+        }
+      }
+      commitDemo(demo.copy(photos = demo.photos + generated))
+      toast("Se generaron ${generated.size} respaldo(s) JPEG para completar ${rep.items.size}/${rep.items.size}")
     }
   }
 
@@ -184,16 +356,23 @@ fun ExpenseDemoSandboxTab(
       try {
         val dispatchId = ExpenseDemoReducer.generateDemoDispatchId(isAdvance = true)
         val asModel = adv.toExpenseAdvanceRequest(recipient)
-        val excelFile = withContext(Dispatchers.IO) {
-          ExpenseAdvanceExcelExporter.writeWorkbookToCache(
+        val pdfFile = withContext(Dispatchers.IO) {
+          ExpensePdfExporter.writeAnticipoFirmasPdfToCache(
             context = context.applicationContext,
             advance = asModel,
-            fileName = "DEMO_${stage}_Solicitud_Anticipo_${dispatchId}.xlsx",
+            isDemo = true,
           )
         }
         val stageLabel = if (stage == "accounting") "Contabilidad (3 firmas)" else "Finanzas (2 firmas)"
-        val subject = "[PRUEBA DEMO] [$dispatchId] Solicitud de Anticipo ($stageLabel) - ${adv.requesterName} - ${adv.projectName}"
+        val subject = "[PRUEBA DEMO] [$dispatchId] Solicitud de Anticipo ADM-FO-06 v02 ($stageLabel) - ${adv.requesterName} - ${adv.projectName}"
         val resumen = JSONObject().apply {
+          put("amount", adv.amount)
+          put("totalAmount", adv.amount)
+          put("reason", adv.reason)
+          put("submissionDate", adv.financeApprovedDateIso.ifBlank { adv.supervisorApprovedDateIso }.ifBlank { currentTodayDateKey() })
+          put("workerRut", adv.requesterRut.ifBlank { demo.workerRut })
+          put("workerRole", adv.requesterRole.ifBlank { demo.workerRole })
+          put("customMessage", "Etapa Demo ADM-PR-02: $stageLabel · Proyecto ${adv.projectName} · Adjunto 100% PDF.")
           put("montoTotal", adv.amount)
           put("motivo", adv.reason)
           put("proyecto", adv.projectName)
@@ -215,8 +394,9 @@ fun ExpenseDemoSandboxTab(
           ccEmails = recipient,
           asunto = subject,
           resumenJson = resumen,
-          excelSourceFile = excelFile,
+          excelSourceFile = null,
           photoSourceFiles = emptyList(),
+          pdfSourceFiles = listOf(pdfFile.file),
         )
 
         val updated = if (stage == "accounting") {
@@ -227,16 +407,16 @@ fun ExpenseDemoSandboxTab(
         commitDemo(updated)
 
         if (simulatedOffline || !ExpenseDispatchOutbox.isNetworkOnline(context.applicationContext)) {
-          toast("En cola offline ($dispatchId). Se enviará al recuperar señal.")
+          toast("En cola offline ($dispatchId). Se enviará el PDF al recuperar señal.")
         } else {
-          toast("Enviando correo real $dispatchId vía Vercel + Resend…")
+          toast("Enviando PDF real $dispatchId vía Vercel + Resend…")
           val sentCount = ExpenseDispatchOutbox.procesarColaPendiente(context.applicationContext)
           if (sentCount > 0) {
-            toast("Correo $dispatchId enviado correctamente a $recipient")
+            toast("PDF Anticipo $dispatchId enviado correctamente a $recipient")
           }
         }
       } catch (err: Exception) {
-        toast("Error al preparar envío: ${err.localizedMessage ?: "error"}")
+        toast("Error al preparar envío PDF: ${err.localizedMessage ?: "error"}")
       } finally {
         isSending = false
       }
@@ -250,64 +430,92 @@ fun ExpenseDemoSandboxTab(
       toast("Configura un correo de prueba válido primero")
       return
     }
+    if (rep.items.isNotEmpty() && demo.photos.size < rep.items.size) {
+      toast("Faltan respaldos (${demo.photos.size}/${rep.items.size}). Usa 'Completar respaldos faltantes'.")
+      return
+    }
     isSending = true
     scope.launch {
       try {
         val dispatchId = ExpenseDemoReducer.generateDemoDispatchId(isAdvance = false)
-        val asModel = rep.toExpenseReport()
-        val workerSigBytes = ExpenseReportExcelExporter.decodePngDataUrl(rep.workerSignatureDataUrl)
-        val supSigBytes = ExpenseReportExcelExporter.decodePngDataUrl(rep.approverSignatureDataUrl)
-        val excelFile = withContext(Dispatchers.IO) {
-          ExpenseReportExcelExporter.writeWorkbookToCache(
-            context = context.applicationContext,
-            report = asModel,
-            signaturePngBytes = workerSigBytes,
-            supervisorSignaturePngBytes = supSigBytes,
-            authorizationStatus = rep.authStatus,
-            authorizationDateIso = rep.resolvedDateIso,
-            approverName = rep.approverName,
-            fileName = "DEMO_${stage}_Rendicion_Gastos_${dispatchId}.xlsx",
-          )
-        }
-        val photoFiles = demo.photos.map { File(it.localPath) }.filter { it.exists() }
+        val generatedPdfs = withContext(Dispatchers.IO) { buildDemoReportPdfFiles() }
+        val pdfFiles = generatedPdfs.map { it.file }
+
         val stageLabel = when (stage) {
-          "finance" -> "Finanzas"
-          "accounting" -> "Contabilidad"
-          else -> "Comprobante Final"
+          "accounting" -> "Contabilidad (Etapa 5)"
+          "finance" -> "Jefa de Finanzas (Etapas 6-7)"
+          "archive" -> "Contabilidad Archivo y Cierre (Etapa 8)"
+          else -> "Paquete Final ADM-PR-02"
         }
-        val subject = "[PRUEBA DEMO] [$dispatchId] Rendición de cuentas ($stageLabel) - ${rep.workerName} - ${rep.projectName}"
+        val renLabel = rep.rendicionNumber.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
+        val subject = "[PRUEBA DEMO] [$dispatchId]$renLabel Rendición ADM-PR-02 ($stageLabel) - ${rep.workerName} - ${rep.projectName}"
         val itemsArr = JSONArray().apply {
           rep.items.forEach { it ->
             put(
               JSONObject().apply {
-                put("fecha", it.date)
-                put("tipoDoc", it.docType)
-                put("nroDoc", it.docNumber)
-                put("proveedor", it.vendor)
-                put("categoria", it.category)
-                put("descripcion", it.description)
-                put("monto", it.amount)
+                put("date", it.date)
+                put("docType", it.docType)
+                put("docNumber", it.docNumber)
+                put("vendor", it.vendor)
+                put("category", it.category)
+                put("description", it.description)
+                put("amount", it.amount)
+                put("hasReceipt", it.hasReceipt)
+                put("isSwornDeclaration", it.isSwornDeclaration)
               },
             )
           }
         }
+        val effectiveAdvance = when {
+          rep.advanceAmount > 0.0 -> rep.advanceAmount
+          rep.appliedFromWallet > 0.0 -> rep.appliedFromWallet
+          else -> demo.wallet.balanceClp
+        }
+        val diffAmount = rep.totalAmount - effectiveAdvance
+        val diffLabel = when {
+          diffAmount > 0.5 -> "Saldo a reembolsar al trabajador"
+          diffAmount < -0.5 -> if (rep.settlementType == "DEVOLUCION") "Devolución exigida por Finanzas" else "Remanente mantenido en billetera"
+          else -> "Sin diferencia"
+        }
         val resumen = JSONObject().apply {
+          put("rendicionNumber", rep.rendicionNumber)
+          put("workerRut", rep.workerRut.ifBlank { demo.workerRut })
+          put("workerRole", rep.workerRole.ifBlank { demo.workerRole })
+          put("periodFrom", rep.periodFrom)
+          put("periodTo", rep.periodTo)
+          put("submissionDate", rep.submissionDate)
+          put("totalAmount", rep.totalAmount)
+          put("advanceAmount", effectiveAdvance)
+          put("differenceAmount", diffAmount)
+          put("differenceLabel", diffLabel)
+          put("settlementType", rep.settlementType)
+          put("returnStatus", rep.returnStatus)
+          put("accountingArchiveStatus", rep.accountingArchiveStatus)
+          put("itemCount", rep.items.size)
+          put("items", itemsArr)
+          put("pdfNames", JSONArray(generatedPdfs.map { it.fileName }))
+          put("customMessage", "Etapa Demo ADM-PR-02: $stageLabel · ${generatedPdfs.size} PDF(s) corporativo(s) adjunto(s) (fotos embebidas en _documentos.pdf).")
           put("montoTotal", rep.totalAmount)
-          put("anticipoAplicado", rep.appliedFromWallet)
+          put("anticipoAplicado", effectiveAdvance)
           put("saldoRestanteBilletera", rep.remainingWalletBalance)
           put("montoAReembolsar", rep.reimbursableDifference)
           put("cantidadDocumentos", rep.items.size)
-          put("cantidadFotos", photoFiles.size)
+          put("cantidadFotos", demo.photos.size)
           put("etapa", stageLabel)
-          put("detalle", itemsArr)
           put("isDemo", true)
         }.toString()
+
+        val mappedRendStage = when (stage) {
+          "accounting", "finance", "archive" -> stage
+          else -> ""
+        }
 
         ExpenseDispatchOutbox.enqueue(
           context = context.applicationContext,
           idRendicion = dispatchId,
           docType = "RENDICION",
-          advanceStage = if (stage == "final") "" else stage,
+          advanceStage = "",
+          rendicionStage = mappedRendStage,
           sourceRecordId = rep.id,
           requesterUid = userId,
           nombreTrabajador = rep.workerName,
@@ -317,14 +525,16 @@ fun ExpenseDemoSandboxTab(
           ccEmails = recipient,
           asunto = subject,
           resumenJson = resumen,
-          excelSourceFile = excelFile,
-          photoSourceFiles = photoFiles,
+          excelSourceFile = null,
+          photoSourceFiles = emptyList(),
+          pdfSourceFiles = pdfFiles,
         )
 
         val offlineNow = simulatedOffline || !ExpenseDispatchOutbox.isNetworkOnline(context.applicationContext)
         val updatedState = when (stage) {
-          "finance" -> ExpenseDemoReducer.markReportSentToFinance(demo, dispatchId = dispatchId)
           "accounting" -> ExpenseDemoReducer.markReportSentToAccounting(demo, dispatchId = dispatchId)
+          "finance" -> ExpenseDemoReducer.markReportSentToFinance(demo, dispatchId = dispatchId)
+          "archive" -> ExpenseDemoReducer.markReportSentToArchive(demo, dispatchId = dispatchId)
           else -> demo
         }.let {
           ExpenseDemoReducer.markReportSent(
@@ -336,16 +546,16 @@ fun ExpenseDemoSandboxTab(
         commitDemo(updatedState)
 
         if (offlineNow) {
-          toast("Rendición $dispatchId guardada en cola offline. Se enviará al recuperar señal.")
+          toast("Rendición $dispatchId (${generatedPdfs.size} PDFs) en cola offline.")
         } else {
-          toast("Enviando rendición real $dispatchId con Excel + ${photoFiles.size} foto(s)…")
+          toast("Enviando rendición $dispatchId con ${generatedPdfs.size} PDF(s) corporativo(s)…")
           val sentCount = ExpenseDispatchOutbox.procesarColaPendiente(context.applicationContext)
           if (sentCount > 0) {
-            toast("Rendición $dispatchId enviada vía Resend a $recipient")
+            toast("Paquete PDF $dispatchId enviado vía Resend a $recipient")
           }
         }
       } catch (err: Exception) {
-        toast("Error al enviar rendición demo: ${err.localizedMessage ?: "error"}")
+        toast("Error al enviar paquete PDF demo: ${err.localizedMessage ?: "error"}")
       } finally {
         isSending = false
       }
@@ -366,10 +576,11 @@ fun ExpenseDemoSandboxTab(
       "3. Mail Fin.",
       "4. Fin. Ant.",
       "5. Cont. (+$)",
-      "6. Boletas",
-      "7. Sup. Rend.",
-      "8. Fin. Rend.",
-      "9. Cont. (-$)",
+      "6. Boletas/DJ",
+      "7. Sup. V°B°",
+      "8. Cont. REN",
+      "9. Fin. (-$)",
+      "10. Archivo",
     )
   }
 
@@ -404,7 +615,7 @@ fun ExpenseDemoSandboxTab(
               )
               Spacer(Modifier.width(6.dp))
               Text(
-                text = "MODO TEST · SOLO PLATINUM",
+                text = "MODO TEST ADM-PR-02 · SOLO PLATINUM",
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
                 color = MaterialTheme.colorScheme.onTertiaryContainer,
               )
@@ -425,7 +636,7 @@ fun ExpenseDemoSandboxTab(
                   defaultProjectName = defaultProjectName,
                 )
                 commitDemo(fresh)
-                toast("Billetera Demo y cola de prueba reiniciadas a $0")
+                toast("Billetera Demo, secuencia DEMO-REN y cola reiniciadas a $0")
               },
               modifier = Modifier.testTag("demo_reset_button"),
             ) {
@@ -435,7 +646,7 @@ fun ExpenseDemoSandboxTab(
             }
           }
           Text(
-            text = "Cadena completa en 1 usuario (Trabajador → Supervisor → Finanzas → Contabilidad). Puedes retroceder a pasos anteriores, probar rechazos en cualquier etapa y saltar el envío de correos cuando no necesites recibir emails.",
+            text = "Cadena 100% PDF según ADM-PR-02 (Trabajador → Supervisor → Contabilidad [asigna DEMO-REN] → Jefa de Finanzas [aprueba y descuenta + Devolución/Reembolso] → Contabilidad Archivo y Cierre). Retrocede o salta correos cuando quieras.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onTertiaryContainer,
           )
@@ -490,7 +701,7 @@ fun ExpenseDemoSandboxTab(
                   text = if (simulatedOffline) {
                     "Activo: los envíos quedan EN_COLA hasta desactivar."
                   } else {
-                    "Desactivado: envío inmediato vía Vercel + Resend."
+                    "Desactivado: envío inmediato en PDF vía Vercel + Resend."
                   },
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -517,7 +728,7 @@ fun ExpenseDemoSandboxTab(
       }
     }
 
-    // 9-step clickable horizontal tracker (tap completed chip to rewind!)
+    // 10-step clickable horizontal tracker (tap completed chip to rewind!)
     item {
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         LazyRow(
@@ -526,15 +737,15 @@ fun ExpenseDemoSandboxTab(
         ) {
           itemsIndexed(stepLabels) { idx, label ->
             val stepNum = idx + 1
-            val repFinal = demo.report?.authStatus == "CONTABILIZADA_APROBADA"
-            val done = stepNum < currentStep || (stepNum == 9 && repFinal)
+            val repFinal = demo.report?.authStatus == "ARCHIVADA_CERRADA"
+            val done = stepNum < currentStep || (stepNum == 10 && repFinal)
             val active = stepNum == currentStep && !done
             FilterChip(
               selected = done || active,
               onClick = {
                 if (done) {
                   commitDemo(ExpenseDemoReducer.jumpToStep(demo, stepNum))
-                  toast("Volviste al Paso $stepNum (saldos Demo sincronizados)")
+                  toast("Volviste al Paso $stepNum (saldos y DEMO-REN sincronizados)")
                 }
               },
               label = {
@@ -548,7 +759,7 @@ fun ExpenseDemoSandboxTab(
           }
         }
         Text(
-          text = "Toca un paso completado (↩) para volver y probar otra variable o rechazo.",
+          text = "Toca un paso completado (↩) para volver y probar otra variable (devolución, reembolso, DJ o rechazo).",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           modifier = Modifier.padding(horizontal = 4.dp),
@@ -571,7 +782,7 @@ fun ExpenseDemoSandboxTab(
       }
     }
 
-    // Bloque A: Anticipo 4 Etapas (Steps 1-5)
+    // Bloque A: Anticipo ADM-FO-06 v02 (Pasos 1-5)
     item {
       DemoAdvanceBlockCard(
         demo = demo,
@@ -605,7 +816,7 @@ fun ExpenseDemoSandboxTab(
         onSupervisorApproveQuick = {
           val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Supervisor Demo")
           commitDemo(ExpenseDemoReducer.supervisorApproveAdvance(demo, sig))
-          toast("Aprobado por Supervisor (2 firmas). Listo para enviar o saltar correo.")
+          toast("Aprobado por Supervisor (2 firmas). Envía PDF o salta correo.")
         },
         onSupervisorApproveDraw = { sigTarget = DemoSigTarget.ADVANCE_SUPERVISOR },
         onRejectStage = { stage -> rejectPrompt = DemoRejectPrompt(isAdvance = true, stage = stage) },
@@ -617,7 +828,7 @@ fun ExpenseDemoSandboxTab(
         onFinanceApproveQuick = {
           val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
           commitDemo(ExpenseDemoReducer.financeApproveAdvance(demo, sig))
-          toast("3ª firma (Finanzas) estampada.")
+          toast("3ª firma (Finanzas) estampada en ADM-FO-06 v02.")
         },
         onFinanceApproveDraw = { sigTarget = DemoSigTarget.ADVANCE_FINANCE },
         onSendToAccounting = { dispatchDemoAdvanceEmail("accounting") },
@@ -625,15 +836,25 @@ fun ExpenseDemoSandboxTab(
           commitDemo(ExpenseDemoReducer.markAdvanceSentToAccounting(demo, dispatchId = "SKIP-EMAIL"))
           toast("Correo omitido: avanzaste a Contabilidad (Paso 5)")
         },
-        onAccountingApproveAndCredit = {
+        onAccountingApproveWithProof = {
+          val amt = demo.advance?.amount ?: 0.0
+          openProofDialog(
+            kind = DemoProofKind.ADVANCE_CREDIT,
+            title = "Comprobante Transferencia Anticipo",
+            amount = amt,
+            defaultNote = "Transferencia bancaria acreditada en Billetera Demo",
+          )
+        },
+        onAccountingApproveQuickProof = {
           val next = ExpenseDemoReducer.accountingApproveAndCredit(demo)
           commitDemo(next)
-          toast("Anticipo contabilizado: +${formatClpCurrency(demo.advance?.amount ?: 0.0)} en Billetera Demo")
+          toast("Anticipo contabilizado con comprobante demo: +${formatClpCurrency(demo.advance?.amount ?: 0.0)}")
         },
+        onPreviewAdvancePdf = { previewDemoAdvancePdf() },
       )
     }
 
-    // Bloque B: Rendición Completa 4 Roles (Steps 6-9)
+    // Bloque B: Rendición ADM-PR-02 (Pasos 6-10)
     item {
       DemoReportBlockCard(
         demo = demo,
@@ -670,6 +891,7 @@ fun ExpenseDemoSandboxTab(
             toast("2 boletas y 2 fotos JPEG (0.72) cargadas en el Demo")
           }
         },
+        onAutofillMissingPhotos = { autofillMissingDemoPhotos() },
         onAddRealisticItem = {
           editingDemoItem = null
           showItemEditor = true
@@ -692,6 +914,11 @@ fun ExpenseDemoSandboxTab(
           commitDemo(demo.copy(photos = demo.photos.filterNot { it.id == photoId }))
         },
         onSubmitWorkerReportQuick = {
+          val itemCount = demo.report?.items?.size ?: 0
+          if (itemCount <= 0 || demo.photos.size < itemCount) {
+            toast("Cada documento requiere su respaldo fotográfico (${demo.photos.size}/$itemCount)")
+            return@DemoReportBlockCard
+          }
           val ensured = if (demo.report?.workerSignatureDataUrl.isNullOrBlank()) {
             ExpenseDemoReducer.upsertDemoReport(
               state = demo,
@@ -702,38 +929,108 @@ fun ExpenseDemoSandboxTab(
             demo
           }
           commitDemo(ExpenseDemoReducer.submitReportForApproval(ensured))
-          toast("Rendición enviada a revisión de Supervisor (Paso 7)")
+          toast("Rendición enviada a V°B° Supervisor (Paso 7)")
         },
-        onSubmitWorkerReportDraw = { sigTarget = DemoSigTarget.REPORT_WORKER },
+        onSubmitWorkerReportDraw = {
+          val itemCount = demo.report?.items?.size ?: 0
+          if (itemCount <= 0 || demo.photos.size < itemCount) {
+            toast("Completa los respaldos fotográficos (${demo.photos.size}/$itemCount) antes de firmar")
+          } else {
+            sigTarget = DemoSigTarget.REPORT_WORKER
+          }
+        },
         onSupervisorApproveReportQuick = {
           val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Supervisor Demo")
           commitDemo(ExpenseDemoReducer.supervisorApproveReport(demo, sig))
-          toast("Supervisor firmó (sin descontar aún). Sigue Finanzas.")
+          toast("V°B° Supervisor estampado (sin descontar). Sigue Contabilidad.")
         },
         onSupervisorApproveReportDraw = { sigTarget = DemoSigTarget.REPORT_SUPERVISOR },
-        onSendReportToFinance = { dispatchDemoReportEmail("finance") },
-        onSkipReportFinanceEmail = {
-          commitDemo(ExpenseDemoReducer.markReportSentToFinance(demo, dispatchId = "SKIP-EMAIL"))
-          toast("Correo omitido: rendición en bandeja de Finanzas (Paso 8)")
-        },
-        onFinanceApproveReportQuick = {
-          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
-          commitDemo(ExpenseDemoReducer.financeApproveReport(demo, sig))
-          toast("Finanzas firmó (3ª firma, sin descontar aún). Sigue Contabilidad.")
-        },
-        onFinanceApproveReportDraw = { sigTarget = DemoSigTarget.REPORT_FINANCE },
         onSendReportToAccounting = { dispatchDemoReportEmail("accounting") },
         onSkipReportAccountingEmail = {
           commitDemo(ExpenseDemoReducer.markReportSentToAccounting(demo, dispatchId = "SKIP-EMAIL"))
-          toast("Correo omitido: rendición en bandeja de Contabilidad (Paso 9)")
+          toast("Correo omitido: rendición en bandeja de Contabilidad (Paso 8)")
         },
-        onAccountingApproveAndDebit = {
-          val next = ExpenseDemoReducer.accountingApproveAndDebitReport(demo)
+        onAccountingApproveReport = {
+          val next = ExpenseDemoReducer.accountingApproveReport(demo)
+          commitDemo(next)
+          val renTag = next.report?.rendicionNumber.orEmpty()
+          toast("Contabilidad Conforme · Asignado $renTag (aún sin descuento de billetera)")
+        },
+        onSendReportToFinance = { dispatchDemoReportEmail("finance") },
+        onSkipReportFinanceEmail = {
+          commitDemo(ExpenseDemoReducer.markReportSentToFinance(demo, dispatchId = "SKIP-EMAIL"))
+          toast("Correo omitido: rendición en bandeja de Jefa de Finanzas (Paso 9)")
+        },
+        onFinanceApproveExactOrKeep = {
+          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
+          val next = ExpenseDemoReducer.financeApproveAndDebitReport(
+            state = demo,
+            financeSignatureDataUrl = sig,
+            underSpendChoice = "MANTENER_EN_BILLETERA",
+          )
           commitDemo(next)
           val deb = next.report?.debitedAmount ?: 0.0
-          toast("Contabilidad aprobó: -${formatClpCurrency(deb)} descontado de Billetera Demo")
+          toast("Finanzas aprobó: -${formatClpCurrency(deb)} descontado. Saldo mantenido en Billetera Demo.")
+        },
+        onFinanceApproveRequireReturn = {
+          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
+          val next = ExpenseDemoReducer.financeApproveAndDebitReport(
+            state = demo,
+            financeSignatureDataUrl = sig,
+            underSpendChoice = "DEVOLUCION",
+          )
+          commitDemo(next)
+          val reqAmt = next.report?.returnRequestedAmount ?: 0.0
+          toast("Finanzas descontó gasto y exigió devolución de ${formatClpCurrency(reqAmt)} al trabajador.")
+        },
+        onFinanceApproveWithReimbursementProof = {
+          val rep = demo.report
+          val walletApp = computeWalletApplication(demo.wallet.balanceClp, rep?.totalAmount ?: 0.0)
+          openProofDialog(
+            kind = DemoProofKind.REIMBURSEMENT_PROOF,
+            title = "Comprobante de Reembolso Finanzas",
+            amount = walletApp.reimbursableDifference,
+            defaultNote = "Reembolso trabajador ${rep?.rendicionNumber.orEmpty()}",
+          )
+        },
+        onFinanceApproveQuickReimbursement = {
+          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl("Jefa Finanzas Demo")
+          val next = ExpenseDemoReducer.financeApproveAndDebitReport(
+            state = demo,
+            financeSignatureDataUrl = sig,
+          )
+          commitDemo(next)
+          toast("Finanzas aprobó con comprobante de reembolso demo (-${formatClpCurrency(next.report?.debitedAmount ?: 0.0)})")
+        },
+        onWorkerReturnWithProof = {
+          val amt = demo.report?.returnRequestedAmount ?: 0.0
+          openProofDialog(
+            kind = DemoProofKind.WORKER_RETURN_PROOF,
+            title = "Comprobante Devolución de Saldo",
+            amount = amt,
+            defaultNote = "Devolución saldo trabajador ${demo.report?.rendicionNumber.orEmpty()}",
+          )
+        },
+        onWorkerReturnQuick = {
+          val sig = ExpenseDemoAssets.buildSampleSignatureDataUrl(demo.workerName)
+          commitDemo(ExpenseDemoReducer.submitDemoReturnProof(demo, returnWorkerSignatureDataUrl = sig))
+          toast("Devolución firmada con comprobante demo. Lista para validación Finanzas.")
+        },
+        onFinanceValidateReturn = {
+          commitDemo(ExpenseDemoReducer.financeValidateDemoReturn(demo))
+          toast("Devolución validada por Finanzas. Lista para Archivo Contabilidad.")
+        },
+        onSendPackageToArchive = { dispatchDemoReportEmail("archive") },
+        onSkipArchiveEmail = {
+          commitDemo(ExpenseDemoReducer.markReportSentToArchive(demo, dispatchId = "SKIP-EMAIL"))
+          toast("Correo omitido: paquete en Contabilidad Archivo (Paso 10)")
+        },
+        onAccountingArchiveAndClose = {
+          commitDemo(ExpenseDemoReducer.accountingArchiveAndCloseReport(demo))
+          toast("Rendición Archivada y Cerrada (Etapa 8 ADM-PR-02)")
         },
         onRejectReportStage = { stage -> rejectPrompt = DemoRejectPrompt(isAdvance = false, stage = stage) },
+        onPreviewReportPdfPackage = { previewDemoReportPdfPackage() },
         onSendFinalReportEmail = { dispatchDemoReportEmail("final") },
         onStartNewReportKeepingWallet = {
           commitDemo(ExpenseDemoReducer.startNewReportKeepingWallet(demo))
@@ -760,6 +1057,13 @@ fun ExpenseDemoSandboxTab(
             }
           }
         },
+        onClearDemoQueue = {
+          ExpenseDispatchOutbox.clearTelemetry()
+          scope.launch {
+            ExpenseDispatchOutbox.clearDemoItems(context.applicationContext)
+          }
+          toast("Cola de prueba y registro limpiados")
+        },
       )
     }
 
@@ -774,14 +1078,19 @@ fun ExpenseDemoSandboxTab(
       DemoSigTarget.ADVANCE_SUPERVISOR -> "Firma Supervisor Anticipo · 2ª firma"
       DemoSigTarget.ADVANCE_FINANCE -> "Firma Finanzas Anticipo · 3ª firma"
       DemoSigTarget.REPORT_WORKER -> "Firma Trabajador Rendición (Demo)"
-      DemoSigTarget.REPORT_SUPERVISOR -> "Firma Supervisor Rendición · 2ª firma"
-      DemoSigTarget.REPORT_FINANCE -> "Firma Finanzas Rendición · 3ª firma"
+      DemoSigTarget.REPORT_SUPERVISOR -> "Firma V°B° Supervisor Rendición"
+      DemoSigTarget.REPORT_FINANCE -> "Firma Jefa de Finanzas · Aprobación Final"
+      DemoSigTarget.REPORT_RETURN_WORKER -> "Firma Trabajador · Devolución de Saldo"
     }
     SignaturePadDialog(
       titleText = title,
-      subtitleText = "Dibuja la firma real que se incrustará dentro del Excel de prueba.",
+      subtitleText = "Dibuja la firma real que se incrustará en los PDFs corporativos CORE-TEC.",
       confirmButtonText = "Aplicar firma",
-      onDismiss = { sigTarget = null },
+      onDismiss = {
+        sigTarget = null
+        pendingReimbProof = null
+        pendingReturnProof = null
+      },
       onSaveSignature = { pngDataUrl ->
         sigTarget = null
         when (activeSigTarget) {
@@ -814,27 +1123,181 @@ fun ExpenseDemoSandboxTab(
               workerSignatureDataUrl = pngDataUrl,
             )
             commitDemo(ExpenseDemoReducer.submitReportForApproval(upserted))
-            toast("Rendición firmada y enviada a Supervisor")
+            toast("Rendición firmada y enviada a V°B° Supervisor")
           }
           DemoSigTarget.REPORT_SUPERVISOR -> {
             commitDemo(ExpenseDemoReducer.supervisorApproveReport(demo, pngDataUrl))
-            toast("Supervisor firmó rendición (sin descontar aún)")
+            toast("V°B° Supervisor firmado (sin descontar). Sigue Contabilidad.")
           }
           DemoSigTarget.REPORT_FINANCE -> {
-            commitDemo(ExpenseDemoReducer.financeApproveReport(demo, pngDataUrl))
-            toast("Finanzas firmó rendición (sin descontar aún)")
+            val proof = pendingReimbProof
+            pendingReimbProof = null
+            val next = ExpenseDemoReducer.financeApproveAndDebitReport(
+              state = demo,
+              financeSignatureDataUrl = pngDataUrl,
+              reimbursementReceiptDataUrl = proof?.first.orEmpty(),
+              reimbursementDateIso = proof?.second.orEmpty(),
+            )
+            commitDemo(next)
+            toast("Finanzas aprobó con firma dibujada (-${formatClpCurrency(next.report?.debitedAmount ?: 0.0)})")
+          }
+          DemoSigTarget.REPORT_RETURN_WORKER -> {
+            val proof = pendingReturnProof
+            pendingReturnProof = null
+            val next = ExpenseDemoReducer.submitDemoReturnProof(
+              state = demo,
+              returnWorkerSignatureDataUrl = pngDataUrl,
+              returnReceiptDataUrl = proof?.first.orEmpty(),
+              returnDateIso = proof?.second.orEmpty(),
+            )
+            commitDemo(next)
+            toast("Devolución firmada con firma dibujada y comprobante")
           }
         }
       },
     )
   }
 
-  // Realistic Expense Item Editor Dialog (reusing real production form!)
+  // Transfer / Reimbursement / Return Proof Dialog
+  val activeProof = proofPrompt
+  if (activeProof != null) {
+    AlertDialog(
+      onDismissRequest = { proofPrompt = null },
+      title = { Text(activeProof.title, fontWeight = FontWeight.Bold) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(
+            text = "Monto operación: ${formatClpCurrency(activeProof.amount)}. Toda transacción ADM-PR-02 exige comprobante bancario adjunto para embeberse en el PDF.",
+            style = MaterialTheme.typography.bodySmall,
+          )
+          OutlinedTextField(
+            value = proofDateDraft,
+            onValueChange = { proofDateDraft = it.take(10) },
+            label = { Text("Fecha transferencia (AAAA-MM-DD)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          OutlinedTextField(
+            value = proofNoteDraft,
+            onValueChange = { proofNoteDraft = it.take(120) },
+            label = { Text("Observación / N° Operación") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            OutlinedButton(
+              onClick = {
+                proofImagePickerLauncher.launch(
+                  PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                )
+              },
+              modifier = Modifier.weight(1f),
+            ) {
+              Icon(Icons.Rounded.PhotoLibrary, contentDescription = null)
+              Spacer(Modifier.width(4.dp))
+              Text("Subir foto")
+            }
+            OutlinedButton(
+              onClick = {
+                proofReceiptDraft = ExpenseDemoAssets.buildSampleTransferReceiptDataUrl(
+                  title = activeProof.title.uppercase(Locale.ROOT),
+                  amount = activeProof.amount,
+                  dateIso = proofDateDraft.ifBlank { currentTodayDateKey() },
+                  note = proofNoteDraft.ifBlank { activeProof.defaultNote },
+                )
+                toast("Comprobante demo generado")
+              },
+              modifier = Modifier.weight(1f),
+            ) {
+              Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
+              Spacer(Modifier.width(4.dp))
+              Text("Generar demo")
+            }
+          }
+          if (proofReceiptDraft.isNotBlank()) {
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier.padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(
+                  text = "Comprobante listo (${proofReceiptDraft.length / 1024} KB JPEG/PNG)",
+                  style = MaterialTheme.typography.labelMedium,
+                )
+              }
+            }
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            val effectiveDate = proofDateDraft.trim().ifBlank { currentTodayDateKey() }
+            val effectiveNote = proofNoteDraft.trim().ifBlank { activeProof.defaultNote }
+            val effectiveReceipt = proofReceiptDraft.ifBlank {
+              ExpenseDemoAssets.buildSampleTransferReceiptDataUrl(
+                title = activeProof.title.uppercase(Locale.ROOT),
+                amount = activeProof.amount,
+                dateIso = effectiveDate,
+                note = effectiveNote,
+              )
+            }
+            proofPrompt = null
+            when (activeProof.kind) {
+              DemoProofKind.ADVANCE_CREDIT -> {
+                val next = ExpenseDemoReducer.accountingApproveAndCredit(
+                  state = demo,
+                  transferReceiptDataUrl = effectiveReceipt,
+                  transferDateIso = effectiveDate,
+                  transferNote = effectiveNote,
+                )
+                commitDemo(next)
+                toast("Anticipo acreditado (+${formatClpCurrency(demo.advance?.amount ?: 0.0)}) con comprobante adjunto")
+              }
+              DemoProofKind.REIMBURSEMENT_PROOF -> {
+                pendingReimbProof = effectiveReceipt to effectiveDate
+                sigTarget = DemoSigTarget.REPORT_FINANCE
+              }
+              DemoProofKind.WORKER_RETURN_PROOF -> {
+                pendingReturnProof = effectiveReceipt to effectiveDate
+                sigTarget = DemoSigTarget.REPORT_RETURN_WORKER
+              }
+            }
+          },
+          modifier = Modifier.testTag("demo_proof_confirm_button"),
+        ) {
+          Text(
+            if (activeProof.kind == DemoProofKind.ADVANCE_CREDIT) {
+              "Acreditar Billetera"
+            } else {
+              "Continuar a firma"
+            },
+          )
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { proofPrompt = null }) { Text("Cancelar") }
+      },
+    )
+  }
+
+  // Realistic Expense Item Editor Dialog (with DJ & out-of-cycle cycle period detection)
   if (showItemEditor) {
     ExpenseItemEditorDialog(
       initialItem = editingDemoItem,
       defaultDateIso = currentTodayDateKey(),
       showDocNumberField = true,
+      periodFrom = demo.report?.periodFrom.orEmpty(),
+      periodTo = demo.report?.periodTo.orEmpty(),
       onDismiss = {
         showItemEditor = false
         editingDemoItem = null
@@ -857,7 +1320,8 @@ fun ExpenseDemoSandboxTab(
         )
         showItemEditor = false
         editingDemoItem = null
-        toast(if (isEdit) "Documento actualizado en el Demo" else "Documento agregado al Demo")
+        val extraTag = if (savedItem.isSwornDeclaration || !savedItem.hasReceipt) " (con Declaración Jurada)" else ""
+        toast(if (isEdit) "Documento actualizado$extraTag" else "Documento agregado$extraTag · Adjunta su foto")
       },
     )
   }
@@ -870,7 +1334,7 @@ fun ExpenseDemoSandboxTab(
       defaultReason = if (activeReject.isAdvance) {
         "Monto o motivo observado en ${activeReject.stage} (Demo)"
       } else {
-        "Boleta ilegible o monto observado en ${activeReject.stage} (Demo)"
+        "Boleta ilegible, falta DJ o monto observado en ${activeReject.stage} (Demo)"
       },
       onDismiss = { rejectPrompt = null },
       onConfirm = { reason ->

@@ -62,6 +62,9 @@ data class DemoAdvanceState(
   val accountingDispatchId: String = "",
   val accountingHeadName: String = "Jefa de Contabilidad (Rol Demo)",
   val accountingResolvedDateIso: String = "",
+  val transferReceiptDataUrl: String = "",
+  val transferDateIso: String = "",
+  val transferNote: String = "",
   val walletCredited: Boolean = false,
   val rejectionComment: String = "",
   val requestedAtMillis: Long = System.currentTimeMillis(),
@@ -94,6 +97,9 @@ data class DemoAdvanceState(
       accountingHeadEmail = cleanEmail,
       accountingHeadName = accountingHeadName,
       accountingResolvedDateIso = accountingResolvedDateIso,
+      transferReceiptDataUrl = transferReceiptDataUrl,
+      transferDateIso = transferDateIso,
+      transferNote = transferNote,
       walletCredited = walletCredited,
       rejectionComment = rejectionComment,
       requestedAtMillis = requestedAtMillis,
@@ -119,16 +125,34 @@ data class DemoReportState(
   val approverName: String,
   val approverSignatureDataUrl: String = "",
   val resolvedDateIso: String = "",
-  val sentToFinanceAtMillis: Long = 0L,
-  val financeDispatchId: String = "",
+  val accountingStatus: String = "",
+  val accountingHeadName: String = "Jefa de Contabilidad (Rol Demo)",
+  val accountingResolvedDateIso: String = "",
+  val sentToAccountingAtMillis: Long = 0L,
+  val accountingDispatchId: String = "",
+  val financeStatus: String = "",
   val financeHeadName: String = "Jefa de Finanzas (Rol Demo)",
   val financeSignatureDataUrl: String = "",
   val financeApprovedDateIso: String = "",
-  val sentToAccountingAtMillis: Long = 0L,
-  val accountingDispatchId: String = "",
-  val accountingHeadName: String = "Jefa de Contabilidad (Rol Demo)",
-  val accountingResolvedDateIso: String = "",
-  // BORRADOR | PENDIENTE_SUPERVISOR | APROBADA_SUPERVISOR_POR_ENVIAR | ENVIADA_A_FINANZAS | APROBADA_FINANZAS_POR_ENVIAR | ENVIADA_A_CONTABILIDAD | CONTABILIZADA_APROBADA | RECHAZADA_*
+  val sentToFinanceAtMillis: Long = 0L,
+  val financeDispatchId: String = "",
+  val settlementType: String = "", // SIN_DIFERENCIA | REEMBOLSO | DEVOLUCION | MANTENER_EN_BILLETERA
+  val returnStatus: String = "", // "" | PENDIENTE_TRABAJADOR | DEVOLUCION_ENVIADA | DEVOLUCION_VALIDADA | MANTENIDO_EN_BILLETERA
+  val returnRequestedAmount: Double = 0.0,
+  val returnWorkerSignatureDataUrl: String = "",
+  val returnReceiptDataUrl: String = "",
+  val returnDateIso: String = "",
+  val reimbursementAmount: Double = 0.0,
+  val reimbursementReceiptDataUrl: String = "",
+  val reimbursementDateIso: String = "",
+  val accountingArchiveStatus: String = "", // "" | PENDIENTE_ARCHIVO | ARCHIVADA_CERRADA
+  val sentToArchiveAtMillis: Long = 0L,
+  val archiveDispatchId: String = "",
+  // ADM-PR-02 state machine:
+  // BORRADOR | PENDIENTE_SUPERVISOR | APROBADA_SUPERVISOR_POR_ENVIAR |
+  // PENDIENTE_CONTABILIDAD | CONFORME_CONTABILIDAD_POR_ENVIAR |
+  // PENDIENTE_FINANZAS | PENDIENTE_DEVOLUCION_TRABAJADOR | DEVOLUCION_ENVIADA_A_FINANZAS | APROBADA_FINANZAS_POR_ENVIAR |
+  // PENDIENTE_ARCHIVO | ARCHIVADA_CERRADA | RECHAZADA_*
   val authStatus: String = "BORRADOR",
   val walletDebited: Boolean = false,
   val debitedAmount: Double = 0.0,
@@ -136,6 +160,7 @@ data class DemoReportState(
   val dispatchId: String = "",
   val sentAtMillis: Long = 0L,
   val rejectionComment: String = "",
+  val rendicionNumber: String = "",
   val items: List<ExpenseReportItem> = emptyList(),
 ) {
   val totalAmount: Double
@@ -154,13 +179,64 @@ data class DemoReportState(
     submissionDate = submissionDate,
     advanceAmount = advanceAmount,
     includeSignature = true,
-    status = if (sentStatus == "ENVIADO" || authStatus == "CONTABILIZADA_APROBADA") {
+    rendicionNumber = rendicionNumber,
+    status = if (sentStatus == "ENVIADO" || authStatus == "ARCHIVADA_CERRADA") {
       ExpenseReportStatus.ENVIADA.name
     } else {
       ExpenseReportStatus.BORRADOR.name
     },
     items = items,
   )
+
+  fun toExpenseAuthorizationRequest(): ExpenseAuthorizationRequest {
+    val supStatus = when {
+      authStatus == "RECHAZADA_SUPERVISOR" -> ExpenseAuthorizationStatus.RECHAZADA.name
+      authStatus == "PENDIENTE_SUPERVISOR" || authStatus == "BORRADOR" -> ExpenseAuthorizationStatus.PENDIENTE.name
+      else -> ExpenseAuthorizationStatus.APROBADA.name
+    }
+    return ExpenseAuthorizationRequest(
+      id = "auth_$id",
+      reportId = id,
+      requesterUid = "demo_platinum_uid",
+      requesterEmail = userEmail,
+      requesterName = workerName,
+      requesterRole = workerRole,
+      projectId = "demo_project",
+      projectName = projectName,
+      periodFrom = periodFrom,
+      periodTo = periodTo,
+      submissionDate = submissionDate,
+      totalAmount = totalAmount,
+      advanceAmountSnapshot = advanceAmount,
+      itemCount = items.size,
+      items = items,
+      approverEmail = userEmail,
+      approverName = approverName,
+      status = supStatus,
+      approverSignatureDataUrl = approverSignatureDataUrl,
+      resolvedDateIso = resolvedDateIso,
+      resolutionComment = rejectionComment,
+      walletDebited = walletDebited,
+      debitedAmount = debitedAmount,
+      rendicionNumber = rendicionNumber,
+      accountingStatus = accountingStatus,
+      accountingHeadName = accountingHeadName,
+      accountingResolvedDateIso = accountingResolvedDateIso,
+      financeStatus = financeStatus,
+      financeHeadName = financeHeadName,
+      financeSignatureDataUrl = financeSignatureDataUrl,
+      financeResolvedDateIso = financeApprovedDateIso,
+      settlementType = settlementType,
+      settlementAmount = if (reimbursementAmount > 0.0) reimbursementAmount else returnRequestedAmount,
+      reimbursementReceiptDataUrl = reimbursementReceiptDataUrl,
+      reimbursementAmount = reimbursementAmount,
+      reimbursementDateIso = reimbursementDateIso,
+      returnStatus = returnStatus,
+      returnWorkerSignatureDataUrl = returnWorkerSignatureDataUrl,
+      returnReceiptDataUrl = returnReceiptDataUrl,
+      accountingArchiveStatus = accountingArchiveStatus,
+    )
+  }
 }
 
 data class DemoReceiptPhoto(
@@ -170,7 +246,14 @@ data class DemoReceiptPhoto(
   val localPath: String,
   val sizeBytes: Long = 0L,
   val isSample: Boolean = true,
-)
+) {
+  fun toExpenseReceiptPhoto(): ExpenseReceiptPhoto = ExpenseReceiptPhoto(
+    id = id,
+    itemNumber = itemNumber,
+    filePath = localPath,
+    fileName = fileName,
+  )
+}
 
 data class DemoRejectionNotice(
   val id: String,
@@ -191,6 +274,7 @@ data class ExpenseDemoState(
   val report: DemoReportState? = null,
   val photos: List<DemoReceiptPhoto> = emptyList(),
   val rejectionNotices: List<DemoRejectionNotice> = emptyList(),
+  val demoRendicionSeqByYear: Map<String, Int> = emptyMap(),
 )
 
 object ExpenseDemoReducer {
@@ -233,8 +317,12 @@ object ExpenseDemoReducer {
       return when {
         r.authStatus == "BORRADOR" || r.authStatus.startsWith("RECHAZADA") -> 6
         r.authStatus == "PENDIENTE_SUPERVISOR" || r.authStatus == "APROBADA_SUPERVISOR_POR_ENVIAR" -> 7
-        r.authStatus == "ENVIADA_A_FINANZAS" || r.authStatus == "APROBADA_FINANZAS_POR_ENVIAR" -> 8
-        r.authStatus == "ENVIADA_A_CONTABILIDAD" || r.authStatus == "CONTABILIZADA_APROBADA" -> 9
+        r.authStatus == "PENDIENTE_CONTABILIDAD" || r.authStatus == "CONFORME_CONTABILIDAD_POR_ENVIAR" -> 8
+        r.authStatus == "PENDIENTE_FINANZAS" ||
+          r.authStatus == "PENDIENTE_DEVOLUCION_TRABAJADOR" ||
+          r.authStatus == "DEVOLUCION_ENVIADA_A_FINANZAS" ||
+          r.authStatus == "APROBADA_FINANZAS_POR_ENVIAR" -> 9
+        r.authStatus == "PENDIENTE_ARCHIVO" || r.authStatus == "ARCHIVADA_CERRADA" -> 10
         else -> 6
       }
     }
@@ -374,6 +462,9 @@ object ExpenseDemoReducer {
 
   fun accountingApproveAndCredit(
     state: ExpenseDemoState,
+    transferReceiptDataUrl: String = "",
+    transferDateIso: String = currentTodayDateKey(),
+    transferNote: String = "Transferencia acreditada en Billetera Demo",
     todayIso: String = currentTodayDateKey(),
     nowMillis: Long = System.currentTimeMillis(),
   ): ExpenseDemoState {
@@ -381,6 +472,16 @@ object ExpenseDemoReducer {
     if (adv.status != "ENVIADA_A_CONTABILIDAD" || adv.walletCredited) return state
     val amount = adv.amount.coerceAtLeast(0.0)
     val newBalance = state.wallet.balanceClp + amount
+    val effDate = transferDateIso.trim().ifBlank { todayIso }
+    val effNote = transferNote.trim().ifBlank { "Transferencia acreditada en Billetera Demo" }
+    val proofUrl = transferReceiptDataUrl.trim().ifBlank {
+      ExpenseDemoAssets.buildSampleTransferReceiptDataUrl(
+        title = "COMPROBANTE ABONO ANTICIPO (DEMO)",
+        amount = amount,
+        dateIso = effDate,
+        note = effNote,
+      )
+    }
     val tx = DemoWalletTx(
       id = "demo_cred_$nowMillis",
       type = "ANTICIPO_APROBADO",
@@ -400,7 +501,10 @@ object ExpenseDemoReducer {
       ),
       advance = adv.copy(
         status = "CONTABILIZADA_APROBADA",
-        accountingResolvedDateIso = todayIso,
+        accountingResolvedDateIso = effDate,
+        transferReceiptDataUrl = proofUrl,
+        transferDateIso = effDate,
+        transferNote = effNote,
         walletCredited = true,
       ),
     )
@@ -422,6 +526,9 @@ object ExpenseDemoReducer {
           advance = adv.copy(
             status = "ENVIADA_A_CONTABILIDAD",
             accountingResolvedDateIso = "",
+            transferReceiptDataUrl = "",
+            transferDateIso = "",
+            transferNote = "",
             walletCredited = false,
           ),
         )
@@ -469,6 +576,7 @@ object ExpenseDemoReducer {
       description = "Carga diésel camioneta faena (Demo)",
       amount = 65000.0,
       hasReceipt = true,
+      isSwornDeclaration = false,
     ),
     ExpenseReportItem(
       id = "demo_item_2",
@@ -480,6 +588,7 @@ object ExpenseDemoReducer {
       description = "Colación cuadrilla terreno (Demo)",
       amount = 45000.0,
       hasReceipt = true,
+      isSwornDeclaration = false,
     ),
   )
 
@@ -512,22 +621,37 @@ object ExpenseDemoReducer {
       approverName = "${state.workerName} (Rol Supervisor Demo)",
       approverSignatureDataUrl = prev?.approverSignatureDataUrl.orEmpty(),
       resolvedDateIso = prev?.resolvedDateIso.orEmpty(),
-      sentToFinanceAtMillis = prev?.sentToFinanceAtMillis ?: 0L,
-      financeDispatchId = prev?.financeDispatchId.orEmpty(),
+      accountingStatus = prev?.accountingStatus.orEmpty(),
+      accountingHeadName = prev?.accountingHeadName ?: "Jefa de Contabilidad (Rol Demo)",
+      accountingResolvedDateIso = prev?.accountingResolvedDateIso.orEmpty(),
+      sentToAccountingAtMillis = prev?.sentToAccountingAtMillis ?: 0L,
+      accountingDispatchId = prev?.accountingDispatchId.orEmpty(),
+      financeStatus = prev?.financeStatus.orEmpty(),
       financeHeadName = prev?.financeHeadName ?: "Jefa de Finanzas (Rol Demo)",
       financeSignatureDataUrl = prev?.financeSignatureDataUrl.orEmpty(),
       financeApprovedDateIso = prev?.financeApprovedDateIso.orEmpty(),
-      sentToAccountingAtMillis = prev?.sentToAccountingAtMillis ?: 0L,
-      accountingDispatchId = prev?.accountingDispatchId.orEmpty(),
-      accountingHeadName = prev?.accountingHeadName ?: "Jefa de Contabilidad (Rol Demo)",
-      accountingResolvedDateIso = prev?.accountingResolvedDateIso.orEmpty(),
-      authStatus = if (prev?.authStatus == "CONTABILIZADA_APROBADA") "CONTABILIZADA_APROBADA" else prev?.authStatus ?: "BORRADOR",
+      sentToFinanceAtMillis = prev?.sentToFinanceAtMillis ?: 0L,
+      financeDispatchId = prev?.financeDispatchId.orEmpty(),
+      settlementType = prev?.settlementType.orEmpty(),
+      returnStatus = prev?.returnStatus.orEmpty(),
+      returnRequestedAmount = prev?.returnRequestedAmount ?: 0.0,
+      returnWorkerSignatureDataUrl = prev?.returnWorkerSignatureDataUrl.orEmpty(),
+      returnReceiptDataUrl = prev?.returnReceiptDataUrl.orEmpty(),
+      returnDateIso = prev?.returnDateIso.orEmpty(),
+      reimbursementAmount = prev?.reimbursementAmount ?: 0.0,
+      reimbursementReceiptDataUrl = prev?.reimbursementReceiptDataUrl.orEmpty(),
+      reimbursementDateIso = prev?.reimbursementDateIso.orEmpty(),
+      accountingArchiveStatus = prev?.accountingArchiveStatus.orEmpty(),
+      sentToArchiveAtMillis = prev?.sentToArchiveAtMillis ?: 0L,
+      archiveDispatchId = prev?.archiveDispatchId.orEmpty(),
+      authStatus = if (prev?.authStatus == "ARCHIVADA_CERRADA") "ARCHIVADA_CERRADA" else prev?.authStatus ?: "BORRADOR",
       walletDebited = prev?.walletDebited ?: false,
       debitedAmount = prev?.debitedAmount ?: 0.0,
       sentStatus = prev?.sentStatus ?: "NONE",
       dispatchId = prev?.dispatchId.orEmpty(),
       sentAtMillis = prev?.sentAtMillis ?: 0L,
       rejectionComment = prev?.rejectionComment.orEmpty(),
+      rendicionNumber = prev?.rendicionNumber.orEmpty(),
       items = items,
     )
     return state.copy(report = nextReport)
@@ -539,9 +663,11 @@ object ExpenseDemoReducer {
   fun submitReportForApproval(state: ExpenseDemoState): ExpenseDemoState {
     val rep = state.report ?: return state
     if (rep.items.isEmpty()) return state
+    if (state.photos.size < rep.items.size) return state
     return state.copy(report = rep.copy(authStatus = "PENDIENTE_SUPERVISOR", rejectionComment = ""))
   }
 
+  // Etapa 2: Supervisor V°B° (NO descuenta billetera)
   fun supervisorApproveReport(
     state: ExpenseDemoState,
     approverSignatureDataUrl: String = "",
@@ -559,40 +685,7 @@ object ExpenseDemoReducer {
     )
   }
 
-  fun markReportSentToFinance(
-    state: ExpenseDemoState,
-    dispatchId: String = "",
-    nowMillis: Long = System.currentTimeMillis(),
-  ): ExpenseDemoState {
-    val rep = state.report ?: return state
-    val cleanId = dispatchId.ifBlank { rep.financeDispatchId.ifBlank { "SKIP-EMAIL" } }
-    return state.copy(
-      report = rep.copy(
-        authStatus = "ENVIADA_A_FINANZAS",
-        sentToFinanceAtMillis = nowMillis,
-        financeDispatchId = cleanId,
-        dispatchId = cleanId,
-      ),
-    )
-  }
-
-  fun financeApproveReport(
-    state: ExpenseDemoState,
-    financeSignatureDataUrl: String = "",
-    todayIso: String = currentTodayDateKey(),
-  ): ExpenseDemoState {
-    val rep = state.report ?: return state
-    if (rep.authStatus != "ENVIADA_A_FINANZAS") return state
-    return state.copy(
-      report = rep.copy(
-        authStatus = "APROBADA_FINANZAS_POR_ENVIAR",
-        financeSignatureDataUrl = financeSignatureDataUrl.ifBlank { DEMO_FALLBACK_TINY_PNG },
-        financeApprovedDateIso = todayIso,
-        rejectionComment = "",
-      ),
-    )
-  }
-
+  // Etapa 2 -> Etapa 5 (Supervisor envía a Contabilidad)
   fun markReportSentToAccounting(
     state: ExpenseDemoState,
     dispatchId: String = "",
@@ -602,7 +695,8 @@ object ExpenseDemoReducer {
     val cleanId = dispatchId.ifBlank { rep.accountingDispatchId.ifBlank { "SKIP-EMAIL" } }
     return state.copy(
       report = rep.copy(
-        authStatus = "ENVIADA_A_CONTABILIDAD",
+        authStatus = "PENDIENTE_CONTABILIDAD",
+        accountingStatus = "PENDIENTE_CONTABILIDAD",
         sentToAccountingAtMillis = nowMillis,
         accountingDispatchId = cleanId,
         dispatchId = cleanId,
@@ -610,17 +704,104 @@ object ExpenseDemoReducer {
     )
   }
 
-  fun accountingApproveAndDebitReport(
+  // Etapa 5: Contabilidad revisa respaldos/DJ y asigna DEMO-REN-AAAA-NNN (SIN descontar billetera todavía)
+  fun accountingApproveReport(
     state: ExpenseDemoState,
+    todayIso: String = currentTodayDateKey(),
+  ): ExpenseDemoState {
+    val rep = state.report ?: return state
+    if (rep.authStatus != "PENDIENTE_CONTABILIDAD") return state
+    val resolvedDate = todayIso.trim().ifBlank { currentTodayDateKey() }
+    val yearNum = resolveRendicionYearFromIso(resolvedDate)
+    val yearKey = yearNum.toString()
+    val nextSeqMap = state.demoRendicionSeqByYear.toMutableMap()
+    val assignedDemoNumber = rep.rendicionNumber.trim().ifBlank {
+      val nextSeq = (nextSeqMap[yearKey] ?: 0).coerceAtLeast(0) + 1
+      nextSeqMap[yearKey] = nextSeq
+      formatDemoRendicionNumber(yearNum, nextSeq)
+    }
+    return state.copy(
+      demoRendicionSeqByYear = nextSeqMap.toMap(),
+      report = rep.copy(
+        authStatus = "CONFORME_CONTABILIDAD_POR_ENVIAR",
+        accountingStatus = "CONFORME_CONTABILIDAD",
+        accountingResolvedDateIso = resolvedDate,
+        rendicionNumber = assignedDemoNumber,
+        rejectionComment = "",
+      ),
+    )
+  }
+
+  // Etapa 5 -> Etapa 6 (Contabilidad envía a Finanzas)
+  fun markReportSentToFinance(
+    state: ExpenseDemoState,
+    dispatchId: String = "",
+    nowMillis: Long = System.currentTimeMillis(),
+  ): ExpenseDemoState {
+    val rep = state.report ?: return state
+    val cleanId = dispatchId.ifBlank { rep.financeDispatchId.ifBlank { "SKIP-EMAIL" } }
+    return state.copy(
+      report = rep.copy(
+        authStatus = "PENDIENTE_FINANZAS",
+        financeStatus = "PENDIENTE_FINANZAS",
+        sentToFinanceAtMillis = nowMillis,
+        financeDispatchId = cleanId,
+        dispatchId = cleanId,
+      ),
+    )
+  }
+
+  // Etapas 6-7: Finanzas firma, APRUEBA FINAL, DESCUENTA BILLETERA y resuelve liquidación
+  fun financeApproveAndDebitReport(
+    state: ExpenseDemoState,
+    financeSignatureDataUrl: String = "",
+    underSpendChoice: String = "MANTENER_EN_BILLETERA", // DEVOLUCION | MANTENER_EN_BILLETERA
+    reimbursementReceiptDataUrl: String = "",
+    reimbursementDateIso: String = currentTodayDateKey(),
     todayIso: String = currentTodayDateKey(),
     nowMillis: Long = System.currentTimeMillis(),
   ): ExpenseDemoState {
     val rep = state.report ?: return state
-    if (rep.authStatus != "ENVIADA_A_CONTABILIDAD" || rep.walletDebited) return state
-    val total = rep.totalAmount
-    val walletApp = computeWalletApplication(state.wallet.balanceClp, total)
+    if (rep.authStatus != "PENDIENTE_FINANZAS" || rep.walletDebited) return state
+    val resolvedDate = todayIso.trim().ifBlank { currentTodayDateKey() }
+    val walletApp = computeWalletApplication(state.wallet.balanceClp, rep.totalAmount)
     val debit = walletApp.appliedFromWallet
     val newBalance = walletApp.remainingWalletBalance
+
+    var settlementType = "SIN_DIFERENCIA"
+    var returnStatus = ""
+    var returnRequestedAmount = 0.0
+    var reimbReceipt = ""
+    var reimbDate = ""
+    var reimbAmount = 0.0
+    var nextAuthStatus = "APROBADA_FINANZAS_POR_ENVIAR"
+    var nextArchiveStatus = "PENDIENTE_ARCHIVO"
+
+    if (walletApp.reimbursableDifference > 0.0) {
+      settlementType = "REEMBOLSO"
+      reimbAmount = walletApp.reimbursableDifference
+      reimbDate = reimbursementDateIso.trim().ifBlank { resolvedDate }
+      reimbReceipt = reimbursementReceiptDataUrl.trim().ifBlank {
+        ExpenseDemoAssets.buildSampleTransferReceiptDataUrl(
+          title = "COMPROBANTE REEMBOLSO FINANZAS (DEMO)",
+          amount = reimbAmount,
+          dateIso = reimbDate,
+          note = "Reembolso trabajador · ${rep.rendicionNumber.ifBlank { rep.id }}",
+        )
+      }
+    } else if (walletApp.remainingWalletBalance > 0.0) {
+      if (underSpendChoice.equals("DEVOLUCION", ignoreCase = true)) {
+        settlementType = "DEVOLUCION"
+        returnStatus = "PENDIENTE_TRABAJADOR"
+        returnRequestedAmount = walletApp.remainingWalletBalance
+        nextAuthStatus = "PENDIENTE_DEVOLUCION_TRABAJADOR"
+        nextArchiveStatus = ""
+      } else {
+        settlementType = "MANTENER_EN_BILLETERA"
+        returnStatus = "MANTENIDO_EN_BILLETERA"
+      }
+    }
+
     val nextTx = if (debit > 0.0) {
       listOf(
         DemoWalletTx(
@@ -630,7 +811,7 @@ object ExpenseDemoReducer {
           balanceAfterClp = newBalance,
           referenceId = rep.id,
           projectName = rep.projectName,
-          note = "Descuento contabilizado por rendición (Demo · ${rep.items.size} doc.)",
+          note = "Descuento aprobado Finanzas ${rep.rendicionNumber} (Demo · ${rep.items.size} doc.)".trim(),
           actorEmail = state.testEmail,
           createdAtMillis = nowMillis,
         ),
@@ -638,6 +819,7 @@ object ExpenseDemoReducer {
     } else {
       state.wallet.transactions
     }
+
     return state.copy(
       wallet = state.wallet.copy(
         balanceClp = newBalance,
@@ -645,13 +827,97 @@ object ExpenseDemoReducer {
         transactions = nextTx,
       ),
       report = rep.copy(
-        authStatus = "CONTABILIZADA_APROBADA",
-        accountingResolvedDateIso = todayIso,
+        authStatus = nextAuthStatus,
+        financeStatus = "APROBADA_FINANZAS",
+        financeSignatureDataUrl = financeSignatureDataUrl.ifBlank { DEMO_FALLBACK_TINY_PNG },
+        financeApprovedDateIso = resolvedDate,
         walletDebited = true,
         debitedAmount = debit,
         appliedFromWallet = debit,
         remainingWalletBalance = newBalance,
         reimbursableDifference = walletApp.reimbursableDifference,
+        settlementType = settlementType,
+        returnStatus = returnStatus,
+        returnRequestedAmount = returnRequestedAmount,
+        reimbursementAmount = reimbAmount,
+        reimbursementReceiptDataUrl = reimbReceipt,
+        reimbursementDateIso = reimbDate,
+        accountingArchiveStatus = nextArchiveStatus,
+        rejectionComment = "",
+      ),
+    )
+  }
+
+  // Etapa 7 (solo DEVOLUCION): Trabajador firma + adjunta comprobante devolución
+  fun submitDemoReturnProof(
+    state: ExpenseDemoState,
+    returnWorkerSignatureDataUrl: String = "",
+    returnReceiptDataUrl: String = "",
+    returnDateIso: String = currentTodayDateKey(),
+  ): ExpenseDemoState {
+    val rep = state.report ?: return state
+    if (rep.authStatus != "PENDIENTE_DEVOLUCION_TRABAJADOR") return state
+    val effDate = returnDateIso.trim().ifBlank { currentTodayDateKey() }
+    val effReceipt = returnReceiptDataUrl.trim().ifBlank {
+      ExpenseDemoAssets.buildSampleTransferReceiptDataUrl(
+        title = "COMPROBANTE DEVOLUCION SALDO (DEMO)",
+        amount = if (rep.returnRequestedAmount > 0.0) rep.returnRequestedAmount else rep.remainingWalletBalance,
+        dateIso = effDate,
+        note = "Devolución saldo trabajador · ${rep.rendicionNumber.ifBlank { rep.id }}",
+      )
+    }
+    return state.copy(
+      report = rep.copy(
+        authStatus = "DEVOLUCION_ENVIADA_A_FINANZAS",
+        returnStatus = "DEVOLUCION_ENVIADA",
+        returnWorkerSignatureDataUrl = returnWorkerSignatureDataUrl.ifBlank { DEMO_FALLBACK_TINY_PNG },
+        returnReceiptDataUrl = effReceipt,
+        returnDateIso = effDate,
+      ),
+    )
+  }
+
+  // Etapa 7 (solo DEVOLUCION): Finanzas valida comprobante
+  fun financeValidateDemoReturn(state: ExpenseDemoState): ExpenseDemoState {
+    val rep = state.report ?: return state
+    if (rep.authStatus != "DEVOLUCION_ENVIADA_A_FINANZAS") return state
+    return state.copy(
+      report = rep.copy(
+        authStatus = "APROBADA_FINANZAS_POR_ENVIAR",
+        returnStatus = "DEVOLUCION_VALIDADA",
+        accountingArchiveStatus = "PENDIENTE_ARCHIVO",
+      ),
+    )
+  }
+
+  // Etapa 7 -> 8: Finanzas envía paquete PDF a Contabilidad Archivo
+  fun markReportSentToArchive(
+    state: ExpenseDemoState,
+    dispatchId: String = "",
+    nowMillis: Long = System.currentTimeMillis(),
+  ): ExpenseDemoState {
+    val rep = state.report ?: return state
+    val cleanId = dispatchId.ifBlank { rep.archiveDispatchId.ifBlank { "SKIP-EMAIL" } }
+    return state.copy(
+      report = rep.copy(
+        authStatus = "PENDIENTE_ARCHIVO",
+        accountingArchiveStatus = "PENDIENTE_ARCHIVO",
+        sentToArchiveAtMillis = nowMillis,
+        archiveDispatchId = cleanId,
+        dispatchId = cleanId,
+      ),
+    )
+  }
+
+  // Etapa 8: Contabilidad archiva y cierra
+  fun accountingArchiveAndCloseReport(state: ExpenseDemoState): ExpenseDemoState {
+    val rep = state.report ?: return state
+    if (rep.authStatus != "PENDIENTE_ARCHIVO") return state
+    return state.copy(
+      report = rep.copy(
+        authStatus = "ARCHIVADA_CERRADA",
+        accountingArchiveStatus = "ARCHIVADA_CERRADA",
+        sentStatus = if (rep.archiveDispatchId.isNotBlank() && rep.archiveDispatchId != "SKIP-EMAIL") "ENVIADO" else rep.sentStatus,
       ),
     )
   }
@@ -671,8 +937,8 @@ object ExpenseDemoReducer {
     }
     val cleanComment = comment.trim().ifBlank { "Rendición observada/rechazada en $stageUpper (prueba demo)" }
     val chain = when (stageUpper) {
-      "CONTABILIDAD" -> listOf(state.testEmail, "Supervisor (Demo)", "Finanzas (Demo)", "Contabilidad (Demo)")
-      "FINANZAS" -> listOf(state.testEmail, "Supervisor (Demo)", "Finanzas (Demo)")
+      "FINANZAS" -> listOf(state.testEmail, "Supervisor (Demo)", "Contabilidad (Demo)", "Finanzas (Demo)")
+      "CONTABILIDAD" -> listOf(state.testEmail, "Supervisor (Demo)", "Contabilidad (Demo)")
       else -> listOf(state.testEmail, "Supervisor (Demo)")
     }.filter { it.isNotBlank() }
     val notice = DemoRejectionNotice(
@@ -683,51 +949,122 @@ object ExpenseDemoReducer {
       timestampMillis = nowMillis,
     )
     return state.copy(
-      report = rep.copy(authStatus = nextStatus, rejectionComment = cleanComment),
+      report = rep.copy(
+        authStatus = nextStatus,
+        accountingStatus = if (stageUpper == "CONTABILIDAD") "RECHAZADA_CONTABILIDAD" else rep.accountingStatus,
+        financeStatus = if (stageUpper == "FINANZAS") "RECHAZADA_FINANZAS" else rep.financeStatus,
+        rejectionComment = cleanComment,
+      ),
       rejectionNotices = (listOf(notice) + state.rejectionNotices).take(10),
+    )
+  }
+
+  private fun revertWalletDebit(state: ExpenseDemoState, rep: DemoReportState): ExpenseDemoState {
+    val revertDebit = if (rep.walletDebited) rep.debitedAmount.coerceAtLeast(0.0) else 0.0
+    return state.copy(
+      wallet = state.wallet.copy(
+        balanceClp = state.wallet.balanceClp + revertDebit,
+        totalDebitedClp = (state.wallet.totalDebitedClp - revertDebit).coerceAtLeast(0.0),
+        transactions = state.wallet.transactions.filterNot {
+          it.referenceId == rep.id && it.type == "RENDICION_APROBADA"
+        },
+      ),
+      report = rep.copy(
+        authStatus = "PENDIENTE_FINANZAS",
+        financeStatus = "PENDIENTE_FINANZAS",
+        financeSignatureDataUrl = "",
+        financeApprovedDateIso = "",
+        walletDebited = false,
+        debitedAmount = 0.0,
+        settlementType = "",
+        returnStatus = "",
+        returnRequestedAmount = 0.0,
+        returnWorkerSignatureDataUrl = "",
+        returnReceiptDataUrl = "",
+        returnDateIso = "",
+        reimbursementAmount = 0.0,
+        reimbursementReceiptDataUrl = "",
+        reimbursementDateIso = "",
+        accountingArchiveStatus = "",
+        sentToArchiveAtMillis = 0L,
+        archiveDispatchId = "",
+      ),
     )
   }
 
   fun rewindReportStep(state: ExpenseDemoState): ExpenseDemoState {
     val rep = state.report ?: return state
     return when (rep.authStatus) {
-      "CONTABILIZADA_APROBADA" -> {
-        val revertDebit = if (rep.walletDebited) rep.debitedAmount.coerceAtLeast(0.0) else 0.0
+      "ARCHIVADA_CERRADA" -> state.copy(
+        report = rep.copy(
+          authStatus = "PENDIENTE_ARCHIVO",
+          accountingArchiveStatus = "PENDIENTE_ARCHIVO",
+        ),
+      )
+      "PENDIENTE_ARCHIVO" -> state.copy(
+        report = rep.copy(
+          authStatus = "APROBADA_FINANZAS_POR_ENVIAR",
+          sentToArchiveAtMillis = 0L,
+          archiveDispatchId = "",
+        ),
+      )
+      "APROBADA_FINANZAS_POR_ENVIAR" -> {
+        if (rep.settlementType == "DEVOLUCION") {
+          state.copy(
+            report = rep.copy(
+              authStatus = "DEVOLUCION_ENVIADA_A_FINANZAS",
+              returnStatus = "DEVOLUCION_ENVIADA",
+              accountingArchiveStatus = "",
+            ),
+          )
+        } else {
+          revertWalletDebit(state, rep)
+        }
+      }
+      "DEVOLUCION_ENVIADA_A_FINANZAS" -> state.copy(
+        report = rep.copy(
+          authStatus = "PENDIENTE_DEVOLUCION_TRABAJADOR",
+          returnStatus = "PENDIENTE_TRABAJADOR",
+          returnWorkerSignatureDataUrl = "",
+          returnReceiptDataUrl = "",
+          returnDateIso = "",
+        ),
+      )
+      "PENDIENTE_DEVOLUCION_TRABAJADOR" -> revertWalletDebit(state, rep)
+      "PENDIENTE_FINANZAS" -> state.copy(
+        report = rep.copy(
+          authStatus = "CONFORME_CONTABILIDAD_POR_ENVIAR",
+          financeStatus = "",
+          sentToFinanceAtMillis = 0L,
+          financeDispatchId = "",
+        ),
+      )
+      "CONFORME_CONTABILIDAD_POR_ENVIAR" -> {
+        val nextSeqMap = state.demoRendicionSeqByYear.toMutableMap()
+        val match = Regex("^DEMO-REN-(\\d{4})-(\\d+)$").matchEntire(rep.rendicionNumber.trim())
+        if (match != null) {
+          val yKey = match.groupValues[1]
+          val issuedSeq = match.groupValues[2].toIntOrNull() ?: 0
+          if (nextSeqMap[yKey] == issuedSeq) {
+            nextSeqMap[yKey] = (issuedSeq - 1).coerceAtLeast(0)
+          }
+        }
         state.copy(
-          wallet = state.wallet.copy(
-            balanceClp = state.wallet.balanceClp + revertDebit,
-            totalDebitedClp = (state.wallet.totalDebitedClp - revertDebit).coerceAtLeast(0.0),
-            transactions = state.wallet.transactions.filterNot {
-              it.referenceId == rep.id && it.type == "RENDICION_APROBADA"
-            },
-          ),
+          demoRendicionSeqByYear = nextSeqMap.toMap(),
           report = rep.copy(
-            authStatus = "ENVIADA_A_CONTABILIDAD",
+            authStatus = "PENDIENTE_CONTABILIDAD",
+            accountingStatus = "PENDIENTE_CONTABILIDAD",
             accountingResolvedDateIso = "",
-            walletDebited = false,
-            debitedAmount = 0.0,
+            rendicionNumber = "",
           ),
         )
       }
-      "ENVIADA_A_CONTABILIDAD" -> state.copy(
-        report = rep.copy(
-          authStatus = "APROBADA_FINANZAS_POR_ENVIAR",
-          sentToAccountingAtMillis = 0L,
-          accountingDispatchId = "",
-        ),
-      )
-      "APROBADA_FINANZAS_POR_ENVIAR" -> state.copy(
-        report = rep.copy(
-          authStatus = "ENVIADA_A_FINANZAS",
-          financeSignatureDataUrl = "",
-          financeApprovedDateIso = "",
-        ),
-      )
-      "ENVIADA_A_FINANZAS" -> state.copy(
+      "PENDIENTE_CONTABILIDAD" -> state.copy(
         report = rep.copy(
           authStatus = "APROBADA_SUPERVISOR_POR_ENVIAR",
-          sentToFinanceAtMillis = 0L,
-          financeDispatchId = "",
+          accountingStatus = "",
+          sentToAccountingAtMillis = 0L,
+          accountingDispatchId = "",
         ),
       )
       "APROBADA_SUPERVISOR_POR_ENVIAR" -> state.copy(
@@ -744,13 +1081,13 @@ object ExpenseDemoReducer {
   }
 
   fun jumpToStep(state: ExpenseDemoState, targetStep: Int): ExpenseDemoState {
-    val safeTarget = targetStep.coerceIn(1, 9)
+    val safeTarget = targetStep.coerceIn(1, 10)
     var cur = state
-    repeat(18) {
+    repeat(24) {
       if (computeCurrentStep(cur) <= safeTarget) return cur
       if (safeTarget <= 5) {
         if (cur.report != null) {
-          if (cur.report?.walletDebited == true) {
+          while (cur.report?.walletDebited == true) {
             cur = rewindReportStep(cur)
           }
           cur = cur.copy(report = null)
@@ -818,6 +1155,38 @@ object ExpenseDemoAssets {
     "data:image/png;base64,${Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)}"
   }.getOrDefault(DEMO_FALLBACK_TINY_PNG)
 
+  fun buildSampleTransferReceiptDataUrl(
+    title: String = "COMPROBANTE TRANSFERENCIA BANCARIA (DEMO)",
+    amount: Double = 150000.0,
+    dateIso: String = currentTodayDateKey(),
+    note: String = "Transferencia verificada",
+  ): String = runCatching {
+    val bmp = Bitmap.createBitmap(720, 420, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    canvas.drawColor(Color.parseColor("#F8FAFC"))
+    val cardBg = Paint().apply { color = Color.WHITE; style = Paint.Style.FILL }
+    val border = Paint().apply { color = Color.parseColor("#2E6B3E"); style = Paint.Style.STROKE; strokeWidth = 4f }
+    val headBg = Paint().apply { color = Color.parseColor("#2E6B3E"); style = Paint.Style.FILL }
+    canvas.drawRect(28f, 24f, 692f, 396f, cardBg)
+    canvas.drawRect(28f, 24f, 692f, 396f, border)
+    canvas.drawRect(28f, 24f, 692f, 76f, headBg)
+    val headText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 20f; isFakeBoldText = true }
+    canvas.drawText(title.take(48), 46f, 57f, headText)
+    val amtText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#111827"); textSize = 34f; isFakeBoldText = true }
+    canvas.drawText("MONTO: ${formatClpCurrency(amount)}", 46f, 138f, amtText)
+    val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#334155"); textSize = 18f }
+    canvas.drawText("Fecha operación: $dateIso", 46f, 192f, bodyPaint)
+    canvas.drawText("Detalle: ${note.take(50)}", 46f, 232f, bodyPaint)
+    val okPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#15803D"); textSize = 18f; isFakeBoldText = true }
+    canvas.drawText("ESTADO: TRANSFERENCIA EXITOSA · MODO TEST CORE-TEC", 46f, 304f, okPaint)
+    val footPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#64748B"); textSize = 14f }
+    canvas.drawText("Comprobante simulado para validación PDF ADM-PR-02 (sin validez bancaria)", 46f, 356f, footPaint)
+    val out = ByteArrayOutputStream()
+    bmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
+    bmp.recycle()
+    "data:image/jpeg;base64,${Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)}"
+  }.getOrDefault(DEMO_FALLBACK_TINY_PNG)
+
   fun createSampleReceiptJpegFile(
     context: Context,
     itemNumber: Int,
@@ -876,11 +1245,13 @@ object ExpenseDemoAssets {
       color = Color.parseColor("#64748B")
       textSize = 15f
     }
-    canvas.drawText("JPEG comprimido (calidad 0.72) para validar envío real Resend · Sin validez tributaria", 72f, 444f, footPaint)
+    canvas.drawText("JPEG comprimido (calidad 0.72) para embeber en PDF Documentos · Sin validez tributaria", 72f, 444f, footPaint)
 
+    val stamped = com.example.export.ExpensePhotoHelper.stampCorrelativeCornerBadge(bmp, itemNumber)
     FileOutputStream(file).use { fos ->
-      bmp.compress(Bitmap.CompressFormat.JPEG, 72, fos)
+      stamped.compress(Bitmap.CompressFormat.JPEG, 72, fos)
     }
+    if (stamped !== bmp) stamped.recycle()
     bmp.recycle()
     return DemoReceiptPhoto(
       id = "demo_photo_${itemNumber}_${System.currentTimeMillis()}",
@@ -953,6 +1324,9 @@ object ExpenseDemoStorage {
             put("accountingDispatchId", adv.accountingDispatchId)
             put("accountingHeadName", adv.accountingHeadName)
             put("accountingResolvedDateIso", adv.accountingResolvedDateIso)
+            put("transferReceiptDataUrl", adv.transferReceiptDataUrl)
+            put("transferDateIso", adv.transferDateIso)
+            put("transferNote", adv.transferNote)
             put("walletCredited", adv.walletCredited)
             put("rejectionComment", adv.rejectionComment)
             put("requestedAtMillis", adv.requestedAtMillis)
@@ -977,15 +1351,29 @@ object ExpenseDemoStorage {
             put("approverName", rep.approverName)
             put("approverSignatureDataUrl", rep.approverSignatureDataUrl)
             put("resolvedDateIso", rep.resolvedDateIso)
-            put("sentToFinanceAtMillis", rep.sentToFinanceAtMillis)
-            put("financeDispatchId", rep.financeDispatchId)
+            put("accountingStatus", rep.accountingStatus)
+            put("accountingHeadName", rep.accountingHeadName)
+            put("accountingResolvedDateIso", rep.accountingResolvedDateIso)
+            put("sentToAccountingAtMillis", rep.sentToAccountingAtMillis)
+            put("accountingDispatchId", rep.accountingDispatchId)
+            put("financeStatus", rep.financeStatus)
             put("financeHeadName", rep.financeHeadName)
             put("financeSignatureDataUrl", rep.financeSignatureDataUrl)
             put("financeApprovedDateIso", rep.financeApprovedDateIso)
-            put("sentToAccountingAtMillis", rep.sentToAccountingAtMillis)
-            put("accountingDispatchId", rep.accountingDispatchId)
-            put("accountingHeadName", rep.accountingHeadName)
-            put("accountingResolvedDateIso", rep.accountingResolvedDateIso)
+            put("sentToFinanceAtMillis", rep.sentToFinanceAtMillis)
+            put("financeDispatchId", rep.financeDispatchId)
+            put("settlementType", rep.settlementType)
+            put("returnStatus", rep.returnStatus)
+            put("returnRequestedAmount", rep.returnRequestedAmount)
+            put("returnWorkerSignatureDataUrl", rep.returnWorkerSignatureDataUrl)
+            put("returnReceiptDataUrl", rep.returnReceiptDataUrl)
+            put("returnDateIso", rep.returnDateIso)
+            put("reimbursementAmount", rep.reimbursementAmount)
+            put("reimbursementReceiptDataUrl", rep.reimbursementReceiptDataUrl)
+            put("reimbursementDateIso", rep.reimbursementDateIso)
+            put("accountingArchiveStatus", rep.accountingArchiveStatus)
+            put("sentToArchiveAtMillis", rep.sentToArchiveAtMillis)
+            put("archiveDispatchId", rep.archiveDispatchId)
             put("authStatus", rep.authStatus)
             put("walletDebited", rep.walletDebited)
             put("debitedAmount", rep.debitedAmount)
@@ -993,6 +1381,7 @@ object ExpenseDemoStorage {
             put("dispatchId", rep.dispatchId)
             put("sentAtMillis", rep.sentAtMillis)
             put("rejectionComment", rep.rejectionComment)
+            put("rendicionNumber", rep.rendicionNumber)
             put("items", JSONArray().apply {
               rep.items.forEach { it ->
                 put(JSONObject().apply {
@@ -1005,6 +1394,7 @@ object ExpenseDemoStorage {
                   put("description", it.description)
                   put("amount", it.amount)
                   put("hasReceipt", it.hasReceipt)
+                  put("isSwornDeclaration", it.isSwornDeclaration)
                 })
               }
             })
@@ -1032,6 +1422,9 @@ object ExpenseDemoStorage {
               put("timestampMillis", n.timestampMillis)
             })
           }
+        })
+        put("demoRendicionSeqByYear", JSONObject().apply {
+          state.demoRendicionSeqByYear.forEach { (k, v) -> put(k, v) }
         })
       }
       File(context.filesDir, FILE_NAME).writeText(root.toString())
@@ -1087,6 +1480,9 @@ object ExpenseDemoStorage {
         accountingDispatchId = o.optString("accountingDispatchId"),
         accountingHeadName = o.optString("accountingHeadName", "Jefa de Contabilidad (Rol Demo)"),
         accountingResolvedDateIso = o.optString("accountingResolvedDateIso"),
+        transferReceiptDataUrl = o.optString("transferReceiptDataUrl"),
+        transferDateIso = o.optString("transferDateIso"),
+        transferNote = o.optString("transferNote"),
         walletCredited = o.optBoolean("walletCredited", false),
         rejectionComment = o.optString("rejectionComment"),
         requestedAtMillis = o.optLong("requestedAtMillis", 0L),
@@ -1098,6 +1494,7 @@ object ExpenseDemoStorage {
       val items = buildList {
         for (i in 0 until itemsArr.length()) {
           val io = itemsArr.optJSONObject(i) ?: continue
+          val hasRec = io.optBoolean("hasReceipt", true)
           add(
             ExpenseReportItem(
               id = io.optString("id"),
@@ -1108,7 +1505,8 @@ object ExpenseDemoStorage {
               category = io.optString("category", ExpenseCategory.OTROS.label),
               description = io.optString("description"),
               amount = io.optDouble("amount", 0.0),
-              hasReceipt = io.optBoolean("hasReceipt", true),
+              hasReceipt = hasRec,
+              isSwornDeclaration = io.optBoolean("isSwornDeclaration", !hasRec),
             ),
           )
         }
@@ -1116,7 +1514,7 @@ object ExpenseDemoStorage {
       val rawAuth = o.optString("authStatus", "BORRADOR")
       val normalizedAuth = when (rawAuth) {
         "PENDIENTE" -> "PENDIENTE_SUPERVISOR"
-        "APROBADA" -> "CONTABILIZADA_APROBADA"
+        "APROBADA", "CONTABILIZADA_APROBADA" -> "ARCHIVADA_CERRADA"
         "RECHAZADA" -> "RECHAZADA_SUPERVISOR"
         else -> rawAuth
       }
@@ -1138,15 +1536,29 @@ object ExpenseDemoStorage {
         approverName = o.optString("approverName"),
         approverSignatureDataUrl = o.optString("approverSignatureDataUrl"),
         resolvedDateIso = o.optString("resolvedDateIso"),
-        sentToFinanceAtMillis = o.optLong("sentToFinanceAtMillis", 0L),
-        financeDispatchId = o.optString("financeDispatchId"),
+        accountingStatus = o.optString("accountingStatus"),
+        accountingHeadName = o.optString("accountingHeadName", "Jefa de Contabilidad (Rol Demo)"),
+        accountingResolvedDateIso = o.optString("accountingResolvedDateIso"),
+        sentToAccountingAtMillis = o.optLong("sentToAccountingAtMillis", 0L),
+        accountingDispatchId = o.optString("accountingDispatchId"),
+        financeStatus = o.optString("financeStatus"),
         financeHeadName = o.optString("financeHeadName", "Jefa de Finanzas (Rol Demo)"),
         financeSignatureDataUrl = o.optString("financeSignatureDataUrl"),
         financeApprovedDateIso = o.optString("financeApprovedDateIso"),
-        sentToAccountingAtMillis = o.optLong("sentToAccountingAtMillis", 0L),
-        accountingDispatchId = o.optString("accountingDispatchId"),
-        accountingHeadName = o.optString("accountingHeadName", "Jefa de Contabilidad (Rol Demo)"),
-        accountingResolvedDateIso = o.optString("accountingResolvedDateIso"),
+        sentToFinanceAtMillis = o.optLong("sentToFinanceAtMillis", 0L),
+        financeDispatchId = o.optString("financeDispatchId"),
+        settlementType = o.optString("settlementType"),
+        returnStatus = o.optString("returnStatus"),
+        returnRequestedAmount = o.optDouble("returnRequestedAmount", 0.0),
+        returnWorkerSignatureDataUrl = o.optString("returnWorkerSignatureDataUrl"),
+        returnReceiptDataUrl = o.optString("returnReceiptDataUrl"),
+        returnDateIso = o.optString("returnDateIso"),
+        reimbursementAmount = o.optDouble("reimbursementAmount", 0.0),
+        reimbursementReceiptDataUrl = o.optString("reimbursementReceiptDataUrl"),
+        reimbursementDateIso = o.optString("reimbursementDateIso"),
+        accountingArchiveStatus = o.optString("accountingArchiveStatus"),
+        sentToArchiveAtMillis = o.optLong("sentToArchiveAtMillis", 0L),
+        archiveDispatchId = o.optString("archiveDispatchId"),
         authStatus = normalizedAuth,
         walletDebited = o.optBoolean("walletDebited", false),
         debitedAmount = o.optDouble("debitedAmount", 0.0),
@@ -1154,6 +1566,7 @@ object ExpenseDemoStorage {
         dispatchId = o.optString("dispatchId"),
         sentAtMillis = o.optLong("sentAtMillis", 0L),
         rejectionComment = o.optString("rejectionComment"),
+        rendicionNumber = o.optString("rendicionNumber"),
         items = items,
       )
     }
@@ -1195,6 +1608,16 @@ object ExpenseDemoStorage {
         )
       }
     }
+    val seqObj = root.optJSONObject("demoRendicionSeqByYear")
+    val seqMap = buildMap {
+      if (seqObj != null) {
+        val keys = seqObj.keys()
+        while (keys.hasNext()) {
+          val k = keys.next()
+          put(k, seqObj.optInt(k, 0).coerceAtLeast(0))
+        }
+      }
+    }
     ExpenseDemoState(
       testEmail = root.optString("testEmail", fallback.testEmail).ifBlank { fallback.testEmail },
       workerName = root.optString("workerName", fallback.workerName),
@@ -1211,6 +1634,7 @@ object ExpenseDemoStorage {
       report = rep,
       photos = photos,
       rejectionNotices = rejs,
+      demoRendicionSeqByYear = seqMap,
     )
   }.getOrDefault(fallback)
 }

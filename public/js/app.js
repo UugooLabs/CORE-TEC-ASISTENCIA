@@ -32,6 +32,7 @@ import {
   isAdvanceRejectedStatus,
   isExpenseSectionVisibleForUser,
   isFinanceHeadUser,
+  isOwnerHeadUser,
   isProjectAdmin,
   isProjectAttendanceExempt,
   isStandaloneAttendanceProjectId,
@@ -1043,8 +1044,9 @@ function refreshExpenseAdvanceSubscriptions() {
   const settings = normalizeWorkspaceExpenseSettings(state.workspaceExpenseSettings);
   const isFin = isFinanceHeadUser(settings, email);
   const isAcc = isAccountingHeadUser(settings, email);
+  const isOwner = isOwnerHeadUser(settings, email);
   const isPlat = !!state.capabilities?.isPlatinumEffective;
-  const subKey = `${uid}|${email}|${isFin ? 1 : 0}|${isAcc ? 1 : 0}|${isPlat ? 1 : 0}`;
+  const subKey = `${uid}|${email}|${isFin ? 1 : 0}|${isAcc ? 1 : 0}|${isOwner ? 1 : 0}|${isPlat ? 1 : 0}`;
   if (lastExpenseAdvanceSubKey === subKey) return;
   lastExpenseAdvanceSubKey = subKey;
   unsubExpenseAdvances();
@@ -1064,6 +1066,17 @@ function refreshExpenseAdvanceSubscriptions() {
     (err) => {
       console.warn('Firestore expenseAdvances listener error:', err);
     }
+  );
+  unsubExpenseAuthorizations();
+  unsubExpenseAuthorizations = observeExpenseAuthorizations(
+    uid,
+    email,
+    (auths) => {
+      state.expenseAuthorizations = auths || [];
+      render();
+    },
+    () => {},
+    { includeAccountingTray: isAcc || isFin || isOwner || isPlat }
   );
 }
 
@@ -1172,7 +1185,8 @@ function render() {
     : 0;
   const isSpecialTrayUser =
     isFinanceHeadUser(state.workspaceExpenseSettings, state.userEmail) ||
-    isAccountingHeadUser(state.workspaceExpenseSettings, state.userEmail);
+    isAccountingHeadUser(state.workspaceExpenseSettings, state.userEmail) ||
+    isOwnerHeadUser(state.workspaceExpenseSettings, state.userEmail);
   const showingExpenses = (state.activeTab === 'expenses' || state.showExpenseReportsView) && expenseModuleEnabled;
   const tabHtml = showingExpenses
     ? renderExpenseReportsView(state)

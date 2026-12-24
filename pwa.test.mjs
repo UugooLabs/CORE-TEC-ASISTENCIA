@@ -50,6 +50,7 @@ import {
   renderDispatchStatusHtml,
   resolveEffectiveDispatchDisplay,
   shouldUseStorageFallback,
+  stampCorrelativeCornerBadgeOnCanvas,
 } from './public/js/outbox-dispatch.js';
 import {
   buildExpenseReportWorkbookUint8Array,
@@ -4508,17 +4509,20 @@ test('Expense Report: exact 8 categories, totals, hidden col D, PNG signature em
 
   const xlsxBytes = buildExpenseReportWorkbookUint8Array(report, samplePng);
   const rawStr = Buffer.from(xlsxBytes).toString('utf8');
-  assert.ok(rawStr.includes('RENDICIÓN DE GASTOS – BOLETAS Y DOCUMENTOS'));
-  assert.ok(rawStr.includes('min="4" max="4"') && rawStr.includes('hidden="1"'));
+  assert.ok(rawStr.includes('PLANILLA DE RENDICIÓN DE BOLETAS'));
+  assert.ok(rawStr.includes('Código: ADM-FO-04'));
+  assert.ok(rawStr.includes('min="4" max="4"') && !rawStr.includes('hidden="1"'));
   assert.ok(rawStr.includes('DOC-7788') && rawStr.includes('FAC-900'));
   assert.ok(rawStr.includes('SUM(H12:H36)'));
   assert.ok(rawStr.includes('xl/media/image1.png'));
+  assert.ok(rawStr.includes('xl/media/image2.png'));
+  assert.ok(rawStr.includes('LogoCoreTec'));
   assert.ok(rawStr.includes('xl/drawings/drawing1.xml'));
   assert.ok(rawStr.includes('Firma del trabajador'));
 
   const swSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'sw.js'), 'utf8');
   assert.ok(/avance-wtg-pwa-v\d+/.test(swSrc));
-  assert.ok(swSrc.includes('/js/expense-report-excel.js'));
+  assert.ok(swSrc.includes('/js/expense-pdf.js'));
   assert.ok(swSrc.includes('/js/views-expenses.js'));
 });
 
@@ -4605,7 +4609,7 @@ test('Expense Report enhancements: Platinum docNumber toggle, superior resolutio
   });
   assert.equal(platRes.candidates.some((c) => c.email === 'plat@acme.cl'), false);
   assert.equal(platRes.candidates.some((c) => c.email === 'gold@acme.cl'), true);
-  assert.equal(platRes.candidates.some((c) => c.email === 'sup@acme.cl'), true);
+  assert.equal(platRes.candidates.some((c) => c.email === 'sup@acme.cl'), false);
 
   // 3. Normalization & linking of authorization into dual-signature Excel workbook
   const samplePng =
@@ -4655,12 +4659,13 @@ test('Expense Report enhancements: Platinum docNumber toggle, superior resolutio
   const wbText = Buffer.from(wbBytes).toString('utf8');
   assert.ok(wbText.includes('xl/media/image1.png'));
   assert.ok(wbText.includes('xl/media/image2.png'));
-  assert.ok(wbText.includes('FirmaTrabajador') && wbText.includes('FirmaSupervisor'));
+  assert.ok(wbText.includes('xl/media/image3.png'));
+  assert.ok(wbText.includes('LogoCoreTec') && wbText.includes('FirmaTrabajador') && wbText.includes('FirmaSupervisor'));
   assert.ok(wbText.includes('19 / 12 / 2026'));
   assert.ok(wbText.includes('☑ Rechazada'));
   assert.ok(wbText.includes('Monto no corresponde al comprobante'));
   assert.ok(wbText.includes('KEEP-COL-D-555'));
-  assert.ok(wbText.includes('min="4" max="4"') && wbText.includes('hidden="1"'));
+  assert.ok(wbText.includes('min="4" max="4"') && !wbText.includes('hidden="1"'));
 
   // 4. Web & Android parity assertions
   const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
@@ -4687,7 +4692,7 @@ test('Expense Report enhancements: Platinum docNumber toggle, superior resolutio
   }
   assert.ok(webExpenses.includes('isIosDevice'));
   assert.ok(webExpenses.includes("imageOrientation: 'from-image'"));
-  assert.ok(webExpenses.includes('buildExpenseReportExcelFile'));
+  assert.ok(webExpenses.includes('buildRendicionPdfPackage'));
   assert.ok(webExpenses.includes('data-exp-action="save-photo"'));
   assert.ok(webExpenses.includes('exp-mail-send-direct'));
 
@@ -4800,7 +4805,7 @@ test('Expense Report stability & fixes: resend deduplication, persistent photos,
   assert.ok(webExpenses.includes('openDirectSendRendicionModal'));
   assert.ok(webExpenses.includes('enqueueDispatchItem'));
   assert.ok(!webExpenses.includes('mailto:'));
-  assert.ok(swSrc.includes('avance-wtg-pwa-v65'));
+  assert.ok(swSrc.includes('avance-wtg-pwa-v69'));
 });
 
 test('Platinum expense section global/per-user visibility & APK update notification disable toggle', async () => {
@@ -5065,10 +5070,6 @@ test('Billetera Operacional & Solicitud de Anticipos 4 etapas: roles Finanzas/Co
     buildAdvanceToAccountingEmailBody,
     countPendingExpenseTabBadges,
   } = await import('./public/js/models.js');
-  const {
-    buildExpenseAdvanceWorkbookUint8Array,
-    defaultExpenseAdvanceFileName,
-  } = await import('./public/js/expense-advance-excel.js');
   const fs = await import('node:fs');
   const path = await import('node:path');
   const read = (...segs) => fs.readFileSync(path.join(process.cwd(), ...segs), 'utf8');
@@ -5190,18 +5191,16 @@ test('Billetera Operacional & Solicitud de Anticipos 4 etapas: roles Finanzas/Co
   assert.ok(buildAdvanceToAccountingEmailSubject(adv).includes('Anticipo Autorizado Finanzas'));
   assert.ok(buildAdvanceToAccountingEmailBody(adv).includes('3 firmas aprobatorias'));
 
-  // 4. Advance Excel workbook ZIP generation with embedded signatures
-  assert.equal(defaultExpenseAdvanceFileName(adv), 'Solicitud_Anticipo_Juan_P_rez_adv_test_0.xlsx');
-  const xlsx = buildExpenseAdvanceWorkbookUint8Array(adv);
-  assert.equal(xlsx[0], 0x50); // 'P'
-  assert.equal(xlsx[1], 0x4b); // 'K'
-  const xlsxText = Buffer.from(xlsx).toString('utf8');
-  assert.ok(xlsxText.includes('SOLICITUD DE ANTICIPO DE GASTOS'));
-  assert.ok(xlsxText.includes('Cururos Polipasto'));
-  assert.ok(xlsxText.includes('Peajes, combustible'));
-  assert.ok(xlsxText.includes('xl/media/image1.png'));
-  assert.ok(xlsxText.includes('xl/media/image2.png'));
-  assert.ok(xlsxText.includes('xl/media/image3.png'));
+  // 4. Advance PDF generation with CORE-TEC logo + embedded signatures (ADM-FO-06 v02)
+  const { buildAnticipoFirmasPdfBlob, buildAnticipoPdfFileName } = await import('./public/js/expense-pdf.js');
+  assert.equal(buildAnticipoPdfFileName(adv), 'Anticipo_Juan_Perez_2026-12_firmas.pdf');
+  const advPdf = await buildAnticipoFirmasPdfBlob({ advance: adv });
+  const advPdfText = Buffer.from(advPdf.bytes).toString('latin1');
+  assert.ok(advPdfText.startsWith('%PDF-1.4'));
+  assert.ok(advPdfText.includes('SOLICITUD DE ANTICIPO'));
+  assert.ok(advPdfText.includes('ADM-FO-06'));
+  assert.ok(advPdfText.includes('Cururos Polipasto'));
+  assert.ok(advPdfText.includes('Peajes, combustible'));
 
   // 5. Cross-platform contracts (PWA + Android + Firestore Rules + Service Worker)
   const appJs = read('public', 'js', 'app.js');
@@ -5220,12 +5219,13 @@ test('Billetera Operacional & Solicitud de Anticipos 4 etapas: roles Finanzas/Co
   assert.ok(appJs.includes('dispatchAdvanceRejectionNotifications'));
   assert.ok(viewsExp.includes('wallet-auto-apply-card'));
   assert.ok(viewsAdv.includes('openDirectSendAdvanceModal'));
-  assert.ok(repoJs.includes('resolveExpenseAuthorization') && repoJs.includes('RENDICION_APROBADA'));
+  assert.ok(repoJs.includes('resolveExpenseAuthorizationAsFinance') && repoJs.includes('RENDICION_APROBADA'));
   assert.ok(repoJs.includes('finalizeAdvanceAsAccounting') && repoJs.includes('ANTICIPO_APROBADO'));
-  assert.ok(swJs.includes('/js/expense-advance-excel.js') && swJs.includes('/js/views-expense-advances.js'));
+  assert.ok(swJs.includes('/js/expense-pdf.js') && swJs.includes('/js/views-expense-advances.js'));
+  assert.equal(swJs.includes('expense-advance-excel.js'), false);
 
   assert.ok(mainKt.includes('nav_expenses'));
-  assert.ok(vmKt.includes('resolveExpenseAuthorization') && vmKt.includes('finalizeAdvanceAsAccounting'));
+  assert.ok(vmKt.includes('resolveExpenseAuthorizationAsFinance') && vmKt.includes('finalizeAdvanceAsAccounting'));
   assert.ok(vmKt.includes('expenseWalletState') && vmKt.includes('expenseAdvancesState'));
   assert.ok(expKt.includes('ExpenseWalletAndAdvanceSection') || expKt.includes('WalletHeroCard'));
   assert.ok(traysKt.includes('SupervisorAdvanceTrayCard') && traysKt.includes('FinanceTrayAdvanceCard') && traysKt.includes('AccountingTrayAdvanceCard'));
@@ -5402,7 +5402,7 @@ test('Attendance Excel sorting (Hora de Marcado -> Nombre alfabetico + resumen a
   assert.ok(rulesSrc.includes("'modality'") && rulesSrc.includes("req.modality == 'STANDBY'"));
 });
 
-test('Platinum Expense Demo Sandbox (Modo Test): full 9-step lifecycle, Accounting-only debit, rejections, rewind, skip-email & realistic item form parity', async () => {
+test('Platinum Expense Demo Sandbox (Modo Test ADM-PR-02): 10-step lifecycle, Finance-only debit, DEVOLUCION/REEMBOLSO, archive close & rewind', async () => {
   const {
     createEmptyDemoState,
     computeCurrentDemoStep,
@@ -5419,10 +5419,14 @@ test('Platinum Expense Demo Sandbox (Modo Test): full 9-step lifecycle, Accounti
     upsertDemoReport,
     submitDemoReportForApproval,
     supervisorApproveDemoReport,
-    markDemoReportSentToFinance,
-    financeApproveDemoReport,
     markDemoReportSentToAccounting,
-    accountingApproveAndDebitDemoReport,
+    accountingApproveDemoReport,
+    markDemoReportSentToFinance,
+    financeApproveAndDebitDemoReport,
+    submitDemoReturnProof,
+    financeValidateDemoReturn,
+    markDemoReportSentToArchive,
+    accountingArchiveAndCloseDemoReport,
     rejectDemoReportAtStage,
     rewindDemoReportStep,
     jumpToDemoStep,
@@ -5436,7 +5440,7 @@ test('Platinum Expense Demo Sandbox (Modo Test): full 9-step lifecycle, Accounti
   assert.match(generateDemoDispatchId('ANTICIPO'), /^TEST-ANT-\d{8}-[A-Z0-9]{4}$/);
   assert.match(generateDemoDispatchId('RENDICION'), /^TEST-REND-\d{8}-[A-Z0-9]{4}$/);
 
-  // 2. Full 9-step lifecycle from $0 Demo Wallet
+  // 2. Full 10-step ADM-PR-02 lifecycle from $0 Demo Wallet
   let d = createEmptyDemoState({
     userEmail: 'platinum@core-tec.cl',
     userName: 'Victor Platinum',
@@ -5448,7 +5452,7 @@ test('Platinum Expense Demo Sandbox (Modo Test): full 9-step lifecycle, Accounti
   d = createDemoAdvance(d, { amount: 150000, reason: 'Peajes demo', projectName: 'Cururos' });
   assert.equal(computeCurrentDemoStep(d), 2);
 
-  // Test rejection notice to full chain, then continue on non-rejected branch
+  // Rejection simulation at Supervisor Advance does not credit wallet
   const rejectedAdv = rejectDemoAdvanceAtStage(d, { stage: 'SUPERVISOR', comment: 'Falta detalle' });
   assert.equal(rejectedAdv.advance.status, 'RECHAZADA_SUPERVISOR');
   assert.equal(rejectedAdv.rejectionNotices.length, 1);
@@ -5456,7 +5460,6 @@ test('Platinum Expense Demo Sandbox (Modo Test): full 9-step lifecycle, Accounti
   d = supervisorApproveDemoAdvance(d, {});
   assert.equal(computeCurrentDemoStep(d), 3);
 
-  // Skip-email advances to Finance with SKIP-EMAIL marker
   d = markDemoAdvanceSentToFinance(d, 'SKIP-EMAIL');
   assert.equal(d.advance.financeDispatchId, 'SKIP-EMAIL');
   assert.equal(computeCurrentDemoStep(d), 4);
@@ -5468,66 +5471,106 @@ test('Platinum Expense Demo Sandbox (Modo Test): full 9-step lifecycle, Accounti
   d = accountingApproveAndCreditDemoAdvance(d);
   assert.equal(d.wallet.balanceClp, 150000);
   assert.equal(d.wallet.totalCreditedClp, 150000);
+  assert.ok(d.advance.transferReceiptDataUrl.startsWith('data:image/'));
   assert.equal(computeCurrentDemoStep(d), 6);
 
-  // Block B: 2 default receipts totaling 110,000 CLP
+  // Block B: 2 default receipts totaling 110,000 CLP + mandatory 1:1 photo proof check
   const items = buildDefaultDemoExpenseItems('2026-12-23');
   assert.equal(items.length, 2);
-  d = upsertDemoReport(d, { items });
+  d = upsertDemoReport(d, { items, photos: [] });
+  const blockedWithoutPhotos = submitDemoReportForApproval(d);
+  assert.equal(blockedWithoutPhotos.report.authStatus, 'BORRADOR');
+
+  d = upsertDemoReport(d, {
+    items,
+    photos: [
+      { id: 'ph1', itemNumber: 1, fileName: 'b1.jpg', sizeBytes: 1000, dataUrl: 'data:image/jpeg;base64,AA==' },
+      { id: 'ph2', itemNumber: 2, fileName: 'b2.jpg', sizeBytes: 1000, dataUrl: 'data:image/jpeg;base64,AA==' },
+    ],
+  });
   d = submitDemoReportForApproval(d);
   assert.equal(computeCurrentDemoStep(d), 7);
 
-  // Step 7: Supervisor signs (2nd sig) -> MUST NOT debit Demo Wallet yet!
+  // Step 7: Supervisor V°B° -> MUST NOT debit Demo Wallet yet!
   d = supervisorApproveDemoReport(d, {});
   assert.equal(d.report.authStatus, 'APROBADA_SUPERVISOR_POR_ENVIAR');
   assert.equal(d.wallet.balanceClp, 150000);
   assert.equal(d.report.walletDebited, false);
 
-  // Skip-email to Finance -> Step 8
-  d = markDemoReportSentToFinance(d, 'SKIP-EMAIL');
-  assert.equal(d.report.authStatus, 'ENVIADA_A_FINANZAS');
-  assert.equal(d.report.financeDispatchId, 'SKIP-EMAIL');
+  // Send/Skip to Contabilidad -> Step 8
+  d = markDemoReportSentToAccounting(d, 'SKIP-EMAIL');
+  assert.equal(d.report.authStatus, 'PENDIENTE_CONTABILIDAD');
   assert.equal(computeCurrentDemoStep(d), 8);
 
-  // Rejection at Finanzas -> notifies chain, zero wallet debit
-  const rejectedFin = rejectDemoReportAtStage(d, { stage: 'FINANZAS', comment: 'Boleta ilegible' });
-  assert.equal(rejectedFin.report.authStatus, 'RECHAZADA_FINANZAS');
-  assert.equal(rejectedFin.wallet.balanceClp, 150000);
-  assert.equal(rejectedFin.rejectionNotices[0].stage, 'RENDICION_FINANZAS');
-
-  // Step 8: Finanzas signs (3rd sig) -> STILL MUST NOT debit Demo Wallet!
-  d = financeApproveDemoReport(d, {});
-  assert.equal(d.report.authStatus, 'APROBADA_FINANZAS_POR_ENVIAR');
-  assert.equal(d.wallet.balanceClp, 150000);
-  assert.equal(d.report.walletDebited, false);
-
-  // Send/Skip to Contabilidad -> Step 9
-  d = markDemoReportSentToAccounting(d, 'SKIP-EMAIL');
-  assert.equal(d.report.authStatus, 'ENVIADA_A_CONTABILIDAD');
-  assert.equal(computeCurrentDemoStep(d), 9);
-
-  // Rejection at Contabilidad -> notifies 4-role chain, zero wallet debit
+  // Rejection at Contabilidad -> notifies 3 roles, zero wallet debit
   const rejectedAcc = rejectDemoReportAtStage(d, { stage: 'CONTABILIDAD', comment: 'Falta respaldo' });
   assert.equal(rejectedAcc.report.authStatus, 'RECHAZADA_CONTABILIDAD');
   assert.equal(rejectedAcc.wallet.balanceClp, 150000);
-  assert.equal(rejectedAcc.rejectionNotices[0].chainEmails.length, 4);
+  assert.equal(rejectedAcc.rejectionNotices[0].stage, 'RENDICION_CONTABILIDAD');
 
-  // Step 9: Contabilidad approves -> ONLY NOW debits $110,000, leaving $40,000 remainder
-  d = accountingApproveAndDebitDemoReport(d);
-  assert.equal(d.report.authStatus, 'CONTABILIZADA_APROBADA');
+  // Step 8: Contabilidad Conforme assigns DEMO-REN-2026-001 WITHOUT debiting wallet yet!
+  d = accountingApproveDemoReport(d, { resolvedDateIso: '2026-12-23' });
+  assert.equal(d.report.authStatus, 'CONFORME_CONTABILIDAD_POR_ENVIAR');
+  assert.equal(d.report.rendicionNumber, 'DEMO-REN-2026-001');
+  assert.equal(d.wallet.balanceClp, 150000);
+  assert.equal(d.report.walletDebited, false);
+
+  // Send/Skip to Finanzas -> Step 9
+  d = markDemoReportSentToFinance(d, 'SKIP-EMAIL');
+  assert.equal(d.report.authStatus, 'PENDIENTE_FINANZAS');
+  assert.equal(computeCurrentDemoStep(d), 9);
+
+  // Rejection at Finanzas -> notifies 4-role chain, zero wallet debit
+  const rejectedFin = rejectDemoReportAtStage(d, { stage: 'FINANZAS', comment: 'Boleta ilegible' });
+  assert.equal(rejectedFin.report.authStatus, 'RECHAZADA_FINANZAS');
+  assert.equal(rejectedFin.wallet.balanceClp, 150000);
+  assert.equal(rejectedFin.rejectionNotices[0].chainEmails.length, 4);
+
+  // Step 9 Variant A: Finanzas approves & requires DEVOLUCION of $40,000 -> debits $110,000 NOW
+  const devBranch = financeApproveAndDebitDemoReport(d, { underSpendChoice: 'DEVOLUCION' });
+  assert.equal(devBranch.report.authStatus, 'PENDIENTE_DEVOLUCION_TRABAJADOR');
+  assert.equal(devBranch.report.settlementType, 'DEVOLUCION');
+  assert.equal(devBranch.report.returnRequestedAmount, 40000);
+  assert.equal(devBranch.wallet.balanceClp, 40000);
+  assert.equal(devBranch.wallet.totalDebitedClp, 110000);
+  assert.equal(devBranch.report.walletDebited, true);
+
+  const devSubmitted = submitDemoReturnProof(devBranch, { returnDateIso: '2026-12-24' });
+  assert.equal(devSubmitted.report.authStatus, 'DEVOLUCION_ENVIADA_A_FINANZAS');
+  assert.ok(devSubmitted.report.returnReceiptDataUrl.startsWith('data:image/'));
+
+  const devValidated = financeValidateDemoReturn(devSubmitted);
+  assert.equal(devValidated.report.authStatus, 'APROBADA_FINANZAS_POR_ENVIAR');
+  assert.equal(devValidated.report.returnStatus, 'DEVOLUCION_VALIDADA');
+
+  // Step 10: Send package to Archivo Contabilidad -> ARCHIVADA_CERRADA
+  const atArchive = markDemoReportSentToArchive(devValidated, 'TEST-REND-20261223-AAA1');
+  assert.equal(computeCurrentDemoStep(atArchive), 10);
+  const closed = accountingArchiveAndCloseDemoReport(atArchive);
+  assert.equal(closed.report.authStatus, 'ARCHIVADA_CERRADA');
+  assert.equal(closed.report.accountingArchiveStatus, 'ARCHIVADA_CERRADA');
+
+  // Step 9 Variant B: Keep remainder in wallet (MANTENER_EN_BILLETERA)
+  d = financeApproveAndDebitDemoReport(d, { underSpendChoice: 'MANTENER_EN_BILLETERA' });
+  assert.equal(d.report.authStatus, 'APROBADA_FINANZAS_POR_ENVIAR');
+  assert.equal(d.report.settlementType, 'MANTENER_EN_BILLETERA');
   assert.equal(d.wallet.balanceClp, 40000);
   assert.equal(d.wallet.totalDebitedClp, 110000);
   assert.equal(d.report.walletDebited, true);
-  assert.equal(d.report.appliedFromWallet, 110000);
-  assert.equal(d.report.remainingWalletBalance, 40000);
-  assert.equal(computeCurrentDemoStep(d), 9);
 
-  // Rewind past Accounting restores $150,000 cleanly
-  const rewoundRep = rewindDemoReportStep(d);
-  assert.equal(rewoundRep.report.authStatus, 'ENVIADA_A_CONTABILIDAD');
-  assert.equal(rewoundRep.wallet.balanceClp, 150000);
-  assert.equal(rewoundRep.wallet.totalDebitedClp, 0);
-  assert.equal(rewoundRep.report.walletDebited, false);
+  // Rewind past Finanzas restores $150,000 cleanly
+  const rewoundFin = rewindDemoReportStep(d);
+  assert.equal(rewoundFin.report.authStatus, 'PENDIENTE_FINANZAS');
+  assert.equal(rewoundFin.wallet.balanceClp, 150000);
+  assert.equal(rewoundFin.wallet.totalDebitedClp, 0);
+  assert.equal(rewoundFin.report.walletDebited, false);
+  assert.equal(rewoundFin.report.rendicionNumber, 'DEMO-REN-2026-001');
+
+  // Rewind past Contabilidad Step 8 clears DEMO-REN-2026-001 & rolls back seq counter
+  const rewoundBackTo8 = rewindDemoReportStep(rewindDemoReportStep(rewoundFin));
+  assert.equal(rewoundBackTo8.report.authStatus, 'PENDIENTE_CONTABILIDAD');
+  assert.equal(rewoundBackTo8.report.rendicionNumber, '');
+  assert.equal(rewoundBackTo8.demoRendicionSeqByYear['2026'], 0);
 
   // Jump back to Step 2 reverts both report debit and advance credit cleanly
   const jumpedTo2 = jumpToDemoStep(d, 2);
@@ -5560,15 +5603,16 @@ test('Platinum Expense Demo Sandbox (Modo Test): full 9-step lifecycle, Accounti
 
   assert.ok(envExample.includes('API_BASE_URL=https://core-tec-avances.vercel.app'));
   assert.ok(apiSend.includes('[PRUEBA DEMO]') && apiSend.includes('if (!isDemo && docType'));
-  assert.ok(swJs.includes('/js/expense-demo.js') && swJs.includes('/js/views-expense-demo.js'));
+  assert.ok(swJs.includes('/js/expense-demo.js') && swJs.includes('/js/views-expense-demo.js') && swJs.includes('/js/expense-pdf.js'));
   assert.ok(webExpenses.includes("id: 'demo'") && webExpenses.includes('renderExpenseDemoSandboxHtml'));
   assert.ok(webDemoView.includes('openDemoRealisticItemModal') && webDemoView.includes('openDemoRejectionReasonModal'));
   assert.ok(webDemoView.includes('adv-skip-finance-email') && webDemoView.includes('rep-skip-finance-email'));
   assert.ok(webDemoView.includes('data-demo-jump-step') && webDemoView.includes('rep-rewind'));
+  assert.ok(webDemoView.includes('buildRendicionPdfPackage') && webDemoView.includes('buildAnticipoFirmasPdfBlob'));
   assert.ok(webOutbox.includes('setSimulatedOfflineMode') && webOutbox.includes('compressImageFileToJpeg'));
   assert.ok(ktScreen.includes('DEMO_SANDBOX') && ktScreen.includes('ExpenseDemoSandboxTab'));
   assert.ok(ktDemo.includes('demo_offline_switch') && ktDemo.includes('ExpenseItemEditorDialog'));
-  assert.ok(ktDemo.includes('demo_step_chip_') && ktDemo.includes('DemoRejectionReasonDialog'));
+  assert.ok(ktDemo.includes('demo_step_chip_') && ktDemo.includes('DemoRejectionReasonDialog') && ktDemo.includes('ExpensePdfExporter'));
   assert.ok(ktDemoBlocks.includes('demo_skip_rep_finance_button') && ktDemoBlocks.includes('demo_rep_rewind_button'));
   assert.ok(ktDemoBlocks.includes('demo_approve_report_acc_button') && ktDemoBlocks.includes('demo_reject_report_fin_button'));
   assert.ok(ktOutbox.includes('DispatchServerTelemetry') && ktOutbox.includes('setSimulatedOfflineMode'));
@@ -5792,7 +5836,7 @@ test('Platinum GPS Attendance Map (Projects & Bodega, Day/Week/Month, Outliers, 
   assert.ok(indexHtml.includes('id="meta-theme-color"') && indexHtml.includes('avance_wtg_theme'));
   assert.ok(stylesCss.includes('color-scheme: dark') && stylesCss.includes('--status-ok') && stylesCss.includes('.gps-map-canvas'));
   assert.ok(appJs.includes('attMapOpen') && appJs.includes('renderThemeToggleButtonInner'));
-  assert.ok(swJs.includes('avance-wtg-pwa-v65') && swJs.includes('avance-map-tiles-v1'));
+  assert.ok(swJs.includes('avance-wtg-pwa-v69') && swJs.includes('avance-map-tiles-v1'));
   assert.ok(webAtt.includes('open-platinum-gps-map') && webAtt.includes('renderPlatinumGpsMapView'));
   assert.ok(webMap.includes('avance-map-tiles-v1') && webMap.includes('Mapas adicionales'));
   assert.ok(ktEngine.includes('computeRobustNormalCenter') && ktEngine.includes('computeStaticTileViewport'));
@@ -5800,17 +5844,369 @@ test('Platinum GPS Attendance Map (Projects & Bodega, Day/Week/Month, Outliers, 
   assert.ok(ktAtt.includes('open_platinum_gps_map_button') && ktAtt.includes('AttendanceGpsMapScreen'));
 });
 
+test('ADM-PR-02 PDF Package (firmas, documentos, devolucion, reembolso) embeds 3 signatures, DJ & out-of-cycle badges, and stamps #N safely across all aspect ratios', async () => {
+  const { buildRendicionPdfPackage } = await import('./public/js/expense-pdf.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
 
+  const samplePng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const report = {
+    id: 'demo_rep_3sig',
+    workerName: 'Victor Hugo Cayola Mejia',
+    workerRut: '12.345.678-9',
+    workerRole: 'Administrador Platinum',
+    workerEmail: 'victor@core-tec.cl',
+    projectName: 'Cururos Polipasto 2026',
+    submissionDate: '2026-12-24',
+    periodFrom: '2026-12-20',
+    periodTo: '2026-12-24',
+    advanceAmount: 150000,
+    rendicionNumber: 'REN-2026-001',
+    includeSignature: true,
+    items: [
+      { id: 'i1', date: '2026-12-20', docType: 'Boleta', docNumber: 'B-101', vendor: 'Copec', description: 'Combustible', category: 'Combustible', amount: 65000, hasReceipt: true },
+      { id: 'i2', date: '2026-12-10', docType: 'Declaración Jurada', docNumber: '', vendor: 'Feria', description: 'Colación sin boleta', category: 'Alimentación', amount: 45000, hasReceipt: false, isSwornDeclaration: true },
+    ],
+  };
 
+  // 1. Complete PDF Package with _firmas, _documentos, and _devolucion
+  const pkg = await buildRendicionPdfPackage({
+    report,
+    signatureDataUrl: samplePng,
+    supervisorSignatureDataUrl: samplePng,
+    financeSignatureDataUrl: samplePng,
+    authorization: {
+      status: 'APROBADA',
+      accountingStatus: 'CONFORME_CONTABILIDAD',
+      financeStatus: 'APROBADA_FINANZAS',
+      approverName: 'Supervisor Demo',
+      approverSignatureDataUrl: samplePng,
+      financeSignatureDataUrl: samplePng,
+      resolvedDateIso: '2026-12-24',
+      accountingResolvedDateIso: '2026-12-24',
+      financeResolvedDateIso: '2026-12-24',
+      rendicionNumber: 'REN-2026-001',
+      settlementType: 'DEVOLUCION',
+      settlementAmount: 40000,
+      returnStatus: 'DEVOLUCION_VALIDADA',
+      returnWorkerSignatureDataUrl: samplePng,
+      returnReceiptDataUrl: samplePng,
+    },
+    photos: [
+      { itemNumber: 1, fileName: 'b1.png', base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' },
+      { itemNumber: 2, fileName: 'dj2.png', base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' },
+    ],
+  });
+  assert.equal(pkg.length, 3);
+  assert.equal(pkg[0].fileName, 'Rendicion_Victor_Hugo_Cayola_Mejia_2026-12_firmas.pdf');
+  assert.equal(pkg[1].fileName, 'Rendicion_Victor_Hugo_Cayola_Mejia_2026-12_documentos.pdf');
+  assert.equal(pkg[2].fileName, 'Rendicion_Victor_Hugo_Cayola_Mejia_2026-12_devolucion.pdf');
+  const firmasPdf = Buffer.from(pkg[0].bytes).toString('latin1');
+  assert.ok(firmasPdf.startsWith('%PDF-1.4'));
+  assert.ok(firmasPdf.includes('PLANILLA DE RENDICI'));
+  assert.ok(firmasPdf.includes('REN-2026-001'));
+  assert.ok(firmasPdf.includes('Fecha en rojo: comprobante fuera del per'));
 
+  // 2. Correlative #N corner badge stays inside canvas bounds for portrait, landscape, square, panoramic & tiny aspect ratios
+  const cases = [
+    { name: 'portrait 9:16', w: 900, h: 1600, n: 1 },
+    { name: 'landscape 16:9', w: 1600, h: 900, n: 2 },
+    { name: 'landscape demo 760x520', w: 760, h: 520, n: 3 },
+    { name: 'square 1:1', w: 1000, h: 1000, n: 12 },
+    { name: 'panoramic 20:3', w: 1600, h: 240, n: 7 },
+    { name: 'small landscape', w: 320, h: 180, n: 99 },
+  ];
+  for (const tc of cases) {
+    let drawnLabel = '';
+    const mockCtx = {
+      font: '',
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      textAlign: '',
+      textBaseline: '',
+      save() {},
+      restore() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      quadraticCurveTo() {},
+      closePath() {},
+      fill() {},
+      stroke() {},
+      measureText(text) {
+        const pxMatch = /(\d+)px/.exec(this.font);
+        const px = pxMatch ? Number(pxMatch[1]) : 24;
+        return { width: text.length * px * 0.62 };
+      },
+      fillText(text) {
+        drawnLabel = text;
+      },
+    };
+    const res = stampCorrelativeCornerBadgeOnCanvas(mockCtx, tc.w, tc.h, tc.n);
+    assert.ok(res, `Badge result missing for ${tc.name}`);
+    assert.equal(res.label, `#${tc.n}`);
+    assert.equal(drawnLabel, `#${tc.n}`);
+    assert.ok(res.left >= 0 && res.left + res.width <= tc.w + 0.5, `Badge overflows width on ${tc.name}: ${JSON.stringify(res)}`);
+    assert.ok(res.top >= 0 && res.top + res.height <= tc.h + 0.5, `Badge overflows height on ${tc.name}: ${JSON.stringify(res)}`);
+  }
 
+  // 3. Cross-platform PDF & photo wiring checks (PWA + Android)
+  const webDemoViews = read('public', 'js', 'views-expense-demo.js');
+  const webDemoCore = read('public', 'js', 'expense-demo.js');
+  const webExpenses = read('public', 'js', 'views-expenses.js');
+  const ktDemoScreen = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseDemoScreen.kt');
+  const ktDemoSandbox = read('app', 'src', 'main', 'java', 'com', 'example', 'model', 'ExpenseDemoSandbox.kt');
+  const ktPhotoHelper = read('app', 'src', 'main', 'java', 'com', 'example', 'export', 'ExpensePhotoHelper.kt');
+  const ktPdfExporter = read('app', 'src', 'main', 'java', 'com', 'example', 'export', 'ExpensePdfExporter.kt');
 
+  assert.ok(webDemoViews.includes('financeSignatureDataUrl') && webDemoViews.includes('buildRendicionPdfPackage'));
+  assert.ok(webDemoCore.includes('stampCorrelativeCornerBadgeOnCanvas'));
+  assert.ok(webExpenses.includes('stampCorrelativeCornerBadgeOnCanvas') && webExpenses.includes('isExpenseItemOutOfCycle'));
+  assert.ok(ktDemoScreen.includes('financeSignaturePngBytes') && ktDemoScreen.includes('writeRendicionPdfPackage'));
+  assert.ok(ktDemoSandbox.includes('ExpensePhotoHelper.stampCorrelativeCornerBadge'));
+  assert.ok(ktPhotoHelper.includes('MAX_LONG_EDGE_PX'));
+  assert.ok(ktPdfExporter.includes('writeRendicionPdfPackage') && ktPdfExporter.includes('writeAnticipoFirmasPdfToCache'));
+});
 
+test('ADM-PR-02 Section 5 hierarchy, Section 12 advance block, annual REN-AAAA-NNN & DEMO-REN-AAAA-NNN rollover, and 100% PDF rules', async () => {
+  const {
+    formatRendicionNumber,
+    formatDemoRendicionNumber,
+    resolveRendicionYearFromIso,
+    buildExpenseReportEmailSubject,
+    buildExpenseReportEmailBody,
+    checkAdvanceEligibility,
+    resolveExpenseSuperiorCandidates,
+    isExpenseItemOutOfCycle,
+  } = await import('./public/js/models.js');
+  const { buildRendicionPdfFileName, buildAnticipoFirmasPdfBlob } = await import('./public/js/expense-pdf.js');
+  const {
+    createEmptyDemoState,
+    createDemoAdvance,
+    supervisorApproveDemoAdvance,
+    markDemoAdvanceSentToFinance,
+    financeApproveDemoAdvance,
+    markDemoAdvanceSentToAccounting,
+    accountingApproveAndCreditDemoAdvance,
+    buildDefaultDemoExpenseItems,
+    upsertDemoReport,
+    submitDemoReportForApproval,
+    supervisorApproveDemoReport,
+    markDemoReportSentToAccounting,
+    accountingApproveDemoReport,
+    rewindDemoReportStep,
+    startNewDemoReportKeepingWallet,
+  } = await import('./public/js/expense-demo.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const read = (...p) => fs.readFileSync(path.join(process.cwd(), ...p), 'utf8');
 
+  // 1. Correlative formatting & year rollover + out-of-cycle helper
+  assert.equal(formatRendicionNumber(2026, 1), 'REN-2026-001');
+  assert.equal(formatRendicionNumber(2026, 2), 'REN-2026-002');
+  assert.equal(formatRendicionNumber(2027, 1), 'REN-2027-001');
+  assert.equal(formatDemoRendicionNumber(2026, 1), 'DEMO-REN-2026-001');
+  assert.equal(formatDemoRendicionNumber(2027, 1), 'DEMO-REN-2027-001');
+  assert.equal(resolveRendicionYearFromIso('2027-01-05'), 2027);
+  assert.equal(isExpenseItemOutOfCycle('2026-11-30', '2026-12-01', '2026-12-31'), true);
+  assert.equal(isExpenseItemOutOfCycle('2026-12-15', '2026-12-01', '2026-12-31'), false);
 
+  // 2. Section 5 hierarchy: Worker -> Supervisor; Supervisor -> Non-Corp Ops; Ops/Finanzas -> ownerHeadEmail; ownerHeadEmail -> financeHeadEmail
+  const expenseSettings = {
+    financeHeadEmail: 'eyubith.solano@core-tec.cl',
+    accountingHeadEmail: 'jocelyn.nunez@core-tec.cl',
+    ownerHeadEmail: 'dueno@core-tec.cl',
+  };
+  const projects = [{
+    id: 'p1',
+    name: 'Cururos',
+    ownerEmail: 'ops@core-tec.cl',
+    adminEmails: ['ops@core-tec.cl', 'corp@core-tec.cl'],
+    adminTiers: { 'ops@core-tec.cl': 'PLATINUM', 'corp@core-tec.cl': 'CORPORATE' },
+    supervisorEmails: ['sup@core-tec.cl'],
+    editorEmails: ['tec@core-tec.cl'],
+    memberEmails: ['ops@core-tec.cl', 'corp@core-tec.cl', 'sup@core-tec.cl', 'tec@core-tec.cl', 'dueno@core-tec.cl', 'eyubith.solano@core-tec.cl'],
+  }];
+  const profiles = [
+    { email: 'ops@core-tec.cl', displayName: 'Encargado Ops', role: 'ADMIN', adminTier: 'PLATINUM' },
+    { email: 'corp@core-tec.cl', displayName: 'Admin Corp', role: 'ADMIN', adminTier: 'CORPORATE' },
+    { email: 'sup@core-tec.cl', displayName: 'Supervisor Faena', role: 'SUPERVISOR' },
+    { email: 'dueno@core-tec.cl', displayName: 'Jefe Dueño', role: 'OWNER' },
+    { email: 'eyubith.solano@core-tec.cl', displayName: 'Eyubith Finanzas', role: 'ADMIN' },
+  ];
+  const supCands = resolveExpenseSuperiorCandidates({
+    currentUserEmail: 'sup@core-tec.cl',
+    effectiveRole: 'SUPERVISOR',
+    allProjects: projects,
+    workerProfiles: profiles,
+    expenseSettings,
+  });
+  assert.ok(supCands.candidates.some((c) => c.email === 'ops@core-tec.cl'));
+  assert.equal(supCands.candidates.some((c) => c.email === 'corp@core-tec.cl'), false);
+  const finCands = resolveExpenseSuperiorCandidates({
+    currentUserEmail: 'eyubith.solano@core-tec.cl',
+    effectiveRole: 'ADMIN',
+    allProjects: projects,
+    workerProfiles: profiles,
+    expenseSettings,
+  });
+  assert.equal(finCands.candidates[0].email, 'dueno@core-tec.cl');
+  const ownerCands = resolveExpenseSuperiorCandidates({
+    currentUserEmail: 'dueno@core-tec.cl',
+    effectiveRole: 'OWNER',
+    allProjects: projects,
+    workerProfiles: profiles,
+    expenseSettings,
+  });
+  assert.equal(ownerCands.candidates[0].email, 'eyubith.solano@core-tec.cl');
 
+  // 3. Section 12 advance block: > 2 unsettled OR pending DEVOLUCION
+  const blockedPendingReturn = checkAdvanceEligibility({
+    userEmail: 'tec@core-tec.cl',
+    advances: [],
+    authorizations: [{ id: 'a1', requesterEmail: 'tec@core-tec.cl', settlementType: 'DEVOLUCION', returnStatus: 'PENDIENTE_TRABAJADOR' }],
+  });
+  assert.equal(blockedPendingReturn.allowed, false);
+  assert.equal(blockedPendingReturn.pendingReturnCount, 1);
 
+  const blockedOver2 = checkAdvanceEligibility({
+    userEmail: 'tec@core-tec.cl',
+    advances: [
+      { id: 'adv1', requesterEmail: 'tec@core-tec.cl', status: 'PENDIENTE_SUPERVISOR', amount: 50000 },
+      { id: 'adv2', requesterEmail: 'tec@core-tec.cl', status: 'ENVIADA_A_FINANZAS', amount: 50000 },
+      { id: 'adv3', requesterEmail: 'tec@core-tec.cl', status: 'CONTABILIZADA_APROBADA', amount: 100000 },
+    ],
+    walletBalance: 100000,
+    authorizations: [],
+  });
+  assert.equal(blockedOver2.allowed, false);
+  assert.equal(blockedOver2.unsettledAdvanceCount, 3);
 
+  // 4. Demo Mode assigns DEMO-REN-YYYY-NNN ONLY at Contabilidad Step 8, rolls over on year change, and reverts cleanly on rewind
+  let d = createEmptyDemoState({
+    userEmail: 'platinum@core-tec.cl',
+    userName: 'Victor Platinum',
+    defaultProjectName: 'Cururos',
+  });
+  d = createDemoAdvance(d, { amount: 200000, reason: 'Anticipo demo', projectName: 'Cururos' });
+  d = supervisorApproveDemoAdvance(d, {});
+  d = markDemoAdvanceSentToFinance(d, 'SKIP-EMAIL');
+  d = financeApproveDemoAdvance(d, {});
+  d = markDemoAdvanceSentToAccounting(d, 'SKIP-EMAIL');
+  d = accountingApproveAndCreditDemoAdvance(d);
 
+  const runDemoReportThroughAccounting = (stateIn, dateIso) => {
+    let s = upsertDemoReport(stateIn, {
+      items: buildDefaultDemoExpenseItems(dateIso),
+      submissionDate: dateIso,
+      periodFrom: dateIso,
+      periodTo: dateIso,
+      photos: [
+        { id: 'p1', itemNumber: 1, fileName: '1.jpg', sizeBytes: 500, dataUrl: 'data:image/jpeg;base64,AA==' },
+        { id: 'p2', itemNumber: 2, fileName: '2.jpg', sizeBytes: 500, dataUrl: 'data:image/jpeg;base64,AA==' },
+      ],
+    });
+    s = submitDemoReportForApproval(s);
+    s = supervisorApproveDemoReport(s, {});
+    assert.equal(s.report.rendicionNumber, '');
+    s = markDemoReportSentToAccounting(s, 'SKIP-EMAIL');
+    assert.equal(s.report.rendicionNumber, '');
+    return accountingApproveDemoReport(s, { resolvedDateIso: dateIso });
+  };
+
+  d = runDemoReportThroughAccounting(d, '2026-12-24');
+  assert.equal(d.report.rendicionNumber, 'DEMO-REN-2026-001');
+  assert.equal(d.demoRendicionSeqByYear['2026'], 1);
+
+  const rewound = rewindDemoReportStep(d);
+  assert.equal(rewound.report.rendicionNumber, '');
+  assert.equal(rewound.demoRendicionSeqByYear['2026'], 0);
+  const reapproved = accountingApproveDemoReport(rewound, { resolvedDateIso: '2026-12-24' });
+  assert.equal(reapproved.report.rendicionNumber, 'DEMO-REN-2026-001');
+
+  let d2 = startNewDemoReportKeepingWallet(d);
+  d2 = runDemoReportThroughAccounting(d2, '2026-12-30');
+  assert.equal(d2.report.rendicionNumber, 'DEMO-REN-2026-002');
+  assert.equal(d2.demoRendicionSeqByYear['2026'], 2);
+
+  let d3 = startNewDemoReportKeepingWallet(d2);
+  d3 = runDemoReportThroughAccounting(d3, '2027-01-03');
+  assert.equal(d3.report.rendicionNumber, 'DEMO-REN-2027-001');
+  assert.equal(d3.demoRendicionSeqByYear['2027'], 1);
+
+  // 5. Email subject/body & filenames reflect ADM-FO-04 v02 PDF & ADM-FO-06 v02 PDF
+  const repV02 = {
+    id: 'rep_v02',
+    workerName: 'Ana Muñoz',
+    workerRut: '15.222.333-4',
+    workerRole: 'Técnico Eólico',
+    projectName: 'Parque Cururos',
+    submissionDate: '2026-12-24',
+    periodFrom: '2026-12-01',
+    periodTo: '2026-12-24',
+    advanceAmount: 100000,
+    rendicionNumber: 'REN-2026-001',
+    includeSignature: true,
+    items: [
+      { id: 'i1', date: '2026-12-10', docType: 'Boleta', docNumber: '987654', vendor: 'Copec', category: 'Combustible', description: 'Traslado faena', amount: 45000, hasReceipt: true },
+    ],
+  };
+  assert.equal(buildRendicionPdfFileName(repV02, 'firmas'), 'Rendicion_Ana_Munoz_2026-12_firmas.pdf');
+  assert.ok(buildExpenseReportEmailSubject(repV02).includes('REN-2026-001'));
+  assert.ok(buildExpenseReportEmailBody(repV02).includes('REN-2026-001'));
+
+  const sampleJpeg = 'data:image/jpeg;base64,/9j/wAARCAABAQMBABEAAhEAAxEA/9k=';
+  const advPdfObj = await buildAnticipoFirmasPdfBlob({
+    advance: {
+      id: 'adv_v02_01',
+      requesterName: 'Ana Muñoz',
+      requesterRut: '15.222.333-4',
+      requesterRole: 'Técnico Eólico',
+      projectName: 'Parque Cururos',
+      amount: 150000,
+      reason: 'Combustible y peajes',
+      requestedDateIso: '2026-12-24',
+      status: 'CONTABILIZADA_APROBADA',
+      requesterSignatureDataUrl: sampleJpeg,
+      approverSignatureDataUrl: sampleJpeg,
+      financeSignatureDataUrl: sampleJpeg,
+      transferReceiptDataUrl: sampleJpeg,
+    },
+  });
+  const advPdfStr = Buffer.from(advPdfObj.bytes).toString('latin1');
+  assert.ok(advPdfStr.includes('SOLICITUD DE ANTICIPO'));
+  assert.ok(advPdfStr.includes('ADM-FO-06'));
+  assert.ok(advPdfStr.includes('COMPROBANTE DE DEP'));
+
+  // 6. Cross-platform contracts (PWA + Android + Firestore Rules + SW + API)
+  const webRepo = read('public', 'js', 'repository.js');
+  const webAdv = read('public', 'js', 'views-expense-advances.js');
+  const swJs = read('public', 'sw.js');
+  const apiSend = read('api', 'send-rendicion.js');
+  const rulesSrc = read('firestore.rules');
+  const ktRepo = read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'TurbineWorkRepository.kt');
+  const ktTrays = read('app', 'src', 'main', 'java', 'com', 'example', 'ui', 'ExpenseAdvanceTrays.kt');
+  const ktLogo = read('app', 'src', 'main', 'java', 'com', 'example', 'export', 'CoreTecLogoAsset.kt');
+
+  assert.ok(webRepo.includes('finalizeExpenseAuthorizationAsAccounting') && webRepo.includes('expenseCounters'));
+  assert.ok(webRepo.includes('resolveExpenseAuthorizationAsFinance') && webRepo.includes('archiveAndCloseExpenseAuthorization'));
+  assert.ok(webAdv.includes('openAccountingRendicionReviewModal') && webAdv.includes('openFinanceRendicionReviewModal'));
+  assert.ok(swJs.includes('/js/coretec-logo-png.js') && swJs.includes('avance-wtg-pwa-v69') && swJs.includes('/js/expense-pdf.js'));
+  assert.ok(apiSend.includes('rendicionNumber') && apiSend.includes('ADM-PR-02') && apiSend.includes('#2E6B3E'));
+  assert.ok(rulesSrc.includes('match /expenseCounters/{counterId}') && rulesSrc.includes('ownerHeadEmail'));
+  assert.ok(ktRepo.includes('finalizeExpenseAuthorizationAsAccounting') && ktRepo.includes('resolveExpenseAuthorizationAsFinance'));
+  assert.ok(ktTrays.includes('AccountingTrayRendicionCard') && ktTrays.includes('FinanceRendicionReviewDialog'));
+  assert.ok(ktLogo.includes('LOGO_PNG_BYTES'));
+
+  const webOutbox = read('public', 'js', 'outbox-dispatch.js');
+  const ktOutbox = read('app', 'src', 'main', 'java', 'com', 'example', 'data', 'ExpenseDispatchOutbox.kt');
+  const ktPdf = read('app', 'src', 'main', 'java', 'com', 'example', 'export', 'ExpensePdfExporter.kt');
+  assert.ok(webOutbox.includes('buildInlineDescriptors') && webOutbox.includes('3_000_000'));
+  assert.ok(ktOutbox.includes('canInlineFallbackOnStorage404') && ktOutbox.includes('INLINE_STORAGE_404_FALLBACK_MAX_BYTES'));
+  assert.ok(ktPdf.includes('scaleBitmapToMaxDim'));
+});
 
 

@@ -4926,11 +4926,11 @@ Lote</t></si>
     val sheetXml = entries["xl/worksheets/sheet1.xml"]?.toString(Charsets.UTF_8).orEmpty()
     val workbookXml = entries["xl/workbook.xml"]?.toString(Charsets.UTF_8).orEmpty()
     assertEquals(true, workbookXml.contains("Rendición de Gastos"))
-    // Column D (min="4" max="4") MUST be hidden while still storing docNumber
-    assertEquals(true, sheetXml.contains("min=\"4\" max=\"4\"") && sheetXml.contains("hidden=\"1\""))
+    // ADM-FO-04 v02 keeps Column D visible with N° de documento
+    assertEquals(true, sheetXml.contains("min=\"4\" max=\"4\"") && !sheetXml.contains("hidden=\"1\""))
     assertEquals(true, sheetXml.contains("987654"))
     assertEquals(true, sheetXml.contains("F-2026"))
-    assertEquals(true, sheetXml.contains("RENDICIÓN DE GASTOS – BOLETAS Y DOCUMENTOS"))
+    assertEquals(true, sheetXml.contains("PLANILLA DE RENDICIÓN DE BOLETAS"))
     assertEquals(true, sheetXml.contains("SUM(H12:H36)"))
     assertEquals(true, sheetXml.contains("SUMIF(\$F\$12:\$F\$36"))
     assertEquals(true, sheetXml.contains("Insumos de oficina"))
@@ -5086,7 +5086,7 @@ Lote</t></si>
     )
     assertEquals(false, platSelfExcluded.candidates.any { it.email == "plat@acme.cl" })
     assertEquals(true, platSelfExcluded.candidates.any { it.email == "gold@acme.cl" })
-    assertEquals(true, platSelfExcluded.candidates.any { it.email == "sup@acme.cl" })
+    assertEquals(false, platSelfExcluded.candidates.any { it.email == "sup@acme.cl" })
 
     // 5. resolveEffectiveAuthorizationForReport links by authorizationId or latest reportId
     val authObserved = com.example.model.ExpenseAuthorizationRequest(
@@ -5164,7 +5164,7 @@ Lote</t></si>
     assertEquals(true, sheetXml.contains("☑ Observada"))
     assertEquals(true, sheetXml.contains("☐ Aprobada") && sheetXml.contains("☐ Rechazada"))
     assertEquals(true, sheetXml.contains("Falta boleta de peaje"))
-    assertEquals(true, sheetXml.contains("min=\"4\" max=\"4\"") && sheetXml.contains("hidden=\"1\""))
+    assertEquals(true, sheetXml.contains("min=\"4\" max=\"4\"") && !sheetXml.contains("hidden=\"1\""))
     assertEquals(true, sheetXml.contains("HIDDEN-COL-D-888"))
   }
 

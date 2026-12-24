@@ -34,12 +34,15 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.MarkEmailRead
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -67,6 +70,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.ExpenseDispatchOutbox
+import com.example.export.GeneratedPdfFile
 import com.example.model.EmailDispatchDisplay
 import com.example.model.EmailDispatchStatus
 import com.example.model.ExpenseAdvanceRequest
@@ -84,8 +88,10 @@ import com.example.model.buildExpenseReportEmailSubject
 import com.example.model.currentTodayDateKey
 import com.example.model.formatClpCurrency
 import com.example.model.formatIsoDateToDashDdMmYyyy
+import com.example.model.isExpenseItemOutOfCycle
 import com.example.model.shouldUseStorageFallback
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToLong
 
@@ -226,6 +232,8 @@ fun ExpenseItemEditorDialog(
   initialItem: ExpenseReportItem?,
   defaultDateIso: String = currentTodayDateKey(),
   showDocNumberField: Boolean = true,
+  periodFrom: String = "",
+  periodTo: String = "",
   onDismiss: () -> Unit,
   onConfirm: (ExpenseReportItem) -> Unit,
 ) {
@@ -246,10 +254,15 @@ fun ExpenseItemEditorDialog(
     mutableStateOf(if (amt > 0.0) amt.roundToLong().toString() else "")
   }
   var hasReceipt by remember(initialItem) { mutableStateOf(initialItem?.hasReceipt ?: true) }
+  var swornConfirmed by remember(initialItem) {
+    mutableStateOf(initialItem?.effectiveSwornDeclaration == true || !(initialItem?.hasReceipt ?: true))
+  }
   var showDatePicker by remember { mutableStateOf(false) }
 
   val parsedAmount = parseClpInputAmount(amountText)
-  val canSave = parsedAmount > 0.0 || vendor.isNotBlank() || description.isNotBlank()
+  val isOutOfCycle = isExpenseItemOutOfCycle(dateIso, periodFrom, periodTo)
+  val canSave = (parsedAmount > 0.0 || vendor.isNotBlank() || description.isNotBlank()) &&
+    (hasReceipt || swornConfirmed)
 
   if (showDatePicker) {
     ManualDateMillisPickerDialog(
@@ -287,14 +300,49 @@ fun ExpenseItemEditorDialog(
       ) {
         OutlinedButton(
           onClick = { showDatePicker = true },
+          border = if (isOutOfCycle) BorderStroke(1.5.dp, MaterialTheme.colorScheme.error) else null,
           modifier = Modifier
             .fillMaxWidth()
             .height(48.dp)
             .testTag("expense_item_date_button"),
         ) {
-          Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
+          Icon(
+            imageVector = Icons.Rounded.CalendarMonth,
+            contentDescription = null,
+            tint = if (isOutOfCycle) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp),
+          )
           Spacer(modifier = Modifier.width(8.dp))
-          Text("Fecha: ${formatIsoDateToDashDdMmYyyy(dateIso)}")
+          Text(
+            text = "Fecha: ${formatIsoDateToDashDdMmYyyy(dateIso)}" + if (isOutOfCycle) " (Fuera de ciclo)" else "",
+            color = if (isOutOfCycle) MaterialTheme.colorScheme.error else Color.Unspecified,
+          )
+        }
+
+        if (isOutOfCycle) {
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.errorContainer,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                text = "Fecha fuera del período rendido (${formatIsoDateToDashDdMmYyyy(periodFrom)} al ${formatIsoDateToDashDdMmYyyy(periodTo)}). Se resaltará en rojo en la planilla PDF.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+              )
+            }
+          }
         }
 
         Text(
@@ -319,7 +367,7 @@ fun ExpenseItemEditorDialog(
             value = docNumber,
             onValueChange = { docNumber = it.take(40) },
             label = { Text("N° de documento (opcional)") },
-            supportingText = { Text("Se guarda en la columna oculta D del Excel") },
+            supportingText = { Text("Se registra en la planilla oficial PDF ADM-FO-04") },
             singleLine = true,
             modifier = Modifier
               .fillMaxWidth()
@@ -372,7 +420,7 @@ fun ExpenseItemEditorDialog(
           label = { Text("Monto ($)") },
           placeholder = { Text("Ej. 45000") },
           supportingText = {
-            if (parsedAmount > 0.0) Text("Formato Excel: ${formatClpCurrency(parsedAmount)}")
+            if (parsedAmount > 0.0) Text("Formato PDF: ${formatClpCurrency(parsedAmount)}")
           },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
           singleLine = true,
@@ -383,32 +431,62 @@ fun ExpenseItemEditorDialog(
 
         Surface(
           shape = RoundedCornerShape(12.dp),
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+          color = if (hasReceipt) {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+          } else {
+            Color(0xFFFEF3C7)
+          },
+          border = if (!hasReceipt) BorderStroke(1.dp, Color(0xFFD97706)) else null,
           modifier = Modifier.fillMaxWidth(),
         ) {
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = "¿Adjunta respaldo?",
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-              )
-              Text(
-                text = if (hasReceipt) "Sí · con boleta o factura" else "No · sin respaldo físico",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+          Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "¿Con boleta / factura tributaria?",
+                  style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                )
+                Text(
+                  text = if (hasReceipt) {
+                    "Sí · con boleta o factura electrónica"
+                  } else {
+                    "No (Sin boleta) · Requiere Declaración Jurada para Contabilidad"
+                  },
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (hasReceipt) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF92400E),
+                )
+              }
+              Switch(
+                checked = hasReceipt,
+                onCheckedChange = {
+                  hasReceipt = it
+                  if (it) swornConfirmed = false
+                },
+                modifier = Modifier.testTag("expense_item_receipt_switch"),
               )
             }
-            Switch(
-              checked = hasReceipt,
-              onCheckedChange = { hasReceipt = it },
-              modifier = Modifier.testTag("expense_item_receipt_switch"),
-            )
+            if (!hasReceipt) {
+              HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = Color(0xFFF59E0B).copy(alpha = 0.4f))
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Checkbox(
+                  checked = swornConfirmed,
+                  onCheckedChange = { swornConfirmed = it },
+                  modifier = Modifier.testTag("expense_item_dj_checkbox"),
+                )
+                Text(
+                  text = "Confirmo subir Declaración Jurada firmada como foto de respaldo (sujeta a aprobación de Contabilidad).",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = Color(0xFF92400E),
+                )
+              }
+            }
           }
         }
       }
@@ -426,6 +504,7 @@ fun ExpenseItemEditorDialog(
             description = description.trim(),
             amount = parsedAmount,
             hasReceipt = hasReceipt,
+            isSwornDeclaration = !hasReceipt,
           )
           onConfirm(item)
         },
@@ -451,32 +530,34 @@ fun ExpenseItemEditorDialog(
 }
 
 @Composable
-fun ExpenseExcelReadyDialog(
-  excelFile: File,
+fun ExpensePdfReadyDialog(
+  pdfFiles: List<GeneratedPdfFile>,
   report: ExpenseReport,
   hasEmbeddedSignature: Boolean,
   onDismiss: () -> Unit,
-  onSaveToDevice: () -> Unit,
-  onShareFile: () -> Unit,
+  onSavePdfToDevice: (GeneratedPdfFile) -> Unit,
+  onShareAllPdfs: (List<GeneratedPdfFile>) -> Unit,
 ) {
   AlertDialog(
     onDismissRequest = onDismiss,
     icon = {
       Icon(
-        imageVector = Icons.Rounded.Description,
+        imageVector = Icons.Rounded.PictureAsPdf,
         contentDescription = null,
         tint = MaterialTheme.colorScheme.primary,
       )
     },
     title = {
       Text(
-        text = "Excel generado",
+        text = "Paquete PDF ADM-FO-04 generado",
         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
       )
     },
     text = {
       Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         Surface(
@@ -489,17 +570,12 @@ fun ExpenseExcelReadyDialog(
             verticalArrangement = Arrangement.spacedBy(4.dp),
           ) {
             Text(
-              text = excelFile.name,
+              text = "${report.items.size} documento(s) · Total ${formatClpCurrency(report.computedTotal)}",
               style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
             )
             Text(
-              text = "${report.items.size} documento(s) · Total ${formatClpCurrency(report.computedTotal)}",
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
               text = if (hasEmbeddedSignature) {
-                "Firma del trabajador incrustada en la planilla."
+                "Firma del trabajador incrustada en el PDF."
               } else {
                 "Sin firma incrustada (espacio listo para firmar)."
               },
@@ -508,27 +584,55 @@ fun ExpenseExcelReadyDialog(
             )
           }
         }
-        Button(
-          onClick = onSaveToDevice,
-          modifier = Modifier
-            .fillMaxWidth()
-            .height(48.dp)
-            .testTag("expense_excel_save_device_button"),
-        ) {
-          Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(modifier = Modifier.width(8.dp))
-          Text("Guardar en dispositivo")
+        pdfFiles.forEachIndexed { idx, pdf ->
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = pdf.fileName,
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = "${pdf.pageCount} pág(s) · ${String.format(Locale.US, "%.0f KB", pdf.sizeBytes / 1024.0)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              OutlinedButton(
+                onClick = { onSavePdfToDevice(pdf) },
+                modifier = Modifier
+                  .height(48.dp)
+                  .testTag("expense_pdf_save_device_button_$idx"),
+              ) {
+                Icon(Icons.Rounded.Download, contentDescription = "Guardar PDF", modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Guardar")
+              }
+            }
+          }
         }
         FilledTonalButton(
-          onClick = onShareFile,
+          onClick = { onShareAllPdfs(pdfFiles) },
           modifier = Modifier
             .fillMaxWidth()
             .height(48.dp)
-            .testTag("expense_excel_share_button"),
+            .testTag("expense_pdf_share_button"),
         ) {
           Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(modifier = Modifier.width(8.dp))
-          Text("Compartir / Abrir Excel")
+          Text("Compartir paquete PDF (${pdfFiles.size})")
         }
       }
     },
@@ -548,9 +652,12 @@ fun DirectSendExpenseEmailDialog(
   report: ExpenseReport,
   settings: WorkspaceExpenseSettings,
   workerCopyEmail: String,
-  excelFile: File,
+  pdfFiles: List<File>,
   photoFiles: List<File> = emptyList(),
   hasEmbeddedSignature: Boolean,
+  titleText: String = "Enviar rendición PDF automática",
+  defaultToEmailOverride: String = "",
+  stageTag: String = "",
   isBusy: Boolean = false,
   onDismiss: () -> Unit,
   onConfirmSend: (
@@ -562,25 +669,26 @@ fun DirectSendExpenseEmailDialog(
 ) {
   val context = LocalContext.current
   val isOnline = remember { ExpenseDispatchOutbox.isNetworkOnline(context) }
-  var toEmail by remember(settings, report) {
+  var toEmail by remember(settings, report, defaultToEmailOverride) {
     mutableStateOf(
-      settings.defaultRecipientEmail.ifBlank { report.sentToEmail },
+      defaultToEmailOverride.ifBlank { settings.defaultRecipientEmail.ifBlank { report.sentToEmail } },
     )
   }
   var ccEmails by remember(settings) { mutableStateOf(settings.defaultCcEmails) }
-  var subject by remember(report, settings) {
-    mutableStateOf(buildExpenseReportEmailSubject(report, settings.defaultSubjectPrefix))
+  var subject by remember(report, settings, stageTag) {
+    mutableStateOf(buildExpenseReportEmailSubject(report, settings.defaultSubjectPrefix, stageTag = stageTag))
   }
   var customMessage by remember(report) { mutableStateOf(buildExpenseReportEmailBody(report)) }
 
-  val totalBytes = remember(excelFile, photoFiles) {
-    excelFile.length() + photoFiles.filter { it.exists() }.sumOf { it.length() }
+  val totalBytes = remember(pdfFiles, photoFiles) {
+    pdfFiles.filter { it.exists() }.sumOf { it.length() } +
+      photoFiles.filter { it.exists() }.sumOf { it.length() }
   }
   val usesStorage = remember(totalBytes) { shouldUseStorageFallback(totalBytes) }
   val totalMbLabel = remember(totalBytes) {
-    String.format(java.util.Locale.US, "%.1f MB", totalBytes / (1024.0 * 1024.0))
+    String.format(Locale.US, "%.1f MB", totalBytes / (1024.0 * 1024.0))
   }
-  val canSend = toEmail.trim().contains("@") && !isBusy
+  val canSend = toEmail.trim().contains("@") && pdfFiles.isNotEmpty() && !isBusy
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -593,7 +701,7 @@ fun DirectSendExpenseEmailDialog(
     },
     title = {
       Text(
-        text = "Enviar rendición automática",
+        text = titleText,
         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
       )
     },
@@ -612,14 +720,20 @@ fun DirectSendExpenseEmailDialog(
         ) {
           Column(
             modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
           ) {
             Text(
-              text = "Adjunto: ${excelFile.name}" +
-                if (photoFiles.isNotEmpty()) " + ${photoFiles.size} foto(s) comprimida(s)" else "",
+              text = "Adjuntos PDF oficiales (${pdfFiles.size}):",
               style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
               color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
+            pdfFiles.forEach { pdf ->
+              Text(
+                text = "• ${pdf.name}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+              )
+            }
             Text(
               text = "${report.items.size} doc(s) · ${formatClpCurrency(report.computedTotal)} · $totalMbLabel" +
                 if (hasEmbeddedSignature) " · Con firma" else " · Sin firma",
@@ -643,7 +757,7 @@ fun DirectSendExpenseEmailDialog(
         ) {
           Text(
             text = if (isOnline) {
-              "Se enviará directo sin salir de la app, con copia automática (CC) a $workerCopyEmail."
+              "Se enviará directo en PDF sin salir de la app, con copia automática (CC) a $workerCopyEmail."
             } else {
               "Sin señal: $OFFLINE_DISPATCH_SAVED_NOTICE"
             },
@@ -656,15 +770,8 @@ fun DirectSendExpenseEmailDialog(
         OutlinedTextField(
           value = toEmail,
           onValueChange = { toEmail = it.take(160) },
-          label = { Text("Para (Finanzas / Operaciones)") },
-          placeholder = { Text("finanzas@empresa.cl") },
-          supportingText = {
-            if (settings.defaultRecipientEmail.isNotBlank()) {
-              Text("Correo por defecto configurado por Administración")
-            } else {
-              Text("Ingresa el correo destinatario")
-            }
-          },
+          label = { Text("Para (Destinatario)") },
+          placeholder = { Text("contabilidad@core-tec.cl") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
           singleLine = true,
           modifier = Modifier
@@ -677,7 +784,7 @@ fun DirectSendExpenseEmailDialog(
           onValueChange = {},
           readOnly = true,
           enabled = false,
-          label = { Text("CC automático al trabajador") },
+          label = { Text("CC automático al remitente") },
           singleLine = true,
           modifier = Modifier
             .fillMaxWidth()
@@ -688,7 +795,7 @@ fun DirectSendExpenseEmailDialog(
           value = ccEmails,
           onValueChange = { ccEmails = it.take(240) },
           label = { Text("CC adicionales (opcional)") },
-          placeholder = { Text("supervisor@empresa.cl") },
+          placeholder = { Text("finanzas@empresa.cl") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
           singleLine = true,
           modifier = Modifier
@@ -733,7 +840,7 @@ fun DirectSendExpenseEmailDialog(
       ) {
         Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(modifier = Modifier.width(8.dp))
-        Text(if (isOnline) "Enviar rendición" else "Guardar y encolar")
+        Text(if (isOnline) "Enviar PDFs" else "Guardar y encolar")
       }
     },
     dismissButton = {
@@ -761,6 +868,7 @@ fun PlatinumExpenseSettingsDialog(
     showDocNumberInForm: Boolean,
     financeHeadEmail: String,
     accountingHeadEmail: String,
+    ownerHeadEmail: String,
   ) -> Unit,
 ) {
   var recipient by remember(currentSettings) { mutableStateOf(currentSettings.defaultRecipientEmail) }
@@ -771,6 +879,7 @@ fun PlatinumExpenseSettingsDialog(
   var showDocNumberInForm by remember(currentSettings) { mutableStateOf(currentSettings.showDocNumberInForm) }
   var financeHeadEmail by remember(currentSettings) { mutableStateOf(currentSettings.financeHeadEmail) }
   var accountingHeadEmail by remember(currentSettings) { mutableStateOf(currentSettings.accountingHeadEmail) }
+  var ownerHeadEmail by remember(currentSettings) { mutableStateOf(currentSettings.ownerHeadEmail) }
 
   val adminCandidates = remember(workerProfiles) {
     workerProfiles
@@ -789,7 +898,7 @@ fun PlatinumExpenseSettingsDialog(
     },
     title = {
       Text(
-        text = "Configuración de rendiciones",
+        text = "Configuración ADM-PR-02",
         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
       )
     },
@@ -801,7 +910,7 @@ fun PlatinumExpenseSettingsDialog(
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Text(
-          text = "Configuración exclusiva Administrativo Platinum. Define correos destino, visibilidad de campos y las bandejas de Finanzas y Contabilidad para anticipos.",
+          text = "Configuración exclusiva Administrativo Platinum. Define correos destino, visibilidad de campos y los responsables de Finanzas, Contabilidad y Jefatura Superior (Sección 5).",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -809,7 +918,7 @@ fun PlatinumExpenseSettingsDialog(
           value = recipient,
           onValueChange = { recipient = it.take(160) },
           label = { Text("Correo destino por defecto") },
-          placeholder = { Text("rendiciones@empresa.cl") },
+          placeholder = { Text("contabilidad@core-tec.cl") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
           singleLine = true,
           modifier = Modifier
@@ -839,9 +948,9 @@ fun PlatinumExpenseSettingsDialog(
               )
               Text(
                 text = if (showDocNumberInForm) {
-                  "Visible al ingresar documentos. En el Excel la columna D oculta siempre se conserva."
+                  "Visible al ingresar documentos y en la planilla PDF ADM-FO-04."
                 } else {
-                  "Oculto en el formulario móvil para agilizar carga. El Excel mantiene intacta su columna D."
+                  "Oculto en el formulario móvil para agilizar carga."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -856,7 +965,7 @@ fun PlatinumExpenseSettingsDialog(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         Text(
-          text = "Flujo de Anticipos · Bandejas Especiales",
+          text = "Responsables ADM-PR-02 · Finanzas, Contabilidad y Sección 5",
           style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
           color = MaterialTheme.colorScheme.primary,
         )
@@ -866,7 +975,7 @@ fun PlatinumExpenseSettingsDialog(
           label = { Text("Correo Jefa de Finanzas") },
           placeholder = { Text("eyubith.solano@core-tec.cl") },
           supportingText = {
-            Text("Recibe el Excel firmado por Supervisor y habilita la Bandeja de Finanzas en su barra inferior.")
+            Text("Aprueba Etapa 6-7 de rendiciones (descuento de billetera y liquidación) y anticipos.")
           },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
           singleLine = true,
@@ -895,7 +1004,7 @@ fun PlatinumExpenseSettingsDialog(
           label = { Text("Correo Jefa de Contabilidad") },
           placeholder = { Text("jocelyn.nunez@core-tec.cl") },
           supportingText = {
-            Text("Recibe el Excel con 3 firmas desde Finanzas y acredita el saldo final en la billetera.")
+            Text("Asigna N° REN-AAAA-NNN (Etapa 5), archiva (Etapa 8) y acredita anticipos.")
           },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
           singleLine = true,
@@ -913,6 +1022,35 @@ fun PlatinumExpenseSettingsDialog(
               FilterChip(
                 selected = sel,
                 onClick = { accountingHeadEmail = wp.normalizedEmail },
+                label = { Text(wp.bestDisplayName()) },
+              )
+            }
+          }
+        }
+        OutlinedTextField(
+          value = ownerHeadEmail,
+          onValueChange = { ownerHeadEmail = it.take(160) },
+          label = { Text("Correo Jefe / Dueño (Sección 5)") },
+          placeholder = { Text("dueno@core-tec.cl") },
+          supportingText = {
+            Text("Autoriza rendiciones y anticipos de Operaciones, Finanzas y Contabilidad.")
+          },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+          singleLine = true,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("platinum_expense_owner_head_input"),
+        )
+        if (adminCandidates.isNotEmpty()) {
+          FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            adminCandidates.take(6).forEach { wp ->
+              val sel = ownerHeadEmail.trim().equals(wp.normalizedEmail, ignoreCase = true)
+              FilterChip(
+                selected = sel,
+                onClick = { ownerHeadEmail = wp.normalizedEmail },
                 label = { Text(wp.bestDisplayName()) },
               )
             }
@@ -950,8 +1088,9 @@ fun PlatinumExpenseSettingsDialog(
             cc.trim(),
             subjectPrefix.trim(),
             showDocNumberInForm,
-            financeHeadEmail.trim().lowercase(),
-            accountingHeadEmail.trim().lowercase(),
+            financeHeadEmail.trim().lowercase(Locale.ROOT),
+            accountingHeadEmail.trim().lowercase(Locale.ROOT),
+            ownerHeadEmail.trim().lowercase(Locale.ROOT),
           )
         },
         enabled = !isSaving,
@@ -982,7 +1121,7 @@ fun DirectSendAdvanceEmailDialog(
   workerCopyEmail: String,
   defaultSubject: String,
   defaultBody: String,
-  excelFile: File,
+  pdfFile: File,
   advance: ExpenseAdvanceRequest,
   isBusy: Boolean = false,
   onDismiss: () -> Unit,
@@ -1034,7 +1173,7 @@ fun DirectSendAdvanceEmailDialog(
             verticalArrangement = Arrangement.spacedBy(2.dp),
           ) {
             Text(
-              text = "Adjunto Excel: ${excelFile.name}",
+              text = "Adjunto PDF ADM-FO-06: ${pdfFile.name}",
               style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
               color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
@@ -1249,6 +1388,19 @@ fun ExpenseAuthorizationReviewDialog(
           }
         }
 
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(
+            text = "ADM-PR-02 Etapa 2: Tu V°B° autoriza la rendición y la deriva a revisión documental de Contabilidad (no descuenta la billetera aún).",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.padding(10.dp),
+          )
+        }
+
         if (request.items.isNotEmpty()) {
           Surface(
             shape = RoundedCornerShape(12.dp),
@@ -1264,17 +1416,34 @@ fun ExpenseAuthorizationReviewDialog(
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
               )
               request.items.take(8).forEachIndexed { idx, it ->
+                val outOfCycle = isExpenseItemOutOfCycle(it.date, request.periodFrom, request.periodTo)
+                val sworn = it.effectiveSwornDeclaration
                 Row(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
                 ) {
-                  Text(
-                    text = "#${idx + 1} ${it.vendor.ifBlank { it.resolvedCategory.label }}",
-                    style = MaterialTheme.typography.bodySmall,
+                  Column(
                     modifier = Modifier
                       .weight(1f)
                       .padding(end = 6.dp),
-                  )
+                  ) {
+                    Text(
+                      text = "#${idx + 1} ${it.vendor.ifBlank { it.resolvedCategory.label }}",
+                      style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (outOfCycle || sworn) {
+                      val note = listOfNotNull(
+                        if (outOfCycle) "Fecha fuera de ciclo (${formatIsoDateToDashDdMmYyyy(it.date)})" else null,
+                        if (sworn) "Sin boleta · Declaración Jurada" else null,
+                      ).joinToString(" · ")
+                      Text(
+                        text = note,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (outOfCycle) MaterialTheme.colorScheme.error else Color(0xFFB45309),
+                      )
+                    }
+                  }
                   Text(
                     text = formatClpCurrency(it.amount),
                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),

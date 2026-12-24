@@ -65,6 +65,8 @@ import {
   normalizeExpenseReportItem,
   normalizeExpenseWallet,
   normalizeExpenseWalletTransaction,
+  formatRendicionNumber,
+  resolveRendicionYearFromIso,
   normalizeOptionalPercent,
   normalizePersonNameForDedup,
   normalizeStageWorkDays,
@@ -7761,6 +7763,13 @@ export async function updateWorkspaceExpenseSettings(settings = {}, adminProject
   if (cleanAccountingHead && (!cleanAccountingHead.includes('@') || /\s/.test(cleanAccountingHead))) {
     throw new Error('Ingresa un correo válido para Jefa de Contabilidad.');
   }
+  const cleanOwnerHead =
+    settings.ownerHeadEmail !== undefined
+      ? normalizeEmail(settings.ownerHeadEmail || '').slice(0, 120)
+      : undefined;
+  if (cleanOwnerHead && (!cleanOwnerHead.includes('@') || /\s/.test(cleanOwnerHead))) {
+    throw new Error('Ingresa un correo válido para Jefe / Dueño (Sección 5).');
+  }
   const cleanCc = String(settings.defaultCcEmails || '').trim().slice(0, 240);
   const cleanPrefix = String(settings.defaultSubjectPrefix || 'Rendición de Gastos').trim().slice(0, 100) || 'Rendición de Gastos';
 
@@ -7792,6 +7801,7 @@ export async function updateWorkspaceExpenseSettings(settings = {}, adminProject
     expenseEnabledByUser: cleanByUser,
     financeHeadEmail: cleanFinanceHead !== undefined ? cleanFinanceHead : existingNorm.financeHeadEmail || '',
     accountingHeadEmail: cleanAccountingHead !== undefined ? cleanAccountingHead : existingNorm.accountingHeadEmail || '',
+    ownerHeadEmail: cleanOwnerHead !== undefined ? cleanOwnerHead : existingNorm.ownerHeadEmail || '',
     updatedByEmail: email.slice(0, 120),
     updatedAt: serverTimestamp(),
   };
@@ -8067,7 +8077,13 @@ export async function loadExpenseReceiptPhotosForReport(reportId) {
   return rows.sort((a, b) => (a.itemNumber - b.itemNumber) || (a.capturedAtMillis - b.capturedAtMillis));
 }
 
-export function observeExpenseAuthorizations(uid, email, onData, onError) {
+export function observeExpenseAuthorizations(
+  uid,
+  email,
+  onData,
+  onError,
+  { includeAccountingTray = false, includeFullTray = false } = {}
+) {
   const cleanUid = String(uid || '').trim();
   const cleanEmail = normalizeEmail(email || '');
   if (!cleanUid || !cleanEmail) {
@@ -8077,10 +8093,11 @@ export function observeExpenseAuthorizations(uid, email, onData, onError) {
 
   let sentDocs = [];
   let incomingDocs = [];
+  let accountingDocs = [];
 
   const emitCombined = () => {
     const map = new Map();
-    for (const item of [...incomingDocs, ...sentDocs]) {
+    for (const item of [...accountingDocs, ...incomingDocs, ...sentDocs]) {
       if (item?.id) map.set(item.id, item);
     }
     onData(deduplicateExpenseAuthorizations(Array.from(map.values())));
@@ -8121,15 +8138,32 @@ export function observeExpenseAuthorizations(uid, email, onData, onError) {
     }
   );
 
+  let unsubAccounting = () => {};
+  if (includeAccountingTray || includeFullTray) {
+    unsubAccounting = onSnapshot(
+      collection(db, 'expenseAuthorizations'),
+      (snap) => {
+        accountingDocs = snap.docs.map((d) => normalizeExpenseAuthorization(d.data() || {}, d.id));
+        emitCombined();
+      },
+      (err) => {
+        accountingDocs = [];
+        emitCombined();
+        onError?.(err);
+      }
+    );
+  }
+
   return () => {
     unsubSent();
     unsubIncoming();
+    unsubAccounting();
   };
 }
 
 export async function sendExpenseAuthorizationRequest(
   report = {},
-  { approverEmail = '', approverName = '', approverRole = '' } = {}
+  { approverEmail = '', approverName = '', approverRole = '', photoCount = undefined } = {}
 ) {
   const { uid, email } = requireUser();
   const actorEmail = normalizeEmail(email);
@@ -8141,15 +8175,25 @@ export async function sendExpenseAuthorizationRequest(
     throw new Error('No puedes seleccionarte a ti mismo para autorizar.');
   }
 
+  const safeItems = (Array.isArray(report.items) ? report.items : [])
+    .slice(0, 100)
+    .map(normalizeExpenseReportItem);
+  if (safeItems.length === 0) {
+    throw new Error('Agrega al menos un gasto antes de enviar la rendición.');
+  }
+  if (photoCount !== undefined && Number(photoCount) < safeItems.length) {
+    throw new Error(
+      `Debes adjuntar una imagen de respaldo por cada ítem de gasto (${Number(photoCount)}/${safeItems.length}).`
+    );
+  }
+
   let savedReportId = String(report.id || '').trim().slice(0, 128);
   if (!savedReportId) {
     savedReportId = await saveExpenseReport({ ...report, approverEmail: targetEmail });
   }
 
-  const safeItems = (Array.isArray(report.items) ? report.items : [])
-    .slice(0, 100)
-    .map(normalizeExpenseReportItem);
   const totalAmount = safeItems.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+  const advanceAmountSnapshot = Math.max(0, Math.min(1_000_000_000, Number(report.advanceAmount) || 0));
   const nowMs = Date.now();
   const authId = `expauth_${savedReportId.slice(0, 80)}`;
   const authRef = doc(db, 'expenseAuthorizations', authId);
@@ -8162,8 +8206,27 @@ export async function sendExpenseAuthorizationRequest(
       existingSnap = await getDocCacheFirst(authRef);
     } catch {}
   }
-  if (existingSnap?.exists?.() === true && String(existingSnap.data()?.status || '').toUpperCase() === 'APROBADA') {
-    throw new Error('Esta rendición ya fue aprobada y no requiere reenvío.');
+  if (existingSnap?.exists?.() === true) {
+    const exData = existingSnap.data() || {};
+    if (
+      String(exData.financeStatus || '').toUpperCase() === 'APROBADA_FINANZAS' ||
+      exData.walletDebited === true
+    ) {
+      throw new Error('Esta rendición ya fue aprobada por Finanzas y no requiere reenvío.');
+    }
+    const exSup = String(exData.status || '').toUpperCase();
+    const exAcc = String(exData.accountingStatus || '').toUpperCase();
+    const exFin = String(exData.financeStatus || '').toUpperCase();
+    const isObservedOrRejected =
+      exSup === 'OBSERVADA' ||
+      exSup === 'RECHAZADA' ||
+      exAcc === 'OBSERVADA_CONTABILIDAD' ||
+      exAcc === 'RECHAZADA_CONTABILIDAD' ||
+      exFin === 'OBSERVADA_FINANZAS' ||
+      exFin === 'RECHAZADA_FINANZAS';
+    if (exSup === 'APROBADA' && !isObservedOrRejected) {
+      throw new Error('Esta rendición ya está aprobada en curso y no requiere reenvío.');
+    }
   }
 
   let legacyDocs = [];
@@ -8177,8 +8240,13 @@ export async function sendExpenseAuthorizationRequest(
     );
     legacyDocs = legacySnap?.docs || [];
   } catch {}
-  if (legacyDocs.some((d) => String(d.data()?.status || '').toUpperCase() === 'APROBADA')) {
-    throw new Error('Esta rendición ya fue aprobada y no requiere reenvío.');
+  if (
+    legacyDocs.some((d) => {
+      const ld = d.data() || {};
+      return ld.walletDebited === true || String(ld.financeStatus || '').toUpperCase() === 'APROBADA_FINANZAS';
+    })
+  ) {
+    throw new Error('Esta rendición ya fue aprobada por Finanzas y no requiere reenvío.');
   }
   for (const legacyDoc of legacyDocs) {
     if (legacyDoc.id !== authId) {
@@ -8200,6 +8268,7 @@ export async function sendExpenseAuthorizationRequest(
     periodTo: sanitizeIsoDateKey(report.periodTo),
     submissionDate: sanitizeIsoDateKey(report.submissionDate),
     totalAmount,
+    advanceAmountSnapshot,
     itemCount: safeItems.length,
     items: safeItems,
     approverEmail: targetEmail.slice(0, 120),
@@ -8214,6 +8283,22 @@ export async function sendExpenseAuthorizationRequest(
     resolvedAtMillis: 0,
     walletDebited: false,
     debitedAmount: 0,
+    rendicionNumber: '',
+    accountingStatus: '',
+    financeStatus: '',
+    settlementType: '',
+    settlementAmount: 0,
+    reimbursementReceiptDataUrl: '',
+    reimbursementAmount: 0,
+    reimbursementDateIso: '',
+    returnStatus: '',
+    returnWorkerSignatureDataUrl: '',
+    returnReceiptDataUrl: '',
+    returnSubmittedAtMillis: 0,
+    returnComment: '',
+    accountingArchiveStatus: '',
+    accountingArchivedAtMillis: 0,
+    accountingArchiveComment: '',
     updatedAt: serverTimestamp(),
   };
 
@@ -8240,6 +8325,7 @@ export async function sendExpenseAuthorizationRequest(
   return normalizeExpenseAuthorization({ ...baseFields, id: authId }, authId);
 }
 
+// Stage 2: Supervisor V°B° (NO debits wallet — ADM-PR-02 passes to Contabilidad Stage 5)
 export async function resolveExpenseAuthorization(
   authorizationId,
   {
@@ -8276,52 +8362,241 @@ export async function resolveExpenseAuthorization(
   const cleanApproverName = String(approverName || '').trim().slice(0, 100);
   const cleanApproverRole = String(approverRole || '').trim().slice(0, 80);
 
-  if (cleanStatus !== 'APROBADA') {
-    const snap = await getDocCacheFirst(authRef);
-    if (snap?.exists?.() === true) {
-      const existingApprover = normalizeEmail(snap.data()?.approverEmail || '');
-      if (existingApprover && existingApprover !== actorEmail) {
-        throw new Error('Solo el superior asignado puede firmar esta autorización.');
-      }
-    }
+  const snap = await getDocCacheFirst(authRef);
+  if (snap?.exists?.() !== true) {
+    throw new Error('La solicitud de rendición ya no existe.');
+  }
+  const existingData = snap.data() || {};
+  const existingApprover = normalizeEmail(existingData.approverEmail || '');
+  if (existingApprover && existingApprover !== actorEmail) {
+    throw new Error('Solo el superior asignado puede firmar esta autorización.');
+  }
+  if (String(existingData.financeStatus || '').toUpperCase() === 'APROBADA_FINANZAS') {
+    throw new Error('Esta rendición ya fue aprobada por Finanzas.');
+  }
+
+  await commitWriteQueued(
+    updateDoc(authRef, {
+      approverUid: uid,
+      approverName: cleanApproverName,
+      approverRole: cleanApproverRole,
+      status: cleanStatus,
+      accountingStatus: cleanStatus === 'APROBADA' ? 'PENDIENTE_CONTABILIDAD' : '',
+      financeStatus: '',
+      approverSignatureDataUrl: cleanSig,
+      resolvedDateIso: todayIso,
+      resolutionComment: cleanComment,
+      resolvedAtMillis: nowMs,
+      walletDebited: false,
+      debitedAmount: 0,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+// Stage 5: Contabilidad validates documents & Declaraciones Juradas, assigns REN-AAAA-NNN -> Stage 6 Finanzas
+export async function finalizeExpenseAuthorizationAsAccounting(
+  authorizationId,
+  {
+    approve = true,
+    rejectMode = 'RECHAZADA_CONTABILIDAD',
+    accountingHeadName = '',
+    comment = '',
+  } = {}
+) {
+  const { email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(authorizationId || '').trim();
+  if (!cleanId) throw new Error('Rendición inválida.');
+
+  const cleanName = String(accountingHeadName || actorEmail).trim().slice(0, 100);
+  const cleanComment = String(comment || '').trim().slice(0, 400);
+  const todayIso = currentTodayDateKey();
+  const nowMs = Date.now();
+  const authRef = doc(db, 'expenseAuthorizations', cleanId);
+
+  if (!approve) {
+    if (!cleanComment) throw new Error('Ingresa un motivo u observación para Contabilidad.');
+    const targetAccStatus =
+      String(rejectMode || '').toUpperCase() === 'OBSERVADA_CONTABILIDAD'
+        ? 'OBSERVADA_CONTABILIDAD'
+        : 'RECHAZADA_CONTABILIDAD';
     await commitWriteQueued(
       updateDoc(authRef, {
-        approverUid: uid,
-        approverName: cleanApproverName,
-        approverRole: cleanApproverRole,
-        status: cleanStatus,
-        approverSignatureDataUrl: cleanSig,
-        resolvedDateIso: todayIso,
-        resolutionComment: cleanComment,
-        resolvedAtMillis: nowMs,
+        accountingStatus: targetAccStatus,
+        accountingHeadEmail: actorEmail.slice(0, 120),
+        accountingHeadName: cleanName,
+        accountingResolvedDateIso: todayIso,
+        accountingComment: cleanComment,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    return { rendicionNumber: '', accountingStatus: targetAccStatus, financeStatus: '' };
+  }
+
+  let assignedNumber = '';
+  await runTransaction(db, async (tx) => {
+    const authSnap = await tx.get(authRef);
+    if (!authSnap.exists()) throw new Error('La rendición ya no existe.');
+    const authData = authSnap.data() || {};
+    if (String(authData.status || '').toUpperCase() !== 'APROBADA') {
+      throw new Error('La rendición debe estar aprobada por Supervisor antes de validarse en Contabilidad.');
+    }
+    const existingNumber = String(authData.rendicionNumber || '').trim();
+    if (existingNumber) {
+      assignedNumber = existingNumber;
+      const curAcc = String(authData.accountingStatus || '').toUpperCase();
+      if (curAcc !== 'CONFORME_CONTABILIDAD' && curAcc !== 'APROBADA_CONTABILIDAD') {
+        tx.update(authRef, {
+          accountingStatus: 'CONFORME_CONTABILIDAD',
+          financeStatus: String(authData.financeStatus || '').trim() || 'PENDIENTE_FINANZAS',
+          accountingHeadEmail: actorEmail.slice(0, 120),
+          accountingHeadName: cleanName,
+          accountingResolvedDateIso: todayIso,
+          accountingComment: cleanComment,
+          accountingApprovedAtMillis: nowMs,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return;
+    }
+
+    const yearNum = resolveRendicionYearFromIso(todayIso);
+    const counterRef = doc(db, 'expenseCounters', `rendicion_${yearNum}`);
+    const counterSnap = await tx.get(counterRef);
+    const prevSeq = counterSnap.exists()
+      ? Math.max(0, Math.round(Number(counterSnap.data()?.lastSequence) || 0))
+      : 0;
+    const nextSeq = prevSeq + 1;
+    assignedNumber = formatRendicionNumber(yearNum, nextSeq);
+
+    if (counterSnap.exists()) {
+      tx.update(counterRef, {
+        year: yearNum,
+        lastSequence: nextSeq,
+        lastRendicionNumber: assignedNumber,
+        lastAuthId: cleanId,
+        updatedByEmail: actorEmail.slice(0, 120),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      tx.set(counterRef, {
+        year: yearNum,
+        lastSequence: nextSeq,
+        lastRendicionNumber: assignedNumber,
+        lastAuthId: cleanId,
+        updatedByEmail: actorEmail.slice(0, 120),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    tx.update(authRef, {
+      rendicionNumber: assignedNumber,
+      accountingStatus: 'CONFORME_CONTABILIDAD',
+      financeStatus: 'PENDIENTE_FINANZAS',
+      accountingHeadEmail: actorEmail.slice(0, 120),
+      accountingHeadName: cleanName,
+      accountingResolvedDateIso: todayIso,
+      accountingComment: cleanComment,
+      accountingApprovedAtMillis: nowMs,
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  return {
+    rendicionNumber: assignedNumber,
+    accountingStatus: 'CONFORME_CONTABILIDAD',
+    financeStatus: 'PENDIENTE_FINANZAS',
+  };
+}
+
+function isValidProofDataUrlString(raw = '') {
+  const s = String(raw || '').trim();
+  return (
+    s.length > 40 &&
+    s.length <= 800000 &&
+    (s.startsWith('data:image/png;base64,') ||
+      s.startsWith('data:image/jpeg;base64,') ||
+      s.startsWith('data:image/jpg;base64,'))
+  );
+}
+
+// Stages 6 & 7: Jefa de Finanzas Final Approval + Atomic Wallet Debit + Reembolso / Devolución / Mantener en Billetera
+export async function resolveExpenseAuthorizationAsFinance(
+  authorizationId,
+  {
+    decision = 'APROBADA_FINANZAS',
+    settlementType = '',
+    reimbursementReceiptDataUrl = '',
+    reimbursementAmount = 0,
+    reimbursementDateIso = '',
+    comment = '',
+    financeHeadName = '',
+    financeSignatureDataUrl = '',
+  } = {}
+) {
+  const { email } = requireUser();
+  const actorEmail = normalizeEmail(email);
+  const cleanId = String(authorizationId || '').trim();
+  if (!cleanId) throw new Error('Rendición inválida.');
+
+  const cleanDecision = String(decision || '').trim().toUpperCase();
+  if (!['APROBADA_FINANZAS', 'OBSERVADA_FINANZAS', 'RECHAZADA_FINANZAS'].includes(cleanDecision)) {
+    throw new Error('Selecciona una resolución válida de Finanzas.');
+  }
+
+  const cleanName = String(financeHeadName || actorEmail).trim().slice(0, 100);
+  const cleanComment = String(comment || '').trim().slice(0, 400);
+  const cleanSig = String(financeSignatureDataUrl || '').trim().slice(0, 350000);
+  const todayIso = currentTodayDateKey();
+  const nowMs = Date.now();
+  const authRef = doc(db, 'expenseAuthorizations', cleanId);
+
+  if (cleanDecision !== 'APROBADA_FINANZAS') {
+    if (!cleanComment) throw new Error('Ingresa un motivo u observación para Finanzas.');
+    await commitWriteQueued(
+      updateDoc(authRef, {
+        financeStatus: cleanDecision,
+        financeHeadEmail: actorEmail.slice(0, 120),
+        financeHeadName: cleanName,
+        financeSignatureDataUrl: cleanSig.startsWith('data:image/png;base64,') ? cleanSig : '',
+        financeResolvedDateIso: todayIso,
+        financeComment: cleanComment,
         walletDebited: false,
         debitedAmount: 0,
         updatedAt: serverTimestamp(),
       })
     );
-    return;
+    return { financeStatus: cleanDecision, settlementType: '', returnStatus: '', accountingArchiveStatus: '' };
   }
+
+  let resolvedResult = {
+    financeStatus: 'APROBADA_FINANZAS',
+    settlementType: 'SIN_DIFERENCIA',
+    settlementAmount: 0,
+    returnStatus: '',
+    accountingArchiveStatus: 'PENDIENTE_ARCHIVO',
+    debitedAmount: 0,
+  };
 
   await runTransaction(db, async (tx) => {
     const authSnap = await tx.get(authRef);
-    if (!authSnap.exists()) {
-      throw new Error('La solicitud de rendición ya no existe.');
-    }
+    if (!authSnap.exists()) throw new Error('La rendición ya no existe.');
     const authData = authSnap.data() || {};
-    const existingApprover = normalizeEmail(authData.approverEmail || '');
-    if (existingApprover !== actorEmail) {
-      throw new Error('Solo el superior asignado puede aprobar esta rendición.');
-    }
-    if (String(authData.status || '').toUpperCase() === 'APROBADA' && authData.walletDebited === true) {
-      return;
+    const curAcc = String(authData.accountingStatus || '').toUpperCase();
+    if (String(authData.status || '').toUpperCase() !== 'APROBADA' || (curAcc !== 'CONFORME_CONTABILIDAD' && curAcc !== 'APROBADA_CONTABILIDAD')) {
+      throw new Error('Contabilidad debe validar la rendición (N° REN) antes de pasar a Finanzas.');
     }
 
     const requesterUid = String(authData.requesterUid || '').trim();
     const reportTotal = Math.max(0, Number(authData.totalAmount) || 0);
+    const advanceSnap = Math.max(0, Number(authData.advanceAmountSnapshot) || 0);
     const projectName = String(authData.projectName || '').trim().slice(0, 120);
 
-    let debitAmount = 0;
+    let debitAmount = Number(authData.debitedAmount) || 0;
     let walletRef = null;
+    let curBalance = 0;
     let nextWalletBalance = 0;
     let nextTotalDebited = 0;
 
@@ -8330,33 +8605,74 @@ export async function resolveExpenseAuthorization(
       const wSnap = await tx.get(wRef);
       if (wSnap.exists()) {
         const wData = wSnap.data() || {};
-        const curBalance = Math.max(0, Number(wData.balanceClp) || 0);
+        curBalance = Math.max(0, Number(wData.balanceClp) || 0);
         const curDebited = Math.max(0, Number(wData.totalDebitedClp) || 0);
-        debitAmount = Math.min(curBalance, reportTotal);
-        if (debitAmount > 0) {
-          walletRef = wRef;
-          nextWalletBalance = Math.max(0, curBalance - debitAmount);
-          nextTotalDebited = curDebited + debitAmount;
+        if (authData.walletDebited !== true) {
+          debitAmount = Math.min(curBalance, reportTotal);
+          if (debitAmount > 0) {
+            walletRef = wRef;
+            nextWalletBalance = Math.max(0, curBalance - debitAmount);
+            nextTotalDebited = curDebited + debitAmount;
+          }
         }
+      }
+    }
+
+    const diff = reportTotal - advanceSnap;
+    let finalSettlementType = 'SIN_DIFERENCIA';
+    let finalSettlementAmount = 0;
+    let nextReturnStatus = '';
+    let nextArchiveStatus = 'PENDIENTE_ARCHIVO';
+    let finalReimbReceipt = '';
+    let finalReimbAmount = 0;
+    let finalReimbDate = '';
+
+    if (diff > 0.5) {
+      finalSettlementType = 'REEMBOLSO';
+      finalSettlementAmount = Math.round(diff);
+      const cleanProof = String(reimbursementReceiptDataUrl || '').trim().slice(0, 800000);
+      if (!isValidProofDataUrlString(cleanProof)) {
+        throw new Error('Debes adjuntar la foto/comprobante bancario del reembolso al trabajador.');
+      }
+      finalReimbReceipt = cleanProof;
+      finalReimbAmount = Math.max(1, Math.round(Number(reimbursementAmount) || finalSettlementAmount));
+      finalReimbDate = sanitizeIsoDateKey(reimbursementDateIso) || todayIso;
+      nextArchiveStatus = 'PENDIENTE_ARCHIVO';
+    } else if (diff < -0.5) {
+      const chosen = String(settlementType || '').trim().toUpperCase();
+      finalSettlementType = chosen === 'MANTENER_EN_BILLETERA' ? 'MANTENER_EN_BILLETERA' : 'DEVOLUCION';
+      finalSettlementAmount = Math.round(Math.abs(diff));
+      if (finalSettlementType === 'DEVOLUCION') {
+        nextReturnStatus = 'PENDIENTE_TRABAJADOR';
+        nextArchiveStatus = '';
+      } else {
+        nextReturnStatus = '';
+        nextArchiveStatus = 'PENDIENTE_ARCHIVO';
       }
     }
 
     const txId = `deb_${cleanId}`;
     tx.update(authRef, {
-      approverUid: uid,
-      approverName: cleanApproverName,
-      approverRole: cleanApproverRole,
-      status: 'APROBADA',
-      approverSignatureDataUrl: cleanSig,
-      resolvedDateIso: todayIso,
-      resolutionComment: cleanComment,
-      resolvedAtMillis: nowMs,
+      financeStatus: 'APROBADA_FINANZAS',
+      financeHeadEmail: actorEmail.slice(0, 120),
+      financeHeadName: cleanName,
+      financeSignatureDataUrl: cleanSig.startsWith('data:image/png;base64,') ? cleanSig : '',
+      financeResolvedDateIso: todayIso,
+      financeComment: cleanComment,
+      financeApprovedAtMillis: nowMs,
       walletDebited: true,
       debitedAmount: debitAmount,
+      settlementType: finalSettlementType,
+      settlementAmount: finalSettlementAmount,
+      reimbursementReceiptDataUrl: finalReimbReceipt,
+      reimbursementAmount: finalReimbAmount,
+      reimbursementDateIso: finalReimbDate,
+      returnStatus: nextReturnStatus,
+      accountingArchiveStatus: nextArchiveStatus,
       updatedAt: serverTimestamp(),
     });
 
-    if (walletRef && debitAmount > 0) {
+    if (walletRef && debitAmount > 0 && authData.walletDebited !== true) {
       tx.update(walletRef, {
         balanceClp: nextWalletBalance,
         totalDebitedClp: nextTotalDebited,
@@ -8374,14 +8690,98 @@ export async function resolveExpenseAuthorization(
         balanceAfterClp: nextWalletBalance,
         referenceId: cleanId,
         projectName,
-        note: 'Descuento automático al aprobar rendición',
+        note: `Descuento aprobado por Finanzas (${authData.rendicionNumber || cleanId})`,
         actorEmail: actorEmail.slice(0, 120),
         createdAtMillis: nowMs,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
+
+    resolvedResult = {
+      financeStatus: 'APROBADA_FINANZAS',
+      settlementType: finalSettlementType,
+      settlementAmount: finalSettlementAmount,
+      returnStatus: nextReturnStatus,
+      accountingArchiveStatus: nextArchiveStatus,
+      debitedAmount: debitAmount,
+    };
   });
+
+  return resolvedResult;
+}
+
+// Stage 7b: Worker uploads bank transfer receipt + signature for Devolución
+export async function submitAuthorizationReturnProof(
+  authorizationId,
+  { workerSignatureDataUrl = '', returnReceiptDataUrl = '', comment = '' } = {}
+) {
+  requireUser();
+  const cleanId = String(authorizationId || '').trim();
+  if (!cleanId) throw new Error('Rendición inválida.');
+  const cleanSig = String(workerSignatureDataUrl || '').trim().slice(0, 350000);
+  if (!cleanSig.startsWith('data:image/png;base64,') || cleanSig.length <= 40) {
+    throw new Error('Se requiere tu firma para respaldar la devolución.');
+  }
+  const cleanProof = String(returnReceiptDataUrl || '').trim().slice(0, 800000);
+  if (!isValidProofDataUrlString(cleanProof)) {
+    throw new Error('Debes adjuntar el comprobante bancario de la devolución.');
+  }
+  const nowMs = Date.now();
+  await commitWriteQueued(
+    updateDoc(doc(db, 'expenseAuthorizations', cleanId), {
+      returnStatus: 'DEVOLUCION_ENVIADA',
+      returnWorkerSignatureDataUrl: cleanSig,
+      returnReceiptDataUrl: cleanProof,
+      returnSubmittedAtMillis: nowMs,
+      returnComment: String(comment || '').trim().slice(0, 400),
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+// Stage 7c: Finanzas validates Devolución & marks PENDIENTE_ARCHIVO for Contabilidad
+export async function validateAuthorizationReturnAndSendToArchive(
+  authorizationId,
+  { comment = '' } = {}
+) {
+  const { email } = requireUser();
+  const cleanId = String(authorizationId || '').trim();
+  if (!cleanId) throw new Error('Rendición inválida.');
+  const cleanNote = String(comment || '').trim().slice(0, 400);
+  const authRef = doc(db, 'expenseAuthorizations', cleanId);
+  const snap = await getDocCacheFirst(authRef);
+  if (snap?.exists?.() !== true) throw new Error('La rendición ya no existe.');
+  const existing = snap.data() || {};
+  await commitWriteQueued(
+    updateDoc(authRef, {
+      returnStatus: 'DEVOLUCION_VALIDADA',
+      accountingArchiveStatus: 'PENDIENTE_ARCHIVO',
+      financeComment: cleanNote || existing.financeComment || `Devolución validada por ${normalizeEmail(email)}`,
+      updatedAt: serverTimestamp(),
+    })
+  );
+}
+
+// Stage 8: Contabilidad Archive & Close (ARCHIVADA_CERRADA)
+export async function archiveAndCloseExpenseAuthorization(
+  authorizationId,
+  { comment = '', accountingHeadName = '' } = {}
+) {
+  const { email } = requireUser();
+  const cleanId = String(authorizationId || '').trim();
+  if (!cleanId) throw new Error('Rendición inválida.');
+  const nowMs = Date.now();
+  const actorEmail = normalizeEmail(email);
+  const cleanComment = String(comment || '').trim().slice(0, 400) || `Archivada y cerrada por ${accountingHeadName || actorEmail}`;
+  await commitWriteQueued(
+    updateDoc(doc(db, 'expenseAuthorizations', cleanId), {
+      accountingArchiveStatus: 'ARCHIVADA_CERRADA',
+      accountingArchivedAtMillis: nowMs,
+      accountingArchiveComment: cleanComment,
+      updatedAt: serverTimestamp(),
+    })
+  );
 }
 
 export async function deleteExpenseAuthorization(authorizationId) {
@@ -8865,7 +9265,14 @@ export async function confirmAdvanceSentToAccounting(advanceId, { accountingHead
 
 export async function finalizeAdvanceAsAccounting(
   advanceId,
-  { approve = true, comment = '', accountingHeadName = '' } = {}
+  {
+    approve = true,
+    comment = '',
+    accountingHeadName = '',
+    transferReceiptDataUrl = '',
+    transferDateIso = '',
+    transferNote = '',
+  } = {}
 ) {
   const { email } = requireUser();
   const actorEmail = normalizeEmail(email);
@@ -8875,10 +9282,16 @@ export async function finalizeAdvanceAsAccounting(
   if (!approve && !cleanComment) {
     throw new Error('Ingresa el motivo del rechazo.');
   }
+  const cleanReceipt = String(transferReceiptDataUrl || '').trim().slice(0, 800000);
+  if (approve && !isValidProofDataUrlString(cleanReceipt)) {
+    throw new Error('Debes adjuntar el comprobante de transferencia bancaria antes de acreditar el anticipo.');
+  }
 
   const advRef = doc(db, 'expenseAdvances', cleanId);
   const cleanAccName = String(accountingHeadName || '').trim().slice(0, 100) || actorEmail;
   const todayIso = currentTodayDateKey();
+  const cleanTransferDate = sanitizeIsoDateKey(transferDateIso) || todayIso;
+  const cleanTransferNote = String(transferNote || '').trim().slice(0, 300);
   const nowMs = Date.now();
 
   if (!approve) {
@@ -8960,6 +9373,9 @@ export async function finalizeAdvanceAsAccounting(
       accountingResolvedDateIso: todayIso,
       accountingComment: cleanComment,
       accountingApprovedAtMillis: nowMs,
+      transferReceiptDataUrl: cleanReceipt,
+      transferDateIso: cleanTransferDate,
+      transferNote: cleanTransferNote,
       status: 'CONTABILIZADA_APROBADA',
       walletCredited: true,
       walletTransactionId: txId,

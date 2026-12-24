@@ -533,18 +533,6 @@ class ProjectsViewModel(
         initialValue = emptyList(),
       )
 
-  val expenseAuthorizationsState: StateFlow<List<ExpenseAuthorizationRequest>> =
-    repository.observeExpenseAuthorizations(currentUserId, currentUserEmail)
-      .catch { error ->
-        Log.w(TAG, "Error observing expense authorizations", error)
-        emit(emptyList())
-      }
-      .stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-        initialValue = emptyList(),
-      )
-
   val expenseReceiptPhotosState: StateFlow<Map<String, List<ExpenseReceiptPhoto>>> =
     preferencesStore.expenseReceiptPhotosByReport
       .stateIn(
@@ -680,6 +668,32 @@ class ProjectsViewModel(
       }
       .catch { error ->
         Log.w(TAG, "Error observing expense advances", error)
+        emit(emptyList())
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList(),
+      )
+
+  val expenseAuthorizationsState: StateFlow<List<ExpenseAuthorizationRequest>> =
+    combine(workspaceExpenseSettings, effectiveCapabilities) { settings, caps ->
+      settings.isAccountingHead(currentUserEmail) ||
+        settings.isFinanceHead(currentUserEmail) ||
+        settings.isOwnerHead(currentUserEmail) ||
+        caps.isPlatinumEffective
+    }
+      .distinctUntilChanged()
+      .flatMapLatest { includeFull ->
+        repository.observeExpenseAuthorizations(
+          uid = currentUserId,
+          email = currentUserEmail,
+          includeAccountingTray = includeFull,
+          includeFullTray = includeFull,
+        )
+      }
+      .catch { error ->
+        Log.w(TAG, "Error observing expense authorizations", error)
         emit(emptyList())
       }
       .stateIn(
@@ -5845,6 +5859,7 @@ class ProjectsViewModel(
     showDocNumberInForm: Boolean,
     financeHeadEmail: String = workspaceExpenseSettings.value.financeHeadEmail,
     accountingHeadEmail: String = workspaceExpenseSettings.value.accountingHeadEmail,
+    ownerHeadEmail: String = workspaceExpenseSettings.value.ownerHeadEmail,
     onSuccess: () -> Unit = {},
   ) {
     if (!effectiveCapabilities.value.isPlatinumEffective) {
@@ -5863,6 +5878,7 @@ class ProjectsViewModel(
           showDocNumberInForm = showDocNumberInForm,
           financeHeadEmail = financeHeadEmail,
           accountingHeadEmail = accountingHeadEmail,
+          ownerHeadEmail = ownerHeadEmail,
         ),
         adminProjects = allProjects,
       )
@@ -5988,6 +6004,8 @@ class ProjectsViewModel(
     context: Context? = null,
     onSuccess: (ExpenseAuthorizationRequest) -> Unit = {},
   ) {
+    val photoKey = localPhotoKey.ifBlank { report.id }.trim()
+    val attachedCount = if (photoKey.isNotBlank()) expenseReceiptPhotosState.value[photoKey]?.size else null
     viewModelScope.launch {
       _isMutating.value = true
       val result = repository.sendExpenseAuthorizationRequest(
@@ -5995,6 +6013,7 @@ class ProjectsViewModel(
         approverEmail = approverEmail,
         approverName = approverName,
         approverRole = approverRole,
+        photoCount = attachedCount,
       )
       _isMutating.value = false
       result
@@ -6034,13 +6053,14 @@ class ProjectsViewModel(
       _isMutating.value = false
       result
         .onSuccess {
-          val verb = when (status) {
-            ExpenseAuthorizationStatus.APROBADA -> "aprobada"
-            ExpenseAuthorizationStatus.OBSERVADA -> "marcada con observaciones"
-            ExpenseAuthorizationStatus.RECHAZADA -> "rechazada"
-            ExpenseAuthorizationStatus.PENDIENTE -> "actualizada"
+          val msg = when (status) {
+            ExpenseAuthorizationStatus.APROBADA ->
+              "V°B° Supervisor firmado · Pasó a revisión de Contabilidad"
+            ExpenseAuthorizationStatus.OBSERVADA -> "Rendición marcada con observaciones"
+            ExpenseAuthorizationStatus.RECHAZADA -> "Rendición rechazada"
+            ExpenseAuthorizationStatus.PENDIENTE -> "Rendición actualizada"
           }
-          _feedbackMessage.value = "Rendición $verb con firma y fecha automática"
+          _feedbackMessage.value = msg
           onSuccess()
         }
         .onFailure { error ->
@@ -6335,6 +6355,9 @@ class ProjectsViewModel(
     advanceId: String,
     approve: Boolean,
     comment: String,
+    transferReceiptDataUrl: String = "",
+    transferDateIso: String = "",
+    transferNote: String = "",
     onSuccess: () -> Unit = {},
   ) {
     val profile = userExpenseProfileState.value
@@ -6346,12 +6369,15 @@ class ProjectsViewModel(
         approve = approve,
         comment = comment,
         accountingHeadName = resolvedName,
+        transferReceiptDataUrl = transferReceiptDataUrl,
+        transferDateIso = transferDateIso,
+        transferNote = transferNote,
       )
       _isMutating.value = false
       result
         .onSuccess {
           _feedbackMessage.value = if (approve) {
-            "Anticipo contabilizado y acreditado en la Billetera del trabajador"
+            "Anticipo contabilizado con comprobante y acreditado en la Billetera"
           } else {
             "Anticipo rechazado por Contabilidad y notificado a toda la cadena"
           }
@@ -6359,6 +6385,166 @@ class ProjectsViewModel(
         }
         .onFailure { error ->
           _feedbackMessage.value = error.localizedMessage ?: "No se pudo finalizar el anticipo"
+        }
+    }
+  }
+
+  fun finalizeExpenseAuthorizationAsAccounting(
+    authorizationId: String,
+    approve: Boolean,
+    comment: String = "",
+    observeOnly: Boolean = false,
+    onSuccess: (String) -> Unit = {},
+  ) {
+    val profile = userExpenseProfileState.value
+    val resolvedName = profile.workerName.ifBlank { currentUserDisplayName }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.finalizeExpenseAuthorizationAsAccounting(
+        authorizationId = authorizationId,
+        approve = approve,
+        accountingHeadName = resolvedName,
+        comment = comment,
+        observeOnly = observeOnly,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess { assignedNum ->
+          _feedbackMessage.value = if (approve) {
+            "Conforme Contabilidad · N° $assignedNum asignado · Pasa a Finanzas"
+          } else if (observeOnly) {
+            "Rendición marcada como observada por Contabilidad"
+          } else {
+            "Rendición rechazada por Contabilidad"
+          }
+          onSuccess(assignedNum)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo resolver la rendición en Contabilidad"
+        }
+    }
+  }
+
+  fun resolveExpenseAuthorizationAsFinance(
+    authorizationId: String,
+    decision: String = "APROBADA_FINANZAS",
+    settlementType: String = "",
+    reimbursementReceiptDataUrl: String = "",
+    reimbursementAmount: Double = 0.0,
+    reimbursementDateIso: String = "",
+    comment: String = "",
+    financeSignatureDataUrl: String = "",
+    onSuccess: (ExpenseAuthorizationRequest) -> Unit = {},
+  ) {
+    val profile = userExpenseProfileState.value
+    val resolvedName = profile.workerName.ifBlank { currentUserDisplayName }
+    val sig = financeSignatureDataUrl.ifBlank { profile.signatureDataUrl }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.resolveExpenseAuthorizationAsFinance(
+        authorizationId = authorizationId,
+        decision = decision,
+        settlementType = settlementType,
+        reimbursementReceiptDataUrl = reimbursementReceiptDataUrl,
+        reimbursementAmount = reimbursementAmount,
+        reimbursementDateIso = reimbursementDateIso,
+        comment = comment,
+        financeHeadName = resolvedName,
+        financeSignatureDataUrl = sig,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess { updated ->
+          _feedbackMessage.value = when (updated.financeStatus) {
+            "APROBADA_FINANZAS" -> when (updated.settlementType) {
+              "DEVOLUCION" -> "Aprobada por Finanzas · Descuento aplicado · Solicitud de devolución enviada al trabajador"
+              "REEMBOLSO" -> "Aprobada por Finanzas · Descuento aplicado · Reembolso registrado con comprobante"
+              "MANTENER_EN_BILLETERA" -> "Aprobada por Finanzas · Saldo mantenido en Billetera · Listo para Contabilidad"
+              else -> "Aprobada por Finanzas · Descuento aplicado · Listo para archivo Contabilidad"
+            }
+            "OBSERVADA_FINANZAS" -> "Rendición observada por Finanzas"
+            else -> "Rendición rechazada por Finanzas"
+          }
+          onSuccess(updated)
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo resolver la rendición en Finanzas"
+        }
+    }
+  }
+
+  fun submitAuthorizationReturnProof(
+    authorizationId: String,
+    workerSignatureDataUrl: String,
+    returnReceiptDataUrl: String,
+    comment: String = "",
+    onSuccess: () -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.submitAuthorizationReturnProof(
+        authorizationId = authorizationId,
+        workerSignatureDataUrl = workerSignatureDataUrl,
+        returnReceiptDataUrl = returnReceiptDataUrl,
+        comment = comment,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Comprobante y firma de devolución enviados a Finanzas"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo enviar la devolución"
+        }
+    }
+  }
+
+  fun validateAuthorizationReturnAndSendToArchive(
+    authorizationId: String,
+    comment: String = "",
+    onSuccess: () -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.validateAuthorizationReturnAndSendToArchive(
+        authorizationId = authorizationId,
+        comment = comment,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Devolución validada · Rendición lista para archivo de Contabilidad"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo validar la devolución"
+        }
+    }
+  }
+
+  fun archiveAndCloseExpenseAuthorization(
+    authorizationId: String,
+    comment: String = "",
+    onSuccess: () -> Unit = {},
+  ) {
+    val profile = userExpenseProfileState.value
+    val resolvedName = profile.workerName.ifBlank { currentUserDisplayName }
+    viewModelScope.launch {
+      _isMutating.value = true
+      val result = repository.archiveAndCloseExpenseAuthorization(
+        authorizationId = authorizationId,
+        comment = comment,
+        accountingHeadName = resolvedName,
+      )
+      _isMutating.value = false
+      result
+        .onSuccess {
+          _feedbackMessage.value = "Rendición archivada y cerrada (Etapa 8 ADM-PR-02)"
+          onSuccess()
+        }
+        .onFailure { error ->
+          _feedbackMessage.value = error.localizedMessage ?: "No se pudo archivar la rendición"
         }
     }
   }
@@ -6686,8 +6872,10 @@ class ProjectsViewModel(
   fun enqueueExpenseReportEmail(
     context: Context,
     report: ExpenseReport,
-    excelFile: File,
-    photoFiles: List<File>,
+    pdfFiles: List<File> = emptyList(),
+    excelFile: File? = null,
+    photoFiles: List<File> = emptyList(),
+    rendicionStage: String = "",
     toEmail: String,
     ccEmails: String,
     subject: String,
@@ -6702,8 +6890,9 @@ class ProjectsViewModel(
       _feedbackMessage.value = "Ingresa un correo de destino válido."
       return
     }
-    if (!excelFile.exists() || excelFile.length() <= 0L) {
-      _feedbackMessage.value = "No se encontró el archivo Excel generado."
+    val validPdfs = pdfFiles.filter { it.exists() && it.length() > 0L }
+    if (validPdfs.isEmpty() && (excelFile == null || !excelFile.exists() || excelFile.length() <= 0L)) {
+      _feedbackMessage.value = "No se encontró el documento PDF generado."
       return
     }
     viewModelScope.launch {
@@ -6725,12 +6914,23 @@ class ProjectsViewModel(
               put("category", item.resolvedCategory.label)
               put("description", item.description)
               put("amount", item.amount)
+              put("isSwornDeclaration", item.effectiveSwornDeclaration)
             },
           )
         }
       }
+      val diffAmount = report.computedTotal - report.advanceAmount
+      val diffLabel = when {
+        diffAmount > 0.5 -> "Saldo a reembolsar al trabajador"
+        diffAmount < -0.5 -> "Saldo a devolver por el trabajador"
+        else -> "Sin diferencia"
+      }
       val resumenJson = JSONObject().apply {
+        put("rendicionNumber", report.rendicionNumber)
         put("totalAmount", report.computedTotal)
+        put("advanceAmount", report.advanceAmount)
+        put("differenceAmount", diffAmount)
+        put("differenceLabel", diffLabel)
         put("itemCount", report.items.size)
         put("periodFrom", report.periodFrom)
         put("periodTo", report.periodTo)
@@ -6746,6 +6946,7 @@ class ProjectsViewModel(
         idRendicion = idRendicion,
         docType = "RENDICION",
         advanceStage = "",
+        rendicionStage = rendicionStage.trim().lowercase(Locale.ROOT),
         sourceRecordId = savedId,
         requesterUid = currentUserId,
         nombreTrabajador = report.workerName.ifBlank { currentUserDisplayName },
@@ -6756,6 +6957,7 @@ class ProjectsViewModel(
         asunto = subject.trim().ifBlank { "[$idRendicion] Rendición de cuentas" },
         resumenJson = resumenJson,
         excelSourceFile = excelFile,
+        pdfSourceFiles = validPdfs,
         photoSourceFiles = photoFiles,
       )
       _isMutating.value = false
@@ -6766,10 +6968,10 @@ class ProjectsViewModel(
         return@launch
       }
 
-      _feedbackMessage.value = "Enviando rendición ($idRendicion) con copia a $cleanWorkerCopy..."
+      _feedbackMessage.value = "Enviando rendición PDF ($idRendicion) con copia a $cleanWorkerCopy..."
       val sent = ExpenseDispatchOutbox.procesarColaPendiente(appCtx, currentUserId)
       if (sent > 0) {
-        _feedbackMessage.value = "Rendición enviada correctamente con copia a $cleanWorkerCopy"
+        _feedbackMessage.value = "Rendición PDF enviada correctamente con copia a $cleanWorkerCopy"
       } else {
         val errMsg = ExpenseDispatchOutbox.items.value
           .firstOrNull { it.idRendicion == idRendicion && it.estado == EmailDispatchStatus.ERROR }
@@ -6785,7 +6987,8 @@ class ProjectsViewModel(
     context: Context,
     advance: ExpenseAdvanceRequest,
     stage: String,
-    excelFile: File,
+    pdfFiles: List<File> = emptyList(),
+    excelFile: File? = null,
     toEmail: String,
     ccEmails: String,
     subject: String,
@@ -6800,8 +7003,9 @@ class ProjectsViewModel(
       _feedbackMessage.value = "Ingresa un correo de destino válido."
       return
     }
-    if (!excelFile.exists() || excelFile.length() <= 0L) {
-      _feedbackMessage.value = "No se encontró el archivo Excel del anticipo."
+    val validPdfs = pdfFiles.filter { it.exists() && it.length() > 0L }
+    if (validPdfs.isEmpty() && (excelFile == null || !excelFile.exists() || excelFile.length() <= 0L)) {
+      _feedbackMessage.value = "No se encontró el archivo PDF del anticipo."
       return
     }
     viewModelScope.launch {
@@ -6821,6 +7025,7 @@ class ProjectsViewModel(
         idRendicion = idRendicion,
         docType = "ANTICIPO",
         advanceStage = stage.trim().lowercase(Locale.ROOT),
+        rendicionStage = "",
         sourceRecordId = advance.id,
         requesterUid = currentUserId,
         nombreTrabajador = advance.requesterName.ifBlank { currentUserDisplayName },
@@ -6831,6 +7036,7 @@ class ProjectsViewModel(
         asunto = subject.trim().ifBlank { "[$idRendicion] Solicitud de Anticipo" },
         resumenJson = resumenJson,
         excelSourceFile = excelFile,
+        pdfSourceFiles = validPdfs,
         photoSourceFiles = emptyList(),
       )
       _isMutating.value = false
@@ -6842,10 +7048,10 @@ class ProjectsViewModel(
       }
 
       val destLabel = if (stage.equals("accounting", ignoreCase = true)) "Contabilidad" else "Finanzas"
-      _feedbackMessage.value = "Enviando anticipo a $destLabel ($idRendicion) con copia a $cleanWorkerCopy..."
+      _feedbackMessage.value = "Enviando anticipo PDF a $destLabel ($idRendicion) con copia a $cleanWorkerCopy..."
       val sent = ExpenseDispatchOutbox.procesarColaPendiente(appCtx, currentUserId)
       if (sent > 0) {
-        _feedbackMessage.value = "Anticipo enviado a $destLabel con copia a $cleanWorkerCopy"
+        _feedbackMessage.value = "Anticipo PDF enviado a $destLabel con copia a $cleanWorkerCopy"
       } else {
         val errMsg = ExpenseDispatchOutbox.items.value
           .firstOrNull { it.idRendicion == idRendicion && it.estado == EmailDispatchStatus.ERROR }

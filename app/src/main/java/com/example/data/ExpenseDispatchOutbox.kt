@@ -9,6 +9,7 @@ import android.util.Log
 import com.example.BuildConfig
 import com.example.model.EmailDispatchStatus
 import com.example.model.OutboxDispatchItem
+import com.example.model.OutboxPdfEntry
 import com.example.model.OutboxPhotoEntry
 import com.example.model.shouldUseStorageFallback
 import com.google.firebase.Firebase
@@ -43,8 +44,15 @@ object ExpenseDispatchOutbox {
   private const val OUTBOX_DIR_NAME = "outbox_rendiciones"
   private const val QUEUE_FILE_NAME = "queue.json"
   private const val STORAGE_BUCKET = "gen-lang-client-0744134278.firebasestorage.app"
+  private const val PDF_MIME = "application/pdf"
   private const val XLSX_MIME =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  internal const val INLINE_STORAGE_404_FALLBACK_MAX_BYTES = 3_000_000L
+
+  private class StorageUploadException(
+    val httpStatus: Int,
+    message: String,
+  ) : IllegalStateException(message)
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val queueMutex = Mutex()
@@ -176,17 +184,39 @@ object ExpenseDispatchOutbox {
     ccEmails: String,
     asunto: String,
     resumenJson: String,
-    excelSourceFile: File,
+    excelSourceFile: File? = null,
     photoSourceFiles: List<File> = emptyList(),
+    pdfSourceFiles: List<File> = emptyList(),
+    rendicionStage: String = "",
   ): OutboxDispatchItem = withContext(Dispatchers.IO) {
     val appContext = context.applicationContext
     initialize(appContext)
     queueMutex.withLock {
       val root = outboxRootDir(appContext)
       val itemDir = File(root, sanitizeSegment(idRendicion)).apply { mkdirs() }
-      val safeExcelName = sanitizeFileName(excelSourceFile.name.ifBlank { "$idRendicion.xlsx" })
-      val copiedExcel = File(itemDir, safeExcelName)
-      excelSourceFile.copyTo(copiedExcel, overwrite = true)
+      var safeExcelName = ""
+      var copiedExcelPath = ""
+      var copiedExcelSize = 0L
+      if (excelSourceFile != null && excelSourceFile.exists() && excelSourceFile.length() > 0L) {
+        safeExcelName = sanitizeFileName(excelSourceFile.name.ifBlank { "$idRendicion.xlsx" })
+        val copiedExcel = File(itemDir, safeExcelName)
+        excelSourceFile.copyTo(copiedExcel, overwrite = true)
+        copiedExcelPath = copiedExcel.absolutePath
+        copiedExcelSize = copiedExcel.length()
+      }
+
+      val copiedPdfs = pdfSourceFiles
+        .filter { it.exists() && it.length() > 0L }
+        .mapIndexed { idx, src ->
+          val safePdfName = sanitizeFileName(src.name.ifBlank { "${idRendicion}_${idx + 1}.pdf" })
+          val dst = File(itemDir, safePdfName)
+          src.copyTo(dst, overwrite = true)
+          OutboxPdfEntry(
+            fileName = safePdfName,
+            localPath = dst.absolutePath,
+            sizeBytes = dst.length(),
+          )
+        }
 
       val copiedPhotos = photoSourceFiles
         .filter { it.exists() && it.length() > 0L }
@@ -202,6 +232,15 @@ object ExpenseDispatchOutbox {
         }
 
       val now = System.currentTimeMillis()
+      val mergedResumenJson = if (rendicionStage.isNotBlank()) {
+        runCatching {
+          val obj = JSONObject(resumenJson.ifBlank { "{}" })
+          obj.put("rendicionStage", rendicionStage.trim().lowercase(Locale.ROOT))
+          obj.toString()
+        }.getOrDefault(resumenJson)
+      } else {
+        resumenJson
+      }
       val newItem = OutboxDispatchItem(
         idRendicion = idRendicion.trim(),
         docType = docType.trim().uppercase(Locale.ROOT),
@@ -214,10 +253,11 @@ object ExpenseDispatchOutbox {
         correoDestino = correoDestino.trim().lowercase(Locale.ROOT),
         ccEmails = ccEmails.trim(),
         asunto = asunto.trim(),
-        resumenJson = resumenJson,
+        resumenJson = mergedResumenJson,
+        pdfs = copiedPdfs,
         excelFileName = safeExcelName,
-        excelPath = copiedExcel.absolutePath,
-        excelSizeBytes = copiedExcel.length(),
+        excelPath = copiedExcelPath,
+        excelSizeBytes = copiedExcelSize,
         fotos = copiedPhotos,
         estado = EmailDispatchStatus.EN_COLA,
         errorMessage = "",
@@ -340,12 +380,16 @@ object ExpenseDispatchOutbox {
           )
         }
 
-        val excelFile = File(candidate.excelPath)
-        if (!excelFile.exists() || excelFile.length() <= 0L) {
+        val excelFile = candidate.excelPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+        val existingPdfs = candidate.pdfs.filter { entry ->
+          val f = File(entry.localPath)
+          f.exists() && f.length() > 0L
+        }
+        if (existingPdfs.isEmpty() && excelFile == null) {
           updateSingleItem(root, candidate.idRendicion) {
             it.copy(
               estado = EmailDispatchStatus.ERROR,
-              errorMessage = "No se encontró el archivo Excel local para reintentar.",
+              errorMessage = "No se encontraron los documentos PDF locales para reintentar.",
               updatedAtMillis = System.currentTimeMillis(),
             )
           }
@@ -448,52 +492,52 @@ object ExpenseDispatchOutbox {
 
   private fun buildSendPayloadJson(
     item: OutboxDispatchItem,
-    excelFile: File,
+    excelFile: File?,
     uid: String,
     idToken: String,
   ): JSONObject {
+    val existingPdfs = item.pdfs.filter { entry ->
+      val f = File(entry.localPath)
+      f.exists() && f.length() > 0L
+    }
     val existingPhotos = item.fotos.filter { entry ->
       val f = File(entry.localPath)
       f.exists() && f.length() > 0L
     }
-    val totalRawBytes = excelFile.length() + existingPhotos.sumOf { File(it.localPath).length() }
+    val pdfsBytes = existingPdfs.sumOf { File(it.localPath).length() }
+    val excelBytes = excelFile?.length() ?: 0L
+    val photosBytes = existingPhotos.sumOf { File(it.localPath).length() }
+    val totalRawBytes = pdfsBytes + excelBytes + photosBytes
     val useStorage = shouldUseStorageFallback(totalRawBytes)
 
-    val excelObj = if (useStorage) {
-      val path = "expenseDispatches/$uid/${sanitizeSegment(item.idRendicion)}/${sanitizeFileName(item.excelFileName)}"
-      val dlUrl = uploadFileToFirebaseStorage(excelFile, path, XLSX_MIME, idToken)
-      JSONObject().apply {
-        put("fileName", item.excelFileName)
-        put("storagePath", path)
-        put("downloadUrl", dlUrl)
-        put("sizeBytes", excelFile.length())
-      }
-    } else {
-      val b64 = Base64.encodeToString(excelFile.readBytes(), Base64.NO_WRAP)
-      JSONObject().apply {
-        put("fileName", item.excelFileName)
-        put("contentBase64", b64)
-        put("sizeBytes", excelFile.length())
-      }
-    }
-
-    val fotosArray = JSONArray()
-    existingPhotos.forEach { photo ->
-      val pFile = File(photo.localPath)
-      if (useStorage) {
-        val path = "expenseDispatches/$uid/${sanitizeSegment(item.idRendicion)}/${sanitizeFileName(photo.fileName)}"
-        val dlUrl = uploadFileToFirebaseStorage(pFile, path, "image/jpeg", idToken)
-        fotosArray.put(
+    fun buildInlineAttachments(): Triple<JSONArray, JSONObject?, JSONArray> {
+      val inlinePdfs = JSONArray()
+      existingPdfs.forEach { pdf ->
+        val pFile = File(pdf.localPath)
+        val b64 = Base64.encodeToString(pFile.readBytes(), Base64.NO_WRAP)
+        inlinePdfs.put(
           JSONObject().apply {
-            put("fileName", photo.fileName)
-            put("storagePath", path)
-            put("downloadUrl", dlUrl)
+            put("fileName", pdf.fileName)
+            put("contentBase64", b64)
             put("sizeBytes", pFile.length())
           },
         )
+      }
+      val inlineExcel = if (excelFile != null && excelFile.exists() && excelFile.length() > 0L) {
+        val b64 = Base64.encodeToString(excelFile.readBytes(), Base64.NO_WRAP)
+        JSONObject().apply {
+          put("fileName", item.excelFileName)
+          put("contentBase64", b64)
+          put("sizeBytes", excelFile.length())
+        }
       } else {
+        null
+      }
+      val inlineFotos = JSONArray()
+      existingPhotos.forEach { photo ->
+        val pFile = File(photo.localPath)
         val b64 = Base64.encodeToString(pFile.readBytes(), Base64.NO_WRAP)
-        fotosArray.put(
+        inlineFotos.put(
           JSONObject().apply {
             put("fileName", photo.fileName)
             put("contentBase64", b64)
@@ -501,14 +545,90 @@ object ExpenseDispatchOutbox {
           },
         )
       }
+      return Triple(inlinePdfs, inlineExcel, inlineFotos)
+    }
+
+    val (pdfsArray, excelObj, fotosArray) = if (useStorage) {
+      try {
+        val storagePdfs = JSONArray()
+        existingPdfs.forEach { pdf ->
+          val pFile = File(pdf.localPath)
+          val keepDirect = !pdf.fileName.endsWith("_documentos.pdf", ignoreCase = true) && pFile.length() < 1_200_000L
+          if (!keepDirect) {
+            val path = "expenseDispatches/$uid/${sanitizeSegment(item.idRendicion)}/${sanitizeFileName(pdf.fileName)}"
+            val dlUrl = uploadFileToFirebaseStorage(pFile, path, PDF_MIME, idToken)
+            storagePdfs.put(
+              JSONObject().apply {
+                put("fileName", pdf.fileName)
+                put("storagePath", path)
+                put("downloadUrl", dlUrl)
+                put("sizeBytes", pFile.length())
+              },
+            )
+          } else {
+            val b64 = Base64.encodeToString(pFile.readBytes(), Base64.NO_WRAP)
+            storagePdfs.put(
+              JSONObject().apply {
+                put("fileName", pdf.fileName)
+                put("contentBase64", b64)
+                put("sizeBytes", pFile.length())
+              },
+            )
+          }
+        }
+
+        val storageExcel = if (excelFile != null && excelFile.exists() && excelFile.length() > 0L) {
+          val path = "expenseDispatches/$uid/${sanitizeSegment(item.idRendicion)}/${sanitizeFileName(item.excelFileName)}"
+          val dlUrl = uploadFileToFirebaseStorage(excelFile, path, XLSX_MIME, idToken)
+          JSONObject().apply {
+            put("fileName", item.excelFileName)
+            put("storagePath", path)
+            put("downloadUrl", dlUrl)
+            put("sizeBytes", excelFile.length())
+          }
+        } else {
+          null
+        }
+
+        val storageFotos = JSONArray()
+        existingPhotos.forEach { photo ->
+          val pFile = File(photo.localPath)
+          val path = "expenseDispatches/$uid/${sanitizeSegment(item.idRendicion)}/${sanitizeFileName(photo.fileName)}"
+          val dlUrl = uploadFileToFirebaseStorage(pFile, path, "image/jpeg", idToken)
+          storageFotos.put(
+            JSONObject().apply {
+              put("fileName", photo.fileName)
+              put("storagePath", path)
+              put("downloadUrl", dlUrl)
+              put("sizeBytes", pFile.length())
+            },
+          )
+        }
+        Triple(storagePdfs, storageExcel, storageFotos)
+      } catch (storageErr: StorageUploadException) {
+        if (storageErr.httpStatus == 404 && canInlineFallbackOnStorage404(totalRawBytes)) {
+          Log.w(TAG, "Firebase Storage returned 404; using inline base64 fallback (${totalRawBytes}B)")
+          buildInlineAttachments()
+        } else if (storageErr.httpStatus == 404) {
+          throw IllegalStateException(
+            "Firebase Storage no está activado en Firebase Console (HTTP 404) y los PDFs pesan ${totalRawBytes / 1024} KB (supera 3 MB). Activa Storage en Firebase o reduce la cantidad de fotos.",
+          )
+        } else {
+          throw storageErr
+        }
+      }
+    } else {
+      buildInlineAttachments()
     }
 
     val resumenObj = runCatching { JSONObject(item.resumenJson) }.getOrElse { JSONObject() }
+    val rendicionStage = resumenObj.optString("rendicionStage", "")
     val isDemoDispatch = item.idRendicion.startsWith("TEST-", ignoreCase = true)
     return JSONObject().apply {
       put("idRendicion", item.idRendicion)
       put("docType", item.docType)
       put("advanceStage", item.advanceStage)
+      if (rendicionStage.isNotBlank()) put("rendicionStage", rendicionStage)
       put("sourceRecordId", item.sourceRecordId)
       put("isDemo", isDemoDispatch)
       put("nombreTrabajador", item.nombreTrabajador)
@@ -518,10 +638,14 @@ object ExpenseDispatchOutbox {
       put("ccEmails", item.ccEmails)
       put("asunto", item.asunto)
       put("resumen", resumenObj)
-      put("excel", excelObj)
+      put("pdfs", pdfsArray)
+      if (excelObj != null) put("excel", excelObj)
       put("fotos", fotosArray)
     }
   }
+
+  internal fun canInlineFallbackOnStorage404(totalRawBytes: Long): Boolean =
+    totalRawBytes <= INLINE_STORAGE_404_FALLBACK_MAX_BYTES
 
   private fun uploadFileToFirebaseStorage(
     file: File,
@@ -541,7 +665,12 @@ object ExpenseDispatchOutbox {
     val code = resp.code
     resp.close()
     if (code !in 200..299) {
-      throw IllegalStateException("No se pudo subir ${file.name} a Storage (HTTP $code)")
+      val msg = if (code == 404) {
+        "Firebase Storage no está activado en el proyecto (HTTP 404 al subir ${file.name})."
+      } else {
+        "No se pudo subir ${file.name} a Storage (HTTP $code)"
+      }
+      throw StorageUploadException(code, msg)
     }
     val json = runCatching { JSONObject(body) }.getOrElse { JSONObject() }
     val rawTokens = json.optString("downloadTokens", "")
@@ -619,6 +748,16 @@ object ExpenseDispatchOutbox {
   internal fun serializeQueueToJson(list: List<OutboxDispatchItem>): String {
     val arr = JSONArray()
     list.forEach { item ->
+      val pdfsArr = JSONArray()
+      item.pdfs.forEach { p ->
+        pdfsArr.put(
+          JSONObject().apply {
+            put("fileName", p.fileName)
+            put("localPath", p.localPath)
+            put("sizeBytes", p.sizeBytes)
+          },
+        )
+      }
       val fotosArr = JSONArray()
       item.fotos.forEach { p ->
         fotosArr.put(
@@ -643,6 +782,7 @@ object ExpenseDispatchOutbox {
           put("ccEmails", item.ccEmails)
           put("asunto", item.asunto)
           put("resumenJson", item.resumenJson)
+          put("pdfs", pdfsArr)
           put("excelFileName", item.excelFileName)
           put("excelPath", item.excelPath)
           put("excelSizeBytes", item.excelSizeBytes)
@@ -665,6 +805,20 @@ object ExpenseDispatchOutbox {
       val obj = arr.optJSONObject(i) ?: continue
       val id = obj.optString("idRendicion", "").trim()
       if (id.isBlank()) continue
+      val pdfsArr = obj.optJSONArray("pdfs") ?: JSONArray()
+      val pdfs = mutableListOf<OutboxPdfEntry>()
+      for (j in 0 until pdfsArr.length()) {
+        val pObj = pdfsArr.optJSONObject(j) ?: continue
+        val path = pObj.optString("localPath", "")
+        if (path.isBlank()) continue
+        pdfs.add(
+          OutboxPdfEntry(
+            fileName = pObj.optString("fileName", "Documento.pdf"),
+            localPath = path,
+            sizeBytes = pObj.optLong("sizeBytes", 0L),
+          ),
+        )
+      }
       val fotosArr = obj.optJSONArray("fotos") ?: JSONArray()
       val fotos = mutableListOf<OutboxPhotoEntry>()
       for (j in 0 until fotosArr.length()) {
@@ -693,7 +847,8 @@ object ExpenseDispatchOutbox {
           ccEmails = obj.optString("ccEmails", ""),
           asunto = obj.optString("asunto", ""),
           resumenJson = obj.optString("resumenJson", "{}"),
-          excelFileName = obj.optString("excelFileName", "$id.xlsx"),
+          pdfs = pdfs,
+          excelFileName = obj.optString("excelFileName", ""),
           excelPath = obj.optString("excelPath", ""),
           excelSizeBytes = obj.optLong("excelSizeBytes", 0L),
           fotos = fotos,

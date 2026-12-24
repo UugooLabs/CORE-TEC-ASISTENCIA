@@ -134,6 +134,8 @@ function buildEmailSubject(body) {
   const isDemo = Boolean(body.isDemo) || String(idRendicion || '').toUpperCase().startsWith('TEST-');
   const worker = String(body.nombreTrabajador || body.correoTrabajador || 'Trabajador').trim();
   const project = String(body.proyecto || 'General').trim();
+  const rendicionStage = String(body.rendicionStage || '').trim().toLowerCase();
+  const renNum = String(body.resumen?.rendicionNumber || '').trim();
   let base;
   if (custom) {
     base = custom.includes(idRendicion) ? custom : `[${idRendicion}] ${custom}`;
@@ -142,7 +144,18 @@ function buildEmailSubject(body) {
       body.advanceStage === 'accounting' ? 'Aprobado Finanzas' : 'Aprobado Supervisor';
     base = `[${idRendicion}] Solicitud de anticipo (${stageLabel}) - ${worker} - ${project}`;
   } else {
-    base = `[${idRendicion}] Rendición de cuentas - ${worker} - ${project}`;
+    const tag = renNum || idRendicion;
+    const stageText =
+      rendicionStage === 'finance_return_request'
+        ? 'Solicitud de devolución'
+        : rendicionStage === 'finance_reimbursement'
+          ? 'Comprobante de reembolso'
+          : rendicionStage === 'accounting_archive'
+            ? 'Archivo y cierre'
+            : rendicionStage === 'accounting_conform'
+              ? 'Conforme Contabilidad'
+              : 'Rendición de cuentas';
+    base = `[${tag}] ${stageText} - ${worker} - ${project}`;
   }
   if (isDemo && !base.toUpperCase().includes('[PRUEBA DEMO]')) {
     return `[PRUEBA DEMO] ${base}`;
@@ -154,6 +167,7 @@ function buildHtmlEmail({
   idRendicion,
   docType,
   advanceStage,
+  rendicionStage = '',
   isDemo = false,
   nombreTrabajador,
   correoTrabajador,
@@ -161,16 +175,84 @@ function buildHtmlEmail({
   resumen = {},
   attachmentMode,
   storagePhotoLinks = [],
+  pdfCount = 0,
 }) {
   const isAdvance = docType === 'ANTICIPO';
+  const stageLow = String(rendicionStage || '').trim().toLowerCase();
   const title = isAdvance
     ? advanceStage === 'accounting'
       ? 'Solicitud de Anticipo · Derivación a Contabilidad'
       : 'Solicitud de Anticipo · Derivación a Finanzas'
-    : 'Rendición de Cuentas Operacional';
+    : stageLow === 'finance_return_request'
+      ? 'Rendición de Cuentas · Solicitud de Devolución'
+      : stageLow === 'finance_reimbursement'
+        ? 'Rendición de Cuentas · Reembolso al Trabajador'
+        : stageLow === 'accounting_archive'
+          ? 'Rendición de Cuentas · Archivo y Cierre'
+          : stageLow === 'accounting_conform'
+            ? 'Rendición de Cuentas · Conforme Contabilidad'
+            : stageLow === 'supervisor_vb'
+              ? 'Rendición de Cuentas · V°B° Supervisor'
+              : 'Rendición de Cuentas Operacional';
 
-  const items = Array.isArray(resumen.items) ? resumen.items : [];
-  const customMessage = String(resumen.customMessage || '').trim();
+  const rawItems = Array.isArray(resumen.items)
+    ? resumen.items
+    : Array.isArray(resumen.detalle)
+      ? resumen.detalle
+      : [];
+  const items = rawItems.map((it) => ({
+    date: it?.date ?? it?.fecha ?? '',
+    vendor: it?.vendor ?? it?.provider ?? it?.merchant ?? it?.proveedor ?? '',
+    docType: it?.docType ?? it?.documentType ?? it?.tipoDoc ?? 'Documento',
+    category: it?.category ?? it?.categoria ?? '',
+    description: it?.description ?? it?.descripcion ?? '',
+    amount: Number(it?.amount ?? it?.monto) || 0,
+    isSwornDeclaration: Boolean(
+      it?.isSwornDeclaration ??
+        String(it?.docType ?? it?.documentType ?? '').toLowerCase().includes('sin boleta')
+    ),
+  }));
+  const itemsSum = items.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+  const resolvedTotalAmount = Number(
+    resumen.totalAmount ?? resumen.montoTotal ?? (isAdvance ? resumen.amount : undefined)
+  );
+  const effectiveTotalAmount =
+    Number.isFinite(resolvedTotalAmount) && resolvedTotalAmount > 0
+      ? resolvedTotalAmount
+      : itemsSum;
+  const effectiveAdvanceAmount =
+    Number(resumen.advanceAmount ?? resumen.anticipoAplicado ?? 0) || 0;
+  const effectiveItemCount =
+    Number(resumen.itemCount ?? resumen.cantidadDocumentos) || items.length;
+  const rawDiff =
+    resumen.differenceAmount !== undefined
+      ? Number(resumen.differenceAmount)
+      : effectiveTotalAmount - effectiveAdvanceAmount;
+  const effectiveDiffAmount = Number.isFinite(rawDiff) ? rawDiff : 0;
+  const effectiveDiffLabel =
+    String(resumen.differenceLabel || '').trim() ||
+    (effectiveDiffAmount > 0
+      ? 'A reembolsar'
+      : effectiveDiffAmount < 0
+        ? 'Saldo a favor / devolver'
+        : 'Diferencia');
+  const effectiveAdvanceRequestAmount =
+    Number(resumen.amount ?? resumen.totalAmount ?? resumen.montoTotal ?? 0) || 0;
+  const effectiveReason = String(resumen.reason ?? resumen.motivo ?? '').trim();
+  const effectivePeriod =
+    [resumen.periodFrom, resumen.periodTo].filter(Boolean).join(' → ') ||
+    String(resumen.submissionDate || resumen.fecha || resumen.fechaSolicitud || '').trim() ||
+    (items.length > 0
+      ? [items[0].date, items[items.length - 1].date]
+          .filter(Boolean)
+          .filter((v, idx, arr) => arr.indexOf(v) === idx)
+          .join(' → ')
+      : '');
+  const customMessage = String(
+    resumen.customMessage ??
+      resumen.message ??
+      (typeof resumen.detalle === 'string' ? resumen.detalle : '')
+  ).trim();
   const itemsRowsHtml =
     !isAdvance && items.length > 0
       ? `
@@ -194,6 +276,11 @@ function buildHtmlEmail({
                 <td style="border-bottom:1px solid #e5e7eb;">${escapeHtml(it.date || '')}</td>
                 <td style="border-bottom:1px solid #e5e7eb;">
                   <strong>${escapeHtml(it.vendor || it.docType || 'Documento')}</strong>
+                  ${
+                    it.isSwornDeclaration
+                      ? `<span style="display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;background:#fef3c7;color:#92400e;font-size:10.5px;font-weight:700;">Sin boleta · D.J.</span>`
+                      : ''
+                  }
                   <div style="color:#4b5563;font-size:11.5px;">${escapeHtml(it.category || '')}${
                     it.description ? ` · ${escapeHtml(it.description)}` : ''
                   }</div>
@@ -213,10 +300,14 @@ function buildHtmlEmail({
       ? `
         <div style="margin-top:18px;padding:12px 14px;border-radius:8px;background:#fffbeb;border:1px solid #fcd34d;">
           <div style="font-weight:700;font-size:13px;color:#92400e;margin-bottom:6px;">
-            Comprobantes adjuntos mediante enlace seguro (paquete >= 18 MB)
+            Documentos y respaldos mediante enlace seguro (paquete >= 18 MB)
           </div>
           <div style="font-size:12px;color:#78350f;margin-bottom:8px;">
-            Se adjuntó la planilla Excel al correo. Descarga los respaldos fotográficos desde estos enlaces:
+            ${
+              pdfCount > 0
+                ? 'Se adjuntaron los PDF principales al correo. Descarga los documentos complementarios desde estos enlaces:'
+                : 'Se adjuntó la planilla al correo. Descarga los respaldos desde estos enlaces:'
+            }
           </div>
           <ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.6;">
             ${storagePhotoLinks
@@ -242,15 +333,29 @@ function buildHtmlEmail({
            </div>`
         : ''
     }
-    <div style="background:#0f3a25;color:#ffffff;padding:18px 20px;">
-      <div style="font-size:11px;letter-spacing:0.06em;text-transform:uppercase;opacity:0.85;">CORE-TEC SpA · ${isDemo ? 'Envío Real · Modo Test' : 'Envío Automático'}</div>
+    <div style="background:#2E6B3E;color:#ffffff;padding:18px 20px;">
+      <div style="font-size:11px;letter-spacing:0.06em;text-transform:uppercase;opacity:0.9;">CORE-TEC SpA · ${isAdvance ? 'ADM-FO-06 v02' : 'ADM-FO-04 v02'} · ${isDemo ? 'Envío Real · Modo Test' : 'Envío Automático'}</div>
       <h2 style="margin:4px 0 0;font-size:18px;line-height:1.3;">${escapeHtml(title)}</h2>
-      <div style="margin-top:8px;display:inline-block;padding:3px 10px;border-radius:999px;background:rgba(255,255,255,0.16);font-size:12px;font-weight:700;">
+      <div style="margin-top:8px;display:inline-block;padding:3px 10px;border-radius:999px;background:rgba(255,255,255,0.18);font-size:12px;font-weight:700;">
         ID ${escapeHtml(idRendicion)}
       </div>
+      ${
+        String(resumen.rendicionNumber || '').trim()
+          ? `<div style="margin-top:8px;margin-left:6px;display:inline-block;padding:3px 10px;border-radius:999px;background:#E2EFDA;color:#1F4E2B;font-size:12px;font-weight:700;">
+               N° ${escapeHtml(String(resumen.rendicionNumber || '').trim())}
+             </div>`
+          : ''
+      }
     </div>
     <div style="padding:18px 20px;">
       <table width="100%" cellpadding="5" cellspacing="0" style="font-size:13px;border-collapse:collapse;">
+        ${
+          !isAdvance && String(resumen.rendicionNumber || '').trim()
+            ? `<tr><td style="color:#6b7280;width:165px;">N° de rendición:</td><td><strong style="color:#0B3D91;font-size:14px;">${escapeHtml(
+                String(resumen.rendicionNumber || '').trim()
+              )}</strong></td></tr>`
+            : ''
+        }
         <tr><td style="color:#6b7280;width:165px;">Trabajador:</td><td><strong>${escapeHtml(
           nombreTrabajador || correoTrabajador
         )}</strong> (${escapeHtml(correoTrabajador)})</td></tr>
@@ -266,22 +371,27 @@ function buildHtmlEmail({
         )}</strong></td></tr>
         ${
           isAdvance
-            ? `<tr><td style="color:#6b7280;">Monto solicitado:</td><td><strong style="color:#0f3a25;font-size:15px;">${escapeHtml(
-                formatClp(resumen.amount || resumen.totalAmount)
+            ? `${
+                effectivePeriod
+                  ? `<tr><td style="color:#6b7280;">Fecha solicitud:</td><td>${escapeHtml(
+                      effectivePeriod
+                    )}</td></tr>`
+                  : ''
+              }
+               <tr><td style="color:#6b7280;">Monto solicitado:</td><td><strong style="color:#2E6B3E;font-size:15px;">${escapeHtml(
+                formatClp(effectiveAdvanceRequestAmount)
               )}</strong></td></tr>
-               <tr><td style="color:#6b7280;">Motivo:</td><td>${escapeHtml(resumen.reason || '')}</td></tr>`
+               <tr><td style="color:#6b7280;">Motivo:</td><td>${escapeHtml(effectiveReason)}</td></tr>`
             : `<tr><td style="color:#6b7280;">Período / Fecha:</td><td>${escapeHtml(
-                [resumen.periodFrom, resumen.periodTo].filter(Boolean).join(' → ') ||
-                  resumen.submissionDate ||
-                  ''
+                effectivePeriod
               )}</td></tr>
-               <tr><td style="color:#6b7280;">Total rendido:</td><td><strong style="color:#0f3a25;font-size:15px;">${escapeHtml(
-                 formatClp(resumen.totalAmount)
-               )}</strong> (${Number(resumen.itemCount) || items.length} doc.)</td></tr>
+               <tr><td style="color:#6b7280;">Total rendido:</td><td><strong style="color:#2E6B3E;font-size:15px;">${escapeHtml(
+                 formatClp(effectiveTotalAmount)
+               )}</strong> (${effectiveItemCount} doc.)</td></tr>
                <tr><td style="color:#6b7280;">Anticipo / Saldo:</td><td>${escapeHtml(
-                 formatClp(resumen.advanceAmount)
-               )} · ${escapeHtml(resumen.differenceLabel || 'Diferencia')}: <strong>${escapeHtml(
-                 formatClp(Math.abs(Number(resumen.differenceAmount) || 0))
+                 formatClp(effectiveAdvanceAmount)
+               )} · ${escapeHtml(effectiveDiffLabel)}: <strong>${escapeHtml(
+                 formatClp(Math.abs(effectiveDiffAmount))
                )}</strong></td></tr>`
         }
       </table>
@@ -295,7 +405,7 @@ function buildHtmlEmail({
       ${itemsRowsHtml}
       ${linksSectionHtml}
       <p style="margin:20px 0 0;font-size:11.5px;color:#6b7280;">
-        Enviado automáticamente desde Avance WTG con copia CC al remitente (${escapeHtml(correoTrabajador)}).
+        Enviado automáticamente desde Avance WTG (ADM-PR-02) con copia CC al remitente (${escapeHtml(correoTrabajador)}).
       </p>
     </div>
   </div>
@@ -474,14 +584,25 @@ function createSendRendicionHandler(overrides = {}) {
       });
     }
 
-    let excelResolved;
+    const rendicionStage = String(body.rendicionStage || '').trim().toLowerCase();
+    let pdfsResolved = [];
+    let excelResolved = null;
     let fotosResolved = [];
     try {
-      excelResolved = await resolveBinaryDescriptor(body.excel, bucket);
-      if (!excelResolved || !excelResolved.buffer) {
+      const rawPdfs = Array.isArray(body.pdfs) ? body.pdfs : [];
+      for (const p of rawPdfs) {
+        const resolved = await resolveBinaryDescriptor(p, bucket);
+        if (resolved) pdfsResolved.push(resolved);
+      }
+      if (body.excel) {
+        excelResolved = await resolveBinaryDescriptor(body.excel, bucket);
+      }
+      const hasPrimaryAttachment =
+        pdfsResolved.some((p) => p.buffer || p.downloadUrl) || Boolean(excelResolved && excelResolved.buffer);
+      if (!hasPrimaryAttachment) {
         return res.status(400).json({
           ok: false,
-          error: 'Falta el archivo Excel (.xlsx) para realizar el envío.',
+          error: 'Faltan los documentos PDF oficiales para realizar el envío.',
         });
       }
       const rawFotos = Array.isArray(body.fotos) ? body.fotos : [];
@@ -496,34 +617,63 @@ function createSendRendicionHandler(overrides = {}) {
       });
     }
 
+    const totalPdfBytes = pdfsResolved.reduce((acc, p) => acc + (p.sizeBytes || 0), 0);
     const totalPhotoBytes = fotosResolved.reduce((acc, f) => acc + (f.sizeBytes || 0), 0);
-    const totalBytes = excelResolved.sizeBytes + totalPhotoBytes;
+    const totalBytes = totalPdfBytes + (excelResolved?.sizeBytes || 0) + totalPhotoBytes;
 
-    const attachments = [
-      {
-        filename: excelResolved.fileName,
-        content: excelResolved.buffer,
-      },
-    ];
+    const attachments = [];
     let attachmentMode = 'DIRECT_ATTACHMENTS';
     const storagePhotoLinks = [];
 
     if (totalBytes < RESEND_ATTACHMENT_LIMIT_BYTES) {
-      for (const ph of fotosResolved) {
-        if (ph.buffer) {
-          attachments.push({
-            filename: ph.fileName,
-            content: ph.buffer,
-          });
-        } else if (ph.downloadUrl) {
-          storagePhotoLinks.push({ fileName: ph.fileName, url: ph.downloadUrl });
+      for (const pdf of pdfsResolved) {
+        if (pdf.buffer) {
+          attachments.push({ filename: pdf.fileName, content: pdf.buffer });
+        } else if (pdf.downloadUrl) {
+          storagePhotoLinks.push({ fileName: pdf.fileName, url: pdf.downloadUrl });
+          attachmentMode = 'STORAGE_LINKS';
         }
       }
-      if (storagePhotoLinks.length > 0) {
-        attachmentMode = 'STORAGE_LINKS';
+      if (excelResolved && excelResolved.buffer) {
+        attachments.push({ filename: excelResolved.fileName, content: excelResolved.buffer });
+      }
+      for (const ph of fotosResolved) {
+        if (ph.buffer) {
+          attachments.push({ filename: ph.fileName, content: ph.buffer });
+        } else if (ph.downloadUrl) {
+          storagePhotoLinks.push({ fileName: ph.fileName, url: ph.downloadUrl });
+          attachmentMode = 'STORAGE_LINKS';
+        }
       }
     } else {
       attachmentMode = 'STORAGE_LINKS';
+      let directBudget = 0;
+      const smallFirst = [...pdfsResolved].sort((a, b) => {
+        const aIsDocs = /_documentos\.pdf$/i.test(a.fileName) ? 1 : 0;
+        const bIsDocs = /_documentos\.pdf$/i.test(b.fileName) ? 1 : 0;
+        if (aIsDocs !== bIsDocs) return aIsDocs - bIsDocs;
+        return (a.sizeBytes || 0) - (b.sizeBytes || 0);
+      });
+      for (const pdf of smallFirst) {
+        const sz = pdf.sizeBytes || 0;
+        const canDirect =
+          pdf.buffer &&
+          !/_documentos\.pdf$/i.test(pdf.fileName) &&
+          directBudget + sz < RESEND_ATTACHMENT_LIMIT_BYTES;
+        if (canDirect) {
+          attachments.push({ filename: pdf.fileName, content: pdf.buffer });
+          directBudget += sz;
+        } else if (pdf.downloadUrl) {
+          storagePhotoLinks.push({ fileName: pdf.fileName, url: pdf.downloadUrl });
+        } else if (pdf.buffer && directBudget + sz < RESEND_ATTACHMENT_LIMIT_BYTES) {
+          attachments.push({ filename: pdf.fileName, content: pdf.buffer });
+          directBudget += sz;
+        }
+      }
+      if (excelResolved && excelResolved.buffer && directBudget + (excelResolved.sizeBytes || 0) < RESEND_ATTACHMENT_LIMIT_BYTES) {
+        attachments.push({ filename: excelResolved.fileName, content: excelResolved.buffer });
+        directBudget += excelResolved.sizeBytes || 0;
+      }
       for (const ph of fotosResolved) {
         if (ph.downloadUrl) {
           storagePhotoLinks.push({ fileName: ph.fileName, url: ph.downloadUrl });
@@ -536,6 +686,7 @@ function createSendRendicionHandler(overrides = {}) {
       idRendicion,
       docType,
       advanceStage,
+      rendicionStage,
       isDemo,
       correoTrabajador,
     });
@@ -543,6 +694,7 @@ function createSendRendicionHandler(overrides = {}) {
       idRendicion,
       docType,
       advanceStage,
+      rendicionStage,
       isDemo,
       nombreTrabajador: body.nombreTrabajador || decodedToken.name || correoTrabajador,
       correoTrabajador,
@@ -550,6 +702,7 @@ function createSendRendicionHandler(overrides = {}) {
       resumen: body.resumen || {},
       attachmentMode,
       storagePhotoLinks,
+      pdfCount: pdfsResolved.length,
     });
 
     const resendClient = overrides.createResendClient
